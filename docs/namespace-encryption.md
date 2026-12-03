@@ -1,0 +1,133 @@
+# Namespace Encryption Contract
+
+Design for [#45](https://github.com/DeandreT/switchyard/issues/45). Current
+stores, recovery tools and startup behavior are unchanged.
+
+## Threat Model
+
+The protected profile protects retained bytes from a reader or modifier of the
+storage media who has no namespace keys. All logical record values in a protected
+store are authenticated and encrypted, including message bodies and properties,
+copy overlays, scheduled and dead-letter records, session IDs and state, lock
+tokens, and retained rule/configuration values. Format and key-selection metadata
+and the ordered key fields below remain visible. Credential configuration outside
+the store is outside this contract.
+
+Protect every durable copy. The [F0 journal](../crates/cluster/src/journal.rs),
+including uncommitted entries and any retained anchor original, can hold command
+payloads. In the [profile 4 application store](consensus-application.md), F2
+also retains proposal data and independent context. Encrypt these values before
+persistence, or refuse that composition. F0/F2 byte comparisons and F1 applied
+identity use the original logical bytes after authentication. Ciphertext and
+nonces must not enter deterministic apply or change proposal identity. The
+physical ciphertext budget includes key/record expansion and framing; the
+existing logical limits and effects/Clock/F1 atomicity still apply.
+
+Trusted nodes see plaintext during authorized processing. Hosts with access to
+keys, online access patterns, sizes and counts, deletion, and rollback of a valid
+row or whole image are outside this protection. Row authentication does not
+prove index completeness, freshness, or authorization. Encrypted exports,
+immutable log archives and authenticated backup manifests belong to
+[#47](https://github.com/DeandreT/switchyard/issues/47); committed audit belongs
+to [#46](https://github.com/DeandreT/switchyard/issues/46).
+
+## Envelope And Key Availability
+
+- A new, explicitly marked profile binds one independently selected namespace
+  and logical store/group to its versioned key inventory. Do not infer mode or
+  tenant from row bytes. Use the planned AES-256-GCM with a 96-bit nonce and a
+  full 128-bit tag. A bounded, canonical frame contains the envelope version
+  (which selects the algorithm), an immutable namespace wrapping-key version
+  and data-key ID, the nonce, and ciphertext/tag. Freeze exact bytes, limits
+  and fixtures in the envelope increment. Decrypt and authenticate before
+  passing the exact original value to its codec, including empty marker values.
+- Associated data is a domain-separated, unambiguous encoding of the format
+  profile, trusted namespace/store scope, record family and exact physical key,
+  and the key reference and envelope version. Runtime entity rows also bind the
+  expected target path and authenticated
+  [owner path, kind and generation](../crates/domain/src/entity_binding.rs).
+  A dead-letter row has its own target and its parent's authority. Bootstrap
+  owner rows use their canonical catalog location without a generation in
+  associated data; authenticate them before using their generation. Namespace
+  controls and log rows bind their own scoped locations, not today's entity
+  generation; authenticated proposals retain the original authority for replay.
+- Keep wrapped, independently generated data keys in a versioned namespace
+  inventory outside the record values, with wrapping bound to the namespace,
+  store scope and key ID/version. No raw key on disk, no cross-namespace key
+  reuse. Use a fresh data key for each writable ownership epoch, including every
+  writable reopen and each replica. Persist its wrapped reference before any
+  row can cite it. Under the exclusive writer, use a monotonic nonce counter
+  per data key; burn allocations even if a batch fails, and refuse or start a
+  fresh key before its documented GCM invocation/data limits. Persisted keys
+  from ended or ambiguous writer epochs are read-only. A restored, cloned or
+  rolled-back image never resumes a copied writer key or counter.
+- Read only with the exact authorized key reference; write only with the
+  namespace's active version and a usable writer key. A known required but
+  unavailable key is an availability error. An invalid reference, malformed
+  frame, wrong key or failed tag is a format/integrity error. Reject unsupported
+  versions explicitly. Neither failure is a missing row, a deterministic command
+  refusal, or permission to try another key or plaintext. Withhold serving on
+  failed recovery validation; stop affected operations without partial effects,
+  Clock/checkpoint advancement or a success reply. Preserve the existing
+  retirement/reopen rule for ambiguous writes. Keep plaintext and key material
+  out of error details and telemetry.
+
+## Ordered Indexes
+
+[StateStore](../crates/storage/src/lib.rs) relies on bounded lexicographic prefix
+scans and an inclusive resume key. Key-only enumeration has the same exposure;
+it cannot authenticate an index marker. Authenticate and check a candidate
+against its primary record when required before using it to return a result,
+change state, or make a stop/skip decision.
+
+- Keep family tags, namespace/entity paths (including DLQ routing), catalog
+  membership/rule names, sequence numbers and deadline/activation prefixes
+  visible where [current keys](../crates/domain/src/keys.rs) order or route on
+  them. This exposes topology, FIFO order and timer deadlines. Do not put
+  secret material in catalog names.
+- Replace raw duplicate message IDs in both the exact lookup and deadline
+  index with the same full HMAC-SHA-256 token. Use the exact same token to join
+  a deadline entry back to its lookup; an old entry must not delete a newer
+  duplicate window. Replace raw session IDs in session, session-ready and
+  session-lock keys with a token from a separate HMAC purpose. Keep a session's
+  rows contiguous, FIFO within its group and a bounded skip past a held group.
+  Keep deadline first in timer keys.
+- Use a separate versioned namespace index secret shared by replicas, with
+  unambiguous purpose, canonical entity scope and exact ID bytes as inputs.
+  Tokens leak equality within their scope, including their joins and group
+  sizes. Keep exact IDs in encrypted records where needed for recovery and
+  candidate validation; reject conflicting IDs rather than alias them.
+  Equal-deadline ID ties and next-available session selection use deterministic
+  token order in the protected profile. Today's byte order of raw session IDs
+  is observable but is not a cross-session FIFO guarantee. Named lookup,
+  per-session FIFO and bounds must hold; record the protected-profile order
+  difference in compatibility when implemented.
+
+## Restart, Rotation And Restore
+
+Formats 3 and 4, the existing V2-to-V3 upgrade, and
+[layout 3 snapshots/install](../crates/cluster/src/snapshot/mod.rs) do not
+recognize a protected profile. Start with an empty protected store. Existing
+plaintext stores stay on their own profiles; mixed-mode rows, downgrade and
+implicit migration refuse. An owner must validate the profile, namespace,
+required key set and retained integrity before exposing a writer. Legacy
+snapshot/install and tools that export logical plaintext must refuse protected
+owners rather than become an escape path.
+
+Publish the new active namespace wrapping-key version durably before writing
+with it. Old references remain readable during bounded, restartable
+re-encryption: authenticate old bytes, write equivalent bytes under the active
+version, and preserve logical order and replay/frontier identity. Serialize
+with other writers; interruption must leave a readable mix or fail closed if a
+required key is absent. Rewrap the unchanged index secret as necessary; ordinary
+data rotation does not reorder keys. Changing the index secret requires a
+separate coordinated profile/epoch rebuild and replay fence; no mixed index
+epochs or unbounded dual scans.
+
+A same-scope restore needs matching profile, namespace, logical store identity,
+and all versions referenced by retained rows, logs, and indexes. Missing keys,
+wrong scope or failed validation refuse before publication. No old version may
+be destroyed while still needed by a live store, retained image or archive.
+Restored writers take a fresh data key as above. Local protected-image tests may
+use pretrusted artifacts and fixture keys; that does not qualify external backup,
+key custody, or production activation.

@@ -41,3 +41,5 @@ actively processing an authorized message. Switchyard cannot protect a host
 whose kernel or administrator is compromised. Regulatory compliance depends on
 the complete deployed environment and operating procedures.
 
+The planned [namespace encryption contract](namespace-encryption.md) specifies
+the storage boundary, which index fields remain visible, and key failure behavior.
