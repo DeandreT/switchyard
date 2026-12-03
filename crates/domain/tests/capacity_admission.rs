@@ -437,3 +437,42 @@ fn indexed_admission_reopens_ordinary_same_name_without_adoption() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn malformed_topic_profile_is_not_a_checkpointable_collision() -> Result {
+    let owner = owner()?;
+    let store = MemoryStore::default();
+    let mut writer = CapacityIndexedHarness::open_for_admission(store.clone(), owner.clone())?;
+    let topic = TestOriginal::Ordinary(DurableProposal::unbound(Command::new(
+        owner.namespace().clone(),
+        owner.parent().clone(),
+        Timestamp::from_millis(1),
+        C::CreateTopic {
+            config: TopicConfig::default(),
+        },
+    )));
+    assert_eq!(
+        writer.apply(1, &topic)?,
+        IndexedApplyOutcome::Applied(O::TopicCreated)
+    );
+    let key = keys::topic_config(owner.namespace(), owner.parent());
+    let profile = store.get(&key)?.unwrap();
+    store.apply(WriteBatch::default().put(key.clone(), vec![0xff]))?;
+    let malformed = store.snapshot()?;
+    let finite = TestOriginal::Owned(intent(&owner, 2, create(LIMIT))?);
+    assert_eq!(
+        writer.apply(2, &finite),
+        Err(IndexedApplyError::Domain(BrokerError::CapacityStateCorrupt))
+    );
+    assert_eq!(writer.applied_index()?, 1);
+    assert_eq!(store.snapshot()?, malformed);
+
+    store.apply(WriteBatch::default().put(key, profile))?;
+    let healthy = store.snapshot()?;
+    assert_eq!(
+        writer.apply(2, &finite)?,
+        IndexedApplyOutcome::Refused(BrokerError::EntityAlreadyExists)
+    );
+    checkpoint_only(&healthy, &store.snapshot()?);
+    Ok(())
+}

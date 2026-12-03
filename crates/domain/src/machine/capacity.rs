@@ -11,9 +11,9 @@ use storage::{Key, MemoryStore, Mutation, StateStore, Value, WriteBatch};
 
 use super::{PreparationFailure, StateMachine};
 use crate::{
-    BrokerError, CommandKind, CommandOutcome, DurableProposalAuthority, EntityBinding,
-    EntityBindingKind, EntityPath, MessageRecord, MessageState, QueueCapacity, QueueConfig,
-    QueueCounters, SequenceNumber, Timestamp,
+    AdminCatalogError, BrokerError, CommandKind, CommandOutcome, DurableProposalAuthority,
+    EntityBinding, EntityBindingKind, EntityPath, MessageRecord, MessageState, QueueCapacity,
+    QueueConfig, QueueCounters, SequenceNumber, Timestamp,
     capacity_fence::{self, CapacityIntent},
     codec, keys,
     retained_accounting::{
@@ -481,13 +481,21 @@ fn prepare_create<S: StateStore>(
         OwnerImage::load(store, owner)?;
         return Err(BrokerError::QueueAlreadyExists.into());
     }
-    // A real topic collision is handled by ordinary creation rather than
-    // confusing the topic's legitimate profile or state with orphan data.
-    if raw_parent.is_none()
-        && store
-            .get(&keys::topic_config(owner.namespace(), owner.parent()))?
-            .is_none()
+    let machine = StateMachine::new(store.clone());
+    if store
+        .get(&keys::topic_config(owner.namespace(), owner.parent()))?
+        .is_some()
     {
+        // Only a validated live topic may reach the ordinary handler's
+        // checkpointable collision. Key presence alone proves nothing.
+        machine
+            .admin_topic(owner.namespace(), owner.parent())
+            .map_err(|error| match error {
+                AdminCatalogError::Storage(error) => BrokerError::Storage(error),
+                _ => corrupt(),
+            })?
+            .ok_or_else(corrupt)?;
+    } else if raw_parent.is_none() {
         for endpoint in [owner.parent(), owner.shadow()] {
             if let Some(raw) = store.get(&keys::queue_counters(owner.namespace(), endpoint))? {
                 let counters: QueueCounters = codec::decode(&raw).map_err(|_| corrupt())?;
@@ -523,7 +531,7 @@ fn prepare_create<S: StateStore>(
     }
     // Reuse the ordinary creation checks, generation allocation and Clock.
     // This is preparation only; none of its historical profiles get written.
-    let (outcome, logical) = StateMachine::new(store.clone()).prepare(command)?;
+    let (outcome, logical) = machine.prepare(command)?;
     let head_key = keys::entity_metadata(owner.namespace(), owner.parent());
     let head = logical
         .mutations()
