@@ -7,7 +7,7 @@ use serde_json::Value as Json;
 use tokio::time::{Instant, sleep, timeout_at};
 use tonic::{Code, transport::Channel};
 
-use super::{Process, Result, WAIT, admin_tls, create};
+use super::{EndpointLease, Process, Result, WAIT, admin_tls, create, voter_placement};
 
 pub(super) fn replica_fixture(prefix: &str) -> std::io::Result<tempfile::TempDir> {
     tempfile::Builder::new()
@@ -159,10 +159,12 @@ pub(super) async fn create_restart_queue(
 #[cfg(debug_assertions)]
 async fn signal_while_replica_open_is_held(
     root: &Path,
+    lease: &EndpointLease,
 ) -> Result<(Process, std::process::ChildStdin, Instant)> {
     super::write_admin_identity(root)?;
-    let (endpoints, voters) = super::reserve_placement();
-    let mut process = Process::start_with(root, 1, &endpoints, &voters, |command| {
+    let endpoints = lease.addresses();
+    let voters = voter_placement(endpoints);
+    let mut process = Process::start_with(root, 1, endpoints, &voters, |command| {
         command
             .stdin(std::process::Stdio::piped())
             .env("SWITCHYARD_TEST_HOLD_REPLICA_OPEN", "1");
@@ -191,7 +193,9 @@ pub(super) async fn released_replica_open() -> Result {
         "released startup fixture: {}; closed format-4 store with no authority or logical rows",
         root.path().display()
     );
-    let (mut process, hold, signal_at) = signal_while_replica_open_is_held(root.path()).await?;
+    let lease = EndpointLease::reserve()?;
+    let (mut process, hold, signal_at) =
+        signal_while_replica_open_is_held(root.path(), &lease).await?;
     drop(hold);
     let (status, log) = process.wait().await?;
     println!(
@@ -220,7 +224,9 @@ pub(super) async fn held_replica_open() -> Result {
         "held startup fixture: {}; absent store",
         root.path().display()
     );
-    let (mut process, hold, signal_at) = signal_while_replica_open_is_held(root.path()).await?;
+    let lease = EndpointLease::reserve()?;
+    let (mut process, hold, signal_at) =
+        signal_while_replica_open_is_held(root.path(), &lease).await?;
     let (status, log) = timeout_at(signal_at + WAIT, process.wait()).await??;
     drop(hold);
     let elapsed = signal_at.elapsed();

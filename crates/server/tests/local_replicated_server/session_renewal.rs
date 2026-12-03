@@ -29,22 +29,24 @@ async fn follower_renews_and_completes_original_session_delivery_on_three_stores
 async fn qualify_session(root: &Path) -> Result {
     let cert = write_admin_identity(root)?;
     let auth = admin_tls::sign(admin_tls::claims("operator"));
-    let (endpoints, voters) = reserve_placement();
+    let lease = EndpointLease::reserve()?;
+    let endpoints = lease.addresses();
+    let voters = voter_placement(endpoints);
     // Reuse the ordinary deployment and defer the first timer tick beyond
     // this fixture, on the ingress too. No scheduled/TTL workload is needed.
     let quiet_timer = |command: &mut Command| {
         command.args(["--sweep-interval-millis", "120000"]);
     };
     eprintln!("session phase: start three fresh ordinary replicas");
-    let mut first = Process::start_with(root, 1, &endpoints, &voters, quiet_timer)?;
-    let mut second = Process::start_with(root, 2, &endpoints, &voters, quiet_timer)?;
+    let mut first = Process::start_with(root, 1, endpoints, &voters, quiet_timer)?;
+    let mut second = Process::start_with(root, 2, endpoints, &voters, quiet_timer)?;
     let initial = first
         .wait_log(|line| line.contains("local replica observed primary"))
         .await?;
     let leader = log_field(&initial, "leader").unwrap();
     let term = log_field(&initial, "term").unwrap();
     assert!((1..=2).contains(&leader));
-    let mut ingress = Process::start_with(root, 3, &endpoints, &voters, quiet_timer)?;
+    let mut ingress = Process::start_with(root, 3, endpoints, &voters, quiet_timer)?;
     let observed = ingress
         .wait_log(|line| line.contains("local replica observed primary"))
         .await?;
