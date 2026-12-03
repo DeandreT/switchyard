@@ -4,6 +4,8 @@
 mod admin_tls;
 #[path = "local_replicated_server/custody.rs"]
 mod custody;
+#[path = "local_replicated_server/endpoints.rs"]
+mod endpoints;
 #[cfg(all(feature = "local-partition-test-support", debug_assertions))]
 #[path = "local_replicated_server/partition.rs"]
 mod partition;
@@ -14,7 +16,7 @@ mod session_renewal;
 use std::{
     error::Error,
     fs::{self, File},
-    net::{SocketAddr, TcpListener},
+    net::SocketAddr,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
     time::Duration,
@@ -54,6 +56,7 @@ use tokio::{
 use tonic::{Code, transport::Channel};
 
 use custody::{REPLICA_JOINED, SHUTDOWN_COMPLETE, inspection_copy};
+use endpoints::EndpointLease;
 #[path = "local_replicated_server/restart_setup.rs"]
 mod restart_setup;
 use restart_setup::{
@@ -313,12 +316,8 @@ fn write_admin_identity(path: &Path) -> Result<String> {
     Ok(cert)
 }
 
-fn reserve_placement() -> ([SocketAddr; 12], Vec<Json>) {
-    let sockets: [_; 12] = std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").unwrap());
-    let endpoints = sockets
-        .each_ref()
-        .map(|socket| socket.local_addr().unwrap());
-    let voters = endpoints
+fn voter_placement(endpoints: &[SocketAddr; 12]) -> Vec<Json> {
+    endpoints
         .as_chunks::<4>()
         .0
         .iter()
@@ -330,8 +329,7 @@ fn reserve_placement() -> ([SocketAddr; 12], Vec<Json>) {
                 "forward": addresses[1],
             })
         })
-        .collect();
-    (endpoints, voters)
+        .collect()
 }
 
 #[cfg(debug_assertions)]
@@ -907,7 +905,9 @@ async fn qualify_reopen() -> Result {
     println!("local replicated restart fixture: {}", root.display());
     let cert = write_admin_identity(root)?;
     let token = admin_tls::sign(admin_tls::claims("operator"));
-    let (endpoints, placement) = reserve_placement();
+    let lease = EndpointLease::reserve()?;
+    let endpoints = lease.addresses();
+    let placement = voter_placement(endpoints);
     let namespace = NamespaceName::new(NAMESPACE)?;
     let identity = ConsensusIdentity::new(
         "server-fixture".into(),
@@ -919,7 +919,7 @@ async fn qualify_reopen() -> Result {
         }),
     )?;
     let (mut nodes, mut admin) =
-        start_restart_group(root, &endpoints, &placement, 3, &cert, &token).await?;
+        start_restart_group(root, endpoints, &placement, 3, &cert, &token).await?;
     let setup_deadline = Instant::now() + WAIT;
     let entity = create_restart_queue(&mut nodes, 3, &mut admin, &token, setup_deadline).await?;
     drop(admin);
@@ -956,7 +956,7 @@ async fn qualify_reopen() -> Result {
         "voter 3 initial: {status}; {}",
         assert_shutdown(status, &log)
     );
-    nodes[2] = Process::reopen(root, 3, &endpoints, 1)?;
+    nodes[2] = Process::reopen(root, 3, endpoints, 1)?;
     nodes[2]
         .wait_log(|line| line.contains("local replica observed primary"))
         .await?;
@@ -993,7 +993,7 @@ async fn qualify_reopen() -> Result {
     println!("retained send term={send_term} index={send_index} majority_commit={majority_commit}");
 
     eprintln!("restart phase: reopened singleton must still refuse a quorum read");
-    nodes[0] = Process::reopen(root, 1, &endpoints, 2)?;
+    nodes[0] = Process::reopen(root, 1, endpoints, 2)?;
     nodes[0]
         .wait_log(|line| line.contains("accepting AMQP connections"))
         .await?;
@@ -1007,7 +1007,7 @@ async fn qualify_reopen() -> Result {
         Ok::<_, Box<dyn Error>>(())
     })
     .await??;
-    nodes[1] = Process::reopen(root, 2, &endpoints, 2)?;
+    nodes[1] = Process::reopen(root, 2, endpoints, 2)?;
     nodes[1]
         .wait_log(|line| line.contains("local replica observed primary"))
         .await?;
@@ -1017,7 +1017,7 @@ async fn qualify_reopen() -> Result {
         assert_reopened_catalog(2, &mut admin, &token, &entity).await
     })
     .await??;
-    nodes[2] = Process::reopen(root, 3, &endpoints, 2)?;
+    nodes[2] = Process::reopen(root, 3, endpoints, 2)?;
     for (index, node) in nodes.iter_mut().enumerate() {
         node.wait_log(|line| line.contains("local replica observed primary"))
             .await?;
@@ -1137,9 +1137,11 @@ async fn reopen_refuses_another_voters_store_before_logical_writes() -> Result {
         );
         let cert = write_admin_identity(root)?;
         let token = admin_tls::sign(admin_tls::claims("operator"));
-        let (endpoints, placement) = reserve_placement();
+        let lease = EndpointLease::reserve()?;
+        let endpoints = lease.addresses();
+        let placement = voter_placement(endpoints);
         let (mut nodes, mut admin) =
-            start_restart_group(root, &endpoints, &placement, 2, &cert, &token).await?;
+            start_restart_group(root, endpoints, &placement, 2, &cert, &token).await?;
         create_restart_queue(&mut nodes, 2, &mut admin, &token, Instant::now() + WAIT).await?;
         drop(admin);
         let (_, created_index) = mutation_position(&mut nodes[1], "create").await?;
@@ -1149,7 +1151,7 @@ async fn reopen_refuses_another_voters_store_before_logical_writes() -> Result {
         let before = retained_rows(inspection_copy(source)?.path())?;
         assert!(before.iter().any(|(key, _)| key[0] == 0xf2));
         assert!(before.iter().any(|(key, _)| key[0] == 0x01));
-        let mut wrong = Process::reopen_from(root, 1, 2, &endpoints, 1)?;
+        let mut wrong = Process::reopen_from(root, 1, 2, endpoints, 1)?;
         assert_eq!(&wrong.store, source);
         let (status, log) = wrong.wait().await?;
         assert_eq!(status.code(), Some(1), "{status}:\n{log}");
@@ -1177,9 +1179,11 @@ async fn qualify() -> Result {
     println!("local replicated server fixture: {}", path.display());
     let cert = write_admin_identity(path)?;
     let token = admin_tls::sign(admin_tls::claims("operator"));
-    let (endpoints, voters) = reserve_placement();
+    let lease = EndpointLease::reserve()?;
+    let endpoints = lease.addresses();
+    let voters = voter_placement(endpoints);
     let start = |voter| {
-        Process::start_with(path, voter, &endpoints, &voters, |command| {
+        Process::start_with(path, voter, endpoints, &voters, |command| {
             command
                 .env("SWITCHYARD_TRACE_SESSION_QUEUE_CREATE", "1")
                 .env(

@@ -238,10 +238,12 @@ async fn qualify_partition() -> Result {
     println!("partition fixture: {}", root.path().display());
     let cert = write_admin_identity(root.path())?;
     let token = admin_tls::sign(admin_tls::claims("operator"));
-    let (endpoints, voters) = reserve_placement();
-    let mut one = VoterProcess::start(root.path(), 0, &endpoints, &voters)?;
+    let lease = EndpointLease::reserve()?;
+    let endpoints = lease.addresses();
+    let voters = voter_placement(endpoints);
+    let mut one = VoterProcess::start(root.path(), 0, endpoints, &voters)?;
     one.ready().await?;
-    let mut two = VoterProcess::start(root.path(), 1, &endpoints, &voters)?;
+    let mut two = VoterProcess::start(root.path(), 1, endpoints, &voters)?;
     two.ready().await?;
     let initial = one
         .await_status("elect first pair", |s| {
@@ -250,7 +252,7 @@ async fn qualify_partition() -> Result {
         .await?;
     let original = usize::try_from(initial.leader)? - 1;
     assert!(original < 2);
-    let mut three = VoterProcess::start(root.path(), 2, &endpoints, &voters)?;
+    let mut three = VoterProcess::start(root.path(), 2, endpoints, &voters)?;
     three.ready().await?;
     let mut nodes = [one, two, three];
     for node in &mut nodes {
