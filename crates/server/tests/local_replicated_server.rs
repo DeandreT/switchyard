@@ -389,8 +389,7 @@ async fn assert_catalog(
     eprintln!("quorum read: voter {voter} ListEntities");
     let listed = admin
         .list_entities(admin_tls::request(admin_tls::list(), token))
-        .await
-        .map_err(|error| format!("voter {voter} ListEntities: {error}"))?
+        .await?
         .into_inner()
         .entities;
     assert_eq!(listed.len(), expected.len());
@@ -404,8 +403,7 @@ async fn assert_catalog(
         assert_eq!(
             &admin
                 .get_entity(admin_tls::request(get, token))
-                .await
-                .map_err(|error| format!("voter {voter} GetEntity {}: {error}", entity.path))?
+                .await?
                 .into_inner(),
             entity
         );
@@ -897,6 +895,28 @@ async fn wait_locally_applied(process: &mut Process, index: u64) -> Result {
     Ok(())
 }
 
+async fn assert_reopened_catalog(
+    voter: usize,
+    admin: &mut EntityServiceClient<Channel>,
+    token: &str,
+    entity: &wire::Entity,
+) -> Result {
+    // A recovered applied index does not prove that the new leader has
+    // committed in its current term. The caller owns the read phase deadline.
+    loop {
+        match assert_catalog(voter, admin, token, std::slice::from_ref(entity)).await {
+            Err(error)
+                if error
+                    .downcast_ref::<tonic::Status>()
+                    .is_some_and(|status| status.code() == Code::Unavailable) =>
+            {
+                sleep(Duration::from_millis(25)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 async fn qualify_reopen() -> Result {
     let fixture = tempfile::Builder::new()
         .prefix("switchyard-replicated-reopen-")
@@ -917,13 +937,12 @@ async fn qualify_reopen() -> Result {
             endpoint: endpoints[4 * i],
         }),
     )?;
-    let mut nodes = [
-        Process::start(root, 1, &endpoints, &placement)?,
-        Process::start(root, 2, &endpoints, &placement)?,
-        Process::start_with(root, 3, &endpoints, &placement, |command| {
+    let start = |voter| {
+        Process::start_with(root, voter, &endpoints, &placement, |command| {
             command.env("RUST_LOG", RESTART_LOG);
-        })?,
-    ];
+        })
+    };
+    let mut nodes = [start(1)?, start(2)?, start(3)?];
     for node in &mut nodes {
         node.wait_log(|line| line.contains("local replica observed primary"))
             .await?;
@@ -950,6 +969,15 @@ async fn qualify_reopen() -> Result {
     })
     .await??;
     let (send_term, send_index) = mutation_position(&mut nodes[2], "send").await?;
+    timeout(WAIT, async {
+        let [first, second, _] = &mut nodes;
+        tokio::try_join!(
+            wait_locally_applied(first, send_index),
+            wait_locally_applied(second, send_index),
+        )
+    })
+    .await??;
+    println!("send term={send_term} index={send_index} observed_applied_voters=1,2");
 
     eprintln!("restart phase: retire and reopen voter 3 on its original store");
     nodes[2].signal()?;
@@ -964,7 +992,7 @@ async fn qualify_reopen() -> Result {
         .await?;
     timeout(WAIT, async {
         let mut admin = admin_tls::client(nodes[2].admin, &cert, "localhost").await?;
-        assert_catalog(3, &mut admin, &token, std::slice::from_ref(&entity)).await
+        assert_reopened_catalog(3, &mut admin, &token, &entity).await
     })
     .await??;
 
@@ -1015,7 +1043,7 @@ async fn qualify_reopen() -> Result {
     eprintln!("restart phase: two reopened voters serve quorum reads before voter 3");
     timeout(WAIT, async {
         let mut admin = admin_tls::client(nodes[1].admin, &cert, "localhost").await?;
-        assert_catalog(2, &mut admin, &token, std::slice::from_ref(&entity)).await
+        assert_reopened_catalog(2, &mut admin, &token, &entity).await
     })
     .await??;
     nodes[2] = Process::reopen(root, 3, &endpoints, 2)?;
@@ -1024,7 +1052,7 @@ async fn qualify_reopen() -> Result {
             .await?;
         timeout(WAIT, async {
             let mut admin = admin_tls::client(node.admin, &cert, "localhost").await?;
-            assert_catalog(index + 1, &mut admin, &token, std::slice::from_ref(&entity)).await
+            assert_reopened_catalog(index + 1, &mut admin, &token, &entity).await
         })
         .await??;
     }
