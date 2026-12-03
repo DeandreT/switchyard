@@ -75,6 +75,15 @@ impl<S: StateStore, C: Clock> LocalProposer<S, C> {
         binding: &EntityBinding,
         kind: CommandKind,
     ) -> Result<CommandOutcome, ProposeError> {
+        let command = self.prepare_bound(binding, kind)?;
+        Ok(self.machine.apply_bound(&command)?)
+    }
+
+    pub(crate) fn prepare_bound(
+        &self,
+        binding: &EntityBinding,
+        kind: CommandKind,
+    ) -> Result<BoundCommand, ProposeError> {
         self.check_binding(binding)?;
         let issued_at = self.stamp()?;
         let command = Command::new(
@@ -83,9 +92,7 @@ impl<S: StateStore, C: Clock> LocalProposer<S, C> {
             issued_at,
             kind,
         );
-        Ok(self
-            .machine
-            .apply_bound(&BoundCommand::new(binding.clone(), command))?)
+        Ok(BoundCommand::new(binding.clone(), command))
     }
 
     pub(crate) fn propose_queue_transaction(

@@ -51,6 +51,8 @@ pub enum Profile {
     DefinitionDelete,
     RuleGet,
     RuleList { skip: u32, limit: u32 },
+    RuleCreate,
+    RuleDelete,
     RuntimeUnavailable,
     Unsupported,
 }
@@ -166,6 +168,13 @@ pub(super) fn profile(uri: &Uri, address: &Address, method: &Method) -> Result<P
         return Err(Refusal::Invalid);
     }
     if let Address::Rule { name, .. } = address {
+        if name.is_some() && values.len() == 1 {
+            match *method {
+                Method::PUT => return Ok(Profile::RuleCreate),
+                Method::DELETE => return Ok(Profile::RuleDelete),
+                _ => {}
+            }
+        }
         if method != Method::GET || values.get("enrich").map(String::as_str) != Some("False") {
             return Err(Refusal::Invalid);
         }
