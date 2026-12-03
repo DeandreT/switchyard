@@ -2,8 +2,10 @@
 //! protocol. Delivered/released packets still pass the original #359 TCP path.
 //! Fixed maxima: eight held/released packets capped at 64 MiB, plus one captured
 //! packet bounded by the configured production frame limit.
+use domain::{CommandKind, DurableProposal};
 use protobuf::Message as _;
-use raft::eraftpb::{Message, MessageType};
+use raft::eraftpb::{Entry, Message, MessageType};
+use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     sync::{
@@ -151,6 +153,47 @@ struct State {
     observe: Option<(u64, u64)>,
     rejected_before_success: bool,
     processed: Option<ProcessedAppend>,
+    process: ProcessFaults,
+}
+
+// Only the ordinary three-process fixture uses these fixed-size observations.
+#[derive(Default)]
+struct ProcessFaults {
+    active: bool,
+    partition_on_create: Option<[u64; 3]>,
+    tail: Option<(u64, u64)>,
+    drop_campaign: bool,
+    hold_read_after: Option<(u64, [u8; 16])>,
+    block_read_responses: bool,
+    saved_reply: Option<Message>,
+    read: Option<ReadResponse>,
+    watch: Option<[u8; 32]>,
+    observed: u32,
+    replaying: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReadResponse {
+    pub term: u64,
+    pub context: [u8; 16],
+}
+
+impl ReadResponse {
+    fn from(message: &Message) -> Option<Self> {
+        let bytes: &[u8] = &message.context;
+        let context = bytes.try_into().ok()?;
+        Some(Self {
+            term: message.term,
+            context,
+        })
+    }
+}
+
+fn is_partition_original(entry: &Entry) -> bool {
+    DurableProposal::decode(&entry.data).is_ok_and(|proposal| {
+        proposal.command().entity.as_str() == "partition-loser"
+            && matches!(proposal.command().kind, CommandKind::CreateQueue { .. })
+    })
 }
 #[derive(Clone, Default)]
 pub struct NetworkControl {
@@ -222,6 +265,112 @@ impl NetworkControl {
     pub fn block(&self, peers: [u64; 3]) {
         self.state.lock().expect("test links").blocked = peers;
     }
+    pub fn blocked(&self, peer: u64) -> bool {
+        self.state
+            .lock()
+            .expect("test links")
+            .blocked
+            .contains(&peer)
+    }
+    pub fn enable_process_fixture(&self) {
+        self.state.lock().expect("test links").process.active = true;
+    }
+    /// Cut both directions at the first append of the fixture's actual native
+    /// create. The driver stages these messages only after persisting Ready.
+    pub fn partition_on_create(&self, peers: [u64; 3]) {
+        let mut state = self.state.lock().expect("test links");
+        state.process.partition_on_create = Some(peers);
+        state.process.tail = None;
+    }
+    pub fn partition_tail(&self) -> Option<(u64, u64)> {
+        self.state.lock().expect("test links").process.tail
+    }
+    pub fn drop_campaign(&self, drop: bool) {
+        self.state.lock().expect("test links").process.drop_campaign = drop;
+    }
+    pub fn hold_read_reply(&self, to: u64, after: [u8; 16]) {
+        let mut state = self.state.lock().expect("test links");
+        state.process.hold_read_after = Some((to, after));
+        state.process.saved_reply = None;
+        state.process.replaying = false;
+    }
+    pub fn saved_read_reply(&self) -> Option<ReadResponse> {
+        self.state
+            .lock()
+            .expect("test links")
+            .process
+            .saved_reply
+            .as_ref()
+            .and_then(ReadResponse::from)
+    }
+    pub fn saved_read_reply_digest(&self) -> Option<[u8; 32]> {
+        self.state
+            .lock()
+            .expect("test links")
+            .process
+            .saved_reply
+            .as_ref()
+            .map(read_packet_digest)
+    }
+    pub fn last_read(&self) -> Option<ReadResponse> {
+        self.state.lock().expect("test links").process.read
+    }
+    pub fn block_read_responses(&self, block: bool) {
+        self.state
+            .lock()
+            .expect("test links")
+            .process
+            .block_read_responses = block;
+    }
+    pub fn replay_read_reply(&self) -> bool {
+        let mut state = self.state.lock().expect("test links");
+        let Some(packet) = state.process.saved_reply.clone() else {
+            return false;
+        };
+        state.process.replaying = true;
+        drop(state);
+        self.replay(packet)
+    }
+    pub fn watch_read_reply(&self, digest: [u8; 32]) {
+        let mut state = self.state.lock().expect("test links");
+        state.process.watch = Some(digest);
+        state.process.observed = 0;
+    }
+    pub fn observed_read_replies(&self) -> u32 {
+        self.state.lock().expect("test links").process.observed
+    }
+    pub fn clear_process_fixture(&self) {
+        let mut state = self.state.lock().expect("test links");
+        state.blocked = [0; 3];
+        state.process = ProcessFaults::default();
+    }
+    pub(super) fn watched_read_reply(&self, event: &Event) -> bool {
+        let Operation::Peer(message, _) = &event.op else {
+            return false;
+        };
+        if message.get_msg_type() != MessageType::MsgHeartbeatResponse {
+            return false;
+        }
+        self.state
+            .lock()
+            .expect("test links")
+            .process
+            .watch
+            .is_some_and(|watch| {
+                ReadResponse::from(message).is_some() && read_packet_digest(message) == watch
+            })
+    }
+    pub(super) fn blocked_incoming(&self, event: &Event) -> bool {
+        let Operation::Peer(message, _) = &event.op else {
+            return false;
+        };
+        let state = self.state.lock().expect("test links");
+        state.process.active && state.blocked.contains(&message.from)
+    }
+    pub(super) fn note_watched_read_reply(&self) {
+        let mut state = self.state.lock().expect("test links");
+        state.process.observed = state.process.observed.saturating_add(1);
+    }
     pub fn hold(&self, rule: Option<Rule>) {
         self.state.lock().expect("test links").hold = rule;
     }
@@ -262,7 +411,18 @@ impl NetworkControl {
         if s.captured.is_none() && s.capture.is_some_and(|r| r.matches(&message)) {
             s.captured = Some(message.clone());
         }
-        if s.blocked.contains(&message.to) {
+        if message.get_msg_type() == MessageType::MsgAppend
+            && let Some(peers) = s.process.partition_on_create
+            && let Some(entry) = message
+                .entries
+                .iter()
+                .find(|entry| is_partition_original(entry))
+        {
+            s.blocked = peers;
+            s.process.partition_on_create = None;
+            s.process.tail = Some((entry.term, entry.index));
+        }
+        if s.blocked.contains(&message.to) || s.process.drop_packet(&message) {
             return Disposition::Lost;
         }
         if s.hold.is_some_and(|r| r.matches(&message)) {
@@ -291,5 +451,44 @@ impl NetworkControl {
     }
     pub(super) fn clear(&self) {
         *self.state.lock().expect("test links") = State::default();
+    }
+}
+
+fn read_packet_digest(message: &Message) -> [u8; 32] {
+    Sha256::digest(message.write_to_bytes().expect("bounded Raft read reply")).into()
+}
+
+impl ProcessFaults {
+    fn drop_packet(&mut self, message: &Message) -> bool {
+        if !self.active {
+            return false;
+        }
+        match message.get_msg_type() {
+            MessageType::MsgRequestPreVote | MessageType::MsgRequestVote => self.drop_campaign,
+            MessageType::MsgHeartbeat => {
+                if let Some(read) = ReadResponse::from(message) {
+                    self.read = Some(read);
+                }
+                false
+            }
+            MessageType::MsgHeartbeatResponse => {
+                let Some(read) = ReadResponse::from(message) else {
+                    return false;
+                };
+                if self
+                    .hold_read_after
+                    .is_some_and(|(to, after)| message.to == to && read.context > after)
+                {
+                    if self.saved_reply.is_none() {
+                        self.saved_reply = Some(message.clone());
+                    }
+                    if self.saved_reply.as_ref() == Some(message) {
+                        return !self.replaying;
+                    }
+                }
+                self.block_read_responses
+            }
+            _ => false,
+        }
     }
 }

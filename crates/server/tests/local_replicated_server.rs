@@ -2,6 +2,9 @@
 #![cfg(target_os = "linux")]
 
 mod admin_tls;
+#[cfg(all(feature = "local-partition-test-support", debug_assertions))]
+#[path = "local_replicated_server/partition.rs"]
+mod partition;
 
 use std::{
     error::Error,
@@ -111,8 +114,6 @@ impl Process {
                 &SHUTDOWN_SECONDS.to_string(),
                 "--admission-timeout-secs",
                 "30",
-                "--sweep-interval-millis",
-                sweep,
             ])
             .arg("--admin-tls-certificate")
             .arg(root.join("cert.pem"))
@@ -127,6 +128,7 @@ impl Process {
             .env("NO_COLOR", "1")
             .env("TOKIO_WORKER_THREADS", "2")
             .env_remove("SWITCHYARD_TEST_HOLD_REPLICA_OPEN")
+            .env_remove("SWITCHYARD_TEST_PARTITION_PIPE")
             .stdout(file.try_clone()?)
             .stderr(file);
         if std::env::var_os("SWITCHYARD_TRACE_RECEIVE_WITNESS").is_some() {
@@ -139,6 +141,12 @@ impl Process {
                 .env("SWITCHYARD_TRACE_RECEIVE_ENTITY", "orders");
         }
         configure(&mut command);
+        if !command
+            .get_args()
+            .any(|arg| arg == "--sweep-interval-millis")
+        {
+            command.args(["--sweep-interval-millis", sweep]);
+        }
         let child = command.spawn()?;
         Ok(Self {
             child,
