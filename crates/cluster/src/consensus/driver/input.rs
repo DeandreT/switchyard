@@ -115,13 +115,13 @@ impl Shared {
             return Err(AdmissionError::Retired);
         }
         self.count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < self.max_count).then_some(n + 1)
             })
             .map_err(|_| AdmissionError::Busy)?;
         if self
             .bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 n.checked_add(bytes).filter(|&v| v <= self.max_bytes)
             })
             .is_err()

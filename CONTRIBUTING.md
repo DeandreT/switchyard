@@ -24,8 +24,12 @@ Use the [documentation index](docs/README.md) to find the relevant contract.
 
 ## Development And Verification
 
-Use the pinned Rust toolchain. Reuse compatible Cargo artifacts, serialize shared
-builds, and limit compilation to two jobs. Check free space and target-directory
+Use the dated nightly and components in [`rust-toolchain.toml`](rust-toolchain.toml).
+Cargo uses up to two rustc frontend jobs per compiler via `.cargo/config.toml`;
+`-j2` separately bounds Cargo build jobs. Keep platform linker flags in
+target-specific Cargo settings so they compose with the frontend flags.
+`RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS` override both. Reuse compatible Cargo
+artifacts, serialize shared builds, and check free space and target-directory
 size before large builds and after substantial runs. Never remove uncertain
 user files or active build artifacts to reclaim space.
 
@@ -69,7 +73,8 @@ taskset -c 14,15 nice -n 10 python3 tools/cargo_handoff.py run \
 python3 -m unittest discover -s tools/tests
 ```
 
-The pinned 1.97.1 helper records worktree/content/configuration/toolchain fingerprints,
+The helper checks Cargo and rustc against the pinned nightly and records
+worktree/content/configuration/toolchain fingerprints,
 disk headroom, package-scoped invalidation, exact commands and original output.
 Changed local packages and owned dependents are cleaned; third-party caches and
 retained receipts are not. Interrupted/failed runs force conservative invalidation.
@@ -97,8 +102,10 @@ stay in effect and are recorded in the receipt and configuration fingerprint.
 A linker is recorded by name and flags only, so upgrading the linker binary
 does not invalidate the target; like other external inputs, keep it frozen.
 Any other unsupported key there (runners, `cfg()` tables, `rustdocflags`), a
-wrapper or `target` table in repository or ancestor config, or a non-empty
-wrapper variable still refuses. An empty `CARGO_HOME` means `~/.cargo`, as in
+wrapper in repository or ancestor config, or a non-empty wrapper variable
+still refuses. The only repository or ancestor `target` settings allowed are
+the frontend flags in the repository's `.cargo/config.toml`.
+An empty `CARGO_HOME` means `~/.cargo`, as in
 Cargo; a relative one, or one naming the repository's or an ancestor's
 `.cargo` directory other than `~/.cargo`, refuses.
 

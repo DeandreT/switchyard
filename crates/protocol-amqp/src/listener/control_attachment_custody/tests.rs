@@ -728,7 +728,7 @@ async fn actual_control_acceptance_writer_survives_parent_fault_until_captured_s
             Wire::new(Role::Sender, 0, ReceiverSettleMode::First).await;
         wire.writes.arm(false);
         let fault = AdmissionFault::new(AdmissionPoint::AcceptanceBegun);
-        let mut serving = Box::pin(
+        let mut serving = std::pin::pin!(
             ADMISSION_FAULT.scope(
                 Arc::clone(&fault),
                 AssertUnwindSafe(serve_control_attachment(environment.context(), attach))
@@ -818,7 +818,7 @@ async fn actual_control_acceptance_error_precedes_secondary_diagnostics() {
                 AssertUnwindSafe(serve_control_attachment(environment.context(), attach))
                     .catch_unwind(),
             );
-            let mut observed = Box::pin(poll_fn(|context| {
+            let mut observed = std::pin::pin!(poll_fn(|context| {
                 tracing::dispatcher::with_default(&dispatch, || serving.as_mut().poll(context))
             }));
             pending_once(observed.as_mut()).await;

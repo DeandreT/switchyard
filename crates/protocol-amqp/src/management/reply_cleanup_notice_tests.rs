@@ -110,12 +110,9 @@ async fn reply_actual_error_notifies_before_qualified_opposite_wait_and_cancelle
         ),
         control.clone(),
     ));
-    pending_once(
-        Box::pin(tokio::task::unconstrained(
-            custody.original.as_mut().unwrap().observe(),
-        ))
-        .as_mut(),
-    )
+    pending_once(std::pin::pin!(tokio::task::unconstrained(
+        custody.original.as_mut().unwrap().observe(),
+    )))
     .await;
     assert!(control.started());
     wire.barrier().await;
@@ -135,12 +132,9 @@ async fn reply_actual_error_notifies_before_qualified_opposite_wait_and_cancelle
         ),
         close_control.clone(),
     ));
-    pending_once(
-        Box::pin(tokio::task::unconstrained(
-            custody.close.as_mut().unwrap().observe(),
-        ))
-        .as_mut(),
-    )
+    pending_once(std::pin::pin!(tokio::task::unconstrained(
+        custody.close.as_mut().unwrap().observe(),
+    )))
     .await;
     assert!(close_control.started());
     peer_detach(&mut wire).await;
@@ -175,12 +169,9 @@ async fn reply_actual_error_notifies_before_qualified_opposite_wait_and_cancelle
     let original_pointer = retained as *const EngineError;
     let final_polls = reply_polls.load(Ordering::SeqCst);
     for _ in 0..2 {
-        pending_once(
-            Box::pin(tokio::task::unconstrained(
-                custody.finish_with_retirement(sender.on_detach_owned(), Some(&notice)),
-            ))
-            .as_mut(),
-        )
+        pending_once(std::pin::pin!(tokio::task::unconstrained(
+            custody.finish_with_retirement(sender.on_detach_owned(), Some(&notice)),
+        )))
         .await;
         assert!(custody.packet.is_none() && custody.close_packet.is_none());
         let cached = custody.original.as_mut().unwrap().observe().await.unwrap();
@@ -192,12 +183,9 @@ async fn reply_actual_error_notifies_before_qualified_opposite_wait_and_cancelle
         notice.request();
     }
     close_release.notify_one();
-    pending_once(
-        Box::pin(tokio::task::unconstrained(
-            custody.finish_with_retirement(sender.on_detach_owned(), Some(&notice)),
-        ))
-        .as_mut(),
-    )
+    pending_once(std::pin::pin!(tokio::task::unconstrained(
+        custody.finish_with_retirement(sender.on_detach_owned(), Some(&notice)),
+    )))
     .await;
     assert!(
         custody
@@ -276,12 +264,9 @@ async fn reply_cleanup_poison_notifies_before_opposite_actual_write_and_native_e
                 ),
                 close_control.clone(),
             ));
-            pending_once(
-                Box::pin(tokio::task::unconstrained(
-                    custody.original.as_mut().unwrap().observe(),
-                ))
-                .as_mut(),
-            )
+            pending_once(std::pin::pin!(tokio::task::unconstrained(
+                custody.original.as_mut().unwrap().observe(),
+            )))
             .await;
         } else {
             custody.original = Some(PendingOperation::new(
@@ -298,12 +283,9 @@ async fn reply_cleanup_poison_notifies_before_opposite_actual_write_and_native_e
                 ),
                 close_control.clone(),
             ));
-            pending_once(
-                Box::pin(tokio::task::unconstrained(
-                    custody.close.as_mut().unwrap().observe(),
-                ))
-                .as_mut(),
-            )
+            pending_once(std::pin::pin!(tokio::task::unconstrained(
+                custody.close.as_mut().unwrap().observe(),
+            )))
             .await;
         }
         wire.writes.arm(false);
@@ -355,12 +337,9 @@ async fn reply_cleanup_poison_notifies_before_opposite_actual_write_and_native_e
         };
         assert_eq!(poison_polls.load(Ordering::SeqCst), 2);
         for _ in 0..2 {
-            pending_once(
-                Box::pin(tokio::task::unconstrained(
-                    custody.finish_with_retirement(sender.on_detach_owned(), Some(&notice)),
-                ))
-                .as_mut(),
-            )
+            pending_once(std::pin::pin!(tokio::task::unconstrained(
+                custody.finish_with_retirement(sender.on_detach_owned(), Some(&notice)),
+            )))
             .await;
             assert_eq!(poison_polls.load(Ordering::SeqCst), 2);
             notice.request();
@@ -374,10 +353,9 @@ async fn reply_cleanup_poison_notifies_before_opposite_actual_write_and_native_e
         let description = native.to_string();
         let native_kind = std::mem::discriminant(native);
         let final_opposite_polls = opposite_polls.load(Ordering::SeqCst);
-        pending_once(
-            Box::pin(custody.finish_with_retirement(sender.on_detach_owned(), Some(&notice)))
-                .as_mut(),
-        )
+        pending_once(std::pin::pin!(
+            custody.finish_with_retirement(sender.on_detach_owned(), Some(&notice))
+        ))
         .await;
         let cached = if reply_poison {
             raw_error(custody.close_packet.as_ref().unwrap())
@@ -449,12 +427,9 @@ async fn reply_actual_cleanup_error_notifies_before_cancelled_conditional_route_
             ),
             control.clone(),
         ));
-        pending_once(
-            Box::pin(tokio::task::unconstrained(
-                custody.original.as_mut().unwrap().observe(),
-            ))
-            .as_mut(),
-        )
+        pending_once(std::pin::pin!(tokio::task::unconstrained(
+            custody.original.as_mut().unwrap().observe(),
+        )))
         .await;
         assert!(control.started());
         wire.barrier().await;
@@ -480,10 +455,9 @@ async fn reply_actual_cleanup_error_notifies_before_cancelled_conditional_route_
         let pointer = retained as *const EngineError;
         let final_polls = polls.load(Ordering::SeqCst);
         for _ in 0..2 {
-            pending_once(
-                Box::pin(custody.finish_with_retirement(sender.on_detach_owned(), Some(&notice)))
-                    .as_mut(),
-            )
+            pending_once(std::pin::pin!(
+                custody.finish_with_retirement(sender.on_detach_owned(), Some(&notice))
+            ))
             .await;
             assert_eq!(
                 raw_error(custody.packet.as_ref().unwrap()) as *const EngineError,
@@ -584,10 +558,9 @@ async fn request_actual_ack_or_reject_cleanup_error_notifies_before_later_close_
         let description = raw_error(custody.native_packet.as_ref().unwrap()).to_string();
         let final_polls = native_polls.load(Ordering::SeqCst);
         for _ in 0..2 {
-            pending_once(
-                Box::pin(custody.finish_with_retirement(std::future::pending(), Some(&notice)))
-                    .as_mut(),
-            )
+            pending_once(std::pin::pin!(
+                custody.finish_with_retirement(std::future::pending(), Some(&notice))
+            ))
             .await;
             assert_eq!(
                 raw_error(custody.native_packet.as_ref().unwrap()) as *const EngineError,
@@ -664,7 +637,10 @@ async fn management_idle_detach_and_authorization_close_do_not_publish_cleanup_f
                 matches!(close.error, Some(error) if error.condition == AmqpError::UnauthorizedAccess.into())
             );
         } else {
-            pending_once(Box::pin(tokio::task::unconstrained(original.as_mut())).as_mut()).await;
+            pending_once(std::pin::pin!(tokio::task::unconstrained(
+                original.as_mut()
+            )))
+            .await;
             wire.detach().await;
             timeout(WAIT, original.as_mut()).await.unwrap().unwrap();
         }
@@ -809,12 +785,9 @@ async fn qualified_management_cleanup_freshness_reply_native_cache_and_new_fault
                         ),
                         control.clone(),
                     ));
-                    pending_once(
-                        Box::pin(tokio::task::unconstrained(
-                            custody.original.as_mut().unwrap().observe(),
-                        ))
-                        .as_mut(),
-                    )
+                    pending_once(std::pin::pin!(tokio::task::unconstrained(
+                        custody.original.as_mut().unwrap().observe(),
+                    )))
                     .await;
                     wire.barrier().await;
                     peer_detach(&mut wire).await;
@@ -854,13 +827,12 @@ async fn qualified_management_cleanup_freshness_reply_native_cache_and_new_fault
                 let (replacement, mut replacement_responses) =
                     management.register_reply_route(ADDRESS.to_owned()).await;
                 let held = management.routes.lock().await;
-                pending_once(
-                    Box::pin(tokio::task::unconstrained(custody.finish_with_retirement(
+                pending_once(std::pin::pin!(tokio::task::unconstrained(
+                    custody.finish_with_retirement(
                         sender.on_detach_owned(),
                         capable.then_some(&notice),
-                    )))
-                    .as_mut(),
-                )
+                    )
+                )))
                 .await;
                 assert_eq!(notice.is_requested(), capable && !cached);
                 assert!(route.is_closed());
@@ -884,13 +856,12 @@ async fn qualified_management_cleanup_freshness_reply_native_cache_and_new_fault
                 let pointer = retained as *const EngineError;
                 let terminal_polls = polls.load(Ordering::SeqCst);
                 for _ in 0..2 {
-                    pending_once(
-                        Box::pin(tokio::task::unconstrained(custody.finish_with_retirement(
+                    pending_once(std::pin::pin!(tokio::task::unconstrained(
+                        custody.finish_with_retirement(
                             sender.on_detach_owned(),
                             capable.then_some(&notice),
-                        )))
-                        .as_mut(),
-                    )
+                        )
+                    )))
                     .await;
                     let retained = if close {
                         raw_error(custody.close_packet.as_ref().unwrap())
@@ -976,12 +947,9 @@ async fn qualified_management_cleanup_freshness_reply_poison_retry_and_opposite_
                         ),
                         opposite_control.clone(),
                     ));
-                    pending_once(
-                        Box::pin(tokio::task::unconstrained(
-                            custody.original.as_mut().unwrap().observe(),
-                        ))
-                        .as_mut(),
-                    )
+                    pending_once(std::pin::pin!(tokio::task::unconstrained(
+                        custody.original.as_mut().unwrap().observe(),
+                    )))
                     .await;
                 } else {
                     custody.close = Some(PendingOperation::new(
@@ -1009,30 +977,21 @@ async fn qualified_management_cleanup_freshness_reply_poison_retry_and_opposite_
                         ),
                         opposite_control.clone(),
                     ));
-                    pending_once(
-                        Box::pin(tokio::task::unconstrained(
-                            custody.close.as_mut().unwrap().observe(),
-                        ))
-                        .as_mut(),
-                    )
+                    pending_once(std::pin::pin!(tokio::task::unconstrained(
+                        custody.close.as_mut().unwrap().observe(),
+                    )))
                     .await;
                 }
                 assert!(old_control.started());
                 if old_reply {
-                    pending_once(
-                        Box::pin(tokio::task::unconstrained(
-                            custody.close.as_mut().unwrap().observe(),
-                        ))
-                        .as_mut(),
-                    )
+                    pending_once(std::pin::pin!(tokio::task::unconstrained(
+                        custody.close.as_mut().unwrap().observe(),
+                    )))
                     .await;
                 } else {
-                    pending_once(
-                        Box::pin(tokio::task::unconstrained(
-                            custody.original.as_mut().unwrap().observe(),
-                        ))
-                        .as_mut(),
-                    )
+                    pending_once(std::pin::pin!(tokio::task::unconstrained(
+                        custody.original.as_mut().unwrap().observe(),
+                    )))
                     .await;
                 }
                 assert!(opposite_control.started());
@@ -1042,12 +1001,9 @@ async fn qualified_management_cleanup_freshness_reply_poison_retry_and_opposite_
                 let held = management.routes.lock().await;
                 // First finish catches and retains the old raw poison without a
                 // capability, then is cancelled at the opposite original wait.
-                pending_once(
-                    Box::pin(tokio::task::unconstrained(
-                        custody.finish_with_retirement(std::future::pending(), None),
-                    ))
-                    .as_mut(),
-                )
+                pending_once(std::pin::pin!(tokio::task::unconstrained(
+                    custody.finish_with_retirement(std::future::pending(), None),
+                )))
                 .await;
                 assert!(opposite_control.started());
                 assert!(custody.packet.is_none() && custody.close_packet.is_none());
@@ -1060,13 +1016,12 @@ async fn qualified_management_cleanup_freshness_reply_poison_retry_and_opposite_
                 }
                 assert_eq!(old_polls.load(Ordering::SeqCst), terminal_old_polls);
                 for _ in 0..2 {
-                    pending_once(
-                        Box::pin(tokio::task::unconstrained(custody.finish_with_retirement(
+                    pending_once(std::pin::pin!(tokio::task::unconstrained(
+                        custody.finish_with_retirement(
                             std::future::pending(),
                             capable.then_some(&notice),
-                        )))
-                        .as_mut(),
-                    )
+                        )
+                    )))
                     .await;
                     assert!(custody.packet.is_none() && custody.close_packet.is_none());
                     assert_eq!(old_polls.load(Ordering::SeqCst), terminal_old_polls);
@@ -1074,13 +1029,12 @@ async fn qualified_management_cleanup_freshness_reply_poison_retry_and_opposite_
                 }
                 wire.barrier().await;
                 release.notify_one();
-                pending_once(
-                    Box::pin(tokio::task::unconstrained(custody.finish_with_retirement(
+                pending_once(std::pin::pin!(
+                    tokio::task::unconstrained(custody.finish_with_retirement(
                         std::future::pending(),
                         capable.then_some(&notice),
-                    )))
-                    .as_mut(),
-                )
+                    ))
+                ))
                 .await;
                 assert_eq!(notice.is_requested(), capable && opposite != 0);
                 assert!(route.is_closed());
@@ -1134,13 +1088,12 @@ async fn qualified_management_cleanup_freshness_reply_poison_retry_and_opposite_
                 };
                 let terminal_opposite_polls = opposite_polls.load(Ordering::SeqCst);
                 for _ in 0..2 {
-                    pending_once(
-                        Box::pin(tokio::task::unconstrained(custody.finish_with_retirement(
+                    pending_once(std::pin::pin!(tokio::task::unconstrained(
+                        custody.finish_with_retirement(
                             std::future::pending(),
                             capable.then_some(&notice),
-                        )))
-                        .as_mut(),
-                    )
+                        )
+                    )))
                     .await;
                     let retained_pointer = if old_reply {
                         custody

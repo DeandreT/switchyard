@@ -460,7 +460,7 @@ impl Wire {
     }
 
     pub(super) async fn no_frame_yet(&mut self) {
-        let mut next = Box::pin(read_frame(&mut self.peer));
+        let mut next = std::pin::pin!(read_frame(&mut self.peer));
         pending_once(next.as_mut()).await;
     }
 
@@ -645,7 +645,7 @@ async fn actual_request_accept_and_reject_keep_begun_native_errors_after_joined_
         }
         wire.barrier().await;
         wire.writes.arm(false);
-        let mut serving = Box::pin(serve_management_requests(
+        let mut serving = std::pin::pin!(serve_management_requests(
             receiver,
             NamespaceName::new("tenant").unwrap(),
             EntityPath::new("orders").unwrap(),
@@ -678,7 +678,7 @@ async fn actual_authorization_close_write_errors_remain_original_for_request_and
         let (route, responses) = management.register_reply_route(ADDRESS.to_owned()).await;
         let authorization = authorization();
         let serving_authorization = authorization.clone();
-        let mut serving = Box::pin(async move {
+        let mut serving = std::pin::pin!(async move {
             match endpoint {
                 LinkEndpoint::Receiver(receiver) => {
                     serve_management_requests(
@@ -738,7 +738,7 @@ async fn actual_request_full_seventeenth_route_and_missing_route_retire_without_
         };
         wire.request().await;
         wire.barrier().await;
-        let mut serving = Box::pin(serve_management_requests(
+        let mut serving = std::pin::pin!(serve_management_requests(
             receiver,
             NamespaceName::new("tenant").unwrap(),
             EntityPath::new("orders").unwrap(),
@@ -867,7 +867,7 @@ async fn actual_started_reply_writer_is_retained_until_joined_stop_then_route_cl
     let (route, responses) = management.register_reply_route(ADDRESS.to_owned()).await;
     route.send(response(42)).await.unwrap();
     wire.writes.arm(false);
-    let mut serving = Box::pin(serve_management_replies(
+    let mut serving = std::pin::pin!(serve_management_replies(
         sender,
         ADDRESS.to_owned(),
         route.clone(),
@@ -917,7 +917,7 @@ async fn actual_native_reply_write_error_and_closed_response_channel_clean_origi
         } else {
             responses.close();
         }
-        let mut serving = Box::pin(serve_management_replies(
+        let mut serving = std::pin::pin!(serve_management_replies(
             sender,
             ADDRESS.to_owned(),
             route.clone(),
@@ -1031,7 +1031,7 @@ async fn actual_retirement_after_reply_outcome_starts_no_new_second_confirmation
     let management = ConnectionManagement::new();
     let (route, responses) = management.register_reply_route(ADDRESS.to_owned()).await;
     route.send(response(42)).await.unwrap();
-    let mut serving = Box::pin(serve_management_replies(
+    let mut serving = std::pin::pin!(serve_management_replies(
         sender,
         ADDRESS.to_owned(),
         route.clone(),
@@ -1087,7 +1087,7 @@ async fn healthy_reply_preserves_correlation_tracking_and_identity_bound_second_
     let management = ConnectionManagement::new();
     let (route, responses) = management.register_reply_route(ADDRESS.to_owned()).await;
     route.send(response(42)).await.unwrap();
-    let mut serving = Box::pin(serve_management_replies(
+    let mut serving = std::pin::pin!(serve_management_replies(
         sender,
         ADDRESS.to_owned(),
         route.clone(),
