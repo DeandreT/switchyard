@@ -11,18 +11,22 @@ use amqp::{
     Modified, OrderedMap, Outcome, Properties, SenderSettleMode, Value,
 };
 use domain::{
-    BrokerError, Command, CommandKind as C, EntityPath, MessageState, NamespaceName, QueueCapacity,
-    QueueConfig, StateMachine, Timestamp,
+    BrokerError, Command, CommandKind as C, DurableProposal, EntityPath, MessageState,
+    NamespaceName, QueueCapacity, QueueConfig, SequenceNumber, StateMachine, Timestamp,
     capacity_conservation::{CapacityHarness, TestGenesis},
+    capacity_fence::CapacityIntent,
+    retained_accounting::CapacityOwner,
 };
 use protocol_amqp::{AmqpListener, AmqpListenerExit, AmqpListenerRetirement};
 use server::{Broker, CapacityTestProposer, LocalProposer, ManualClock};
 use std::{
     error::Error,
+    future::{Future, poll_fn},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    task::Poll,
 };
 use storage::{
     Key, Mutation, StateStore, StorageError, StoreSnapshot, Value as StoredValue, WriteBatch,
@@ -44,7 +48,7 @@ struct Control {
 struct Observed<S> {
     inner: S,
     control: Arc<Control>,
-    genesis: TestGenesis,
+    owner: CapacityOwner,
 }
 impl<S: StateStore> StateStore for Observed<S> {
     fn get(&self, k: &[u8]) -> std::result::Result<Option<StoredValue>, StorageError> {
@@ -86,7 +90,7 @@ impl<S: StateStore> StateStore for Observed<S> {
         }
         self.inner.apply(b)?;
         let snapshot = self.inner.snapshot()?;
-        oracle::observe(snapshot.entries(), self.genesis.owner());
+        oracle::observe(snapshot.entries(), &self.owner);
         self.control.histories.lock().unwrap().push(snapshot);
         self.control.changed.notify_one();
         if failure == 2 {
@@ -105,7 +109,7 @@ fn injected() -> StorageError {
 
 struct Node<P: StoreProvider> {
     provider: P,
-    genesis: TestGenesis,
+    owner: CapacityOwner,
     store: Option<Observed<P::Store>>,
     control: Arc<Control>,
     broker: Option<Broker>,
@@ -116,23 +120,30 @@ struct Node<P: StoreProvider> {
 }
 impl<P: StoreProvider> Node<P> {
     async fn new(provider: P) -> Result<Self> {
-        let genesis = TestGenesis::new(
-            ns(),
-            EntityPath::new("orders")?,
-            QueueConfig {
-                capacity: QueueCapacity::Finite {
-                    max_size_bytes: 1024 * 1024,
+        let owner = CapacityOwner::new(ns(), EntityPath::new("orders")?, 1)?;
+        let create = CapacityIntent::capture(
+            owner.clone(),
+            DurableProposal::unbound(Command::new(
+                owner.namespace().clone(),
+                owner.parent().clone(),
+                Timestamp::UNIX_EPOCH,
+                C::CreateQueue {
+                    config: QueueConfig {
+                        capacity: QueueCapacity::Finite {
+                            max_size_bytes: 1024 * 1024,
+                        },
+                        max_delivery_count: 10,
+                        ..QueueConfig::default()
+                    },
                 },
-                max_delivery_count: 10,
-                ..QueueConfig::default()
-            },
+            )),
         )?;
         let store = provider.open()?;
-        genesis.initialize(&store)?;
+        CapacityHarness::create(store.clone(), &create)?;
         drop(store);
         let mut node = Self {
             provider,
-            genesis,
+            owner,
             store: None,
             control: Arc::new(Control::default()),
             broker: None,
@@ -148,9 +159,9 @@ impl<P: StoreProvider> Node<P> {
         let store = Observed {
             inner: self.provider.open()?,
             control: self.control.clone(),
-            genesis: self.genesis.clone(),
+            owner: self.owner.clone(),
         };
-        let harness = CapacityHarness::open(store.clone(), self.genesis.clone())?;
+        let harness = CapacityHarness::open_created(store.clone(), self.owner.clone())?;
         let broker =
             Broker::spawn_capacity_test(CapacityTestProposer::new(harness, self.clock.clone()));
         let socket = TcpListener::bind("127.0.0.1:0").await?;
@@ -189,7 +200,7 @@ impl<P: StoreProvider> Node<P> {
         {
             let store = self.provider.open()?;
             assert_eq!(store.snapshot()?, before);
-            oracle::observe(before.entries(), self.genesis.owner());
+            oracle::observe(before.entries(), &self.owner);
         }
         self.start().await?;
         Ok(())
@@ -198,7 +209,7 @@ impl<P: StoreProvider> Node<P> {
         Ok(self.store.as_ref().unwrap().snapshot()?)
     }
     fn observation(&self) -> oracle::Observation {
-        oracle::observe(self.snapshot().unwrap().entries(), self.genesis.owner())
+        oracle::observe(self.snapshot().unwrap().entries(), &self.owner)
     }
     async fn wait(&self, predicate: impl Fn(&oracle::Observation) -> bool) -> Result {
         tokio::time::timeout(WAIT, async {
@@ -360,13 +371,13 @@ async fn ordinary<P: StoreProvider>(provider: P) -> Result {
         "real staged PeekLock then Complete commits"
     );
     assert_eq!(
-        oracle::observe(history[0].entries(), node.genesis.owner())
+        oracle::observe(history[0].entries(), &node.owner)
             .usage
             .message_count(),
         1
     );
     assert_eq!(
-        oracle::observe(history[1].entries(), node.genesis.owner())
+        oracle::observe(history[1].entries(), &node.owner)
             .usage
             .message_count(),
         0
@@ -378,6 +389,182 @@ async fn ordinary<P: StoreProvider>(provider: P) -> Result {
     node.stop().await?;
     eprintln!("staged ordinary: joined all originals");
     Ok(())
+}
+
+fn quota_message(id: &str, bytes: usize) -> Message {
+    Message::builder()
+        .properties(Properties {
+            message_id: Some(id.to_owned().into()),
+            ..Properties::default()
+        })
+        .body(Body::Data(vec![vec![b'x'; bytes].into()]))
+        .build()
+}
+
+async fn quota_batch(sender: &mut Sender, second_size: usize) -> Result<Outcome> {
+    let children = [
+        quota_message("fifth", 50_000),
+        quota_message("sixth", second_size),
+    ];
+    let sections = children
+        .iter()
+        .map(|child| amqp::encode_message(child).map(Into::into))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    Ok(tokio::time::timeout(
+        WAIT,
+        sender.send_with_format(
+            Message::builder().body(Body::Data(sections)).build(),
+            protocol_amqp::SERVICE_BUS_BATCH_MESSAGE_FORMAT,
+        ),
+    )
+    .await??)
+}
+
+async fn quota_refusal<P: StoreProvider>(provider: P) -> Result {
+    let mut node = Node::new(provider).await?;
+    let (connection, mut session) = node.connect().await?;
+    let mut sender = Sender::attach(&mut session, "quota-sender", "orders").await?;
+    for id in ["first", "second", "third", "fourth"] {
+        assert!(matches!(
+            tokio::time::timeout(WAIT, sender.send(quota_message(id, 220_000))).await??,
+            Outcome::Accepted(_)
+        ));
+    }
+    let original = node.observation();
+    let original_commitment = original.usage.committed_bytes()?;
+    let first = SequenceNumber::new(1);
+    assert_eq!(original.messages.len(), 4);
+
+    let mut short = receiver(
+        &mut session,
+        "quota-size-refusal",
+        SenderSettleMode::Settled,
+        Some(1_000),
+    )
+    .await?;
+    assert!(matches!(
+        tokio::time::timeout(WAIT, short.recv()).await?,
+        Err(amqp::EngineError::RemoteDetached)
+    ));
+    assert_eq!(
+        short.detach_error().unwrap().condition.as_symbol().as_str(),
+        protocol_amqp::MESSAGE_SIZE_EXCEEDED
+    );
+    let locked = node.observation();
+    let original_lock = locked.messages[&first].1.state.clone();
+    assert!(matches!(original_lock, MessageState::Locked { .. }));
+    assert_eq!(locked.usage.committed_bytes()?, original_commitment);
+    drop(short);
+
+    let handle = node.broker.as_ref().unwrap().handle();
+    {
+        let wake = handle.wait_until_deliverable(node.owner.namespace(), node.owner.parent());
+        tokio::pin!(wake);
+        assert!(poll_fn(|cx| Poll::Ready(wake.as_mut().poll(cx).is_pending())).await);
+        let before = node.snapshot()?;
+        let Outcome::Rejected(rejected) = quota_batch(&mut sender, 150_000).await? else {
+            panic!("whole transfer must reject for retained capacity");
+        };
+        assert_eq!(
+            rejected.error.unwrap().condition.as_symbol().as_str(),
+            protocol_amqp::RESOURCE_LIMIT_EXCEEDED
+        );
+        assert_eq!(node.snapshot()?, before);
+        assert!(poll_fn(|cx| Poll::Ready(wake.as_mut().poll(cx).is_pending())).await);
+
+        // Use the same attached sender and identifiers with a smaller second
+        // member. Only this successful attempt publishes the wake and sequences.
+        assert!(matches!(
+            quota_batch(&mut sender, 50_000).await?,
+            Outcome::Accepted(_)
+        ));
+        tokio::time::timeout(WAIT, &mut wake).await?;
+    }
+    let after = node.observation();
+    for (sequence, expected) in [(5, "fifth"), (6, "sixth")] {
+        assert_eq!(
+            after.messages[&SequenceNumber::new(sequence)].1.message_id,
+            expected
+        );
+    }
+    assert_eq!(after.messages.len(), 6);
+    assert_eq!(after.messages[&first].1.state, original_lock);
+
+    handle
+        .submit(
+            ns(),
+            EntityPath::new("other")?,
+            C::CreateQueue {
+                config: QueueConfig::default(),
+            },
+        )
+        .await?;
+    let mut other = Sender::attach(&mut session, "unrelated", "other").await?;
+    assert!(matches!(
+        tokio::time::timeout(WAIT, other.send(quota_message("other", 64))).await??,
+        Outcome::Accepted(_)
+    ));
+    assert_eq!(node.observation().usage, after.usage);
+    other.close().await?;
+    sender.close().await?;
+    drop(session);
+    close(connection).await?;
+    node.reopen().await?;
+    assert_eq!(node.observation().usage, after.usage);
+    assert_eq!(node.observation().messages[&first].1.state, original_lock);
+    node.expire().await?;
+    assert_eq!(
+        node.observation().messages[&first].1.state,
+        MessageState::Ready
+    );
+
+    let (connection, mut session) = node.connect().await?;
+    let mut delivered = receiver(
+        &mut session,
+        "quota-recovered",
+        SenderSettleMode::Unsettled,
+        None,
+    )
+    .await?;
+    let first_delivery = recv(&mut delivered).await?;
+    assert_eq!(
+        first_delivery
+            .message()
+            .properties
+            .as_ref()
+            .unwrap()
+            .message_id,
+        Some("first".to_owned().into())
+    );
+    delivered.accept(&first_delivery).await?;
+    node.wait(|observation| !observation.messages.contains_key(&first))
+        .await?;
+    assert_eq!(node.observation().messages.len(), 5);
+    let mut sender = Sender::attach(&mut session, "refunded-capacity", "orders").await?;
+    assert!(matches!(
+        tokio::time::timeout(WAIT, sender.send(quota_message("seventh", 190_000))).await??,
+        Outcome::Accepted(_)
+    ));
+    assert!(
+        node.observation()
+            .messages
+            .contains_key(&SequenceNumber::new(7))
+    );
+    sender.close().await?;
+    delivered.close().await?;
+    drop(session);
+    close(connection).await?;
+    node.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_quota_refusal_and_recovery() -> Result {
+    quota_refusal(MemoryProvider::new()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fjall_quota_refusal_and_recovery() -> Result {
+    quota_refusal(DurableProvider::temporary()?).await
 }
 
 struct Management {
@@ -558,7 +745,7 @@ async fn deferred<P: StoreProvider>(provider: P) -> Result {
         .unwrap()
         .iter()
         .map(|s| {
-            oracle::observe(s.entries(), node.genesis.owner())
+            oracle::observe(s.entries(), &node.owner)
                 .usage
                 .message_count()
         })
