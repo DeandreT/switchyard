@@ -1,6 +1,6 @@
 use super::{
     ApplicationError,
-    composition::{F2View, Hub, View},
+    composition::{F2View, Hub, View, Writer},
     original::Shared,
 };
 use crate::{
@@ -8,8 +8,7 @@ use crate::{
     consensus::{ConsensusStore, EntryKind, entry_kind},
 };
 use domain::{
-    BrokerError, DurableProposal, IndexedApplyOutcome, IndexedWriter, NamespaceName, StateMachine,
-    Timestamp,
+    BrokerError, DurableProposal, IndexedApplyOutcome, NamespaceName, StateMachine, Timestamp,
 };
 use raft::eraftpb::Entry;
 use std::sync::Arc;
@@ -41,7 +40,7 @@ pub(in crate::consensus::driver) struct Projection {
     pub(super) hub: Hub,
     pub(super) shared: Arc<Shared>,
     pub(super) journal: Journal<View>,
-    pub(super) writer: IndexedWriter<View>,
+    pub(super) writer: Writer,
     stage: Option<Stage>,
     pub(super) a: u64,
     pub(super) r: u64,
@@ -56,8 +55,7 @@ impl Projection {
     ) -> Result<(ConsensusStore<F2View>, Self), ApplicationError> {
         let (store, hub, r, max_applied_time) = validated.consume();
         let journal = Journal::open(hub.journal())?;
-        let writer = IndexedWriter::open(hub.indexed())?;
-        let a = writer.applied_index()?;
+        let (writer, a) = hub.writer()?;
         let projection = Self {
             hub,
             shared,

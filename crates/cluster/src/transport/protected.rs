@@ -254,3 +254,24 @@ impl Authenticated {
             .map_err(|_| TransportError::ProtectedPeer)
     }
 }
+
+#[cfg(test)]
+pub(crate) async fn send_with_mismatched_frame_tag(
+    identity: &ConsensusIdentity,
+    source: Claim,
+    keys: [Option<Arc<LinkKey>>; 3],
+    peer: u64,
+    stream: &mut TcpStream,
+    frames: (&[u8], &[u8]),
+) -> Result<(), TransportError> {
+    let endpoint = Endpoint {
+        claim: source,
+        voter_ids: array::from_fn(|i| identity.voters()[i].id),
+        keys,
+    };
+    let auth = endpoint.connect(stream, peer).await?;
+    let tag = auth.frame_tag(frames.0);
+    stream.write_all(frames.1).await?;
+    stream.write_all(tag.as_ref()).await?;
+    Ok(())
+}

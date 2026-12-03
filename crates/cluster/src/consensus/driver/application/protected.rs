@@ -207,7 +207,7 @@ impl<'a> Prepared<'a> {
         let physical = Arc::new(Mutex::new(physical));
         let index = authority.attach(physical.clone(), fresh)?;
         let (profile, epoch) = index.local_peer_profile(&group)?;
-        let hub = Hub::new(Box::new(index.into_raft_backend()), limits);
+        let hub = Hub::protected(index, limits);
         let validated = validation::open(&hub, identity.clone(), local, options.retained, fresh)?;
         let store = validated.store();
         let claim = Claim {

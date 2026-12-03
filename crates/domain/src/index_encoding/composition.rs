@@ -123,10 +123,19 @@ impl LocalApplicationIndex {
 }
 
 impl ProtectedIndexFixture {
-    /// Transfer the attached fixture to the retained application owner.
-    /// The private epoch confirmation is outside its logical image.
-    pub fn into_raft_backend(self) -> impl storage::ConsensusBackend {
-        super::store::RaftBackend(self.view)
+    /// Read the logical application image without the private epoch confirmation.
+    /// Log writes use the family-specific views; domain and checkpoint writes
+    /// require indexed apply.
+    ///
+    /// ```compile_fail
+    /// use domain::index_encoding::ProtectedIndexFixture;
+    /// fn attach_plain(fixture: &ProtectedIndexFixture) {
+    ///     fn requires_backend<B: storage::ConsensusBackend>(_: B) {}
+    ///     requires_backend(fixture.local_application_read());
+    /// }
+    /// ```
+    pub fn local_application_read(&self) -> impl StateStore + use<> {
+        super::store::ApplicationRead(self.view.clone())
     }
 
     /// Compatibility tag derived from the exact verified index secret and

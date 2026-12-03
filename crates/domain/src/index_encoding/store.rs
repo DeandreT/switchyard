@@ -4,7 +4,7 @@ use std::{
 };
 
 use storage::{
-    ConsensusBackend, Key, Mutation, StateStore, StorageError, StoreSnapshot, Value, WriteBatch,
+    Key, Mutation, StateStore, StorageError, StoreSnapshot, Value, WriteBatch,
     encryption::{Entity, EntityKind, Error, FixtureStore, Record, Scope},
 };
 
@@ -436,12 +436,11 @@ impl StateStore for IndexStore {
     }
 }
 
-/// The retained fixture's physical adapter. Higher-level owners separate F2,
-/// journal, and indexed writes; the index authority still seals every value
-/// and constrains every key to the fixed queue and log families.
-pub(super) struct RaftBackend(pub IndexStore);
+/// Ordered startup validation view. It does not provide any write capability.
+#[derive(Clone)]
+pub(super) struct ApplicationRead(pub IndexStore);
 
-impl ConsensusBackend for RaftBackend {
+impl StateStore for ApplicationRead {
     fn get(&self, key: &[u8]) -> Result<Option<Value>, StorageError> {
         if key.first() == Some(&CHECK[0]) {
             return Ok(None);
@@ -488,12 +487,11 @@ impl ConsensusBackend for RaftBackend {
             .map_err(storage_error)
     }
 
-    fn apply(&mut self, batch: WriteBatch) -> Result<(), StorageError> {
-        if batch.mutations().iter().any(|mutation| match mutation {
-            Mutation::Put { key, .. } | Mutation::Delete { key } => key.first() == Some(&CHECK[0]),
-        }) {
-            return Err(storage_error(Error::Address));
-        }
-        self.0.apply(batch)
+    fn snapshot(&self) -> Result<StoreSnapshot, StorageError> {
+        Err(storage_error(Error::Address))
+    }
+
+    fn apply(&self, _batch: WriteBatch) -> Result<(), StorageError> {
+        Err(storage_error(Error::Address))
     }
 }

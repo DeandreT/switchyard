@@ -14,7 +14,7 @@ use domain::{
 };
 use raft::eraftpb::{Message, MessageType};
 use std::{path::PathBuf, time::Duration};
-use storage::{ConsensusFjallStore, Key, StateStore, Value};
+use storage::{ConsensusFjallStore, Key, StateStore, Value, WriteBatch};
 use tokio::{io::AsyncWriteExt, net::TcpStream, task::JoinSet, time::timeout};
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -91,7 +91,7 @@ impl Fixture {
         .await
     }
 
-    fn seed(&self, i: usize, index: Arc<IndexSecret>) {
+    fn seed(&self, i: usize, index: Arc<IndexSecret>) -> Claim {
         Prepared::open(
             &self.identity,
             &self.entity,
@@ -101,7 +101,8 @@ impl Fixture {
             ApplicationLimits::default(),
             true,
         )
-        .unwrap();
+        .unwrap()
+        .claim
     }
 
     fn sealed_rows(&self, i: usize, index: Arc<IndexSecret>) -> Vec<(Key, Value)> {
@@ -122,11 +123,18 @@ impl Fixture {
                 authority.address(key)
             })
             .unwrap();
-        authority
+        let index = authority
             .attach(Arc::new(Mutex::new(store)), false)
-            .unwrap()
-            .local_physical_rows()
-            .unwrap()
+            .unwrap();
+        let view = index.local_application_read();
+        if let Some((key, value)) = view.scan_prefix(&[0xf1], 1).unwrap().pop() {
+            assert!(
+                view.apply(WriteBatch::default().delete(key.clone()))
+                    .is_err()
+            );
+            assert_eq!(view.get(&key).unwrap(), Some(value));
+        }
+        index.local_physical_rows().unwrap()
     }
 
     fn proposal(&self, time: u64, kind: CommandKind) -> Vec<u8> {
@@ -351,7 +359,7 @@ async fn protected_raft_replicates_exact_originals_and_reopens_all_voters() {
 async fn protected_raft_rejects_a_persisted_incompatible_index_epoch_before_writes() {
     let fixture = Fixture::new();
     let mut indexes = array::from_fn(|_| fixture.index.clone());
-    indexes[2] = Arc::new(IndexSecret::generate(2).unwrap());
+    indexes[2] = Arc::new(IndexSecret::generate(1).unwrap());
     for (i, index) in indexes.iter().enumerate() {
         fixture.seed(i, index.clone());
     }
@@ -435,9 +443,10 @@ async fn protected_raft_refuses_a_voter_without_the_protected_profile() {
 #[tokio::test]
 async fn protected_raft_refuses_an_ordinary_frame_at_its_live_listener() {
     let fixture = Fixture::new();
+    let claims: [_; 3] = array::from_fn(|i| fixture.seed(i, fixture.index.clone()));
     let peers = fixture
         .group(
-            true,
+            false,
             array::from_fn(|_| fixture.index.clone()),
             fixture.keys.clone(),
         )
@@ -449,6 +458,7 @@ async fn protected_raft_refuses_an_ordinary_frame_at_its_live_listener() {
         index: 1,
         term: 1,
         data: fixture.create().into(),
+        context: b"authenticated context".to_vec().into(),
         ..Entry::default()
     };
     let mut append = Message {
@@ -460,17 +470,33 @@ async fn protected_raft_refuses_an_ordinary_frame_at_its_live_listener() {
     };
     append.set_msg_type(MessageType::MsgAppend);
     append.mut_entries().push(entry);
-    let wire = FrameCodec::new(fixture.identity.clone(), source.id, options().transport)
-        .unwrap()
-        .encode(&append)
-        .unwrap();
+    let codec = FrameCodec::new(fixture.identity.clone(), source.id, options().transport).unwrap();
+    let wire = codec.encode(&append).unwrap();
     let mut stream = TcpStream::connect(destination.endpoint).await.unwrap();
     stream.write_all(&wire).await.unwrap();
     // Wait for the receiver to close the whole refused socket before retiring.
     timeout(WAIT, stream.readable()).await.unwrap().unwrap();
+    append.mut_entries()[0].context = b"changed context".to_vec().into();
+    let changed = codec.encode(&append).unwrap();
+    let mut stream = TcpStream::connect(destination.endpoint).await.unwrap();
+    timeout(
+        WAIT,
+        crate::transport::protected::send_with_mismatched_frame_tag(
+            &fixture.identity,
+            claims[0],
+            fixture.keys[0].clone(),
+            destination.id,
+            &mut stream,
+            (&wire, &changed),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    timeout(WAIT, stream.readable()).await.unwrap().unwrap();
     let peers = finish(tasks, &handles).await;
     let refused = peers[1].0.transport_status().report;
-    assert_eq!(refused.refused, 1);
+    assert_eq!(refused.refused, 2);
     assert_eq!(refused.dispatched, 0);
     assert_eq!(handles[1].driver_status().observed_last, 0);
     drop(peers);
