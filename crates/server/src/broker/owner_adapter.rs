@@ -28,6 +28,18 @@ pub(super) trait OwnerAdapter: Send + 'static {
         ))
     }
 
+    fn atom_subscription_write(
+        &mut self,
+        _: &NamespaceName,
+        _: &EntityPath,
+        _: SubscriptionName,
+        _: SubscriptionWrite,
+    ) -> Result<SubscriptionConfig, AdminError> {
+        Err(ServiceError::Unsupported(
+            UnsupportedFeature::DefinitionProfile,
+        ))
+    }
+
     fn supports_queue_transactions(&self) -> bool {
         false
     }
@@ -218,6 +230,68 @@ impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
         let actual = self
             .0
             .propose(namespace, path, kind)
+            .map_err(|error| ServiceError::Backend(error.into()))?;
+        if actual != expected {
+            return Err(ServiceError::UnexpectedOutcome {
+                expected: Box::new(expected),
+                actual: Box::new(actual),
+            });
+        }
+        Ok(config)
+    }
+
+    fn atom_subscription_write(
+        &mut self,
+        namespace: &NamespaceName,
+        topic: &EntityPath,
+        name: SubscriptionName,
+        write: SubscriptionWrite,
+    ) -> Result<SubscriptionConfig, AdminError> {
+        let (config, kind, expected) = match write {
+            SubscriptionWrite::Create(config) => {
+                let entity = topic
+                    .subscription(&name)
+                    .map_err(ServiceError::Identifier)?;
+                (
+                    config,
+                    CommandKind::CreateSubscription { name, config },
+                    CommandOutcome::SubscriptionCreated { entity },
+                )
+            }
+            SubscriptionWrite::Update {
+                update,
+                requires_session,
+            } => {
+                let existing = self
+                    .0
+                    .machine()
+                    .admin_subscription(namespace, topic, &name)
+                    .map_err(ServiceError::Catalog)?
+                    .ok_or_else(|| {
+                        let missing = BrokerError::SubscriptionNotFound;
+                        ServiceError::Backend(ProposeError::from(missing).into())
+                    })?;
+                if requires_session != existing.config.requires_session {
+                    return Err(ServiceError::Unsupported(UnsupportedFeature::Sessions));
+                }
+                let config = update.apply(existing.config).map_err(|error| {
+                    ServiceError::Backend(ProposeError::from(BrokerError::from(error)).into())
+                })?;
+                (
+                    config,
+                    CommandKind::UpdateSubscription { name, update },
+                    CommandOutcome::SubscriptionUpdated,
+                )
+            }
+        };
+        if !SubscriptionWrite::supports_reply(config) {
+            return Err(ServiceError::Unsupported(
+                UnsupportedFeature::DefinitionProfile,
+            ));
+        }
+        let actual = self
+            .0
+            .propose(namespace, topic, kind)
             .map_err(|error| ServiceError::Backend(error.into()))?;
         if actual != expected {
             return Err(ServiceError::UnexpectedOutcome {

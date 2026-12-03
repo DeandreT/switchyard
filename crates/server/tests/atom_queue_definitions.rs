@@ -2,7 +2,7 @@ use std::{process::Stdio, sync::Arc, time::Duration};
 
 use admin_api::atom::{
     https::{Configuration, HttpsListener},
-    topic::TopicDefinitions,
+    subscription::SubscriptionDefinitions,
 };
 use auth::{JwtPolicy, ResourceScope};
 use domain::{
@@ -26,6 +26,8 @@ use tokio_rustls::TlsConnector;
 mod admin_tls;
 #[path = "atom_queue_delete/mod.rs"]
 mod queue_delete;
+#[path = "atom_subscription_definitions/mod.rs"]
+mod subscription_definitions;
 
 const IO_LIMIT: Duration = Duration::from_secs(15);
 const BODY: &str = concat!(
@@ -53,7 +55,8 @@ impl Fixture {
             StateMachine::new(store),
             ManualClock::at(1),
         ));
-        let handler = TopicDefinitions::new(namespace, broker.handle(), classify_admin_error);
+        let handler =
+            SubscriptionDefinitions::new(namespace, broker.handle(), classify_admin_error);
         Self::with_handler(broker, handler).await
     }
 
@@ -358,10 +361,10 @@ async fn pinned_clients_create_get_and_update_on_real_loopback_https() {
 }
 
 async fn run_pinned_clients(mut fixture: Fixture, mode: &'static str) {
-    let args_variable = if mode == "topic-definitions" {
-        "SWITCHYARD_ATOM_TOPIC_SDK_ARGS"
-    } else {
-        "SWITCHYARD_ATOM_QUEUE_SDK_ARGS"
+    let args_variable = match mode {
+        "topic-definitions" => "SWITCHYARD_ATOM_TOPIC_SDK_ARGS",
+        "subscription-definitions" => "SWITCHYARD_ATOM_SUBSCRIPTION_SDK_ARGS",
+        _ => "SWITCHYARD_ATOM_QUEUE_SDK_ARGS",
     };
     let raw = std::env::var(args_variable).unwrap();
     let args: Vec<Vec<String>> = serde_json::from_str(&raw).unwrap();

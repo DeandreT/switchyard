@@ -594,10 +594,10 @@ fn run() -> Result<(), StartupError> {
         let mut admin = admin_bound.map(|(socket, config)| AdminListenerService::new(socket, config, handle.clone(), namespace.clone(), Duration::from_secs(arguments.admission_timeout_secs.get())));
         if let Some(service) = &admin { info!(address = %service.local_addr().map_err(|error| StartupError::Runtime(error.to_string()))?, "native administration TLS listener bound; authenticated RPC required for readiness"); }
         let mut atom = atom_bound.map(|(socket, config)| HttpsListener::with_handler(socket, config,
-            std::sync::Arc::new(admin_api::atom::topic::TopicDefinitions::new(
+            std::sync::Arc::new(admin_api::atom::subscription::SubscriptionDefinitions::new(
                 namespace.clone(), handle.clone(), server::classify_admin_error,
             ))));
-        if atom.is_some() { info!("Atom HTTPS boundary bound; ordinary queue and topic definitions and subscription definition Get"); }
+        if atom.is_some() { info!("Atom HTTPS boundary bound; ordinary queue, topic and subscription definitions"); }
         info!(address = %address, namespace = %namespace, tls = secure, transport = ?arguments.transport, max_connections = ?arguments.max_connections, admission_timeout_secs = arguments.admission_timeout_secs, shutdown_timeout_secs = arguments.shutdown_timeout_secs, "accepting AMQP connections");
         #[cfg(not(feature = "workload-tls"))]
         let mut service = {
