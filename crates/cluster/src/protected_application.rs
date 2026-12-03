@@ -1,17 +1,24 @@
 //! Exclusive non-serving application fixture. It persists a trusted local
 //! commitment, never runs Raft or admits peer traffic, and has no server bridge.
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 use domain::{
-    CommandKind, DurableProposal, DurableProposalError, EntityPath, IndexedApplyOutcome,
-    SequenceNumber, SessionId, Timestamp,
-    index_encoding::{FixtureError, IndexSecret, LocalLogView, LogFamily, ProtectedIndexFixture},
+    CommandKind, DurableProposal, DurableProposalAuthority, DurableProposalError,
+    EntityBindingKind, EntityPath, IndexedApplyOutcome, SequenceNumber, SessionId, Timestamp,
+    index_encoding::{
+        FixtureError, IndexSecret, LocalApplicationIndex, LocalLogView, LogFamily,
+        ProtectedIndexFixture,
+    },
 };
 use raft::eraftpb::{Entry, HardState};
 use sha2::{Digest, Sha256};
 use storage::{
-    ConsensusBackend, Key, StateStore, StorageError, Value, WriteBatch, encryption::WrappingKey,
+    ConsensusBackend, Key, StateStore, StorageError, Value, WriteBatch,
+    encryption::{FixtureStore, WrappingKey},
 };
 use thiserror::Error;
 
@@ -22,6 +29,10 @@ use crate::{
 };
 
 const TERM: u64 = 1;
+// Includes F2 and F0 copies, one maximum decoded body/ID/session record,
+// and 32 fully framed 4 KiB keys plus bounded metadata/profile values.
+const PROJECTION_ROWS: usize = 32;
+const PROJECTION_FIXED_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ApplicationError {
@@ -95,14 +106,15 @@ impl ProtectedApplication {
         index_key: Arc<IndexSecret>,
     ) -> Result<Self, ApplicationError> {
         let store_id = scope_id(&identity, local)?;
-        let index = ProtectedIndexFixture::create_local_application(
+        let authority =
+            LocalApplicationIndex::new(identity.namespace().clone(), entity, index_key)?;
+        let storage = FixtureStore::create_fjall(
             path,
-            identity.namespace().clone(),
-            entity,
-            store_id,
+            authority.scope(store_id).map_err(FixtureError::from)?,
             key,
-            index_key,
-        )?;
+        )
+        .map_err(FixtureError::from)?;
+        let index = authority.attach(Arc::new(Mutex::new(storage)), true)?;
         let consensus = ConsensusStore::bootstrap(
             ConsensusView(index.local_log_view(LogFamily::Consensus, true)),
             identity,
@@ -121,23 +133,30 @@ impl ProtectedApplication {
         index_key: Arc<IndexSecret>,
     ) -> Result<Self, ApplicationError> {
         let store_id = scope_id(&identity, local)?;
-        let index = ProtectedIndexFixture::recover_local_application(
+        let authority =
+            LocalApplicationIndex::new(identity.namespace().clone(), entity, index_key)?;
+        let storage = FixtureStore::recover_fjall(
             path,
-            identity.namespace().clone(),
-            entity,
-            store_id,
-            key,
-            index_key,
-        )?;
+            authority.scope(store_id).map_err(FixtureError::from)?,
+            Some(key),
+            |address| authority.address(address),
+        )
+        .map_err(FixtureError::from)?;
+        let storage = Arc::new(Mutex::new(storage));
+        let index = authority.attach(Arc::clone(&storage), false)?;
         let consensus = ConsensusStore::open(
             ConsensusView(index.local_log_view(LogFamily::Consensus, true)),
             identity,
             local,
             RetainedLogLimits::default(),
         )?;
-        let mut owner = Self::assemble(index, consensus)?;
+        let owner = Self::assemble(index, consensus)?;
         owner.validate_reopen()?;
-        owner.index.start_local_application(key)?;
+        storage
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?
+            .start_epoch(key)
+            .map_err(FixtureError::from)?;
         Ok(owner)
     }
 
@@ -209,7 +228,23 @@ impl ProtectedApplication {
     fn original(&self, bytes: &[u8]) -> Result<DurableProposal, ApplicationError> {
         let original = DurableProposal::decode(bytes)?;
         self.index.check_original(&original)?;
-        if matches!(&original.command().kind, CommandKind::CreateQueue { config } if config.capacity.is_finite())
+        let command = original.command();
+        let supported = match &command.kind {
+            CommandKind::CreateQueue { config } => !config.capacity.is_finite(),
+            CommandKind::Send {
+                envelope,
+                scheduled_enqueue_at,
+                ..
+            } => envelope.is_none() && scheduled_enqueue_at.is_none(),
+            _ => false,
+        };
+        if !supported {
+            return Err(FixtureError::Unsupported.into());
+        }
+        if let DurableProposalAuthority::Bound(binding) = original.authority()
+            && (binding.kind() != EntityBindingKind::Queue
+                || binding.owner() != &command.entity
+                || binding.generation() != 1)
         {
             return Err(FixtureError::Unsupported.into());
         }
@@ -253,6 +288,10 @@ impl ProtectedApplication {
         if self.consensus.last_index()? != self.index.applied_index()? {
             return Err(ApplicationError::Pending);
         }
+        self.index.require_local_headroom(
+            PROJECTION_ROWS,
+            PROJECTION_FIXED_BYTES + 3 * bytes.len() + context.len(),
+        )?;
         let ordinal = self
             .index
             .applied_index()?

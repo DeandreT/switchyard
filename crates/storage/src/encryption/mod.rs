@@ -353,6 +353,17 @@ impl FixtureStore {
         self.backend.scan_keys(prefix, limit).map_err(Error::from)
     }
 
+    /// Read-only headroom check for an exclusive fixture that will publish a
+    /// whole logical operation in several separately durable phases.
+    pub fn require_headroom(&self, rows: usize, bytes: usize) -> Result<(), Error> {
+        self.check_usable()?;
+        let used: usize = self.sizes.values().sum();
+        if rows > MAX_ROWS - self.sizes.len() || bytes > MAX_PHYSICAL_BYTES - used {
+            return Err(Error::Limit);
+        }
+        Ok(())
+    }
+
     pub fn apply<'a>(
         &mut self,
         batch: WriteBatch,

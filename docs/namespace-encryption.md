@@ -91,10 +91,11 @@ replacement, or serving integration.
 
 The `protected-application-fixture` cluster feature uses profile `0x53594505`.
 One exclusive Fjall owner holds the protected queue indexes and the existing
-F2 local commitment, F0 original/frontier, and F1 applied checkpoint. Admission
-is limited to supported operations on one fresh queue generation. It accepts
-at most one outstanding exact original and keeps its independent F2 context.
-The local commitment receipt is separate from an indexed application outcome.
+F2 local commitment, F0 original/frontier, and F1 applied checkpoint. It
+accepts ordinary queue creation and unscheduled raw-body sends on one fresh
+queue generation. Before accepting one outstanding exact original and its
+independent F2 context, it conservatively reserves space for all projection
+phases. The local commitment receipt is separate from an application outcome.
 
 Recovery authenticates the bounded image, verifies index companions and
 domain state, and compares every retained F0 original to its committed F2

@@ -1,7 +1,7 @@
 use super::*;
 use domain::{
-    BoundCommand, BrokerError, Command, CommandOutcome, IndexedWriter, NamespaceName, QueueConfig,
-    StateMachine,
+    BoundCommand, BrokerError, Command, CommandOutcome, IndexedWriter, MessageEnvelope,
+    NamespaceName, QueueConfig, StateMachine, TopicConfig,
 };
 use storage::{FjallStore, MemoryStore};
 
@@ -236,6 +236,30 @@ fn preadmission_refusal_and_committed_business_refusal_have_distinct_boundaries(
             Err(ApplicationError::Fixture(FixtureError::Unsupported))
         ));
     }
+    let topic = StateMachine::new(MemoryStore::default());
+    topic
+        .apply(&fixture.command(
+            1,
+            CommandKind::CreateTopic {
+                config: TopicConfig::default(),
+            },
+        ))
+        .unwrap();
+    let binding = topic
+        .bind_entity(fixture.identity.namespace(), &fixture.entity)
+        .unwrap();
+    let bound = DurableProposal::bound(BoundCommand::new(binding, fixture.send(None))).unwrap();
+    let mut opaque = fixture.send(Some(SessionId::new(SESSION).unwrap()));
+    let CommandKind::Send { envelope, .. } = &mut opaque.kind else {
+        unreachable!()
+    };
+    *envelope = Some(MessageEnvelope::new(vec![0xff]));
+    for denied in [bound, DurableProposal::unbound(opaque)] {
+        assert!(matches!(
+            owner.persist_local_original(&denied.encode().unwrap(), CONTEXT),
+            Err(ApplicationError::Fixture(FixtureError::Unsupported))
+        ));
+    }
     assert_eq!(ordered_rows(&owner), original_rows);
     let refused = DurableProposal::unbound(fixture.send(None));
     let rows = domain_rows(&owner);
@@ -390,15 +414,55 @@ fn mismatched_log_wrong_keys_and_other_profiles_do_not_adopt() {
         ))
     ));
     // A read-only, explicitly scoped envelope opener sees unchanged rows.
-    let control = ProtectedIndexFixture::recover_local_application(
-        fixture.path.path(),
+    let authority = LocalApplicationIndex::new(
         fixture.identity.namespace().clone(),
         fixture.entity.clone(),
-        store_id,
-        &fixture.key,
         fixture.index.clone(),
     )
     .unwrap();
+    let storage = FixtureStore::recover_fjall(
+        fixture.path.path(),
+        authority.scope(store_id).unwrap(),
+        Some(&fixture.key),
+        |address| authority.address(address),
+    )
+    .unwrap();
+    let control = authority
+        .attach(Arc::new(Mutex::new(storage)), false)
+        .unwrap();
     assert_eq!(control.local_physical_rows().unwrap(), expected);
     assert_eq!(control.applied_index().unwrap(), 1);
+}
+
+#[test]
+fn refuses_before_f2_when_projection_cannot_be_reserved() {
+    let fixture = Fixture::new();
+    let mut owner = fixture.create();
+    let original = fixture.seed(&mut owner);
+    let bytes = original.encode().unwrap();
+    let context = vec![0xA5; crate::consensus::MAX_CONSENSUS_CONTEXT_BYTES];
+    for admitted in 0..32 {
+        let before = owner.progress().unwrap();
+        match owner.persist_local_original(&bytes, &context) {
+            Ok(_) => {
+                assert!(matches!(
+                    owner.apply_next().unwrap(),
+                    Some(IndexedApplyOutcome::Applied(_))
+                ));
+            }
+            Err(ApplicationError::Fixture(FixtureError::Envelope(
+                storage::encryption::Error::Limit,
+            ))) => {
+                assert_eq!(owner.progress().unwrap(), before);
+                assert_eq!(owner.apply_next().unwrap(), None);
+                assert!((1..32).contains(&admitted));
+                drop(owner);
+                let owner = fixture.reopen().unwrap();
+                assert_eq!(owner.progress().unwrap(), before);
+                return;
+            }
+            Err(error) => panic!("unexpected fixture admission result: {error}"),
+        }
+    }
+    panic!("scope admitted more than the full projection budget");
 }

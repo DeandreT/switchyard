@@ -15,7 +15,7 @@ use crate::{
 use super::codec::{CHECK, Family, IndexScope, IndexSecret};
 
 pub(super) const F0: &[u8] = b"\xf0switchyard/journal\0";
-const F1: &[u8] = b"\xf1switchyard/replay\0";
+pub(super) const F1: &[u8] = b"\xf1switchyard/replay\0";
 pub(super) const F2: &[u8] = b"\xf2switchyard/consensus\0";
 
 pub(super) struct Authority {
@@ -324,9 +324,13 @@ pub(super) struct IndexStore {
 
 impl IndexStore {
     pub fn new(authority: Authority, store: FixtureStore) -> Self {
+        Self::attach(authority, Arc::new(Mutex::new(store)))
+    }
+
+    pub fn attach(authority: Authority, store: Arc<Mutex<FixtureStore>>) -> Self {
         Self {
             authority: Arc::new(authority),
-            store: Arc::new(Mutex::new(store)),
+            store,
         }
     }
 

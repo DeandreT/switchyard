@@ -1,12 +1,12 @@
-use std::{path::Path, sync::Arc};
-use storage::encryption::{Error, FixtureStore, WrappingKey};
+use std::sync::{Arc, Mutex};
+use storage::encryption::{Error, FixtureStore, Record, Scope};
 use storage::{Key, Mutation, StateStore, StorageError, StoreSnapshot, Value, WriteBatch};
 
 use crate::{EntityPath, IndexedWriter, NamespaceName, keys};
 
 use super::{
     Authority, FixtureError, IndexSecret, IndexStore, ProtectedIndexFixture,
-    store::{F0, F2},
+    store::{F0, F1, F2},
 };
 
 #[derive(Clone, Copy)]
@@ -44,7 +44,10 @@ impl LocalLogView {
 
 impl StateStore for LocalLogView {
     fn get(&self, key: &[u8]) -> Result<Option<Value>, StorageError> {
-        if !key.starts_with(self.family.prefix()) {
+        // The journal opens with one F1 owner probe even when unanchored.
+        let owner_probe =
+            matches!(self.family, LogFamily::Journal) && key.strip_prefix(F1) == Some(&[0]);
+        if !owner_probe && !key.starts_with(self.family.prefix()) {
             return Err(Self::denied());
         }
         self.view.get(key)
@@ -82,43 +85,44 @@ impl StateStore for LocalLogView {
     }
 }
 
+/// Domain half of the composed fixture. It can attach to a caller-owned
+/// envelope; it cannot reopen a directory or activate a writer epoch.
+pub struct LocalApplicationIndex(Authority);
+
+impl LocalApplicationIndex {
+    pub fn new(
+        namespace: NamespaceName,
+        entity: EntityPath,
+        index: Arc<IndexSecret>,
+    ) -> Result<Self, FixtureError> {
+        Ok(Self(
+            Authority::new(namespace, entity, index)?.with_local_logs(),
+        ))
+    }
+
+    pub fn scope(&self, store_id: [u8; 32]) -> Result<Scope, Error> {
+        self.0.scope(store_id)
+    }
+
+    pub fn address(&self, key: &[u8]) -> Result<Record<'_>, Error> {
+        self.0.address(key)
+    }
+
+    pub fn attach(
+        self,
+        storage: Arc<Mutex<FixtureStore>>,
+        fresh: bool,
+    ) -> Result<ProtectedIndexFixture, FixtureError> {
+        let view = IndexStore::attach(self.0, storage);
+        if fresh {
+            ProtectedIndexFixture::bootstrap_view(view)
+        } else {
+            ProtectedIndexFixture::validate_view(view)
+        }
+    }
+}
+
 impl ProtectedIndexFixture {
-    pub fn create_local_application(
-        path: &Path,
-        namespace: NamespaceName,
-        entity: EntityPath,
-        store_id: [u8; 32],
-        key: &WrappingKey,
-        index: Arc<IndexSecret>,
-    ) -> Result<Self, FixtureError> {
-        let authority = Authority::new(namespace, entity, index)?.with_local_logs();
-        let scope = authority.scope(store_id)?;
-        Self::bootstrap(authority, FixtureStore::create_fjall(path, scope, key)?)
-    }
-
-    /// Opens read-only. The caller validates the logical journal and consensus
-    /// frontiers before starting another writer epoch.
-    pub fn recover_local_application(
-        path: &Path,
-        namespace: NamespaceName,
-        entity: EntityPath,
-        store_id: [u8; 32],
-        key: &WrappingKey,
-        index: Arc<IndexSecret>,
-    ) -> Result<Self, FixtureError> {
-        let authority = Authority::new(namespace, entity, index)?.with_local_logs();
-        let storage =
-            FixtureStore::recover_fjall(path, authority.scope(store_id)?, Some(key), |key| {
-                authority.address(key)
-            })?;
-        Self::recover_view(authority, storage)
-    }
-
-    pub fn start_local_application(&mut self, key: &WrappingKey) -> Result<(), FixtureError> {
-        self.view.with_store(|store| store.start_epoch(key))?;
-        Ok(())
-    }
-
     pub fn local_log_view(&self, family: LogFamily, writable: bool) -> LocalLogView {
         LocalLogView {
             view: self.view.clone(),
@@ -171,11 +175,17 @@ impl ProtectedIndexFixture {
             session,
         );
         self.view
-            .scan_prefix(&prefix, 64)
+            .scan_prefix(&prefix, 4096)
             .map_err(Error::from)?
             .iter()
             .map(|(key, _)| keys::trailing_sequence(key).ok_or_else(|| Error::Corrupt.into()))
             .collect()
+    }
+
+    pub fn require_local_headroom(&self, rows: usize, bytes: usize) -> Result<(), FixtureError> {
+        Ok(self
+            .view
+            .with_store(|store| store.require_headroom(rows, bytes))?)
     }
 
     /// Ciphertext-only evidence for an owned, isolated fixture.
