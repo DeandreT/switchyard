@@ -124,7 +124,7 @@ fn peeked_delivery(record: MessageRecord) -> Delivery {
         MessageState::Ready => DeliveryOrigin::Ready,
         MessageState::Deferred => DeliveryOrigin::Deferred,
         MessageState::Scheduled => DeliveryOrigin::Scheduled,
-        MessageState::Locked { origin, .. } => origin,
+        MessageState::Locked { origin, .. } | MessageState::SessionLocked { origin, .. } => origin,
     };
     Delivery {
         sequence: record.sequence,

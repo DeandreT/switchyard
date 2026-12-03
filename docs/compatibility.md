@@ -322,7 +322,7 @@ a zero-credit drain completion can answer the echo in the same frame.
 | Behavior | Current contract |
 | --- | --- |
 | Session ID on ordinary queue | Refused (Azure ignores it); only session queues promise FIFO. |
-| Session settlement | Native AMQP delivery settlement and `$management` disposition/message-lock renewal require both the live message lock and the original session grant. Releasing, expiring or replacing the grant leaves the independent message lock in place until its own deadline. |
+| Session settlement | AMQP PeekLock deliveries use their original session grant's deadline, including deferred deliveries. Renewing that session keeps its outstanding deliveries settleable without per-message renewal. Releasing, expiring or replacing the grant immediately fences settlement; the timer recovers outstanding messages at their indexed checks. Historical independent delivery locks retain their recorded deadlines. |
 | Next session | At most 32 candidates; all held returns unavailable/retry, not a full walk. |
 | Lock tokens | Message and session holds share the selected queue's token counter. MAX-1 is the last fresh token; MAX refuses new holds with nonretryable `LockTokenExhausted` (`amqp:resource-limit-exceeded`, management 403). Empty/no-selection and receive-delete operations need no token; named empty session acquisition does. Existing holds and expiry remain usable. |
 | TTL | Queues and subscriptions carry `dead_lettering_on_message_expiration`, defaulting on (Azure defaults off). On, expiry dead-letters as `TTLExpiredException`; off, it deletes the message and its indexes with no DLQ copy. Either applies on sweep, receive, abandon, lock expiry, deferred retrieval and activated schedules; delivery-count and application dead-lettering are unaffected. The setting is domain-only: administration and AMQP still create entities with the default. Expiry outcomes count deletions separately from DLQ copies, and the timer treats both as work for its paging and idle checks. Live locks remain settleable until expiry. |
@@ -397,12 +397,14 @@ refresh and removal require the same entity, sequence, binding and grant; condit
 registry updates also retain their registration identity and monotonic deadline.
 Session deliveries additionally retain their original session ID and token,
 including the two stages of a measured receive-delete. The state machine checks
-that grant at the command's stamped time and verifies that the message belongs to
-the held session before writing. Renewing the same session grant keeps its token;
-a replacement grant or receiver link cannot upgrade an earlier delivery. A failed
-grant check leaves the message, indexes and applied Clock unchanged. Existing
-trusted lock-only commands and ordinary queue and DLQ delivery paths keep their
-previous authority contract.
+that grant at the command's stamped time and matches the original delivery's
+grant token before writing. Renewing the session keeps its token and extends the
+existing deliveries without scanning them. The lock timer moves due checks for
+that live grant to its current deadline in bounded pages. A shortened or
+released grant fences settlement immediately, even when an existing timer
+check is later. A failed grant check leaves the message, indexes and applied
+Clock unchanged. Ordinary queue and DLQ delivery locks remain independent.
+An ordinary lock-only command cannot settle a session-owned delivery.
 Session state get/set, session-lock renewal and optional session Peek/deferred
 receive use the selected registration's original binding and exact full hold.
 Replacing a link or registry row cannot change an already-selected operation.
@@ -410,8 +412,7 @@ Replacing a link or registry row cannot change an already-selected operation.
 This fence covers these retained AMQP adapters, not every broker API. Legacy
 name-based commands, native/raw broker consumers and reads without retained
 authority, background timer expiry/activation, administration and transactions
-are outside this adapter guarantee. No live deletion/recreation API or new
-stored, replicated-command or wire format is introduced.
+are outside this adapter guarantee.
 
 Second-mode delivery confirmations retain their original link incarnation. If
 native Detach or End retires that owner before confirmation, the native API returns
@@ -552,8 +553,7 @@ nested versions are accepted, so nesting cannot recurse. Bound action intent
 requires the exact subscription target/owner and a nonzero retained generation.
 Invalid action source survives capture for deterministic admission refusal.
 Session-delivery settlement and renewal use V13: an exact bound V1 or V4
-delivery operation plus the original session ID and token. The general decoder
-accepts V1 through V10 and V13. Existing bytes and recorded state stay unchanged;
+delivery operation plus the original session ID and token. Existing bytes and recorded state stay unchanged;
 older readers refuse V13. Rollback requires compatible readers or a coherent
 pre-feature journal/checkpoint image. The opt-in retained consensus application
 uses the same decoder for admission and for replay of committed originals.
@@ -572,6 +572,12 @@ original bytes. Nothing new emits V1 sends; historical V1 sends still decode and
 unchanged. Link and management dispositions that change properties emit the V4 patch
 forms; dispositions without property changes keep their legacy V1 forms with no
 replacement envelope.
+
+New bound session PeekLock receives use V15, wrapping exact V1 ready or
+deferred PeekLock intent. V1 receives and V13 operations on their legacy
+independent locks replay as before. V15 stores the original session token in a
+new message state; older readers cannot recover that state or replay V15.
+Session renewal itself retains its existing original and session row format.
 
 Store format 3 adds no record encoding: journal-entry/frontier/indexed-checkpoint
 formats remain unchanged, and snapshot anchors use the separate owner/container

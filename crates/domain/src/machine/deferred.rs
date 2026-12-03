@@ -5,13 +5,14 @@ use std::collections::HashSet;
 use storage::{StateStore, WriteBatch};
 
 use crate::{
-    BrokerError, Command, CommandOutcome, Delivery, DeliveryLock, DeliveryOrigin, LockToken,
-    MessageContentError, MessageEnvelope, MessageRecord, MessageRecordFormat, MessageState,
-    QueueConfig, ReceiveMode, SequenceNumber, SessionHold, codec, keys,
+    BrokerError, Command, CommandOutcome, Delivery, DeliveryOrigin, LockToken, MessageContentError,
+    MessageEnvelope, MessageRecord, MessageRecordFormat, MessageState, QueueConfig, ReceiveMode,
+    SequenceNumber, SessionHold, codec, keys,
 };
 
 use super::{
-    MAX_DEFERRED_RECEIVE_BATCH, StateMachine, patch::ContentRewrite, require_session_agreement,
+    HeldDelivery, MAX_DEFERRED_RECEIVE_BATCH, StateMachine, patch::ContentRewrite,
+    require_session_agreement,
 };
 
 impl<S: StateStore> StateMachine<S> {
@@ -24,7 +25,11 @@ impl<S: StateStore> StateMachine<S> {
         batch: &mut WriteBatch,
     ) -> Result<CommandOutcome, BrokerError> {
         let config = self.load_config(command)?;
-        let (mut record, locked_until, _) = self.held_lock(command, sequence, lock_token)?;
+        let HeldDelivery {
+            mut record,
+            check_at,
+            ..
+        } = self.held_lock(command, sequence, lock_token)?;
         rewrite.apply(&config, &mut record)?;
         #[cfg(feature = "capacity-conservation-test-support")]
         self.prove_capacity_rewrite(&command.entity, &record)?;
@@ -32,7 +37,7 @@ impl<S: StateStore> StateMachine<S> {
         let namespace = &command.namespace;
         let entity = &command.entity;
         record.state = MessageState::Deferred;
-        batch.push_delete(keys::lock(namespace, entity, locked_until, sequence));
+        batch.push_delete(keys::lock(namespace, entity, check_at, sequence));
         // A deferred message retains its absolute expiry in the record, but it
         // is checked lazily only when explicitly retrieved.
         if let Some(expires_at) = record.expires_at {
@@ -59,9 +64,7 @@ impl<S: StateStore> StateMachine<S> {
         validate_sequences(sequences)?;
         let config = self.load_config(command)?;
         require_session_agreement(&config, session.is_some())?;
-        if let Some(hold) = session {
-            self.held_session(command, hold)?;
-        }
+        let session_lock = self.receiving_session_lock(command, session)?;
 
         // Resolve and validate the complete request before adding a mutation.
         // One bad sequence therefore cannot partially consume or lock the
@@ -110,28 +113,24 @@ impl<S: StateStore> StateMachine<S> {
                     used_lock_token = true;
                     let lock_duration_millis =
                         lock_duration_millis.unwrap_or(config.lock_duration_millis);
-                    let locked_until = command
-                        .issued_at
-                        .saturating_add_millis(lock_duration_millis);
-                    record.state = MessageState::Locked {
+                    let lock = Self::take_delivery_lock(
+                        command,
+                        &mut record,
                         token,
-                        locked_until,
-                        origin: DeliveryOrigin::Deferred,
-                    };
+                        lock_duration_millis,
+                        DeliveryOrigin::Deferred,
+                        session_lock,
+                    );
                     batch.push_delete(keys::deferred(namespace, entity, sequence));
                     batch.push_put(
                         keys::message(namespace, entity, sequence),
                         codec::message::encode(&record)?,
                     );
                     batch.push_put(
-                        keys::lock(namespace, entity, locked_until, sequence),
+                        keys::lock(namespace, entity, lock.locked_until, sequence),
                         Vec::new(),
                     );
-                    Some(DeliveryLock {
-                        token,
-                        locked_until,
-                        lock_duration_millis,
-                    })
+                    Some(lock)
                 }
                 ReceiveMode::ReceiveAndDelete => {
                     batch.push_delete(keys::deferred(namespace, entity, sequence));

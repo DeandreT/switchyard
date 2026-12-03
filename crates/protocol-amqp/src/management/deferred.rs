@@ -99,7 +99,7 @@ pub(super) async fn receive_by_sequence_number<B: Broker>(
             }
         },
     };
-    let hold = session.map(|session| session.hold);
+    let hold = session.as_ref().map(|session| session.hold.clone());
     let result = broker
         .submit_bound(
             binding.clone(),
@@ -189,7 +189,7 @@ pub(super) async fn receive_by_sequence_number<B: Broker>(
                     entity.clone(),
                     delivery,
                     binding.clone(),
-                    hold.clone(),
+                    session.as_ref(),
                     tokio::time::Instant::now(),
                 )
                 .await;
@@ -1174,6 +1174,44 @@ mod tests {
             )
             .await;
         assert_eq!(management.request_response_deliveries.read().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_deferred_session_token_outlives_its_initial_message_deadline() {
+        let management = ConnectionManagement::new();
+        let entity = EntityPath::new("orders").unwrap();
+        let hold = SessionHold::new(domain::SessionId::new("cart").unwrap(), LockToken::new(2));
+        let registration = super::super::SessionRegistration {
+            link_name: "receiver".into(),
+            entity: entity.clone(),
+            hold: hold.clone(),
+            binding: fixture_binding(&entity),
+            identity: std::sync::Arc::new(()),
+        };
+        let started = tokio::time::Instant::now();
+        management
+            .register_deferred_delivery(
+                entity.clone(),
+                locked_delivery(7, 9, 1_000),
+                registration.binding.clone(),
+                Some(&registration),
+                started,
+            )
+            .await;
+        let after_initial_deadline = started + std::time::Duration::from_millis(1_001);
+        let selected = management
+            .request_response_delivery_at(&entity, LockToken::new(9), after_initial_deadline)
+            .await
+            .expect("the live grant remains the broker's authority");
+        assert_eq!(selected.session, Some(hold));
+
+        drop(registration);
+        assert_eq!(
+            management
+                .request_response_delivery_at(&entity, LockToken::new(9), after_initial_deadline)
+                .await,
+            None
+        );
     }
 
     #[tokio::test]

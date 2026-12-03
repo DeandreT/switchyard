@@ -148,13 +148,16 @@ struct ManagedDeliverySelection {
     request_response: Option<RequestResponseDeliveryRegistration>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 struct RequestResponseDelivery {
     managed: ManagedDelivery,
     registration: RequestResponseDeliveryRegistration,
     /// A protocol-local deadline. Domain timestamps may come from a replay or
     /// test clock, so they are never compared with this process's wall clock.
     expires_at: Instant,
+    /// Session-owned tokens follow the original grant's lifetime. Settlement
+    /// checks that grant at the broker, so renewal need not visit this map.
+    session_registration: Option<Weak<()>>,
 }
 
 fn request_response_deadline(now: Instant, lock_duration_millis: u64) -> Instant {
@@ -169,7 +172,10 @@ fn purge_request_response_deliveries(
     deliveries: &mut HashMap<RequestResponseDeliveryKey, RequestResponseDelivery>,
     now: Instant,
 ) {
-    deliveries.retain(|_, delivery| delivery.expires_at > now);
+    deliveries.retain(|_, delivery| match &delivery.session_registration {
+        Some(registration) => registration.strong_count() != 0,
+        None => delivery.expires_at > now,
+    });
 }
 
 fn definitive_message_lock_loss(rejection: &BrokerRejection) -> bool {
@@ -376,7 +382,7 @@ impl ConnectionManagement {
         entity: EntityPath,
         delivery: Delivery,
         binding: domain::EntityBinding,
-        session: Option<SessionHold>,
+        session: Option<&SessionRegistration>,
         now: Instant,
     ) -> RequestResponseDeliveryRegistration {
         let sequence = delivery.sequence;
@@ -399,10 +405,12 @@ impl ConnectionManagement {
                     entity,
                     sequence,
                     binding,
-                    session,
+                    session: session.map(|registration| registration.hold.clone()),
                 },
                 registration: registration.clone(),
                 expires_at: request_response_deadline(now, lock.lock_duration_millis),
+                session_registration: session
+                    .map(|registration| Arc::downgrade(&registration.identity)),
             },
         );
         registration

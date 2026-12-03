@@ -233,6 +233,9 @@ fn makes_deliverable(outcome: &CommandOutcome) -> bool {
         CommandOutcome::Abandoned { dead_lettered } => !dead_lettered,
         CommandOutcome::LocksExpired {
             returned_to_ready, ..
+        }
+        | CommandOutcome::LocksExpiredWithReschedules {
+            returned_to_ready, ..
         } => *returned_to_ready > 0,
         CommandOutcome::SessionReleased => true,
         CommandOutcome::SessionLocksExpired { released } => *released > 0,
@@ -938,6 +941,28 @@ impl protocol_amqp::Broker for BrokerHandle {
         binding: EntityBinding,
         kind: CommandKind,
     ) -> Result<CommandOutcome, protocol_amqp::BrokerRejection> {
+        // Serving creates session-owned locks. Historic V1 receives are still
+        // applied verbatim by the domain/replay path.
+        let kind = match kind {
+            CommandKind::Receive {
+                mode: domain::ReceiveMode::PeekLock,
+                session: Some(session),
+                lock_duration_millis: None,
+            } => CommandKind::ReceiveUnderSessionLock {
+                session,
+                deferred_sequences: None,
+            },
+            CommandKind::ReceiveDeferred {
+                sequences,
+                mode: domain::ReceiveMode::PeekLock,
+                session: Some(session),
+                lock_duration_millis: None,
+            } => CommandKind::ReceiveUnderSessionLock {
+                session,
+                deferred_sequences: Some(sequences),
+            },
+            kind => kind,
+        };
         BrokerHandle::submit_bound(self, binding, kind)
             .await
             .map_err(protocol_rejection)

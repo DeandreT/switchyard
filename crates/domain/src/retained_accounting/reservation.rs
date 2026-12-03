@@ -246,6 +246,11 @@ fn message_keys(
             locked_until,
             origin,
             ..
+        }
+        | MessageState::SessionLocked {
+            check_at: locked_until,
+            origin,
+            ..
         } => {
             if origin == DeliveryOrigin::Scheduled {
                 return Err(AccountingError::InvalidMessage);

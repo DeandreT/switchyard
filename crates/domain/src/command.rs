@@ -214,8 +214,8 @@ pub enum CommandKind {
         /// Overrides the queue default when set.
         lock_duration_millis: Option<u64>,
     },
-    /// Gives up a session so another receiver can take it. Messages already
-    /// locked inside the session keep their own locks.
+    /// Gives up a session so another receiver can take it. Already locked
+    /// messages still need their normal timer check to return for delivery.
     ReleaseSession {
         session: SessionHold,
     },
@@ -317,6 +317,15 @@ pub enum CommandKind {
     #[serde(skip)]
     PublishSessionContent {
         messages: Vec<MessageContent>,
+    },
+    /// Peek-lock under the original session grant. A delivery created this
+    /// way shares the session deadline rather than taking an independent lock.
+    #[serde(skip)]
+    ReceiveUnderSessionLock {
+        session: SessionHold,
+        /// `None` draws from ready messages. `Some` retrieves deferred
+        /// messages by sequence.
+        deferred_sequences: Option<Vec<SequenceNumber>>,
     },
 }
 
@@ -477,5 +486,13 @@ pub enum CommandOutcome {
     EntityRetirementProgress {
         deleted: u32,
         complete: bool,
+    },
+    /// Some due lock index entries were moved to their live session deadline.
+    /// Count them toward the bounded timer page without reporting redelivery.
+    LocksExpiredWithReschedules {
+        returned_to_ready: u32,
+        dead_lettered: u32,
+        deleted: u32,
+        rescheduled: u32,
     },
 }

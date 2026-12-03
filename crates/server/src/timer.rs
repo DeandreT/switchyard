@@ -81,6 +81,8 @@ pub struct SweepReport {
     pub topic_activations_deferred_for_capacity: u32,
     pub duplicate_history_removed: u32,
     pub locks_returned_to_ready: u32,
+    /// Due lock checks moved to the current deadline of their session grant.
+    pub lock_checks_rescheduled: u32,
     pub messages_dead_lettered: u32,
     /// Expired messages deleted under a disabled expiry policy.
     pub messages_deleted: u32,
@@ -103,6 +105,7 @@ impl SweepReport {
             && self.topic_activations_deferred_for_capacity == 0
             && self.duplicate_history_removed == 0
             && self.locks_returned_to_ready == 0
+            && self.lock_checks_rescheduled == 0
             && self.messages_dead_lettered == 0
             && self.messages_deleted == 0
             && self.expiry_entries_retired == 0
@@ -342,20 +345,29 @@ impl<'a> TimerWorker<'a> {
                 entity.clone(),
                 CommandKind::ExpireLocks,
             )?;
-            let CommandOutcome::LocksExpired {
-                returned_to_ready,
-                dead_lettered,
-                deleted,
-            } = outcome
-            else {
-                return Err(unexpected(outcome));
+            let (returned_to_ready, dead_lettered, deleted, rescheduled) = match outcome {
+                CommandOutcome::LocksExpired {
+                    returned_to_ready,
+                    dead_lettered,
+                    deleted,
+                } => (returned_to_ready, dead_lettered, deleted, 0),
+                CommandOutcome::LocksExpiredWithReschedules {
+                    returned_to_ready,
+                    dead_lettered,
+                    deleted,
+                    rescheduled,
+                } => (returned_to_ready, dead_lettered, deleted, rescheduled),
+                other => return Err(unexpected(other)),
             };
             report.locks_returned_to_ready += returned_to_ready;
+            report.lock_checks_rescheduled += rescheduled;
             report.messages_dead_lettered += dead_lettered;
             report.messages_deleted += deleted;
 
             // Every handled lock counts toward a full page, however it ended.
-            if ((returned_to_ready + dead_lettered + deleted) as usize) < TIMER_SCAN_LIMIT {
+            if ((returned_to_ready + dead_lettered + deleted + rescheduled) as usize)
+                < TIMER_SCAN_LIMIT
+            {
                 return Ok(());
             }
             if round + 1 == MAX_ROUNDS_PER_INDEX {
@@ -454,6 +466,7 @@ impl<'a> TimerWorker<'a> {
                             report.topic_activations_deferred_for_capacity,
                         duplicate_history_removed = report.duplicate_history_removed,
                         locks_returned_to_ready = report.locks_returned_to_ready,
+                        lock_checks_rescheduled = report.lock_checks_rescheduled,
                         messages_dead_lettered = report.messages_dead_lettered,
                         messages_deleted = report.messages_deleted,
                         expiry_entries_retired = report.expiry_entries_retired,
