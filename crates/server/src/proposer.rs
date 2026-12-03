@@ -9,7 +9,7 @@
 use cluster::consensus::driver::primary::PrimaryError;
 use domain::{
     BoundCommand, BrokerError, Command, CommandKind, CommandOutcome, EntityBinding, EntityPath,
-    NamespaceName, StateMachine, Timestamp,
+    NamespaceName, QueueTransaction, StateMachine, Timestamp, TransactionError,
 };
 use storage::StateStore;
 use thiserror::Error;
@@ -75,17 +75,7 @@ impl<S: StateStore, C: Clock> LocalProposer<S, C> {
         binding: &EntityBinding,
         kind: CommandKind,
     ) -> Result<CommandOutcome, ProposeError> {
-        domain::capacity_fence::check_bound_profile(
-            self.machine.store(),
-            binding.namespace(),
-            binding.target(),
-        )?;
-        self.machine.validate_binding(binding)?;
-        domain::capacity_fence::check_command(
-            self.machine.store(),
-            binding.namespace(),
-            binding.target(),
-        )?;
+        self.check_binding(binding)?;
         let issued_at = self.stamp()?;
         let command = Command::new(
             binding.namespace().clone(),
@@ -96,6 +86,44 @@ impl<S: StateStore, C: Clock> LocalProposer<S, C> {
         Ok(self
             .machine
             .apply_bound(&BoundCommand::new(binding.clone(), command))?)
+    }
+
+    pub(crate) fn propose_queue_transaction(
+        &mut self,
+        transaction: QueueTransaction,
+    ) -> Result<Vec<CommandOutcome>, protocol_amqp::BrokerRejection> {
+        use protocol_amqp::BrokerRejection;
+
+        self.validate_queue_transaction_binding(transaction.binding())?;
+        let issued_at = self
+            .stamp()
+            .map_err(|error| BrokerRejection::Unavailable(error.to_string()))?;
+        self.machine
+            .apply_queue_transaction(transaction, issued_at)
+            .map_err(transaction_rejection)
+    }
+
+    pub(crate) fn validate_queue_transaction_binding(
+        &self,
+        binding: &EntityBinding,
+    ) -> Result<(), protocol_amqp::BrokerRejection> {
+        self.machine
+            .validate_queue_transaction_binding(binding)
+            .map_err(transaction_rejection)
+    }
+
+    fn check_binding(&self, binding: &EntityBinding) -> Result<(), BrokerError> {
+        domain::capacity_fence::check_bound_profile(
+            self.machine.store(),
+            binding.namespace(),
+            binding.target(),
+        )?;
+        self.machine.validate_binding(binding)?;
+        domain::capacity_fence::check_command(
+            self.machine.store(),
+            binding.namespace(),
+            binding.target(),
+        )
     }
 
     /// The timestamp to put on the next command.
@@ -120,6 +148,18 @@ impl<S: StateStore, C: Clock> LocalProposer<S, C> {
             });
         }
         Ok(last_applied)
+    }
+}
+
+fn transaction_rejection(error: TransactionError) -> protocol_amqp::BrokerRejection {
+    use protocol_amqp::BrokerRejection;
+
+    match error {
+        TransactionError::Commit(_) => BrokerRejection::MutationOutcomeUnknown,
+        TransactionError::Owner(error) | TransactionError::Operation { source: error, .. } => {
+            BrokerRejection::Refused(error)
+        }
+        other => BrokerRejection::InvalidRequest(other.to_string()),
     }
 }
 

@@ -56,6 +56,7 @@ pub(crate) enum LeafKind {
     CbsReply,
     ManagementRequest,
     ManagementReply,
+    Coordinator,
 }
 
 pub(crate) struct PreparedLeafTask {

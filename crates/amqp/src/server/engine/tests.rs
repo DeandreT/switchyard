@@ -100,6 +100,7 @@ fn receiving_session(
     let (deliveries, receiver) = incoming::delivery_channel();
     let (detached, _detached) = watch::channel(false);
     let link = ReceivingLink {
+        coordinator: false,
         incarnation: next_link_incarnation(),
         credit: incoming::ReceivingCredit::new(0),
         max_message_size: u64::MAX,
@@ -467,7 +468,7 @@ async fn three_unsettled_deliveries_complete_out_of_order() {
         .await
         .expect("third outcome reply remains live")
         .expect("third outcome succeeds");
-    assert_eq!(third_remote.outcome, Outcome::Released(crate::Released));
+    assert_eq!(third_remote.state, DeliveryState::Released(crate::Released));
 
     apply_disposition(
         channel,
@@ -485,7 +486,7 @@ async fn three_unsettled_deliveries_complete_out_of_order() {
         .await
         .expect("first outcome reply remains live")
         .expect("first outcome succeeds");
-    assert_eq!(first_remote.outcome, Outcome::Accepted(Accepted));
+    assert_eq!(first_remote.state, DeliveryState::Accepted(Accepted));
 
     apply_disposition(
         channel,
@@ -504,8 +505,8 @@ async fn three_unsettled_deliveries_complete_out_of_order() {
         .expect("second outcome reply remains live")
         .expect("second outcome succeeds");
     assert_eq!(
-        second_remote.outcome,
-        Outcome::Rejected(Rejected::default())
+        second_remote.state,
+        DeliveryState::Rejected(Rejected::default())
     );
     assert_eq!(capacity.available_permits(), 3);
 }
@@ -915,7 +916,7 @@ async fn second_mode_rejection_waits_for_an_accepted_confirmation() {
         .await
         .expect("the outcome reply remains live")
         .expect("the receiver outcome is valid");
-    assert_eq!(remote.outcome, Outcome::Rejected(rejected));
+    assert_eq!(remote.state, DeliveryState::Rejected(rejected));
     let confirmation = remote
         .confirmation
         .expect("second mode leaves confirmation to the application");
@@ -990,7 +991,7 @@ async fn first_mode_rejection_needs_no_confirmation() {
         .await
         .expect("the outcome reply remains live")
         .expect("the receiver outcome is valid");
-    assert_eq!(remote.outcome, Outcome::Rejected(Rejected::default()));
+    assert_eq!(remote.state, DeliveryState::Rejected(Rejected::default()));
     assert!(remote.confirmation.is_none());
 }
 
@@ -1049,7 +1050,7 @@ async fn a_range_disposition_completes_only_matching_deliveries() {
             .await
             .expect("the ranged reply remains live")
             .expect("the ranged outcome succeeds");
-        assert_eq!(remote.outcome, Outcome::Accepted(Accepted));
+        assert_eq!(remote.state, DeliveryState::Accepted(Accepted));
     }
     assert!(matches!(
         before_outcome.try_recv(),
@@ -1176,7 +1177,8 @@ async fn a_confirmation_is_sendable_and_bound_to_its_delivery_identity() {
     assert!(
         reply
             .send(Ok(RemoteOutcome {
-                outcome: Outcome::Accepted(Accepted),
+                state: DeliveryState::Accepted(Accepted),
+                work: None,
                 confirmation: Some(PendingConfirmation {
                     handle: identity.handle(),
                     incarnation: 11,

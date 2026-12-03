@@ -8,7 +8,7 @@ use amqp::{
 };
 use domain::{
     CommandKind, CommandOutcome, Delivery, EntityPath, LockToken, NamespaceName, ReceiveMode,
-    SessionHold,
+    SessionHold, TransactionOperation,
 };
 use futures_util::FutureExt;
 use serde_amqp::{Value, primitives::Symbol};
@@ -22,8 +22,11 @@ use crate::{
 
 use super::{
     ConnectionRetirementRequest, LinkAuthorization, ReceivingLinkProtocol, error_for,
-    rejection_error, unauthorized_error,
+    rejection_error,
+    transaction_link::{refusal_error, staged_outcome},
+    unauthorized_error,
 };
+use crate::transaction::{Refusal, Registry};
 
 #[cfg(test)]
 mod attachment_handoff_tests;
@@ -75,12 +78,14 @@ enum SettlementFailure {
     Unauthorized,
     Engine(EngineError),
     Protocol(crate::ProtocolError),
+    Transaction(amqp::Error),
 }
 
 enum PumpExit {
     Clean,
     Unauthorized,
     Broker(BrokerRejection),
+    Transaction(amqp::Error),
     /// The next delivery's rendered size exceeds the peer's link limit.
     MessageSizeExceeded {
         size: u64,
@@ -546,6 +551,14 @@ pub(super) async fn serve_receiving_entry<B: Broker>(
             sender.close_with_error(rejection_error(&rejection)).await?;
             Ok(())
         }
+        PumpExit::Transaction(error) => {
+            tokio::select! {
+                biased;
+                () = &mut detached => {}
+                closed = sender.close_with_error(error) => closed?,
+            }
+            Ok(())
+        }
         PumpExit::MessageSizeExceeded { size, maximum } => {
             sender
                 .close_with_error(amqp::Error::new(
@@ -624,6 +637,7 @@ fn handle_completion(
         )) => Some(PumpExit::Clean),
         Err(SettlementFailure::Engine(error)) => Some(PumpExit::Engine(error)),
         Err(SettlementFailure::Protocol(error)) => Some(PumpExit::Protocol(error)),
+        Err(SettlementFailure::Transaction(error)) => Some(PumpExit::Transaction(error)),
     }
 }
 
@@ -702,24 +716,85 @@ async fn settle_started_delivery<B: Broker>(
         management,
         ..
     } = context;
-    tokio::pin!(pending);
     // Observe an already-ready disposition even when retirement is sticky;
     // only a genuinely unanswered transport wait can be discarded.
     let remote = tokio::select! {
         biased;
-        remote = &mut pending => Some(remote),
+        remote = pending.delivery_state() => Some(remote),
         () = wait_for_retirement(&mut retirement) => None,
     };
     if let Some(registration) = registration.as_ref() {
         management.unregister_delivery(registration).await;
     }
     let Some(remote) = remote else { return Ok(()) };
-    let remote = remote.map_err(SettlementFailure::Engine)?;
-    let (_, outcome, confirmation) = remote.into_parts();
+    let amqp::ObservedDeliveryState {
+        state,
+        confirmation,
+        work,
+    } = remote.map_err(SettlementFailure::Engine)?;
+    let authorized = match authorization.as_ref() {
+        Some(authorization) => authorization.ensure().await.is_ok(),
+        None => true,
+    };
+    if let DeliveryState::Transactional(mut state) = state {
+        let binding = authority.binding();
+        let operation = match (delivery.lock, registration.as_ref(), &state.outcome) {
+            _ if !authorized => Err(Refusal::Unauthorized),
+            // In first mode or after a settled disposition the peer cannot
+            // observe when staging finishes. Refuse the transaction instead
+            // of racing an immediately following discharge.
+            _ if confirmation.is_none() => Err(Refusal::InvalidOperation),
+            (Some(lock), Some(registration), Some(Outcome::Accepted(_)))
+                if registration.session().is_none() && registration.lock_token() == lock.token =>
+            {
+                broker
+                    .validate_queue_transaction_binding(binding.clone())
+                    .await
+                    .map_err(Refusal::from)
+                    .map(|()| TransactionOperation::Complete {
+                        binding: registration.binding().clone(),
+                        sequence: delivery.sequence,
+                        lock_token: lock.token,
+                    })
+            }
+            _ => Err(Refusal::InvalidOperation),
+        };
+        if *retirement.borrow() {
+            return Ok(());
+        }
+        let result = management
+            .transactions
+            .as_deref()
+            .ok_or(Refusal::Unknown)
+            .and_then(|registry: &Registry| {
+                registry.stage(
+                    &state.id,
+                    binding.clone(),
+                    operation,
+                    tokio::time::Instant::now(),
+                )
+            });
+        drop(work);
+        if confirmation.is_none()
+            && let Err(refusal) = &result
+        {
+            return Err(SettlementFailure::Transaction(refusal_error(refusal)));
+        }
+        state.outcome = Some(staged_outcome(result));
+        return confirm_if_needed(
+            confirmation,
+            DeliveryState::Transactional(state),
+            &mut retirement,
+        )
+        .await;
+    }
+    let outcome = Outcome::try_from(state).map_err(|_| {
+        SettlementFailure::Engine(EngineError::InvalidState(
+            "ordinary delivery outcome required".into(),
+        ))
+    })?;
 
-    if let Some(authorization) = authorization.as_ref()
-        && authorization.ensure().await.is_err()
-    {
+    if !authorized {
         confirm_if_needed(
             confirmation,
             DeliveryState::Rejected(amqp::Rejected {

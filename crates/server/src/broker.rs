@@ -26,7 +26,7 @@ use cluster::consensus::driver::primary::{PrimaryError, PrimaryRouter};
 use domain::{
     AdminCatalogCursor, AdminCatalogEntry, AdminCatalogKind, AdminCatalogPage, CommandKind,
     CommandOutcome, EntityBinding, EntityBindingKind, EntityPath, NamespaceName, QueueConfig,
-    Timestamp,
+    QueueTransaction, Timestamp,
 };
 use storage::StateStore;
 use thiserror::Error;
@@ -89,6 +89,14 @@ enum Request {
         binding: EntityBinding,
         kind: Box<CommandKind>,
         reply: flume::Sender<Result<CommandOutcome, ProposeError>>,
+    },
+    ApplyQueueTransaction {
+        transaction: QueueTransaction,
+        reply: flume::Sender<Result<(), protocol_amqp::BrokerRejection>>,
+    },
+    ValidateQueueTransactionBinding {
+        binding: EntityBinding,
+        reply: flume::Sender<Result<(), protocol_amqp::BrokerRejection>>,
     },
     Apply {
         namespace: NamespaceName,
@@ -216,6 +224,7 @@ pub struct BrokerHandle {
     requests: Arc<RequestSlot>,
     watchers: Arc<Watchers>,
     retirement_namespace: Option<NamespaceName>,
+    supports_queue_transactions: bool,
 }
 
 /// The one request sender every handle shares, emptied when the broker stops.
@@ -555,6 +564,7 @@ impl Broker {
     }
 
     fn spawn_core(mut proposer: impl OwnerAdapter, mut cleanup: Option<Cleanup>) -> Self {
+        let supports_queue_transactions = proposer.supports_queue_transactions();
         let (requests, incoming) = flume::bounded::<Request>(COMMAND_QUEUE_DEPTH);
         let watchers = Arc::new(Watchers::default());
         let watching = Arc::clone(&watchers);
@@ -647,6 +657,20 @@ impl Broker {
                             }
                             let _ = reply.send(outcome);
                         }
+                        Request::ApplyQueueTransaction { transaction, reply } => {
+                            let binding = transaction.binding().clone();
+                            let result = proposer.propose_queue_transaction(transaction);
+                            let result = result.map(|outcomes| {
+                                if outcomes.iter().any(makes_deliverable) {
+                                    watching.notify(binding.namespace(), binding.target());
+                                }
+                            });
+                            let _ = reply.send(result);
+                        }
+                        Request::ValidateQueueTransactionBinding { binding, reply } => {
+                            let _ =
+                                reply.send(proposer.validate_queue_transaction_binding(&binding));
+                        }
                         Request::Apply {
                             namespace,
                             entity,
@@ -693,6 +717,7 @@ impl Broker {
                 requests: Arc::new(RequestSlot(RwLock::new(Some(requests)))),
                 watchers,
                 retirement_namespace,
+                supports_queue_transactions,
             },
             owner: Some(owner),
         }
@@ -730,6 +755,45 @@ impl Drop for Broker {
 /// Separating a refusal from an unreachable broker is what lets the edge report
 /// a condition the client can act on instead of a generic failure.
 impl protocol_amqp::Broker for BrokerHandle {
+    fn supports_queue_transactions(&self) -> bool {
+        self.supports_queue_transactions
+    }
+
+    async fn validate_queue_transaction_binding(
+        &self,
+        binding: EntityBinding,
+    ) -> Result<(), protocol_amqp::BrokerRejection> {
+        let (reply, result) = flume::bounded(1);
+        self.enqueue(Request::ValidateQueueTransactionBinding { binding, reply })
+            .await
+            .map_err(protocol_rejection)?;
+        result
+            .recv_async()
+            .await
+            .map_err(|_| protocol_rejection(SubmitError::BrokerStopped))?
+    }
+
+    async fn submit_queue_transaction(
+        &self,
+        transaction: QueueTransaction,
+    ) -> Result<(), protocol_amqp::BrokerRejection> {
+        use protocol_amqp::BrokerRejection;
+
+        if !self.supports_queue_transactions {
+            return Err(BrokerRejection::InvalidRequest(
+                "queue transactions are unsupported".into(),
+            ));
+        }
+        let (reply, result) = flume::bounded(1);
+        self.enqueue(Request::ApplyQueueTransaction { transaction, reply })
+            .await
+            .map_err(protocol_rejection)?;
+        result
+            .recv_async()
+            .await
+            .map_err(|_| BrokerRejection::MutationOutcomeUnknown)?
+    }
+
     async fn bind_entity(
         &self,
         namespace: NamespaceName,

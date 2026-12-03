@@ -124,6 +124,34 @@ impl<B: Broker> LeaseBroker<B> {
 }
 
 impl<B: Broker> Broker for LeaseBroker<B> {
+    fn supports_queue_transactions(&self) -> bool {
+        self.peer.is_none() && self.inner.supports_queue_transactions()
+    }
+
+    async fn validate_queue_transaction_binding(
+        &self,
+        binding: EntityBinding,
+    ) -> Result<(), BrokerRejection> {
+        if !self.supports_queue_transactions() {
+            return Err(BrokerRejection::InvalidRequest(
+                "queue transactions are unsupported".into(),
+            ));
+        }
+        self.inner.validate_queue_transaction_binding(binding).await
+    }
+
+    async fn submit_queue_transaction(
+        &self,
+        transaction: domain::QueueTransaction,
+    ) -> Result<(), BrokerRejection> {
+        if !self.supports_queue_transactions() {
+            return Err(BrokerRejection::InvalidRequest(
+                "queue transactions are unsupported".into(),
+            ));
+        }
+        self.inner.submit_queue_transaction(transaction).await
+    }
+
     async fn bind_entity(
         &self,
         namespace: NamespaceName,

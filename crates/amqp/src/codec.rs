@@ -119,6 +119,18 @@ pub async fn write_protocol_header<W: AsyncWrite + Unpin>(
 }
 
 pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Frame> {
+    read_frame_mode(reader, false).await
+}
+
+/// Reads frames for a peer that explicitly implements AMQP transactions.
+pub async fn read_transaction_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Frame> {
+    read_frame_mode(reader, true).await
+}
+
+pub(crate) async fn read_frame_mode<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    transactions: bool,
+) -> io::Result<Frame> {
     let mut size_bytes = [0_u8; 4];
     reader.read_exact(&mut size_bytes).await?;
     let size = u32::from_be_bytes(size_bytes) as usize;
@@ -129,7 +141,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Fram
     let mut frame = vec![0_u8; size];
     frame[..4].copy_from_slice(&size_bytes);
     reader.read_exact(&mut frame[4..]).await?;
-    decode_frame(&frame)
+    decode_frame_mode(&frame, transactions)
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &Frame) -> io::Result<()> {
@@ -181,7 +193,12 @@ pub fn encode_frame(frame: &Frame) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(test)]
 fn decode_frame(frame: &[u8]) -> io::Result<Frame> {
+    decode_frame_mode(frame, false)
+}
+
+fn decode_frame_mode(frame: &[u8], transactions: bool) -> io::Result<Frame> {
     if frame.len() < FRAME_HEADER_SIZE {
         return Err(invalid_data("AMQP frame is shorter than its header"));
     }
@@ -218,7 +235,7 @@ fn decode_frame(frame: &[u8]) -> io::Result<Frame> {
                 serde_amqp::from_slice(&body[..performative_len]).map_err(amqp_codec_error)?;
             Ok(Frame::Amqp {
                 channel,
-                performative: Some(performative_from_value(value)?),
+                performative: Some(performative_from_value(value, transactions)?),
                 payload: body[performative_len..].to_vec(),
             })
         }
@@ -403,7 +420,7 @@ fn performative_to_value(performative: &Performative) -> io::Result<Value> {
     })
 }
 
-fn performative_from_value(value: Value) -> io::Result<Performative> {
+fn performative_from_value(value: Value, transactions: bool) -> io::Result<Performative> {
     let (descriptor, value) = take_described(value)?;
     let fields = take_list(value)?;
     Ok(match descriptor {
@@ -450,6 +467,9 @@ fn performative_from_value(value: Value) -> io::Result<Performative> {
             },
             target: match field(&fields, 6) {
                 Value::Null => None,
+                value if transactions && transaction::is_coordinator(&value) => Some(
+                    Target::coordinator(transaction::Coordinator::from_value(value)?),
+                ),
                 value => Some(target_from_value(value)?),
             },
             unsettled: unsettled_from_value(field(&fields, 7))?,
@@ -489,6 +509,11 @@ fn performative_from_value(value: Value) -> io::Result<Performative> {
             },
             state: match field(&fields, 7) {
                 Value::Null => None,
+                value if transactions && transaction::is_transactional_state(&value) => {
+                    Some(DeliveryState::Transactional(
+                        transaction::TransactionalState::from_value(value)?,
+                    ))
+                }
                 value => Some(delivery_state_from_value(value)?),
             },
             resume: bool_field(&fields, 8)?.unwrap_or(false),
@@ -503,6 +528,14 @@ fn performative_from_value(value: Value) -> io::Result<Performative> {
             settled: bool_field(&fields, 3)?.unwrap_or(false),
             state: match field(&fields, 4) {
                 Value::Null => None,
+                value if transactions && transaction::is_declared(&value) => Some(
+                    DeliveryState::Declared(transaction::Declared::from_value(value)?),
+                ),
+                value if transactions && transaction::is_transactional_state(&value) => {
+                    Some(DeliveryState::Transactional(
+                        transaction::TransactionalState::from_value(value)?,
+                    ))
+                }
                 value => Some(delivery_state_from_value(value)?),
             },
             batchable: bool_field(&fields, 5)?.unwrap_or(false),
@@ -683,6 +716,9 @@ fn source_from_value(value: Value) -> io::Result<Source> {
 }
 
 fn target_to_value(target: &Target) -> Value {
+    if let Some(coordinator) = target.as_coordinator() {
+        return coordinator.to_value();
+    }
     described(
         TARGET,
         list(vec![
@@ -715,6 +751,7 @@ fn target_from_value(value: Value) -> io::Result<Target> {
         dynamic: bool_field(&fields, 4)?.unwrap_or(false),
         dynamic_node_properties: fields_field(&fields, 5)?,
         capabilities: symbol_array_field(&fields, 6)?,
+        coordinator: None,
     })
 }
 
@@ -756,6 +793,8 @@ fn delivery_state_to_value(state: &DeliveryState) -> io::Result<Value> {
                 fields_to_value(&modified.message_annotations),
             ]),
         ),
+        DeliveryState::Declared(declared) => declared.to_value(),
+        DeliveryState::Transactional(state) => state.to_value()?,
     })
 }
 

@@ -26,7 +26,7 @@ use tracing::debug;
 use super::{
     AmqpListener, ConnectionAuthorization,
     connection_custody::{ConnectionCustody, ConnectionTaskExit, wait_for_retirement},
-    serve_open_connection,
+    serve_managed_connection,
 };
 use crate::{Broker, authorization::SharedAccessSaslAcceptor, websocket::accept_amqp_websocket};
 
@@ -272,6 +272,7 @@ impl<B: Broker> AmqpListenerService<B> {
                             .shared_access_authentication
                             .clone(),
                         max_connections: self.config.max_connections,
+                        local_queue_transactions: self.config.local_queue_transactions,
                         admission_timeout: self.config.admission_timeout,
                     };
                     self.prepared = Some(PreparedConnection {
@@ -466,13 +467,19 @@ async fn before_deadline<T, E: From<io::Error>>(
 
 async fn serve_binding_task<B: Broker>(
     stream: TcpStream,
-    config: AmqpListener<B>,
+    mut config: AmqpListener<B>,
     retirement: AmqpListenerRetirement,
     binding: Binding,
     deadline: Instant,
 ) -> ConnectionTaskExit {
+    config.local_queue_transactions &= matches!(binding, Binding::Tcp)
+        && stream
+            .local_addr()
+            .is_ok_and(|addr| addr.ip().is_loopback())
+        && stream.peer_addr().is_ok_and(|addr| addr.ip().is_loopback());
     #[cfg(feature = "workload-tls")]
     if let Some(endpoint) = config.workload_endpoint.clone() {
+        config.local_queue_transactions = false;
         return serve_workload_task(stream, config, retirement, binding, deadline, endpoint).await;
     }
     match binding {
@@ -673,12 +680,22 @@ where
     let authenticator = sasl
         .as_ref()
         .map(|sasl| Arc::new(sasl.clone()) as Arc<dyn amqp::SaslAuthenticator>);
+    let transactions = (config.local_queue_transactions
+        && authenticator.is_some()
+        && config.broker.supports_queue_transactions())
+    .then(|| Arc::new(crate::transaction::Registry::new(config.namespace.clone())));
     let deadline = admission.deadline(deadline);
     let accepted = until_admitted(
         &retirement,
         &admission,
         // SASL and Open share the budget that TLS and any upgrade drew from.
-        ServerConnection::accept_before(stream, config.container_id, authenticator, deadline),
+        ServerConnection::accept_before_with_transactions(
+            stream,
+            config.container_id,
+            authenticator,
+            deadline,
+            transactions.is_some(),
+        ),
         Stage::Protocol,
     )
     .await;
@@ -688,6 +705,8 @@ where
         None => return ConnectionTaskExit::Complete(Ok(())),
     };
     let mut custody = ConnectionCustody::new(connection);
+    let management =
+        crate::management::ConnectionManagement::with_transactions(transactions.clone());
     let primary = AssertUnwindSafe(async {
         #[cfg(test)]
         test_support::native_accepted();
@@ -713,9 +732,18 @@ where
                 request.request();
                 Ok(())
             },
-            primary = serve_open_connection(&mut custody, config.namespace, broker, authorization) => primary,
+            () = async {
+                if let Some(transactions) = transactions.as_deref() {
+                    transactions.expire_while_open().await;
+                }
+                std::future::pending().await
+            } => unreachable!("lease maintenance runs until connection exit"),
+            primary = serve_managed_connection(&mut custody, config.namespace, broker, authorization, management) => primary,
         }
     }).catch_unwind().await;
+    if let Some(transactions) = transactions {
+        transactions.close();
+    }
     custody.record_primary(primary);
     custody.finish().await;
     custody.finish_exit()

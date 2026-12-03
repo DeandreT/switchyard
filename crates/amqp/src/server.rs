@@ -159,12 +159,26 @@ pub struct Delivery {
     id: u32,
     settled: bool,
     message_format: u32,
+    transaction: Option<crate::transaction::TransactionalState>,
+    transaction_work: Option<engine::incoming::TransactionWork>,
+    premature_discharge: bool,
     message: Message,
     encoded_message: Vec<u8>,
     custody: Option<Arc<engine::incoming::Custody>>,
 }
 
 impl Delivery {
+    pub fn premature_discharge(&self) -> bool {
+        self.premature_discharge
+    }
+    pub fn transaction(&self) -> Option<&crate::transaction::TransactionalState> {
+        self.transaction.as_ref()
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.settled
+    }
+
     pub fn message_format(&self) -> u32 {
         self.message_format
     }
@@ -280,10 +294,37 @@ impl Future for PendingDelivery {
     type Output = Result<DeliveryOutcome, EngineError>;
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        match Pin::new(&mut self.response).poll(context) {
-            Poll::Ready(Ok(Ok(remote))) => Poll::Ready(Ok(DeliveryOutcome {
+        self.poll_state(context).map(|result| {
+            let ObservedDeliveryState {
+                state,
+                confirmation,
+                ..
+            } = result?;
+            let outcome = Outcome::try_from(state)
+                .map_err(|_| invalid_state("ordinary delivery outcome required"))?;
+            Ok(DeliveryOutcome {
                 identity: self.identity,
-                outcome: remote.outcome,
+                outcome,
+                confirmation,
+            })
+        })
+    }
+}
+
+impl PendingDelivery {
+    /// Observe the exact peer state on a link that explicitly handles
+    /// transactional dispositions.
+    pub async fn delivery_state(mut self) -> Result<ObservedDeliveryState, EngineError> {
+        std::future::poll_fn(|context| self.poll_state(context)).await
+    }
+
+    fn poll_state(
+        &mut self,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<ObservedDeliveryState, EngineError>> {
+        match Pin::new(&mut self.response).poll(context) {
+            Poll::Ready(Ok(Ok(remote))) => Poll::Ready(Ok(ObservedDeliveryState {
+                state: remote.state,
                 confirmation: remote
                     .confirmation
                     .map(|confirmation| DeliveryConfirmation {
@@ -297,12 +338,25 @@ impl Future for PendingDelivery {
                         commands: self.commands.clone(),
                         _permit: confirmation.permit,
                     }),
+                work: TransactionSettlement { _work: remote.work },
             })),
             Poll::Ready(Ok(Err(error))) => Poll::Ready(Err(error)),
             Poll::Ready(Err(_)) => Poll::Ready(Err(EngineError::Stopped)),
             Poll::Pending => Poll::Pending,
         }
     }
+}
+
+pub struct ObservedDeliveryState {
+    pub state: DeliveryState,
+    pub confirmation: Option<DeliveryConfirmation>,
+    pub work: TransactionSettlement,
+}
+
+/// Holds native intake custody until the transaction handler has either
+/// staged or refused this disposition. Dropping it releases the reservation.
+pub struct TransactionSettlement {
+    _work: Option<engine::incoming::TransactionWork>,
 }
 
 pub struct DeliveryOutcome {
@@ -389,7 +443,27 @@ impl ServerConnection {
     where
         Io: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        match tokio::time::timeout_at(deadline, Self::accept(stream, container_id, sasl)).await {
+        Self::accept_before_with_transactions(stream, container_id, sasl, deadline, false).await
+    }
+
+    /// Permits parsing the transaction forms for a caller that installs a
+    /// coordinator. This alone does not advertise or grant transaction support.
+    pub async fn accept_before_with_transactions<Io>(
+        stream: Io,
+        container_id: impl Into<String>,
+        sasl: Option<Arc<dyn SaslAuthenticator>>,
+        deadline: tokio::time::Instant,
+        transactions: bool,
+    ) -> Result<Self, EngineError>
+    where
+        Io: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        match tokio::time::timeout_at(
+            deadline,
+            Self::accept_mode(stream, container_id, sasl, transactions),
+        )
+        .await
+        {
             Ok(accepted) => accepted,
             Err(_) => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -400,9 +474,21 @@ impl ServerConnection {
     }
 
     pub async fn accept<Io>(
+        stream: Io,
+        container_id: impl Into<String>,
+        sasl: Option<Arc<dyn SaslAuthenticator>>,
+    ) -> Result<Self, EngineError>
+    where
+        Io: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        Self::accept_mode(stream, container_id, sasl, false).await
+    }
+
+    async fn accept_mode<Io>(
         mut stream: Io,
         container_id: impl Into<String>,
         sasl: Option<Arc<dyn SaslAuthenticator>>,
+        transactions: bool,
     ) -> Result<Self, EngineError>
     where
         Io: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -473,6 +559,7 @@ impl ServerConnection {
             command_rx,
             cleanup_rx,
             incoming_session_tx,
+            transactions,
         );
         Ok(Self {
             commands,
@@ -1006,6 +1093,24 @@ impl Receiver {
             .await
     }
 
+    pub async fn settle_transaction(
+        &self,
+        delivery: &Delivery,
+        state: crate::transaction::TransactionalState,
+    ) -> Result<(), EngineError> {
+        self.settle(delivery, DeliveryState::Transactional(state))
+            .await
+    }
+
+    pub async fn settle_declared(
+        &self,
+        delivery: &Delivery,
+        declared: crate::transaction::Declared,
+    ) -> Result<(), EngineError> {
+        self.settle(delivery, DeliveryState::Declared(declared))
+            .await
+    }
+
     pub async fn reject(
         &self,
         delivery: &Delivery,
@@ -1039,6 +1144,7 @@ impl Receiver {
             incarnation: self.incarnation,
             delivery_id: delivery.id,
             state,
+            transaction_work: delivery.transaction_work.clone(),
             reply,
         })
         .await

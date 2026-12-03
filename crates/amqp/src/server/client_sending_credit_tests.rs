@@ -272,8 +272,8 @@ async fn tcp_client_wraps_after_legal_drain_pauses_original_send_and_joins_origi
                 .unwrap()
                 .unwrap()
                 .unwrap()
-                .outcome,
-            Outcome::Accepted(_)
+                .state,
+            DeliveryState::Accepted(_)
         ));
     }
     assert_eq!(capacity.available_permits(), 2);

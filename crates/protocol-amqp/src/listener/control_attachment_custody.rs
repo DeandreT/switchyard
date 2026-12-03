@@ -217,12 +217,18 @@ impl<'a> ControlAttachmentCustody<'a> {
     }
 
     pub(crate) fn begin_acceptance(&mut self, attach: Attach) -> bool {
+        self.begin_acceptance_with_limit(
+            attach,
+            crate::SERVICE_BUS_STANDARD_MAX_MESSAGE_BYTES as u64,
+        )
+    }
+
+    fn begin_acceptance_with_limit(&mut self, attach: Attach, max_message_size: u64) -> bool {
         if self.is_retired() || self.acceptance.is_some() {
             return false;
         }
         self.acceptance = Some(Original::new(
-            self.session
-                .accept_attach(attach, crate::SERVICE_BUS_STANDARD_MAX_MESSAGE_BYTES as u64),
+            self.session.accept_attach(attach, max_message_size),
         ));
         true
     }
@@ -604,7 +610,15 @@ async fn accept_native(
     custody: &mut ControlAttachmentCustody<'_>,
     attach: Attach,
 ) -> Result<bool, EngineError> {
-    if !custody.begin_acceptance(attach) || !custody.observe_acceptance().await {
+    let started = custody.begin_acceptance(attach);
+    observe_native(custody, started).await
+}
+
+async fn observe_native(
+    custody: &mut ControlAttachmentCustody<'_>,
+    started: bool,
+) -> Result<bool, EngineError> {
+    if !started || !custody.observe_acceptance().await {
         return Ok(false);
     }
     pump_checkpoint(PumpPoint::AcceptancePacket).await;
@@ -627,6 +641,114 @@ async fn refuse(custody: &mut ControlAttachmentCustody<'_>, error: amqp::Error) 
     if custody.begin_refusal(error) {
         custody.observe_refusal().await;
     }
+}
+
+pub(super) async fn serve_coordinator_attachment<B: Broker>(
+    context: ControlContext<'_, B>,
+    mut attach: Attach,
+) -> Result<Option<AdmittedTask>, EngineError> {
+    use amqp::{
+        AmqpError, Array, ReceiverSettleMode, SenderSettleMode, Symbol, Target,
+        transaction::{
+            Coordinator, LOCAL_TRANSACTIONS, MULTIPLE_SESSION_TRANSACTIONS,
+            MULTIPLE_TRANSACTION_SESSIONS,
+        },
+    };
+
+    const CAPABILITIES: [&str; 3] = [
+        LOCAL_TRANSACTIONS,
+        MULTIPLE_SESSION_TRANSACTIONS,
+        MULTIPLE_TRANSACTION_SESSIONS,
+    ];
+    let mut custody = ControlAttachmentCustody::new(context.session, context.retirement);
+    let primary = AssertUnwindSafe(async {
+        let valid_modes = attach.role == Role::Sender
+            && attach.snd_settle_mode != SenderSettleMode::Settled
+            && !attach.incomplete_unsettled
+            && attach
+                .unsettled
+                .as_ref()
+                .is_none_or(|deliveries| deliveries.is_empty());
+        let local_only = attach
+            .target
+            .as_ref()
+            .and_then(Target::as_coordinator)
+            .and_then(Coordinator::capabilities)
+            .is_none_or(|capabilities| {
+                capabilities
+                    .iter()
+                    .all(|capability| CAPABILITIES.contains(&capability.as_str()))
+            });
+        let plan = match (&context.management.transactions, context.authorization) {
+            (Some(registry), Some(authorization)) if valid_modes && local_only => {
+                let authorized = tokio::select! {
+                    biased;
+                    () = &mut custody.retirement_observer => { custody.retire(); return Ok(()); },
+                    authorized = authorization.has_valid_grant() => authorized,
+                };
+                if authorized {
+                    Ok((Arc::clone(registry), Arc::clone(authorization)))
+                } else {
+                    Err(unauthorized_error(
+                        "the coordinator requires a current authenticated grant",
+                    ))
+                }
+            }
+            _ => Err(error_for(
+                AmqpError::NotImplemented,
+                "unsupported coordinator profile".into(),
+            )),
+        };
+        attach.target = if plan.is_ok() {
+            let capabilities = Array::from(
+                CAPABILITIES
+                    .into_iter()
+                    .map(Symbol::from)
+                    .collect::<Vec<_>>(),
+            );
+            let coordinator = Coordinator::new(Some(capabilities)).map_err(EngineError::from)?;
+            Some(Target::coordinator(coordinator))
+        } else {
+            None
+        };
+        attach.rcv_settle_mode = ReceiverSettleMode::First;
+        if attach.role == Role::Sender && attach.initial_delivery_count.is_none() {
+            attach.initial_delivery_count = Some(0);
+        }
+        let broker = context.broker.clone();
+        let retirement = context.retirement.cloned();
+        let started = custody
+            .begin_acceptance_with_limit(attach, super::transaction_link::CONTROL_MESSAGE_BYTES);
+        if !observe_native(&mut custody, started).await? {
+            return Ok(());
+        }
+        let (registry, authorization) = match plan {
+            Ok(plan) => plan,
+            Err(error) => {
+                refuse(&mut custody, error).await;
+                return Ok(());
+            }
+        };
+        let prepared_task = PreparedLeafTask::new(LeafKind::Coordinator);
+        pump_checkpoint(PumpPoint::Prepared).await;
+        if !custody.is_retired()
+            && let Some(LinkEndpoint::Receiver(receiver)) = custody.take_endpoint()
+        {
+            custody.admitted = Some(prepared_task.spawn(
+                super::transaction_link::serve_coordinator(
+                    receiver,
+                    broker,
+                    registry,
+                    authorization,
+                    retirement,
+                ),
+            ));
+        }
+        Ok(())
+    })
+    .catch_unwind()
+    .await;
+    finish_attachment(custody, primary).await
 }
 
 pub(crate) async fn serve_control_attachment<B: Broker>(
@@ -774,6 +896,13 @@ pub(crate) async fn serve_control_attachment<B: Broker>(
         }
         Ok(())
     }).catch_unwind().await;
+    finish_attachment(custody, primary).await
+}
+
+async fn finish_attachment(
+    mut custody: ControlAttachmentCustody<'_>,
+    primary: Primary,
+) -> Result<Option<AdmittedTask>, EngineError> {
     custody.set_primary(primary);
     let cleanup = AssertUnwindSafe(custody.finish()).catch_unwind().await;
     let diagnostics = if cleanup.is_ok() {
