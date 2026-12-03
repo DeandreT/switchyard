@@ -340,6 +340,17 @@ async fn real_https_finite_mode_and_native_usage_round_trip_without_widening() -
             ambiguous.starts_with("HTTP/1.1 400 ") && !ambiguous.contains("<feed"),
             "{ambiguous}"
         );
+        let unpaged = exchange(
+            port,
+            &client,
+            "GET",
+            "/$Resources/Topics?api-version=2024-05&enrich=False",
+            &operator,
+            "",
+            "",
+        )
+        .await?;
+        assert!(unpaged.starts_with("HTTP/1.1 501 "), "{unpaged}");
         let used = native_usage(handle.clone(), namespace.clone(), &path, Some(LIMIT))
             .await?
             .filter(|used| *used > 0)

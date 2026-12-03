@@ -174,7 +174,11 @@ pub(super) fn profile(uri: &Uri, address: &Address, method: &Method) -> Result<P
         }
         return Err(Refusal::Invalid);
     }
-    if matches!(address, Address::Unsupported) {
+    if matches!(address, Address::Topics) && skip.is_some() {
+        // Historically the unmarked topic collection was not a paged profile.
+        return Err(Refusal::Invalid);
+    }
+    if matches!(address, Address::Topics | Address::Unsupported) {
         return Ok(Profile::Unsupported);
     }
     if method == Method::DELETE
