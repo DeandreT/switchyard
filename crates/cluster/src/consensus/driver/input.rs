@@ -138,6 +138,7 @@ impl Shared {
 
 pub(super) enum Operation {
     Application(Arc<super::application::Original>),
+    Primary(super::primary::Request),
     Peer(Message, oneshot::Sender<Result<(), AdmissionError>>),
     Campaign(oneshot::Sender<Result<(), AdmissionError>>),
     Tick(oneshot::Sender<Result<(), AdmissionError>>),
@@ -158,6 +159,7 @@ impl Event {
             Operation::Application(original) => {
                 original.finish(Err(super::application::ApplicationError::Unknown))
             }
+            Operation::Primary(_) => {} // Closed reply before mutation admission.
             Operation::Propose { reply, .. } => {
                 let _ = reply.send(Err(error));
             }
@@ -174,20 +176,29 @@ pub struct DriverHandle {
     pub(super) queue: mpsc::Sender<Event>,
 }
 impl DriverHandle {
+    pub(super) fn primary(&self, request: super::primary::Request) -> Result<(), AdmissionError> {
+        self.enqueue_event(request.charge(), Operation::Primary(request))
+    }
+
     pub(super) fn application(
         &self,
         original: Arc<super::application::Original>,
     ) -> Result<(), AdmissionError> {
-        let credit = self
-            .shared
-            .reserve(original.data.len() + original.context.len() + 256)?;
+        self.enqueue_event(
+            original.data.len() + original.context.len() + 256,
+            Operation::Application(original),
+        )
+    }
+
+    fn enqueue_event(&self, bytes: usize, op: Operation) -> Result<(), AdmissionError> {
+        let credit = self.shared.reserve(bytes)?;
         let _gate = self.shared.gate.lock().expect("driver admission fence");
         if self.shared.retired.load(Ordering::Acquire) {
             return Err(AdmissionError::Retired);
         }
         self.queue
             .try_send(Event {
-                op: Operation::Application(original),
+                op,
                 _credit: credit,
             })
             .map_err(|e| match e {

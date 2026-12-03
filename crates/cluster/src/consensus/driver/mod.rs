@@ -1,10 +1,11 @@
-//! Opt-in persisted RawNode driver. No application projection, command outcomes,
-//! consistent reads, primary routing, production startup or authenticated peers.
+//! Opt-in persisted RawNode driver and separate committed application and
+//! primary APIs. No production startup or authenticated peers.
 
 pub mod application;
 mod engine;
 mod input;
 mod node;
+pub mod primary;
 #[cfg(test)]
 mod tests;
 
@@ -168,6 +169,8 @@ pub struct DriverStatus {
     pub ready_persisted: u64,
     pub advanced: u64,
     pub light_commits_persisted: u64,
+    #[cfg(feature = "consensus-driver-testkit")]
+    pub read_indexes_confirmed: u64,
     pub peer_events: u64,
     pub ticks: u64,
     pub send_failures: u64,
