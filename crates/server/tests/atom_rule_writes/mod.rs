@@ -2,7 +2,7 @@ use admin_api::atom::{
     https::Limits,
     rules::{RuleReads, RuleWrites},
 };
-use domain::{RuleFilter, RuleName};
+use domain::{RuleFilter, RuleName, Timestamp};
 
 use super::*;
 
@@ -263,6 +263,80 @@ async fn real_https_rule_create_delete_is_scoped_atomic_and_survives_reopen() {
     constrained.finish().await;
     drop(store);
     assert_eq!(provider.open().unwrap().snapshot().unwrap(), before);
+}
+
+#[tokio::test]
+async fn rule_create_entry_media_type_stores_only_the_supported_named_rule() {
+    const ENTRY: &str = "Content-Type: application/atom+xml;type=entry;charset=utf-8\r\n";
+    let provider = DurableProvider::temporary().unwrap().preserving_failures();
+    let store = provider.open().unwrap();
+    let mut fixture = open_fixture(store.clone(), Limits::default()).await;
+    seed(&fixture.broker.handle(), "orders").await;
+    let before = store.snapshot().unwrap();
+    let client = fixture.client();
+    let port = fixture.port;
+    let retire = fixture.listener.retirement_handle();
+    let selected = format!("{CATALOG}/Selected?{VERSION}");
+    let sibling = format!("/orders/Subscriptions/workers-extra/Rules/Selected?{VERSION}");
+    let with_declaration = format!("<?xml version=\"1.0\" encoding=\"utf-8\"?>{NAMED}");
+    let empty_action = NAMED
+        .replace(
+            "<SqlExpression>SET user.tag = 'a&amp;b'</SqlExpression><Parameters/>",
+            "",
+        )
+        .replace("i:type=\"SqlRuleAction\"", "i:type=\"EmptyRuleAction\"");
+    let requests = async {
+        for (target, header, body, status) in [
+            (sibling.as_str(), ENTRY, NAMED, 403),
+            (
+                selected.as_str(),
+                "Content-Type: application/atom+xml;type=entry;charset=utf-8;type=feed\r\n",
+                NAMED,
+                415,
+            ),
+            (selected.as_str(), ENTRY, with_declaration.as_str(), 400),
+            (selected.as_str(), ENTRY, empty_action.as_str(), 501),
+        ] {
+            let reply = exchange(&client, port, "PUT", target, "member", header, body).await;
+            assert!(reply.starts_with(&format!("HTTP/1.1 {status} ")), "{reply}");
+            assert_eq!(store.snapshot().unwrap(), before);
+        }
+        let reply = exchange(&client, port, "PUT", &selected, "member", ENTRY, NAMED).await;
+        assert!(reply.starts_with("HTTP/1.1 201 "), "{reply}");
+        retire.request();
+    };
+    tokio::time::timeout(IO_LIMIT, async {
+        tokio::join!(fixture.listener.serve(), requests)
+    })
+    .await
+    .unwrap();
+    fixture.finish().await;
+    drop(store);
+
+    let store = provider.open().unwrap();
+    let target = subscription("orders", "workers");
+    let name = RuleName::new("Selected").unwrap();
+    let key = domain::keys::subscription_rule(&namespace(), &target, &name);
+    let actual = store.snapshot().unwrap().into_entries();
+    let (added, unchanged): (Vec<_>, Vec<_>) = actual.into_iter().partition(|(row, _)| row == &key);
+    assert_eq!(added.len(), 1);
+    assert_eq!(unchanged, before.into_entries());
+    let rule = StateMachine::new(store)
+        .rules(&namespace(), &target, 0, 10)
+        .unwrap()
+        .into_iter()
+        .find(|rule| rule.name == name)
+        .unwrap();
+    assert_eq!(
+        rule.filter,
+        RuleFilter::Sql(domain::SqlRuleFilter::new("score < 7"))
+    );
+    assert_eq!(
+        rule.action,
+        Some(domain::SqlRuleAction::new("SET user.tag = 'a&b'"))
+    );
+    assert_eq!(rule.created_at, Timestamp::from_millis(1_000));
+    println!("SWITCHYARD_RULE_ENTRY_CREATE status=201 durable_effect=exact_named_rule_added");
 }
 
 #[tokio::test]

@@ -379,6 +379,58 @@ struct Boundary {
     handler: Arc<dyn Handler>,
     admission: Arc<Mutex<Admission>>,
 }
+
+fn accepts_atom_body(content_type: &str, profile: Profile) -> bool {
+    if [
+        "application/atom+xml",
+        "application/atom+xml; charset=utf-8",
+        "application/atom+xml;charset=utf-8",
+    ]
+    .iter()
+    .any(|allowed| content_type.eq_ignore_ascii_case(allowed))
+    {
+        return true;
+    }
+    if profile != Profile::RuleCreate {
+        return false;
+    }
+
+    // RFC 5023 §12.1 distinguishes an Atom entry from a feed. Only the
+    // named rule Create profile accepts this explicit declaration; the XML
+    // decoder still requires an entry and validates its restricted payload.
+    let mut parts = content_type
+        .split(';')
+        .map(|part| part.trim_matches([' ', '\t']));
+    if !parts
+        .next()
+        .is_some_and(|base| base.eq_ignore_ascii_case("application/atom+xml"))
+    {
+        return false;
+    }
+    let mut entry = false;
+    let mut charset = false;
+    for parameter in parts {
+        let Some((name, value)) = parameter.split_once('=') else {
+            return false;
+        };
+        let value = value
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .unwrap_or(value);
+        if name.eq_ignore_ascii_case("type") && value.eq_ignore_ascii_case("entry") && !entry {
+            entry = true;
+        } else if name.eq_ignore_ascii_case("charset")
+            && value.eq_ignore_ascii_case("utf-8")
+            && !charset
+        {
+            charset = true;
+        } else {
+            return false;
+        }
+    }
+    entry
+}
+
 impl Boundary {
     fn ensure_live(&self) -> Result<(), Refusal> {
         #[cfg(feature = "workload-tls")]
@@ -577,14 +629,7 @@ impl Boundary {
                 .get(header::CONTENT_TYPE)
                 .and_then(|value| value.to_str().ok())
                 .ok_or(Refusal::Encoding)?;
-            if ![
-                "application/atom+xml",
-                "application/atom+xml; charset=utf-8",
-                "application/atom+xml;charset=utf-8",
-            ]
-            .iter()
-            .any(|allowed| content_type.eq_ignore_ascii_case(allowed))
-            {
+            if !accepts_atom_body(content_type, head.profile) {
                 return Err(Refusal::Encoding);
             }
         }
