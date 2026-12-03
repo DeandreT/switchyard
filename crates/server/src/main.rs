@@ -585,6 +585,7 @@ fn run() -> Result<(), StartupError> {
         let atom_bound = match (arguments.atom_listen, atom_config) {
             (Some(address), Some(config)) => {
                 let socket = tokio::net::TcpListener::bind(address).await.map_err(|_| StartupError::AtomConfiguration("could not bind listener"))?;
+                info!(address = %socket.local_addr().map_err(|error| StartupError::Runtime(error.to_string()))?, "Atom HTTPS listener bound");
                 Some((socket, config))
             },
             _ => None,
