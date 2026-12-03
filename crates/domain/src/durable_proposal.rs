@@ -1,6 +1,6 @@
 //! A frozen persistence envelope, not a client authentication or grant format.
 //!
-//! V1 through V10 and V13 carry intent, including intent the state machine may refuse.
+//! V1 through V10, V13 and V14 carry intent, including intent the state machine may refuse.
 //! Decoding does not consult the catalog, acquire authority, apply a command, or
 //! parse message content.
 //! The byte ceiling bounds encoded input/output and copied variable data, not
@@ -14,6 +14,7 @@ mod v1;
 mod v10;
 mod v12;
 mod v13;
+mod v14;
 mod v2;
 mod v3;
 mod v4;
@@ -63,6 +64,8 @@ impl DurableProposal {
             })?;
         } else if matches!(command.kind, CommandKind::SessionDelivery(_)) {
             v13::validate(&binding, &command)?;
+        } else if v14::carries(&command.kind) {
+            v14::validate(&binding, &command)?;
         } else if uses_v2(&command.kind) {
             v2::validate_binding(&binding, &command)?;
         } else {
@@ -96,7 +99,9 @@ impl DurableProposal {
     /// Settlement and renewal carrying session authority require V13.
     /// No proposal format uses the ordinary Command serde shape.
     pub fn encode(&self) -> Result<Vec<u8>, DurableProposalError> {
-        if let CommandKind::SessionDelivery(delivery) = &self.command.kind {
+        if v14::carries(&self.command.kind) {
+            v14::encode(self)
+        } else if let CommandKind::SessionDelivery(delivery) = &self.command.kind {
             v13::encode(self, delivery)
         } else if matches!(self.command.kind, CommandKind::CreateRuleWithAction { .. }) {
             encode_version(&v10::Proposal::capture(self)?, 10)
@@ -131,14 +136,16 @@ impl DurableProposal {
             return Err(DurableProposalError::Malformed);
         }
         let version = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        if !matches!(version, 1..=10 | 13) {
+        if !matches!(version, 1..=10 | 13 | 14) {
             return Err(DurableProposalError::UnsupportedVersion(version));
         }
         let length = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
         if length != bytes.len() - HEADER_BYTES {
             return Err(DurableProposalError::Malformed);
         }
-        if version == 13 {
+        if version == 14 {
+            v14::decode(bytes)
+        } else if version == 13 {
             v13::decode(bytes)
         } else if version == 1 {
             decode_version::<v1::Proposal>(bytes, version)?.restore()

@@ -468,6 +468,7 @@ impl EntityOptions {
                     // Not an admin option yet; creation keeps the default.
                     dead_lettering_on_filter_evaluation_exceptions: defaults
                         .dead_lettering_on_filter_evaluation_exceptions,
+                    requires_session: defaults.requires_session,
                 })
             }
         })

@@ -18,6 +18,7 @@ pub(super) fn entry(name: &str, config: SubscriptionConfig) -> Result<Vec<u8>, F
         default_time_to_live_millis,
         dead_lettering_on_message_expiration,
         dead_lettering_on_filter_evaluation_exceptions,
+        requires_session,
     } = config;
     if !(5000..=300000).contains(&lock_duration_millis)
         || max_delivery_count > i32::MAX as u32
@@ -41,7 +42,11 @@ pub(super) fn entry(name: &str, config: SubscriptionConfig) -> Result<Vec<u8>, F
             BytesStart::new("SubscriptionDescription").with_attributes([("xmlns", CONNECT)]),
         ))?;
         scalar(&mut w, "LockDuration", &duration(lock_duration_millis))?;
-        scalar(&mut w, "RequiresSession", "false")?;
+        scalar(
+            &mut w,
+            "RequiresSession",
+            if requires_session { "true" } else { "false" },
+        )?;
         scalar(
             &mut w,
             "DefaultMessageTimeToLive",

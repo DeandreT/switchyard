@@ -343,6 +343,7 @@ async fn profiles_and_errors<P: StoreProvider>(provider: P) {
             max_delivery_count: 2,
             dead_lettering_on_message_expiration: true,
             dead_lettering_on_filter_evaluation_exceptions: true,
+            requires_session: false,
         })
     );
     assert_eq!(

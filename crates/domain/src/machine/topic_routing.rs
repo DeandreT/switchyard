@@ -328,7 +328,7 @@ fn evaluation_failure(error: SqlEvaluationError) -> &'static str {
     }
 }
 
-/// Stages one rule-error copy in the subscription's dead-letter queue under
+/// Stages one refused copy in the subscription's dead-letter queue under
 /// the topic-assigned sequence, as an ordinary ready message without lifetime
 /// or session, exactly as other dead-lettering does. Returns the queue path.
 pub(super) fn stage_filter_dead_letter(

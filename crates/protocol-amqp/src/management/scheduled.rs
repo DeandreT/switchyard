@@ -29,7 +29,7 @@ pub(super) async fn schedule<B: Broker>(
     entity: &EntityPath,
     broker: &B,
 ) -> ManagementResponse {
-    let messages = match scheduled_messages(&message.body) {
+    let (messages, has_session) = match scheduled_messages(&message.body) {
         Ok(messages) => messages,
         Err(description) => {
             return ManagementResponse::bad_request(message_id, tracking_id, description);
@@ -44,10 +44,12 @@ pub(super) async fn schedule<B: Broker>(
             return ManagementResponse::from_rejection(message_id, tracking_id, &rejection);
         }
     };
-    let sequences = match broker
-        .submit_bound(binding, CommandKind::SendContentBatch { messages })
-        .await
-    {
+    let command = if has_session && binding.kind() == domain::EntityBindingKind::Topic {
+        CommandKind::PublishSessionContent { messages }
+    } else {
+        CommandKind::SendContentBatch { messages }
+    };
+    let sequences = match broker.submit_bound(binding, command).await {
         Ok(CommandOutcome::BatchSent { sequences, stored })
             if sequences.len() == expected
                 && u32::try_from(expected).is_ok_and(|expected| stored <= expected) =>
@@ -114,7 +116,7 @@ pub(super) async fn cancel<B: Broker>(
     }
 }
 
-fn scheduled_messages(body: &Body) -> Result<Vec<MessageContent>, String> {
+fn scheduled_messages(body: &Body) -> Result<(Vec<MessageContent>, bool), String> {
     let Some(Value::List(entries)) = map_value(body, MESSAGES) else {
         return Err(String::from(
             "messages must be a nonempty AMQP value list of maps",
@@ -133,9 +135,12 @@ fn scheduled_messages(body: &Body) -> Result<Vec<MessageContent>, String> {
         .collect::<Result<Vec<_>, _>>()?;
     // Apply derives the batch against one shared projection budget, so check
     // it the same way before submission.
-    MessageContent::derive_batch(&contents)
+    let inputs = MessageContent::derive_batch(&contents)
         .map_err(|error| format!("messages are invalid together: {error}"))?;
-    Ok(contents)
+    Ok((
+        contents,
+        inputs.iter().any(|input| input.session_id.is_some()),
+    ))
 }
 
 fn scheduled_message(entry: &Value, index: usize) -> Result<MessageContent, String> {
