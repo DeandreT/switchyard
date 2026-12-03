@@ -615,7 +615,7 @@ fn rotating_fjall_restore_preserves_f2_f0_and_pending_replay_identity() {
             &view.ciphertext(&keys::clock()).unwrap().unwrap()[1..9],
             &1u64.to_be_bytes()
         );
-        view.capture_protected_image().unwrap()
+        view.capture_protected_image(&keys).unwrap()
     };
     assert_eq!(fixture.scan_from(b"", b"", 4096).unwrap(), before);
     let incompatible = MemoryStore::default();
@@ -632,7 +632,7 @@ fn rotating_fjall_restore_preserves_f2_f0_and_pending_replay_identity() {
             address,
         )
         .unwrap();
-        view.capture_protected_image().unwrap()
+        view.capture_protected_image(&keys).unwrap()
     };
     assert!(matches!(
         FixtureStore::restore_rotating_fjall(
