@@ -3,8 +3,7 @@
 The standalone topic-accounting format tracks the physical encoded
 message and index bytes of parent schedules and subscription copies. It does
 not count its own ledger rows or promise a limit on Fjall, journal, or disk
-usage. The isolated writer supports an exact finite limit; public finite
-topics are separate.
+usage. The isolated writer supports an exact finite limit.
 
 ## Ownership and keys
 
@@ -77,7 +76,7 @@ broker's only writer. Opening and validating a durable ledger precedes
 selection. The owner thread stamps commands, handles bound AMQP requests,
 runs retirement pages and exposes the existing timer catalog. The ordinary
 and replicated owners do not open or route to this ledger. Queue transactions
-and public definition commands are unavailable in this mode.
+are unavailable in this mode.
 
 The timer distinguishes capacity-deferred topic activation from a failed
 command or saturated backlog. It leaves the due placeholder in place, does
@@ -85,6 +84,24 @@ not request an immediate retry merely because it was over capacity, and
 reconsiders it on a later sweep. Settlement or cancellation can free
 retained bytes. The local broker uses the ordinary bound retirement job;
 recreation advances the generation and retains the finite limit.
+
+## Explicit finite topic administration
+
+The selected owner's native Get and topic-only List return `max_size_bytes`
+and `used_logical_bytes` from the same serialized ledger read. Zero usage is
+present when the topic is empty. Non-finite, ordinary and replicated reads
+keep those fields absent. Native Create still refuses this selected mode.
+
+Install `FiniteTopicDefinitions` explicitly on an authorized Atom HTTPS
+listener to support pinned SDK topic Create/Get/Update/List. The owner is
+already configured for one exact topic and finite limit. Create and Update
+require the matching `MaxSizeInMegabytes` (1,024 through 5,120 in 1,024-MiB
+increments); this path cannot resize or change the selected mode. The
+definition response and topic feed project that exact limit without guessing
+runtime metrics. Atom runtime queries, DELETE, and unrelated definition
+profiles are refused on the selected finite listener. The installed ordinary
+and replicated routes, including the opt-in ordinary DELETE wrappers, do not
+select the finite owner.
 
 ## Bounded retirement and reopen
 

@@ -22,8 +22,10 @@ use std::{
 };
 
 use admin_api::{
-    EntityTarget, ServiceError, UnsupportedFeature, atom::queue::QueueWrite,
-    atom::subscription::SubscriptionWrite, atom::topic::TopicWrite,
+    EntityTarget, ServiceError, UnsupportedFeature,
+    atom::queue::QueueWrite,
+    atom::subscription::SubscriptionWrite,
+    atom::topic::{FiniteTopicWrite, TopicWrite},
 };
 use cluster::consensus::driver::primary::{PrimaryError, PrimaryRouter};
 use domain::{
@@ -57,6 +59,12 @@ use replicated_adapter::ReplicatedAdapter;
 const COMMAND_QUEUE_DEPTH: usize = 1_024;
 
 enum Request {
+    FiniteTopicWrite {
+        namespace: NamespaceName,
+        path: EntityPath,
+        write: FiniteTopicWrite,
+        reply: flume::Sender<Result<TopicConfig, AdminError>>,
+    },
     AtomQueueWrite {
         namespace: NamespaceName,
         path: EntityPath,
@@ -655,6 +663,15 @@ impl Broker {
                         },
                     };
                     match request {
+                        Request::FiniteTopicWrite {
+                            namespace,
+                            path,
+                            write,
+                            reply,
+                        } => {
+                            let _ =
+                                reply.send(proposer.write_finite_topic(&namespace, &path, write));
+                        }
                         Request::AtomQueueWrite {
                             namespace,
                             path,

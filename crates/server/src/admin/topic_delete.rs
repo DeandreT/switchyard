@@ -9,6 +9,8 @@ use crate::{BrokerHandle, RetirementStart};
 
 impl TopicDeleteBackend for BrokerHandle {
     async fn retire_topic(&self, binding: EntityBinding) -> Result<TopicDeleteOutcome, Refusal> {
+        self.require_admin_retirement_scope(binding.namespace())
+            .map_err(refusal)?;
         match self
             .admin_retire(EntityBindingKind::Topic, binding)
             .await

@@ -39,6 +39,8 @@ impl BrokerHandle {
         kind: EntityBindingKind,
         binding: EntityBinding,
     ) -> Result<(), Refusal> {
+        self.require_admin_retirement_scope(binding.namespace())
+            .map_err(refusal)?;
         match self.admin_retire(kind, binding).await.map_err(refusal)? {
             RetirementStart::Hidden(_) => Ok(()),
             RetirementStart::WaitingForSubscription { .. } => Err(Refusal::Internal),

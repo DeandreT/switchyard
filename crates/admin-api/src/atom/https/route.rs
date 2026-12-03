@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Address {
     Namespace,
+    Topics,
     Entity(EntityPath),
     Subscriptions(EntityPath),
     Subscription {
@@ -21,7 +22,7 @@ pub enum Address {
 impl Address {
     pub(super) fn scope(&self, root: &ResourceScope) -> Result<ResourceScope, Refusal> {
         let path = match self {
-            Self::Namespace | Self::Unsupported => return Ok(root.clone()),
+            Self::Namespace | Self::Topics | Self::Unsupported => return Ok(root.clone()),
             Self::Entity(path) | Self::Subscriptions(path) => path.to_string(),
             Self::Subscription { topic, name } => topic
                 .subscription(name)
@@ -35,6 +36,7 @@ impl Address {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Profile {
     DefinitionSingleton,
+    TopicDefinitions { skip: u64 },
     DefinitionWrite,
     DefinitionDelete,
     RuntimeUnavailable,
@@ -60,12 +62,16 @@ pub(super) fn address(uri: &Uri) -> Result<Address, Refusal> {
         return Err(Refusal::Invalid);
     }
     if parts[0].starts_with('$') {
+        if parts.len() == 2
+            && parts[0].eq_ignore_ascii_case("$resources")
+            && parts[1].eq_ignore_ascii_case("topics")
+        {
+            return Ok(Address::Topics);
+        }
         return Ok(
             if parts.len() == 2
                 && parts[0].eq_ignore_ascii_case("$resources")
-                && ["queues", "topics"]
-                    .iter()
-                    .any(|kind| parts[1].eq_ignore_ascii_case(kind))
+                && parts[1].eq_ignore_ascii_case("queues")
             {
                 Address::Namespace
             } else {
@@ -130,7 +136,11 @@ pub(super) fn profile(uri: &Uri, address: &Address, method: &Method) -> Result<P
     ) {
         return Err(Refusal::Invalid);
     }
-    let collection = matches!(address, Address::Namespace | Address::Subscriptions(_));
+    let collection = matches!(
+        address,
+        Address::Namespace | Address::Topics | Address::Subscriptions(_)
+    );
+    let mut skip = None;
     if values.contains_key("$skip") || values.contains_key("$top") {
         if !collection {
             return Err(Refusal::Invalid);
@@ -144,10 +154,17 @@ pub(super) fn profile(uri: &Uri, address: &Address, method: &Method) -> Result<P
                 .and_then(|value| value.parse::<u64>().ok())
                 .ok_or(Refusal::Invalid)
         };
-        number("$skip")?;
+        skip = Some(number("$skip")?);
         if !(1..=100).contains(&number("$top")?) {
             return Err(Refusal::Invalid);
         }
+    }
+    if method == Method::GET
+        && matches!(address, Address::Topics)
+        && values.get("enrich").is_some_and(|value| value == "False")
+        && let Some(skip) = skip
+    {
+        return Ok(Profile::TopicDefinitions { skip });
     }
     if matches!(address, Address::Unsupported) {
         return Ok(Profile::Unsupported);

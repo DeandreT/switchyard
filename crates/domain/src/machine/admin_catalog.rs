@@ -96,6 +96,12 @@ pub enum AdminCatalogEntry {
     Topic(AdminTopic),
     /// An explicit subscription.
     Subscription(AdminSubscription),
+    /// A topic read by its selected isolated writer together with exact usage.
+    FiniteTopic {
+        topic: AdminTopic,
+        max_size_bytes: u64,
+        used_logical_bytes: u64,
+    },
 }
 
 /// A bounded read result, valid only under the caller's serialized-read contract.

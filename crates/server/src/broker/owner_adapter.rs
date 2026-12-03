@@ -6,6 +6,15 @@ use super::admin_retirement::CleanupScan;
 use super::*;
 
 pub(super) trait OwnerAdapter: Send + 'static {
+    fn write_finite_topic(
+        &mut self,
+        _: &NamespaceName,
+        _: &EntityPath,
+        _: FiniteTopicWrite,
+    ) -> Result<TopicConfig, AdminError> {
+        Err(ServiceError::Unsupported(UnsupportedFeature::Capacity))
+    }
+
     fn allows_native_admin_create(&self) -> bool {
         true
     }

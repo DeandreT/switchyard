@@ -14,6 +14,7 @@ use storage::{
 use thiserror::Error;
 
 use crate::{
+    AdminCatalogCursor, AdminCatalogEntry, AdminCatalogError, AdminCatalogKind, AdminCatalogPage,
     BoundCommand, BrokerError, Command, CommandKind, CommandOutcome, EntityBinding,
     EntityBindingKind, EntityPath, NamespaceName, RetirementCursor, StateMachine, Timestamp, keys,
     machine::{PreparationFailure, decode_catalog_head},
@@ -27,6 +28,8 @@ pub enum TopicLedgerError {
     Accounting(#[from] TopicAccountingError),
     #[error(transparent)]
     Broker(#[from] BrokerError),
+    #[error(transparent)]
+    Catalog(#[from] AdminCatalogError),
     #[error(transparent)]
     Storage(#[from] StorageError),
     #[error("topic ledger commit outcome is unknown: {0}")]
@@ -194,6 +197,55 @@ impl TopicLedger {
 
     pub fn namespace(&self) -> &NamespaceName {
         &self.owner.namespace
+    }
+
+    pub fn topic_path(&self) -> &EntityPath {
+        &self.owner.topic
+    }
+
+    pub fn admin_topic(&self) -> Result<Option<AdminCatalogEntry>, TopicLedgerError> {
+        self.ensure_usable()?;
+        let topic = StateMachine::new(self.store.clone())
+            .admin_topic(&self.owner.namespace, &self.owner.topic)?;
+        topic.map(|topic| self.project_topic(topic)).transpose()
+    }
+
+    pub fn admin_catalog_page(
+        &self,
+        kind: AdminCatalogKind,
+        after: Option<&AdminCatalogCursor>,
+        limit: usize,
+    ) -> Result<AdminCatalogPage, TopicLedgerError> {
+        self.ensure_usable()?;
+        let mut page = StateMachine::new(self.store.clone()).admin_catalog_page(
+            &self.owner.namespace,
+            kind,
+            after,
+            limit,
+        )?;
+        page.entries = page
+            .entries
+            .into_iter()
+            .map(|entry| match entry {
+                AdminCatalogEntry::Topic(topic) => self.project_topic(topic),
+                entry => Ok(entry),
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(page)
+    }
+
+    fn project_topic(
+        &self,
+        topic: crate::AdminTopic,
+    ) -> Result<AdminCatalogEntry, TopicLedgerError> {
+        Ok(match self.limit {
+            None => AdminCatalogEntry::Topic(topic),
+            Some(limit) => AdminCatalogEntry::FiniteTopic {
+                topic,
+                max_size_bytes: limit.get(),
+                used_logical_bytes: self.usage()?.bytes(),
+            },
+        })
     }
 
     pub fn last_applied_time(&self) -> Result<Timestamp, TopicLedgerError> {

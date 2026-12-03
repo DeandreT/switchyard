@@ -498,6 +498,16 @@ fn from_entry(namespace: NamespaceName, entry: AdminCatalogEntry) -> EntityDefin
         AdminCatalogEntry::Topic(topic) => {
             definition(namespace, topic.path, EntityProfile::Topic(topic.config))
         }
+        AdminCatalogEntry::FiniteTopic {
+            topic,
+            max_size_bytes,
+            used_logical_bytes,
+        } => {
+            let mut result = definition(namespace, topic.path, EntityProfile::Topic(topic.config));
+            result.max_size_bytes = Some(max_size_bytes);
+            result.used_logical_bytes = Some(used_logical_bytes);
+            result
+        }
         AdminCatalogEntry::Subscription(subscription) => definition(
             namespace,
             subscription.path,
