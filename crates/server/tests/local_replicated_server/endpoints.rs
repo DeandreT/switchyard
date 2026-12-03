@@ -1,33 +1,36 @@
 //! Stable loopback addresses for the native CLI fixture, including its reopens.
 
 use std::{
-    collections::BTreeSet,
     fs, io,
-    net::{Ipv4Addr, SocketAddr, TcpListener},
+    net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket},
     ops::RangeInclusive,
-    sync::Mutex,
 };
 
-static LEASED: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
 const ENDPOINTS: usize = 12;
 
-pub(super) struct EndpointLease([SocketAddr; ENDPOINTS]);
+pub(super) struct EndpointLease {
+    addresses: [SocketAddr; ENDPOINTS],
+    sockets: Vec<UdpSocket>,
+}
 
 impl EndpointLease {
     pub(super) fn reserve() -> io::Result<Self> {
         let automatic = automatic_ports()?;
-        let mut leased = LEASED.lock().unwrap();
         let mut selected = Vec::with_capacity(ENDPOINTS);
         let candidates = (*automatic.end() + 1..=u32::from(u16::MAX))
             .chain((1024..*automatic.start()).rev())
             .map(|port| u16::try_from(port).unwrap());
-        // Exclude both automatically assigned client/listener ports and the
-        // explicit ports owned by sibling tests in this binary. The probe only
-        // rejects an already occupied port; the ordinary CLI still binds it.
-        for port in candidates.filter(|port| !leased.contains(port)).take(256) {
+        // A UDP bind coordinates participating fixtures across processes,
+        // including while a voter is stopped. The CLI owns only the TCP bind;
+        // the probe cannot prevent a later bind by an unrelated TCP user.
+        for port in candidates.take(256) {
             let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-            match TcpListener::bind(address) {
-                Ok(_) => selected.push(address),
+            let lease = UdpSocket::bind(address).and_then(|socket| {
+                drop(TcpListener::bind(address)?);
+                Ok(socket)
+            });
+            match lease {
+                Ok(socket) => selected.push((address, socket)),
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -36,9 +39,10 @@ impl EndpointLease {
                 Err(error) => return Err(error),
             }
             if selected.len() == ENDPOINTS {
-                let addresses: [SocketAddr; ENDPOINTS] = selected.try_into().unwrap();
-                leased.extend(addresses.iter().map(SocketAddr::port));
-                return Ok(Self(addresses));
+                return Ok(Self {
+                    addresses: std::array::from_fn(|i| selected[i].0),
+                    sockets: selected.into_iter().map(|(_, socket)| socket).collect(),
+                });
             }
         }
         Err(io::Error::new(
@@ -50,16 +54,7 @@ impl EndpointLease {
     }
 
     pub(super) fn addresses(&self) -> &[SocketAddr; ENDPOINTS] {
-        &self.0
-    }
-}
-
-impl Drop for EndpointLease {
-    fn drop(&mut self) {
-        let mut leased = LEASED.lock().unwrap();
-        for address in self.0 {
-            leased.remove(&address.port());
-        }
+        &self.addresses
     }
 }
 
@@ -79,16 +74,24 @@ fn automatic_ports() -> io::Result<RangeInclusive<u32>> {
 
 #[test]
 fn replica_endpoint_leases_are_distinct_and_outside_automatic_ports() -> io::Result<()> {
+    use std::collections::BTreeSet;
+
     let automatic = automatic_ports()?;
     let first = EndpointLease::reserve()?;
     let second = EndpointLease::reserve()?;
     let third = EndpointLease::reserve()?;
     let mut ports = BTreeSet::new();
     for lease in [&first, &second, &third] {
-        for address in lease.addresses() {
+        assert_eq!(lease.sockets.len(), ENDPOINTS);
+        for (address, socket) in lease.addresses().iter().zip(&lease.sockets) {
             assert_eq!(address.ip(), Ipv4Addr::LOCALHOST);
             assert!(!automatic.contains(&u32::from(address.port())));
             assert!(ports.insert(address.port()), "overlapping held leases");
+            assert_eq!(socket.local_addr()?, *address);
+            assert_eq!(
+                UdpSocket::bind(address).unwrap_err().kind(),
+                io::ErrorKind::AddrInUse
+            );
         }
     }
     Ok(())

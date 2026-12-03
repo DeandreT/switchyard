@@ -7,7 +7,9 @@ use serde_json::Value as Json;
 use tokio::time::{Instant, sleep, timeout_at};
 use tonic::{Code, transport::Channel};
 
-use super::{EndpointLease, Process, Result, WAIT, admin_tls, create, voter_placement};
+#[cfg(debug_assertions)]
+use super::{EndpointLease, voter_placement};
+use super::{Process, Result, WAIT, admin_tls, create};
 
 pub(super) fn replica_fixture(prefix: &str) -> std::io::Result<tempfile::TempDir> {
     tempfile::Builder::new()
