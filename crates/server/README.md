@@ -1,4 +1,23 @@
-# Server security and native entity administration
+# Running Switchyard
+
+## Development node
+
+The [quick start](../../README.md#run-locally) uses volatile Memory storage.
+For local persistence select `--storage fjall --data-dir <directory>` and give
+that directory one live owner. See [offline store upgrade](../switchyardctl/README.md)
+for older formats. Production startup is refused.
+
+The [server arguments](src/main.rs) expose TLS certificate/key files,
+shared-access policy files, the namespace, and transport selection. Plaintext
+AMQP is development-only and defaults to port 5672. AMQP TLS defaults to 5671;
+`--transport amqp-websockets` requires TLS and defaults to 443.
+`--max-connections <count>` bounds live AMQP listener sockets, handshakes
+included, until their original tasks are joined; omitted, socket admission is
+unbounded. `--admission-timeout-secs <seconds>` (default 60) is one budget per
+accepted AMQP socket for TLS, any WebSocket upgrade, SASL and Open together.
+A socket still handshaking when the budget expires is closed.
+
+## Native entity administration
 
 The server can explicitly enable the existing tonic 0.14 EntityService over
 rustls TLS and HTTP/2. It uses the real single-owner broker and the same
@@ -124,8 +143,9 @@ successful cleanup. The broker stays alive through all protocol drains, then
 the timer stops and finally the broker joins and closes durable state.
 
 One `--shutdown-timeout-secs` deadline (default 30) covers every stage. Repeated
-signals join that deadline rather than resetting it. An overrun exits 3 without
-claiming the unfinished tasks completed; an accept failure remains an error even
+signals join that deadline rather than resetting it. A clean signal shutdown
+within budget exits 0. An overrun reports the unfinished stage and exits 3,
+without acknowledging uncommitted work. An accept failure remains an error even
 after cleanup succeeds. AMQP-only startup retains the same shutdown ordering.
 
 ## Atom HTTPS
@@ -147,14 +167,10 @@ open; no URL, key or bearer value is a command-line argument. These options do
 not enable AMQP JWT or native h2, nor bypass the existing production guards.
 All configured sockets bind before any serving family starts.
 
-The server installs [ordinary queue](../../docs/atom-queue-definitions.md) and
-[topic](../../docs/atom-topic-definitions.md) and
-[subscription](../../docs/atom-subscription-definitions.md) definition Get/Create/Update
-over the existing namespace-bound typed owner service. GET requires explicit
-`enrich=False` and API version `2021-05` or `2024-05`. Definition PUT takes the
-API version alone in the query and a bounded `QueueDescription`,
-`TopicDescription`, or `SubscriptionDescription` body. Ambiguous collections, runtime data, Delete, and rule or
-namespace endpoints remain refused.
+The server installs [ordinary Atom definition Get/Create/Update](../../docs/atom-entity-administration.md)
+over the existing namespace-bound typed owner service. Ambiguous collections,
+runtime data, Delete, and rule or namespace endpoints remain refused by the
+ordinary definitions listener.
 
 Each request independently requires exactly one Bearer credential, validated
 against the [offline policy](../../docs/offline-jwt.md) at the current time.
@@ -174,11 +190,8 @@ serves one HTTP/1.1 request; keep-alive and upgrades are disabled. The reusable
 Rust API validates configurable limits, but no CLI limit surface is exposed.
 Bodies, when a trusted adapter opts in, must be bounded UTF-8 Atom content;
 compressed content, unsupported framing/types and trailers refuse.
-The installed subscription Get selects empty-body mode: positive Content-Length,
-any Transfer-Encoding or Content-Encoding refuse before its owner read. Its XML
-writer independently caps complete entry/error output to 4 KiB; it never truncates
-a successful response. New profile success/error media are Atom XML/XML; existing
-transport/auth/closed-route responses keep their plain-text contract.
+See the [subscription GET profile](../../docs/atom-entity-administration.md#ordinary-subscription-definition-get)
+for its empty-body checks, independent 4 KiB XML reply bound, and response media.
 
 Excess accepted requests return 503 without waiting or spawning a callback;
 connection admission pauses at its bound. Body timeout/oversize return 408/413,

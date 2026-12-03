@@ -1,8 +1,8 @@
 # Compatibility
 
-Switchyard targets Azure Service Bus Standard. This describes single-node `main`,
-not reference branches; core/protocol/client gates establish tested behavior,
-not compatibility certification.
+Switchyard targets Azure Service Bus Standard. This describes merged behavior
+and the limits of the core, protocol, and client gates. Those gates establish
+tested behavior within their stated scope.
 
 ## Client Gates
 
@@ -27,18 +27,14 @@ or whole-test task-tree shutdown. See [selectors/limits](sdk-gates.md),
 
 Source-derived [Atom profiles](../crates/conformance/atom-fixtures/README.md)
 record indistinguishable definition/runtime collection requests and closed XML
-shapes. The original in-memory .NET controls exercise request construction and synthetic
-response parsing, not a running endpoint. The opt-in [HTTP/1 HTTPS boundary](../crates/server/README.md#atom-https)
-uses offline namespace/entity Manage authorization with bounded TLS admission,
-headers, bodies, replies and deadlines. Its only installed adapter is
-[ordinary subscription definition Get](atom-subscription-get.md), requiring an
-explicit definition singleton selector. It returns six current fields from one
-serialized owner read; it parses no request XML and performs no mutation.
-Queue/topic definition singletons remain 501, ambiguous/runtime profiles and writes
-400 after authorization; rules stay closed. The selected current/previous
-in-memory SDK controls can consume fresh Rust HTTPS response captures without
-making SDK network calls. They are not SDK administration certification.
-Ambiguous collections require refusal until truthful combined runtime data is available.
+shapes. The original in-memory .NET controls exercise request construction
+and synthetic response parsing; a separate subscription Get mode consumes
+fresh Rust HTTPS captures without making SDK network calls. The
+[Atom entity profile guide](atom-entity-administration.md) covers the actual
+opt-in HTTPS listener's ordinary definition operations, local retirement
+embeddings, and narrowly scoped real HTTPS SDK fixtures. Ambiguous entity
+collections stay closed until truthful combined runtime data is available;
+none of these fixtures certifies broad administration compatibility.
 
 ## Implemented Surface
 
@@ -52,7 +48,7 @@ Ambiguous collections require refusal until truthful combined runtime data is av
 | Sessions | Named/next-available attach echoes identifier/deadline; exclusive locks, opaque state, release on close. Renewal/state use `$management`, not automatic renewal. |
 | Duplicates | Exact non-empty message IDs across immediate/batch/scheduled offers on enabled ordinary queues and topics; bounded history expiry. Topic enablement/window are creation-only (default off/10 minutes, inclusive 20 seconds–7 days). |
 | Profiles | Domain-only partial ordinary-queue updates atomically validate/change parent and exact DLQ profiles plus Clock. No-op patches write nothing; owner, records/deadlines remain. Session/duplicate modes are immutable; lock/TTL/message-size/history/expiry-policy changes govern future work. |
-| Topic profiles | Domain-only parent-topic size/TTL and named-subscription lock/delivery-count/TTL/expiry-policy/filter-error-policy patches prove all listed children before changing profiles. Size propagates to backing queues/DLQs; topic TTL does not overwrite child TTL. No-op direct calls preserve Clock; no administration or protocol activation. |
+| Topic profiles | Parent-topic size/TTL and named-subscription lock/delivery-count/TTL/expiry-policy/filter-error-policy patches prove all listed children before changing profiles. Size propagates to backing queues/DLQs; topic TTL does not overwrite child TTL. No-op direct calls preserve Clock. See the [Atom entity profiles](atom-entity-administration.md) for the supported administration fields. |
 | Topics/rules | Immediate/scheduled singular/batch fanout; placeholder peek/cancel; independent ordinary and session-required subscription queues. Durable `$Default`, actionless true/false/correlation, typed equality; create/delete/paginated AMQP rules. Bounded [SQL](sql-predicates.md) filters over the stored typed projection: `add-rule` stores any compilable `sql-filter` expression verbatim and refuses others with 400 and the compile error; `enumerate-rules` returns them as `sql-filter` with the exact text and compatibility level 20. The SDK expressions `1=1`/`1=0` stay true/false filters. [SQL actions](sql-actions.md) accept the SDK expression map for bounded REMOVE/literal SET; enumeration preserves original source with the distinct SQL action descriptor and int 20. Rule pages require top 1..100 and explicitly refuse oversized projection rather than truncating. |
 | Time/identity | Bounded activation/lock/TTL/session-lock/history expiry. ASCII-folded namespace/entity/subscription addresses and SAS scope; session/placement IDs retain case. |
 | Local APIs | [Offline RS256 JWT](offline-jwt.md): pinned keys/local rights, issuer-qualified grants and explicit TLS server CBS configuration; opt-in [native TLS/h2 EntityService](../crates/server/README.md) requires namespace-root Manage at current time for every RPC. SAS/PLAIN retain verified namespace-host qualification. [SQL filter kernel](sql-predicates.md): bounded local grammar/errors, IN/LIKE/scalar arithmetic. [SQL actions](sql-actions.md): bounded REMOVE/literal SET, durable rules and isolated ordinary/batch/scheduled copies, including AMQP rule management. |
@@ -339,7 +335,7 @@ a zero-credit drain completion can answer the echo in the same frame.
 | Topic sequences | Each offered publication and selected due placeholder consumes one topic-owned slot, even with no matching subscriptions; fanout copies consume none. MAX-1 is the last fresh slot and MAX refuses with nonretryable `SequenceNumberExhausted`. Crossing batches or bounded activation sets retain every original record, counter and Clock without partial fanout. Idle activation and cancellation need no slot. |
 | Browse/deferred | Positive signed peek count, reply cap 250, scan to cap/end; deferred retrieval atomically accepts at most 32 sequences in caller order. |
 | Outbound message size | A receiving peer's nonzero link `max-message-size` bounds each rendered transfer; absent, zero or the maximum value is unlimited. An oversized delivery is never sent: the link detaches with `amqp:link:message-size-exceeded` and the message lock is left to expire, not dead-lettered at once. Each refused lock counts a delivery, so a message whose lock expires at the queue's max delivery count dead-letters with `MaxDeliveryCountExceeded`, including staged receive-and-delete and receive-by-sequence locks. Receive-and-delete on a bounded link locks, measures, then deletes, so a refusal loses nothing; it costs an extra command per message. Peek returns the longest prefix that fits the reply link; receive-by-sequence is all or nothing. Either answers 403 `amqp:link:message-size-exceeded` when nothing fits, leaving any locks to expire. A reply link attached after its request was processed gets that error instead of an oversized reply. Receive-and-delete by sequence waits up to the reply-routing timeout for its reply link and otherwise answers 400 without deleting anything; peek-lock and peek need no attached reply link. |
-| Entity capacity | Every queue profile carries `capacity`: `non_finite` or `finite { max_size_bytes }`, a whole MiB from 1 MiB to 5,120 MiB (Azure Standard accepts only 1–5 GB). Only ordinary queues without sessions or duplicate detection may be finite. The mode is fixed at creation; a finite size may change. DLQ shadows, subscriptions and topics remain non-finite. Historical finite profiles record size as metadata only. The explicit [standalone V11 writer](capacity-lifecycle-conservation.md) charges encoded message/index bytes plus prepaid automatic-growth headroom across the parent and its shadow. Its usage tag `12` is refused by generic snapshot validators and is not emitted by normal writers. Administration refuses capacity requests and creates only non-finite queues; get/list return the recorded mode inside the queue profile, but the top-level `max_size_bytes` field stays absent. |
+| Entity capacity | Every queue profile carries `capacity`: `non_finite` or `finite { max_size_bytes }`, a whole MiB from 1 MiB to 5,120 MiB (Azure Standard accepts only 1–5 GB). Only ordinary queues without sessions or duplicate detection may be finite; DLQ shadows and subscriptions remain non-finite. Queue mode is fixed at creation; a finite size may change. Historical finite queue profiles record metadata only. The [standalone V11 queue writer](retained-byte-accounting.md) is explicit test support, with its own encoded charge, reservation and refusal rules. Ordinary queue administration refuses capacity requests; Get/List return the recorded queue-profile mode without a top-level `max_size_bytes`. The [explicit finite topic owner](topic-accounting-format.md) has a distinct ledger and profile. |
 | Service limits | 2,000 subscriptions/topic; separate topic/subscription name bounds; Standard default 256 KiB wire-message limit. Commercial namespace/operation quotas absent. |
 | AMQP value shapes | Received frames and messages refuse as malformed when a map has an odd element count, an array uses a compound or described element constructor, a compound's size does not exactly match its counted contents, or nesting exceeds 64 levels; an empty array's element constructor is accepted only as the last encoded bytes of a performative or message section. Stored messages keep decoding without the exact-size, constructor-position and non-map compound-array rules. |
 
@@ -594,23 +590,11 @@ legacy V1 bytes, and the same refusals and rollback requirements apply. Finite q
 profiles alone use queue V3, whatever their expiry policy; V1 and V2 always mean
 non-finite. Readers before V3 refuse those records, and the same rollback rules apply.
 
-New capacity ownership has separate, currently inert
-[writer/recovery fences](capacity-writer-fences.md): queue profile V4 on both parent
-and publicly non-finite shadow, isolated data tag `13`, unchanged usage V1/tag `12`,
-and a separate capacity-intent V11 envelope. Historical V3 profiles and V7 intent
-remain metadata-only and are never adopted or reinterpreted. Current runtime,
-snapshot/capture/install/recovery and offline upgrade explicitly refuse unsupported
-new-owned state before mutation; no live writer emits it. Old domain writers
-cannot decode the profile pair or discover isolated owned rows, including through
-Complete or config-free maintenance. No outer store-format bump is required.
-The isolated-key reservation measures one additional byte on every message/index
-key in every automatic parent/DLQ candidate; only message V1–V3 is proved, and V4
-continues to refuse. This does not enable production finite admission or lifecycle
-writes. Explicit nondefault [conservation test facades](capacity-lifecycle-conservation.md)
-exercise the real shared lifecycle and unanchored indexed/replay cores over a sealed
-test genesis. They do not change normal constructors, recovery APIs or the shipped
-node, including in an all-features build. Snapshot/anchor/compaction/upgrade support
-is not implied by those test-only replay proofs.
+Capacity-owned queue profiles, usage and V11 intent use separate
+[formats](retained-byte-accounting.md#capacity-framing-and-formats) and
+[ordinary writer/recovery refusal fences](retained-byte-accounting.md#ordinary-writer-and-recovery-fences).
+The opt-in test facades and their unanchored replay proofs do not enable
+production admission, generic recovery, or changes to the shipped node.
 
 Topic membership records hold the filter-error setting: a subscription that discards
 filter-error copies stores a membership V2 (child path and setting), while every
@@ -842,9 +826,9 @@ namespace/server; no quotas, fair multi-tenancy or production durability.
 | Scope | Missing |
 | --- | --- |
 | Semantics | SQL actions/parameters/functions beyond the kernel, administrable TTL expiry policy, DLQ forwarding/resubmit, same-group transactions. |
-| Administration | Atom/XML beyond ordinary [queue](atom-queue-definitions.md), [topic](atom-topic-definitions.md), and [subscription](atom-subscription-definitions.md) definition Get/Create/Update and the opt-in queue Delete fixture; collections/runtime and rules remain unsupported. Native Update/Delete and other native services are unavailable. |
+| Administration | Atom entity operations beyond the [documented definition and explicit Delete profiles](atom-entity-administration.md); ambiguous entity collections and runtime statistics remain closed. Native Update/Delete and other native services are unavailable. |
 | Security | Network OIDC, mTLS, policy/full RBAC, namespace KMS/encryption, tamper-evident audit. |
 | Production | Raft/placement, quotas/fairness, encrypted backup/restore, readiness/observability, release/performance evidence. |
 
 Partitioning/cross-placement transactions are later scope; geo-replication/Premium
-are not initial commitments. See [roadmap](roadmap.md) and [target design](../ARCHITECTURE.md).
+are not initial commitments. See the [production target and release requirements](../ARCHITECTURE.md#production-target-not-implemented).

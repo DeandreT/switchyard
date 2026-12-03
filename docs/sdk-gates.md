@@ -51,6 +51,9 @@ python3 crates/conformance/run-sdk-matrix.py --output /path/to/new-evidence
 python3 crates/conformance/run-sdk-matrix.py --output /path/to/another-evidence --cell previous_fjall_wss
 ```
 
+Keep original attempts and selected reruns as separate evidence. A passing
+rerun of selected cells does not constitute a fresh eight-cell qualification.
+
 | Exact Rust selector | Test target |
 | --- | --- |
 | `declared_current_memory_tcp` | `amqp_dotnet_current` |
