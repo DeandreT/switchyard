@@ -773,6 +773,15 @@ async fn early_omission_is_initial_and_invalid_progress_retires_only_its_link_un
 
 #[tokio::test(flavor = "current_thread")]
 async fn fragmented_wrap_keeps_original_identity_and_zero_drain_echo_behind_final_write() {
+    fragmented_zero_credit_echo(true).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn zero_credit_echo_without_drain_waits_for_the_final_fragment() {
+    fragmented_zero_credit_echo(false).await;
+}
+
+async fn fragmented_zero_credit_echo(drain: bool) {
     let mut f = Fixture::new(false).await;
     f.bootstrap().await;
     f.flow(Some(u32::MAX), Some(1), false, false, 1).await;
@@ -803,7 +812,7 @@ async fn fragmented_wrap_keeps_original_identity_and_zero_drain_echo_behind_fina
             handle: Some(1),
             delivery_count: Some(0),
             link_credit: Some(0),
-            drain: true,
+            drain,
             echo: true,
             next_incoming_id: Some(1),
             incoming_window: 0,
@@ -811,13 +820,15 @@ async fn fragmented_wrap_keeps_original_identity_and_zero_drain_echo_behind_fina
         }),
     )
     .await;
-    let request = timeout(WAIT, f.sender.on_drain()).await.unwrap().unwrap();
-    assert!(
-        timeout(WAIT, f.sender.drained(request))
-            .await
-            .unwrap()
-            .is_err()
-    );
+    if drain {
+        let request = timeout(WAIT, f.sender.on_drain()).await.unwrap().unwrap();
+        assert!(
+            timeout(WAIT, f.sender.drained(request))
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
     let _barrier = attach(&mut f.session, &mut f.peer, 2, true).await;
     pending(sending.as_mut()).await;
     write(
@@ -839,7 +850,7 @@ async fn fragmented_wrap_keeps_original_identity_and_zero_drain_echo_behind_fina
             .unwrap()
             .unwrap()
         else {
-            panic!("continuation before drain")
+            panic!("continuation before echo")
         };
         assert!(t.delivery_id.is_none() && t.delivery_tag.is_none());
         frames += 1;
@@ -847,15 +858,16 @@ async fn fragmented_wrap_keeps_original_identity_and_zero_drain_echo_behind_fina
             break;
         }
     }
-    let Performative::Flow(drained) = read(&mut f.peer).await else {
-        panic!("drain after final Transfer")
+    let Performative::Flow(reply) = read(&mut f.peer).await else {
+        panic!("echo after final Transfer")
     };
-    assert!(drained.drain && !drained.echo);
+    assert_eq!(reply.drain, drain);
+    assert!(!reply.echo);
     assert_eq!(
         (
-            drained.delivery_count,
-            drained.link_credit,
-            drained.next_outgoing_id
+            reply.delivery_count,
+            reply.link_credit,
+            reply.next_outgoing_id
         ),
         (Some(0), Some(0), frames)
     );
