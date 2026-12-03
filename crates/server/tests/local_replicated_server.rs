@@ -41,16 +41,19 @@ use storage::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 use tonic::{Code, transport::Channel};
+
+#[path = "local_replicated_server/restart_setup.rs"]
+mod restart_setup;
+use restart_setup::{create_restart_queue, replica_fixture, restart_command, start_restart_group};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 const WAIT: Duration = Duration::from_secs(15);
 const SHUTDOWN_SECONDS: u64 = 10;
 const SESSION_LOCK_MILLIS: u64 = 120_000;
 const NAMESPACE: &str = "tenant";
-const RESTART_LOG: &str = "info,switchyard_local_restart=debug";
 
 struct Process {
     child: Child,
@@ -103,9 +106,7 @@ impl Process {
             endpoints,
             None,
             generation,
-            |command| {
-                command.env("RUST_LOG", RESTART_LOG);
-            },
+            restart_command,
         )
     }
 
@@ -169,8 +170,6 @@ impl Process {
                 &SHUTDOWN_SECONDS.to_string(),
                 "--admission-timeout-secs",
                 "30",
-                "--sweep-interval-millis",
-                sweep,
             ])
             .arg("--admin-tls-certificate")
             .arg(root.join("cert.pem"))
@@ -200,6 +199,12 @@ impl Process {
                 .env("SWITCHYARD_TRACE_RECEIVE_ENTITY", "orders");
         }
         configure(&mut command);
+        if !command
+            .get_args()
+            .any(|arg| arg == "--sweep-interval-millis")
+        {
+            command.args(["--sweep-interval-millis", sweep]);
+        }
         let child = command.spawn()?;
         Ok(Self {
             child,
@@ -324,51 +329,13 @@ fn reserve_placement() -> ([SocketAddr; 12], Vec<Json>) {
 #[cfg(debug_assertions)]
 #[tokio::test]
 async fn signal_during_replica_open_keeps_the_original_and_deadline() -> Result {
-    for release in [true, false] {
-        let root = tempfile::tempdir()?;
-        write_admin_identity(root.path())?;
-        let (endpoints, voters) = reserve_placement();
-        let mut process = Process::start_with(root.path(), 1, &endpoints, &voters, |command| {
-            command
-                .stdin(std::process::Stdio::piped())
-                .env("SWITCHYARD_TEST_HOLD_REPLICA_OPEN", "1");
-        })?;
-        let hold = process.child.stdin.take().expect("piped fixture gate");
-        process
-            .wait_log(|line| line.contains("replica store open held for fixture"))
-            .await?;
-        process.signal()?;
-        process
-            .wait_log(|line| line.contains("shutting down during replica startup"))
-            .await?;
-        if release {
-            drop(hold);
-            let (status, log) = process.wait().await?;
-            assert!(status.success(), "{log}");
-            assert!(!log.contains("accepting AMQP connections"), "{log}");
-            let startup = log.find("shutdown stage finished stage=replica-startup");
-            let joined = log.find("local replica and store joined");
-            assert!(startup.is_some() && startup < joined, "{log}");
-            assert!(joined < log.find("shutdown complete"), "{log}");
-            assert!(process.store.join("version").is_file());
-            drop(ConsensusFjallStore::open(&process.store)?);
-        } else {
-            let (status, log) = process.wait().await?;
-            drop(hold);
-            assert_eq!(
-                status.code(),
-                Some(i32::from(server::SHUTDOWN_EXPIRED_EXIT_CODE)),
-                "{log}"
-            );
-            assert!(
-                log.contains("the shutdown budget expired during the replica-startup stage"),
-                "{log}"
-            );
-            assert!(!log.contains("shutdown complete"), "{log}");
-            assert!(!process.store.exists(), "{log}");
-        }
-    }
-    Ok(())
+    restart_setup::released_replica_open().await
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn signal_during_held_replica_open_exits_at_the_original_deadline() -> Result {
+    restart_setup::held_replica_open().await
 }
 
 fn create(path: &str) -> wire::CreateEntityRequest {
@@ -920,10 +887,7 @@ async fn assert_reopened_catalog(
 }
 
 async fn qualify_reopen() -> Result {
-    let fixture = tempfile::Builder::new()
-        .prefix("switchyard-replicated-reopen-")
-        .disable_cleanup(std::env::var_os("SWITCHYARD_RETAIN_LOCAL_SERVER_FIXTURE").is_some())
-        .tempdir()?;
+    let fixture = replica_fixture("switchyard-replicated-reopen-")?;
     let root = fixture.path();
     println!("local replicated restart fixture: {}", root.display());
     let cert = write_admin_identity(root)?;
@@ -939,23 +903,12 @@ async fn qualify_reopen() -> Result {
             endpoint: endpoints[4 * i],
         }),
     )?;
-    let start = |voter| {
-        Process::start_with(root, voter, &endpoints, &placement, |command| {
-            command.env("RUST_LOG", RESTART_LOG);
-        })
-    };
-    let mut nodes = [start(1)?, start(2)?, start(3)?];
-    for node in &mut nodes {
-        node.wait_log(|line| line.contains("local replica observed primary"))
-            .await?;
-    }
-
-    let entity = timeout(WAIT, async {
-        let mut admin = admin_tls::client(nodes[2].admin, &cert, "localhost").await?;
-        let entity = admin
-            .create_entity(admin_tls::request(create("orders"), &token))
-            .await?
-            .into_inner();
+    let (mut nodes, mut admin) =
+        start_restart_group(root, &endpoints, &placement, 3, &cert, &token).await?;
+    let setup_deadline = Instant::now() + WAIT;
+    let entity = create_restart_queue(&mut nodes, 3, &mut admin, &token, setup_deadline).await?;
+    drop(admin);
+    timeout_at(setup_deadline, async {
         let mut connection = Connection::builder()
             .container_id("before-restart-sender")
             .open(&format!("amqp://{}", nodes[2].amqp))
@@ -967,7 +920,7 @@ async fn qualify_reopen() -> Result {
             .await?;
         assert!(matches!(outcome, Outcome::Accepted(_)));
         connection.close().await?;
-        Ok::<_, Box<dyn Error>>(entity)
+        Ok::<_, Box<dyn Error>>(())
     })
     .await??;
     let (send_term, send_index) = mutation_position(&mut nodes[2], "send").await?;
@@ -1133,10 +1086,7 @@ async fn qualify_reopen() -> Result {
 #[tokio::test]
 async fn reopen_refuses_another_voters_store_before_logical_writes() -> Result {
     timeout(Duration::from_secs(75), async {
-        let fixture = tempfile::Builder::new()
-            .prefix("switchyard-replicated-reopen-refusal-")
-            .disable_cleanup(std::env::var_os("SWITCHYARD_RETAIN_LOCAL_SERVER_FIXTURE").is_some())
-            .tempdir()?;
+        let fixture = replica_fixture("switchyard-replicated-reopen-refusal-")?;
         let root = fixture.path();
         println!(
             "local replicated reopen refusal fixture: {}",
@@ -1145,24 +1095,10 @@ async fn reopen_refuses_another_voters_store_before_logical_writes() -> Result {
         let cert = write_admin_identity(root)?;
         let token = admin_tls::sign(admin_tls::claims("operator"));
         let (endpoints, placement) = reserve_placement();
-        let mut nodes = [
-            Process::start(root, 1, &endpoints, &placement)?,
-            Process::start_with(root, 2, &endpoints, &placement, |command| {
-                command.env("RUST_LOG", RESTART_LOG);
-            })?,
-            Process::start(root, 3, &endpoints, &placement)?,
-        ];
-        nodes[1]
-            .wait_log(|line| line.contains("local replica observed primary"))
-            .await?;
-        timeout(WAIT, async {
-            let mut admin = admin_tls::client(nodes[1].admin, &cert, "localhost").await?;
-            admin
-                .create_entity(admin_tls::request(create("orders"), &token))
-                .await?;
-            Ok::<_, Box<dyn Error>>(())
-        })
-        .await??;
+        let (mut nodes, mut admin) =
+            start_restart_group(root, &endpoints, &placement, 2, &cert, &token).await?;
+        create_restart_queue(&mut nodes, 2, &mut admin, &token, Instant::now() + WAIT).await?;
+        drop(admin);
         let (_, created_index) = mutation_position(&mut nodes[1], "create").await?;
         wait_locally_applied(&mut nodes[1], created_index).await?;
         stop_restart_group(&mut nodes, "before wrong-voter reopen").await?;
@@ -1180,6 +1116,10 @@ async fn reopen_refuses_another_voters_store_before_logical_writes() -> Result {
         );
         assert!(!log.contains("accepting AMQP connections"), "{log}");
         assert_eq!(retained_rows(source)?, before);
+        println!(
+            "voter 1 wrong-store reopen exited {status}; voter 2 retained all {} logical rows",
+            before.len()
+        );
         Ok(())
     })
     .await?
