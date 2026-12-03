@@ -1142,6 +1142,155 @@ fn supported_original_versions_are_projected_without_reencoding_or_format_adopti
 }
 
 #[test]
+fn session_delivery_v13_replays_exactly_through_the_retained_application() {
+    for durable in [false, true] {
+        let (backend, directory) = fixture(durable);
+        let ns = NamespaceName::new("tenant").unwrap();
+        let q = EntityPath::new("q").unwrap();
+        let id = domain::SessionId::new("Cart").unwrap();
+        let (hub, mut store, mut p) = seeded(
+            backend,
+            &[
+                entry(
+                    1,
+                    Some(CommandKind::CreateQueue {
+                        config: domain::QueueConfig {
+                            requires_session: true,
+                            ..Default::default()
+                        },
+                    }),
+                ),
+                entry(
+                    2,
+                    Some(CommandKind::Send {
+                        message_id: "held".into(),
+                        body: vec![1],
+                        time_to_live_millis: None,
+                        session_id: Some(id.clone()),
+                        scheduled_enqueue_at: None,
+                        envelope: None,
+                    }),
+                ),
+                entry(
+                    3,
+                    Some(CommandKind::AcceptSession {
+                        session_id: Some(id.clone()),
+                        lock_duration_millis: Some(100),
+                    }),
+                ),
+            ],
+        );
+        p.recover(&store).unwrap();
+        let machine = domain::StateMachine::new(hub.readonly());
+        let grant = machine
+            .session(&ns, &q, &id)
+            .unwrap()
+            .unwrap()
+            .lock
+            .unwrap();
+        let hold = domain::SessionHold::new(id, grant.token);
+        store
+            .persist(
+                &[entry(
+                    4,
+                    Some(CommandKind::Receive {
+                        mode: domain::ReceiveMode::PeekLock,
+                        lock_duration_millis: Some(1_000),
+                        session: Some(hold.clone()),
+                    }),
+                )],
+                Some(&HardState {
+                    term: 1,
+                    vote: 1,
+                    commit: 4,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        p.recover(&store).unwrap();
+        let sequence = domain::SequenceNumber::new(1);
+        let before = machine.message(&ns, &q, sequence).unwrap().unwrap();
+        let domain::MessageState::Locked { token, .. } = before.state else {
+            panic!("retained application acquired a message lock");
+        };
+        let binding = machine.bind_entity(&ns, &q).unwrap();
+        let guarded = domain::SessionDelivery::new(
+            hold,
+            CommandKind::AbandonWithPatch {
+                sequence,
+                lock_token: token,
+                patch: vec![domain::OverlayProperty {
+                    name: "attempted".into(),
+                    value: vec![0x41],
+                }],
+            },
+        )
+        .unwrap();
+        let proposal = DurableProposal::bound(domain::BoundCommand::new(
+            binding,
+            Command::new(
+                ns.clone(),
+                q.clone(),
+                grant.locked_until,
+                CommandKind::SessionDelivery(guarded),
+            ),
+        ))
+        .unwrap();
+        let original = proposal.encode().unwrap();
+        assert_eq!(&original[..8], b"SWDP\0\0\0\x0d");
+        let logged = Entry {
+            index: 5,
+            term: 1,
+            data: original.clone().into(),
+            ..Default::default()
+        };
+        store
+            .persist(
+                std::slice::from_ref(&logged),
+                Some(&HardState {
+                    term: 1,
+                    vote: 1,
+                    commit: 5,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        // Reopen with the V13 committed only in F2. The existing application
+        // path must progress through F0 and F1 without refreshing its grant.
+        drop(machine);
+        drop(p);
+        drop(store);
+        let backend = hub.into_backend().unwrap();
+        let backend = if let Some(directory) = &directory {
+            drop(backend);
+            Box::new(ConsensusFjallStore::open(directory.path()).unwrap())
+                as Box<dyn ConsensusBackend>
+        } else {
+            backend
+        };
+        let hub = Hub::new(backend, limits());
+        let (store, mut p) = recovered(&hub);
+        assert_eq!((p.a, p.r), (4, 4));
+        p.recover(&store).unwrap();
+        assert_eq!((p.a, p.r), (5, 5));
+        assert_eq!(store.read_entries(5, 1).unwrap(), vec![logged]);
+        let key = crate::journal::entry_key(5);
+        let raw = hub.get(&key).unwrap().unwrap();
+        assert_eq!(
+            crate::journal::decode_entry(&key, &raw).unwrap().payload(),
+            original
+        );
+        p.writer.verify_latest_applied(&proposal).unwrap();
+        let machine = domain::StateMachine::new(hub.readonly());
+        assert_eq!(machine.message(&ns, &q, sequence).unwrap(), Some(before));
+        assert_eq!(
+            machine.last_applied_time().unwrap(),
+            Timestamp::from_millis(4)
+        );
+    }
+}
+
+#[test]
 fn retained_authority_and_time_are_not_recaptured_and_refusals_checkpoint_between_valid_effects() {
     for durable in [false, true] {
         let (b, _d) = fixture(durable);

@@ -507,7 +507,9 @@ Session-delivery settlement and renewal use V13: an exact bound V1 or V4
 delivery operation plus the original session ID and token. The general decoder
 accepts V1 through V10 and V13. Existing bytes and recorded state stay unchanged;
 older readers refuse V13. Rollback requires compatible readers or a coherent
-pre-feature journal/checkpoint image. AMQP ingress sends every message as V9:
+pre-feature journal/checkpoint image. The opt-in retained consensus application
+uses the same decoder for admission and for replay of committed originals.
+AMQP ingress sends every message as V9:
 a transfer as `SendContent`, and a
 Service Bus batch or scheduled-message request as `SendContentBatch` with each child's
 original bytes. Nothing new emits V1 sends; historical V1 sends still decode and replay
