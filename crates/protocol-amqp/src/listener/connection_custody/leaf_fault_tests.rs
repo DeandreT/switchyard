@@ -27,7 +27,7 @@ async fn leaf_notice_latches_on_original_parent_observer_and_keeps_connection_id
     let mut parent = ConnectionCustody::new(old);
     let request = parent.request_handle();
     for _ in 0..2 {
-        let mut borrowed = Box::pin(parent.retirement_observer());
+        let mut borrowed = std::pin::pin!(parent.retirement_observer());
         pending_once(borrowed.as_mut()).await;
     }
     assert!(!request.is_requested());

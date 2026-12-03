@@ -35,7 +35,7 @@ async fn attachment_notice_precedes_hidden_original_grant_before_and_after_apply
                         actor.gate.reached(true).await;
                     }
                     assert!(!notice.is_requested());
-                    pending_once(Box::pin(notice.observer()).as_mut()).await;
+                    pending_once(std::pin::pin!(notice.observer())).await;
                     fault.trigger.notify_one();
                     timeout(WAIT, async { tokio::select! {
                         result = original.as_mut() => { let _ = result; panic!("notice precedes original grant drain") },
