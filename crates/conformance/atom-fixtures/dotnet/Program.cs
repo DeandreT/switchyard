@@ -4,10 +4,10 @@ return await SdkCustody.RunAsync(args, async arguments =>
 {
     if (arguments.Length != 5 && !(arguments.Length == 6 && arguments[5] is
         "subscription-get" or "queue-definitions" or "topic-definitions" or "subscription-definitions"
-        or "queue-delete" or "subscription-delete" or "topic-delete"))
+        or "queue-delete" or "subscription-delete" or "topic-delete" or "rule-reads"))
     {
         Console.Error.WriteLine(
-            "usage: <declared-current|previous> <absolute-fixture-root> <absolute-approved-assets.json> <expected-entry-sha256> <expected-approval-sha256> [subscription-get|queue-definitions|topic-definitions|subscription-definitions|queue-delete|subscription-delete|topic-delete]");
+            "usage: <declared-current|previous> <absolute-fixture-root> <absolute-approved-assets.json> <expected-entry-sha256> <expected-approval-sha256> [subscription-get|queue-definitions|topic-definitions|subscription-definitions|queue-delete|subscription-delete|topic-delete|rule-reads]");
         return 2;
     }
 
@@ -37,6 +37,10 @@ return await SdkCustody.RunAsync(args, async arguments =>
     {
         await TopicDeleteControls.RunAsync(inputs);
     }
+    else if (mode == "rule-reads")
+    {
+        await RuleReadControls.RunAsync(inputs);
+    }
     else
     {
         await AdministrationControls.RunAsync(inputs);
@@ -48,13 +52,13 @@ return await SdkCustody.RunAsync(args, async arguments =>
         nonce = Environment.GetEnvironmentVariable("SWITCHYARD_SDK_NONCE"),
         selector = inputs.Selector,
         transport = mode is "queue-definitions" or "topic-definitions" or "subscription-definitions"
-            or "queue-delete" or "subscription-delete" or "topic-delete"
+            or "queue-delete" or "subscription-delete" or "topic-delete" or "rule-reads"
             ? "pinned-loopback-https" : "in-memory-no-network",
         response_evidence = mode switch
         {
             "subscription-get" => "rust-test-https-captures-in-memory-sdk-controls",
             "queue-definitions" or "topic-definitions" or "subscription-definitions"
-                or "queue-delete" or "subscription-delete" or "topic-delete" => "live-task-owned-atom-https-owner",
+                or "queue-delete" or "subscription-delete" or "topic-delete" or "rule-reads" => "live-task-owned-atom-https-owner",
             _ => "synthetic-fixtures",
         },
         fixture_inputs = inputs.Fingerprints,

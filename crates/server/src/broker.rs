@@ -22,14 +22,15 @@ use std::{
 };
 
 use admin_api::{
-    EntityTarget, ServiceError, UnsupportedFeature, atom::queue::QueueWrite,
-    atom::subscription::SubscriptionWrite, atom::topic::TopicWrite,
+    EntityTarget, ServiceError, UnsupportedFeature,
+    atom::queue::QueueWrite,
+    atom::{https::Refusal, rules::RuleQuery, subscription::SubscriptionWrite, topic::TopicWrite},
 };
 use cluster::consensus::driver::primary::{PrimaryError, PrimaryRouter};
 use domain::{
     AdminCatalogCursor, AdminCatalogEntry, AdminCatalogKind, AdminCatalogPage, CommandKind,
     CommandOutcome, EntityBinding, EntityBindingKind, EntityPath, NamespaceName, QueueConfig,
-    QueueTransaction, SubscriptionConfig, SubscriptionName, Timestamp, TopicConfig,
+    QueueTransaction, RuleDefinition, SubscriptionConfig, SubscriptionName, Timestamp, TopicConfig,
 };
 use storage::StateStore;
 use thiserror::Error;
@@ -75,6 +76,13 @@ enum Request {
         name: SubscriptionName,
         write: SubscriptionWrite,
         reply: flume::Sender<Result<SubscriptionConfig, AdminError>>,
+    },
+    AtomRuleRead {
+        namespace: NamespaceName,
+        topic: EntityPath,
+        subscription: SubscriptionName,
+        query: RuleQuery,
+        reply: flume::Sender<Result<Vec<RuleDefinition>, Refusal>>,
     },
     AdminGet {
         namespace: NamespaceName,
@@ -357,6 +365,26 @@ impl BrokerHandle {
             .recv_async()
             .await
             .map_err(|_| ServiceError::Backend(SubmitError::BrokerStopped))?
+    }
+
+    pub(crate) async fn atom_rule_read(
+        &self,
+        namespace: NamespaceName,
+        topic: EntityPath,
+        subscription: SubscriptionName,
+        query: RuleQuery,
+    ) -> Result<Vec<RuleDefinition>, Refusal> {
+        let (reply, result) = flume::bounded(1);
+        self.enqueue(Request::AtomRuleRead {
+            namespace,
+            topic,
+            subscription,
+            query,
+            reply,
+        })
+        .await
+        .map_err(|_| Refusal::Retiring)?;
+        result.recv_async().await.map_err(|_| Refusal::Retiring)?
     }
 
     pub(crate) async fn admin_get(
@@ -681,6 +709,20 @@ impl Broker {
                             let _ = reply.send(
                                 proposer.atom_subscription_write(&namespace, &topic, name, write),
                             );
+                        }
+                        Request::AtomRuleRead {
+                            namespace,
+                            topic,
+                            subscription,
+                            query,
+                            reply,
+                        } => {
+                            let _ = reply.send(proposer.atom_rule_read(
+                                &namespace,
+                                &topic,
+                                &subscription,
+                                query,
+                            ));
                         }
                         Request::AdminGet {
                             namespace,

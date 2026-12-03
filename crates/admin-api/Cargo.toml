@@ -13,6 +13,7 @@ workload-tls = ["auth/workload-tls"]
 [dependencies]
 auth.workspace = true
 domain.workspace = true
+message-content.workspace = true
 bytes = "1"
 http-body = "1"
 http-body-util = "0.1"
@@ -27,6 +28,7 @@ rustls-pemfile.workspace = true
 serde.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
+time = "0.3"
 tonic.workspace = true
 tonic-prost.workspace = true
 
