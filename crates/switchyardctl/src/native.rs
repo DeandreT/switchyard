@@ -62,6 +62,14 @@ enum EntityCommand {
         path: String,
     },
     List(Paging),
+    Update {
+        path: String,
+        #[command(flatten)]
+        options: PatchOptions,
+    },
+    Delete {
+        path: String,
+    },
 }
 #[derive(Debug, Args)]
 pub struct SubscriptionCommands {
@@ -82,6 +90,16 @@ enum SubscriptionCommand {
     },
     /// List explicit subscriptions across topics in this namespace.
     List(Paging),
+    Update {
+        topic: String,
+        name: String,
+        #[command(flatten)]
+        options: PatchOptions,
+    },
+    Delete {
+        topic: String,
+        name: String,
+    },
 }
 
 #[derive(Debug, Default, Args)]
@@ -98,7 +116,28 @@ pub struct Options {
     requires_session: Option<bool>,
     #[arg(long, action = clap::ArgAction::Set)]
     requires_duplicate_detection: Option<bool>,
-    /// Zero retains the native API's default-history meaning.
+    /// Duplicate-detection history in milliseconds.
+    #[arg(long)]
+    duplicate_detection_history_millis: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+pub struct PatchOptions {
+    #[arg(long)]
+    default_ttl_millis: Option<u64>,
+    /// Remove the existing default TTL limit.
+    #[arg(long, conflicts_with = "default_ttl_millis")]
+    unlimited_default_ttl: bool,
+    #[arg(long)]
+    lock_duration_millis: Option<u64>,
+    #[arg(long)]
+    max_delivery_count: Option<u32>,
+    #[arg(long)]
+    max_message_bytes: Option<u64>,
+    #[arg(long, action = clap::ArgAction::Set)]
+    requires_session: Option<bool>,
+    #[arg(long, action = clap::ArgAction::Set)]
+    requires_duplicate_detection: Option<bool>,
     #[arg(long)]
     duplicate_detection_history_millis: Option<u64>,
 }
@@ -141,6 +180,8 @@ pub enum Operation {
     Create(Kind, Address, Options),
     Get(Kind, Address),
     List(Kind, Paging),
+    Update(Kind, Address, PatchOptions),
+    Delete(Kind, Address),
 }
 pub struct Address {
     path: String,
@@ -171,6 +212,10 @@ impl EntityCommands {
             }
             EntityCommand::Get { path } => Operation::Get(kind, Address::entity(path)),
             EntityCommand::List(paging) => Operation::List(kind, paging),
+            EntityCommand::Update { path, options } => {
+                Operation::Update(kind, Address::entity(path), options)
+            }
+            EntityCommand::Delete { path } => Operation::Delete(kind, Address::entity(path)),
         }
     }
 }
@@ -190,6 +235,18 @@ impl SubscriptionCommands {
                 Operation::Get(Kind::Subscription, Address::subscription(topic, name))
             }
             SubscriptionCommand::List(paging) => Operation::List(Kind::Subscription, paging),
+            SubscriptionCommand::Update {
+                topic,
+                name,
+                options,
+            } => Operation::Update(
+                Kind::Subscription,
+                Address::subscription(topic, name),
+                options,
+            ),
+            SubscriptionCommand::Delete { topic, name } => {
+                Operation::Delete(Kind::Subscription, Address::subscription(topic, name))
+            }
         }
     }
 }
@@ -269,7 +326,7 @@ fn rpc_error(status: tonic::Status) -> String {
         tonic::Code::Unimplemented => "requested entity option or operation is unsupported",
         tonic::Code::FailedPrecondition => "server precondition refused the operation",
         tonic::Code::DeadlineExceeded => {
-            "RPC deadline exceeded; a submitted create may have completed"
+            "RPC deadline exceeded; a submitted mutation may have completed"
         }
         tonic::Code::ResourceExhausted => "server capacity or response limit reached",
         _ => "server could not complete the operation",
@@ -303,6 +360,12 @@ impl Output {
         self.append(
             &serde_json::to_vec(&entity_json(entity))
                 .map_err(|_| "cannot encode entity output".to_owned())?,
+        )
+    }
+    fn operation(&mut self, result: wire::Operation) -> Result<(), String> {
+        self.append(
+            &serde_json::to_vec(&json!({"state": result.state}))
+                .map_err(|_| "cannot encode operation output".to_owned())?,
         )
     }
 }
@@ -369,6 +432,31 @@ pub fn run(connection: Connection, operation: Operation) -> Result<(), String> {
                     if entity.kind != kind.wire() as i32 { return Err("entity exists with a different kind than requested".into()); }
                     output.entity(entity)?;
                 }
+                Operation::Update(kind, address, options) => {
+                    use wire::update_entity_request::DefaultTtl;
+                    let default_ttl = if options.unlimited_default_ttl {
+                        Some(DefaultTtl::UnlimitedDefaultTtl(true))
+                    } else {
+                        options.default_ttl_millis.map(DefaultTtl::DefaultTtlMillis)
+                    };
+                    let body = wire::UpdateEntityRequest {
+                        namespace, path: address.path, kind: kind.wire() as i32,
+                        subscription_topic: address.topic, subscription_name: address.name,
+                        default_ttl, lock_duration_millis: options.lock_duration_millis,
+                        max_delivery_count: options.max_delivery_count, max_message_bytes: options.max_message_bytes,
+                        requires_session: options.requires_session, requires_duplicate_detection: options.requires_duplicate_detection,
+                        duplicate_detection_history_millis: options.duplicate_detection_history_millis,
+                        ..Default::default()
+                    };
+                    output.operation(client.update_entity(request(body, &authorization)).await.map_err(rpc_error)?.into_inner())?;
+                }
+                Operation::Delete(kind, address) => {
+                    let body = wire::DeleteEntityRequest {
+                        namespace, path: address.path, kind: kind.wire() as i32,
+                        subscription_topic: address.topic, subscription_name: address.name,
+                    };
+                    output.operation(client.delete_entity(request(body, &authorization)).await.map_err(rpc_error)?.into_inner())?;
+                }
                 Operation::List(kind, paging) => {
                     let mut continuation = match paging.continuation {
                         Some(encoded) if encoded.len() <= MAX_CURSOR * 4 / 3 + 4 => Some(STANDARD.decode(encoded).map_err(|_| "invalid base64 continuation")?),
@@ -401,7 +489,7 @@ pub fn run(connection: Connection, operation: Operation) -> Result<(), String> {
             }
             output.append(b"\n")?;
             Ok::<_, String>(output.bytes)
-        }).await.map_err(|_| "command deadline exceeded; a submitted create may have completed".to_owned())?
+        }).await.map_err(|_| "command deadline exceeded; a submitted mutation may have completed".to_owned())?
     });
     // Tokio's DNS resolver can be a blocking OS call. After the operation's
     // deadline, runtime Drop must not wait indefinitely for that worker. This

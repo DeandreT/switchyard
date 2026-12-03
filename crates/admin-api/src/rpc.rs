@@ -8,7 +8,7 @@ use auth::{JwtError, JwtPolicy, Permission, ResourceScope};
 use domain::AdminCatalogError;
 use tonic::{Request, Response, Status, metadata::MetadataMap};
 
-use crate::{EntityBackend, EntityService, ServiceError, wire};
+use crate::{EntityBackend, EntityRetirementOutcome, EntityService, ServiceError, wire};
 
 /// A deliberately small, public-safe classification, never a backend's message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -292,12 +292,52 @@ where
         Ok(Response::new(page.try_into()?))
     }
 
+    async fn update_entity(
+        &self,
+        request: Request<wire::UpdateEntityRequest>,
+    ) -> Result<Response<wire::Operation>, Status> {
+        self.authorize(request.metadata())?;
+        if !self.service.supports_lifecycle() {
+            return Err(Status::unimplemented("entity update unsupported"));
+        }
+        let (request, options) = conversion::update(request.into_inner())?;
+        self.service
+            .update(request, options)
+            .await
+            .map_err(|e| self.status(e))?;
+        Ok(Response::new(operation("updated")))
+    }
+
     async fn delete_entity(
         &self,
         request: Request<wire::DeleteEntityRequest>,
     ) -> Result<Response<wire::Operation>, Status> {
         self.authorize(request.metadata())?;
-        Err(Status::unimplemented("entity deletion unsupported"))
+        if !self.service.supports_lifecycle() {
+            return Err(Status::unimplemented("entity deletion unsupported"));
+        }
+        match self
+            .service
+            .delete(request.into_inner().try_into()?)
+            .await
+            .map_err(|e| self.status(e))?
+        {
+            // A successful reply proves the hide, not eventual cleanup completion.
+            EntityRetirementOutcome::Hidden => Ok(Response::new(operation("hidden"))),
+            EntityRetirementOutcome::WaitingForSubscription => Err(Status::failed_precondition(
+                "a subscription retirement is still in progress",
+            )),
+            EntityRetirementOutcome::Unknown => Err(Status::internal(
+                "retirement may have committed; do not automatically resubmit",
+            )),
+        }
+    }
+}
+
+fn operation(state: &str) -> wire::Operation {
+    wire::Operation {
+        state: state.into(),
+        ..Default::default()
     }
 }
 

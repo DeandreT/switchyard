@@ -137,6 +137,10 @@ struct Arguments {
     #[arg(long)]
     admin_listen: Option<SocketAddr>,
 
+    /// Enable ordinary local Update and resumable Delete on the native listener.
+    #[arg(long, requires = "admin_listen", conflicts_with = "local_replication")]
+    admin_entity_lifecycle: bool,
+
     /// PEM certificate chain for the native administration listener.
     #[arg(long, value_name = "PATH")]
     admin_tls_certificate: Option<PathBuf>,
@@ -578,9 +582,21 @@ fn run() -> Result<(), StartupError> {
     );
     // Preserve standalone startup custody: a bind failure still tears down
     // the already-started timer and broker within the shutdown budget.
-    let mut broker = standalone.map(|state| match state {
-        NodeState::Memory(machine) => Broker::spawn(LocalProposer::new(machine, SystemClock)),
-        NodeState::Durable(machine) => Broker::spawn(LocalProposer::new(machine, SystemClock)),
+    let mut broker = standalone.map(|state| match (state, arguments.admin_entity_lifecycle) {
+        (NodeState::Memory(machine), false) => {
+            Broker::spawn(LocalProposer::new(machine, SystemClock))
+        }
+        (NodeState::Durable(machine), false) => {
+            Broker::spawn(LocalProposer::new(machine, SystemClock))
+        }
+        (NodeState::Memory(machine), true) => Broker::spawn_with_admin_retirement(
+            LocalProposer::new(machine, SystemClock),
+            namespace.clone(),
+        ),
+        (NodeState::Durable(machine), true) => Broker::spawn_with_admin_retirement(
+            LocalProposer::new(machine, SystemClock),
+            namespace.clone(),
+        ),
     });
     let sweep_interval = Duration::from_millis(arguments.sweep_interval_millis);
     let mut timer = broker

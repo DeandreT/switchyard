@@ -51,14 +51,17 @@ pub enum RetirementError {
 }
 
 impl BrokerHandle {
+    pub(crate) fn native_lifecycle_namespace(&self) -> Option<&NamespaceName> {
+        self.retirement_namespace
+            .as_ref()
+            .filter(|_| self.allows_native_admin_create())
+    }
+
     pub(crate) fn require_admin_retirement_scope(
         &self,
         namespace: &NamespaceName,
     ) -> Result<(), RetirementError> {
-        if !self.allows_native_admin_create() {
-            return Err(RetirementError::Unsupported);
-        }
-        match self.retirement_namespace.as_ref() {
+        match self.native_lifecycle_namespace() {
             None => Err(RetirementError::Unsupported),
             Some(scope) if scope != namespace => Err(RetirementError::ForeignNamespace),
             Some(_) => Ok(()),

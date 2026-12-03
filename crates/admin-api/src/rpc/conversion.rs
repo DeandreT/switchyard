@@ -1,9 +1,10 @@
-use domain::AdminCatalogKind;
+use domain::{AdminCatalogKind, QueueTimeToLiveUpdate};
 use tonic::Status;
 
 use crate::{
-    CreateEntityRequest, EntityAddress, EntityDefinition, EntityKind, EntityOptions, EntityPage,
-    EntityProfile, GetEntityRequest, ListEntitiesRequest, wire,
+    CreateEntityRequest, EntityAddress, EntityDefinition, EntityKind, EntityLifecycleRequest,
+    EntityOptions, EntityPage, EntityProfile, EntityUpdateOptions, GetEntityRequest,
+    ListEntitiesRequest, wire,
 };
 
 use super::{internal, invalid};
@@ -22,16 +23,20 @@ fn address(
     }
 }
 
+fn kind(value: i32) -> Result<EntityKind, Status> {
+    match wire::EntityKind::try_from(value) {
+        Ok(wire::EntityKind::Queue) => Ok(EntityKind::Queue),
+        Ok(wire::EntityKind::Topic) => Ok(EntityKind::Topic),
+        Ok(wire::EntityKind::Subscription) => Ok(EntityKind::Subscription),
+        _ => Err(invalid()),
+    }
+}
+
 impl TryFrom<wire::CreateEntityRequest> for CreateEntityRequest {
     type Error = Status;
 
     fn try_from(value: wire::CreateEntityRequest) -> Result<Self, Status> {
-        let kind = match wire::EntityKind::try_from(value.kind) {
-            Ok(wire::EntityKind::Queue) => EntityKind::Queue,
-            Ok(wire::EntityKind::Topic) => EntityKind::Topic,
-            Ok(wire::EntityKind::Subscription) => EntityKind::Subscription,
-            _ => return Err(invalid()),
-        };
+        let kind = kind(value.kind)?;
         Ok(Self {
             namespace: value.namespace,
             address: address(
@@ -59,6 +64,65 @@ impl TryFrom<wire::CreateEntityRequest> for CreateEntityRequest {
                 max_size_bytes: value.max_size_bytes,
                 used_logical_bytes: value.used_logical_bytes,
             },
+        })
+    }
+}
+
+pub(super) fn update(
+    value: wire::UpdateEntityRequest,
+) -> Result<(EntityLifecycleRequest, EntityUpdateOptions), Status> {
+    use wire::update_entity_request::DefaultTtl;
+
+    let request = EntityLifecycleRequest {
+        namespace: value.namespace,
+        kind: kind(value.kind)?,
+        address: address(
+            value.path,
+            value.subscription_topic,
+            value.subscription_name,
+        )?,
+    };
+    let default_time_to_live_millis = match value.default_ttl {
+        None => None,
+        Some(DefaultTtl::DefaultTtlMillis(millis)) => {
+            Some(QueueTimeToLiveUpdate::Finite { millis })
+        }
+        Some(DefaultTtl::UnlimitedDefaultTtl(true)) => Some(QueueTimeToLiveUpdate::Unlimited),
+        Some(DefaultTtl::UnlimitedDefaultTtl(false)) => return Err(invalid()),
+    };
+    Ok((
+        request,
+        EntityUpdateOptions {
+            default_time_to_live_millis,
+            lock_duration_millis: value.lock_duration_millis,
+            max_delivery_count: value.max_delivery_count,
+            max_message_bytes: value
+                .max_message_bytes
+                .map(usize::try_from)
+                .transpose()
+                .map_err(|_| invalid())?,
+            requires_session: value.requires_session,
+            requires_duplicate_detection: value.requires_duplicate_detection,
+            duplicate_detection_history_millis: value.duplicate_detection_history_millis,
+            max_size_bytes: value.max_size_bytes,
+            used_logical_bytes: value.used_logical_bytes,
+            placement_group_id: value.placement_group_id,
+        },
+    ))
+}
+
+impl TryFrom<wire::DeleteEntityRequest> for EntityLifecycleRequest {
+    type Error = Status;
+
+    fn try_from(value: wire::DeleteEntityRequest) -> Result<Self, Status> {
+        Ok(Self {
+            namespace: value.namespace,
+            kind: kind(value.kind)?,
+            address: address(
+                value.path,
+                value.subscription_topic,
+                value.subscription_name,
+            )?,
         })
     }
 }

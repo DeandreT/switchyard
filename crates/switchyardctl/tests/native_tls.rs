@@ -18,13 +18,14 @@ use admin_api::wire::{
     entity_service_server::{EntityService, EntityServiceServer},
 };
 use auth::{JwtPolicy, ResourceScope};
-use domain::{NamespaceName, StateMachine};
+use domain::{CommandKind, CommandOutcome, EntityPath, NamespaceName, StateMachine};
 use jwt_fixture::{ROOT, claims, policy, sign};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use serde_json::Value;
 use server::{
     AdminListenerService, AdminRetirement, AdminTlsConfig, Broker, LocalProposer, SystemClock,
 };
+use storage::{MemoryStore, StateStore};
 use tempfile::TempDir;
 use tokio::{net::TcpListener, task::JoinHandle};
 use tonic::{
@@ -137,9 +138,14 @@ struct Real {
     retirement: AdminRetirement,
     task: JoinHandle<AdminListenerService>,
     broker: Broker,
+    store: MemoryStore,
 }
 impl Real {
     async fn start() -> Result<Self> {
+        Self::with_lifecycle(false).await
+    }
+
+    async fn with_lifecycle(enabled: bool) -> Result<Self> {
         let CertifiedKey { cert, key_pair } =
             generate_simple_self_signed(vec!["localhost".into()])?;
         let config = AdminTlsConfig::new(
@@ -150,19 +156,17 @@ impl Real {
             JwtPolicy::from_json(&policy().to_string())?,
             ResourceScope::parse(ROOT)?,
         )?;
-        let broker = Broker::spawn(LocalProposer::new(
-            StateMachine::new(storage::MemoryStore::default()),
-            SystemClock,
-        ));
+        let namespace = NamespaceName::new("tenant")?;
+        let store = MemoryStore::default();
+        let proposer = LocalProposer::new(StateMachine::new(store.clone()), SystemClock);
+        let broker = if enabled {
+            Broker::spawn_with_admin_retirement(proposer, namespace.clone())
+        } else {
+            Broker::spawn(proposer)
+        };
         let socket = TcpListener::bind("127.0.0.1:0").await?;
         let files = Files::new(&cert.pem(), socket.local_addr()?.port())?;
-        let mut admin = AdminListenerService::new(
-            socket,
-            config,
-            broker.handle(),
-            NamespaceName::new("tenant")?,
-            WAIT,
-        );
+        let mut admin = AdminListenerService::new(socket, config, broker.handle(), namespace, WAIT);
         let retirement = admin.retirement_handle();
         let task = tokio::spawn(async move {
             admin.serve().await;
@@ -173,6 +177,7 @@ impl Real {
             retirement,
             task,
             broker,
+            store,
         })
     }
     async fn finish(self) -> Result {
@@ -183,6 +188,85 @@ impl Real {
         drop((admin, self.broker));
         Ok(())
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawned_lifecycle_updates_and_hides_the_exact_kind_over_tls() -> Result {
+    let real = Real::with_lifecycle(true).await?;
+    let cli = &real.files;
+    cli.ok(&[
+        "queue",
+        "create",
+        "orders",
+        "--default-ttl-millis",
+        "120000",
+    ])
+    .await?;
+    let handle = real.broker.handle();
+    let namespace = NamespaceName::new("tenant")?;
+    let path = EntityPath::new("orders")?;
+    let binding = handle.bind_entity(namespace.clone(), path.clone()).await?;
+    let CommandOutcome::Sent { sequence } = handle
+        .submit(
+            namespace.clone(),
+            path.clone(),
+            CommandKind::Send {
+                message_id: "retained".into(),
+                body: b"before update".to_vec(),
+                time_to_live_millis: None,
+                session_id: None,
+                scheduled_enqueue_at: None,
+                envelope: None,
+            },
+        )
+        .await?
+    else {
+        panic!("ordinary queue did not retain the message")
+    };
+    let key = domain::keys::message(&namespace, &path, sequence);
+    let prior = real.store.get(&key)?.expect("retained message");
+    assert!(domain::codec::message::decode(&prior)?.expires_at.is_some());
+    let updated = cli
+        .ok(&[
+            "queue",
+            "update",
+            "orders",
+            "--unlimited-default-ttl",
+            "--max-delivery-count",
+            "7",
+        ])
+        .await?;
+    assert_eq!(updated["state"], "updated");
+    let definition = cli.ok(&["queue", "get", "orders"]).await?;
+    assert!(definition["default_ttl_millis"].is_null());
+    assert_eq!(definition["max_delivery_count"], 7);
+    assert_eq!(real.store.get(&key)?, Some(prior));
+    cli.fail(&["topic", "delete", "orders"], "not found")
+        .await?;
+    let hidden = cli.ok(&["queue", "delete", "orders"]).await?;
+    assert_eq!(hidden["state"], "hidden");
+    cli.fail(&["queue", "get", "orders"], "not found").await?;
+    let machine = StateMachine::new(real.store.clone());
+    tokio::time::timeout(WAIT, async {
+        while !machine.retirement_complete(&binding)? {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<_, domain::BrokerError>(())
+    })
+    .await??;
+    let recreated = cli.ok(&["queue", "create", "orders"]).await?;
+    let new_binding = handle.bind_entity(namespace, path).await?;
+    assert_eq!(new_binding.generation(), binding.generation() + 1);
+    assert!(matches!(
+        admin_api::EntityBackend::retire(&handle, binding).await,
+        Err(admin_api::ServiceError::Backend(
+            server::SubmitError::Propose(server::ProposeError::Broker(
+                domain::BrokerError::StaleEntityBinding
+            ))
+        ))
+    ));
+    assert_eq!(cli.ok(&["queue", "get", "orders"]).await?, recreated);
+    real.finish().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -401,6 +485,13 @@ impl EntityService for Script {
     ) -> std::result::Result<Response<wire::Entity>, Status> {
         Err(Status::unimplemented("test paging service"))
     }
+    async fn update_entity(
+        &self,
+        _: Request<wire::UpdateEntityRequest>,
+    ) -> Result<Response<wire::Operation>, Status> {
+        Err(Status::unimplemented("unused scripted update"))
+    }
+
     async fn delete_entity(
         &self,
         _: Request<wire::DeleteEntityRequest>,

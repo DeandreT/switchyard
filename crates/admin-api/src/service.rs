@@ -5,12 +5,16 @@ use std::{error::Error, fmt, future::Future};
 
 use domain::{
     AdminCatalogCursor, AdminCatalogEntry, AdminCatalogError, AdminCatalogKind, AdminCatalogPage,
-    CommandKind, CommandOutcome, EntityPath, IdentifierError, MAX_ADMIN_CATALOG_PAGE,
-    NamespaceName, QueueConfig, SubscriptionConfig, SubscriptionName, TopicConfig,
+    CommandKind, CommandOutcome, EntityBinding, EntityPath, IdentifierError,
+    MAX_ADMIN_CATALOG_PAGE, NamespaceName, QueueConfig, SubscriptionConfig, SubscriptionName,
+    TopicConfig,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{EntityDefinition, EntityKind};
+
+mod lifecycle;
+pub use lifecycle::{EntityLifecycleRequest, EntityRetirementOutcome, EntityUpdateOptions};
 
 /// Subscription components are validated separately, never parsed as an ordinary
 /// path (their composite can legitimately exceed the ordinary path length limit).
@@ -205,6 +209,47 @@ pub trait EntityBackend: Clone + Send + Sync {
         after: Option<AdminCatalogCursor>,
         limit: usize,
     ) -> impl Future<Output = Result<AdminCatalogPage, ServiceError<Self::Error>>> + Send;
+
+    fn supports_lifecycle(&self) -> bool {
+        false
+    }
+
+    fn update(
+        &self,
+        _namespace: NamespaceName,
+        _entity: EntityPath,
+        _command: CommandKind,
+    ) -> impl Future<Output = Result<CommandOutcome, ServiceError<Self::Error>>> + Send {
+        async {
+            Err(ServiceError::Unsupported(
+                UnsupportedFeature::DefinitionProfile,
+            ))
+        }
+    }
+
+    fn bind_retirement(
+        &self,
+        _namespace: NamespaceName,
+        _path: EntityPath,
+    ) -> impl Future<Output = Result<EntityBinding, ServiceError<Self::Error>>> + Send {
+        async {
+            Err(ServiceError::Unsupported(
+                UnsupportedFeature::DefinitionProfile,
+            ))
+        }
+    }
+
+    fn retire(
+        &self,
+        _binding: EntityBinding,
+    ) -> impl Future<Output = Result<EntityRetirementOutcome, ServiceError<Self::Error>>> + Send
+    {
+        async {
+            Err(ServiceError::Unsupported(
+                UnsupportedFeature::DefinitionProfile,
+            ))
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

@@ -2,9 +2,9 @@
 
 Native administration uses the generated `switchyard.admin.v1` EntityService
 client over certificate- and hostname-verified HTTPS/h2. It supports Create,
-Get and List for queues, topics and explicit subscriptions. The server must
-already have its opt-in administration listener configured. No token signing,
-AMQP CBS activation, Delete/Update, Atom or other native services are provided.
+Get and List for queues, topics and explicit subscriptions. Update and Delete
+require the server's opt-in `--admin-entity-lifecycle` setting. No token signing,
+AMQP CBS activation, Atom or other native services are provided.
 
 Supply an HTTPS **origin**, logical namespace, PEM trust-anchor file and a
 regular token file containing one namespace-root Manage JWT. The endpoint host,
@@ -43,6 +43,12 @@ Use `queue get PATH`, `topic get PATH` or `subscription get TOPIC NAME`.
 Get refuses a returned entity of a different kind than the command requested.
 `subscription list` selects explicit subscriptions across topics.
 
+Use the same addresses with `update` or `delete`. Update only changes
+supplied fields; use `--unlimited-default-ttl` to clear the default lifetime.
+The successful state `updated` acknowledges the patch. Delete returns `hidden`
+when the definition is no longer visible; bounded cleanup may still be in
+progress. Neither response is a job handle.
+
 Successful commands emit one JSON object. Unavailable entity fields are `null`,
 not invented zero values. List emits `{"entities":[...],"continuation":null}`
 only after the whole traversal succeeds. Page size is 1–100 (default 100), and
@@ -54,7 +60,8 @@ capped at 1 MiB. JSON output is capped by `--max-output-bytes` (default 4 MiB,
 range 1 KiB–16 MiB), and `--timeout-secs` bounds the entire network operation,
 including connection and all pages (default 30, range 1–300). Budget exhaustion,
 deadline, cursor cycle or RPC error returns nonzero with no partial catalog on
-stdout. A failed/timed-out Create can still have committed: Get before retrying.
+stdout. A failed or timed-out mutation can still have committed. Check the
+current state before retrying, especially if another operator can recreate a name.
 Errors preserve the server's status classification without echoing peer
 messages, metadata, token contents or transport Debug output.
 

@@ -6,18 +6,19 @@ mod subscription_delete;
 mod topic_delete;
 
 use admin_api::{
-    EntityBackend, EntityService, EntityTarget, ServiceError, UnsupportedFeature,
+    EntityBackend, EntityRetirementOutcome, EntityService, EntityTarget, ServiceError,
+    UnsupportedFeature,
     atom::queue::{QueueBackend, QueueWrite},
     atom::subscription::{SubscriptionBackend, SubscriptionWrite},
     atom::topic::{TopicBackend, TopicWrite},
 };
 use domain::{
     AdminCatalogCursor, AdminCatalogEntry, AdminCatalogKind, AdminCatalogPage, CommandKind,
-    CommandOutcome, EntityPath, NamespaceName, QueueConfig, SubscriptionConfig, SubscriptionName,
-    TopicConfig,
+    CommandOutcome, EntityBinding, EntityPath, NamespaceName, QueueConfig, SubscriptionConfig,
+    SubscriptionName, TopicConfig,
 };
 
-use crate::{BrokerHandle, SubmitError};
+use crate::{BrokerHandle, ProposeError, RetirementError, RetirementStart, SubmitError};
 
 pub type AdminService = EntityService<BrokerHandle>;
 pub type AdminError = ServiceError<SubmitError>;
@@ -57,6 +58,76 @@ impl EntityBackend for BrokerHandle {
         limit: usize,
     ) -> Result<AdminCatalogPage, AdminError> {
         self.admin_list(namespace, kind, after, limit).await
+    }
+
+    fn supports_lifecycle(&self) -> bool {
+        self.native_lifecycle_namespace().is_some()
+    }
+
+    async fn update(
+        &self,
+        namespace: NamespaceName,
+        path: EntityPath,
+        command: CommandKind,
+    ) -> Result<CommandOutcome, AdminError> {
+        require_lifecycle_scope(self, &namespace)?;
+        self.submit(namespace, path, command)
+            .await
+            .map_err(lifecycle_error)
+    }
+
+    async fn bind_retirement(
+        &self,
+        namespace: NamespaceName,
+        path: EntityPath,
+    ) -> Result<EntityBinding, AdminError> {
+        require_lifecycle_scope(self, &namespace)?;
+        self.bind_entity(namespace, path)
+            .await
+            .map_err(lifecycle_error)
+    }
+
+    async fn retire(&self, binding: EntityBinding) -> Result<EntityRetirementOutcome, AdminError> {
+        require_lifecycle_scope(self, binding.namespace())?;
+        match self.admin_retire(binding.kind(), binding).await {
+            Ok(RetirementStart::Hidden(_)) => Ok(EntityRetirementOutcome::Hidden),
+            Ok(RetirementStart::WaitingForSubscription { .. }) => {
+                Ok(EntityRetirementOutcome::WaitingForSubscription)
+            }
+            Err(RetirementError::BrokerStopped) => Ok(EntityRetirementOutcome::Unknown),
+            Err(RetirementError::Propose(error)) => Err(lifecycle_error(error.into())),
+            Err(RetirementError::KindMismatch | RetirementError::NotOwner) => {
+                Err(ServiceError::InvalidEntityPath)
+            }
+            Err(RetirementError::Unsupported | RetirementError::ForeignNamespace) => Err(
+                ServiceError::Unsupported(UnsupportedFeature::DefinitionProfile),
+            ),
+        }
+    }
+}
+
+fn require_lifecycle_scope(
+    handle: &BrokerHandle,
+    namespace: &NamespaceName,
+) -> Result<(), AdminError> {
+    match handle.native_lifecycle_namespace() {
+        Some(expected) if expected == namespace => Ok(()),
+        Some(expected) => Err(ServiceError::ForeignNamespace {
+            expected: expected.clone(),
+            actual: namespace.clone(),
+        }),
+        None => Err(ServiceError::Unsupported(
+            UnsupportedFeature::DefinitionProfile,
+        )),
+    }
+}
+
+fn lifecycle_error(error: SubmitError) -> AdminError {
+    match error {
+        SubmitError::Propose(ProposeError::Broker(
+            domain::BrokerError::CapacityStateUnsupported,
+        )) => ServiceError::Unsupported(UnsupportedFeature::Capacity),
+        error => ServiceError::Backend(error),
     }
 }
 

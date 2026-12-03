@@ -363,6 +363,14 @@ impl wire::entity_service_server::EntityService for OwnedRpc {
         self.call(async move { rpc.list_entities(request).await })
             .await
     }
+    async fn update_entity(
+        &self,
+        request: Request<wire::UpdateEntityRequest>,
+    ) -> Result<Response<wire::Operation>, Status> {
+        let rpc = self.rpc.clone();
+        self.call(async move { rpc.update_entity(request).await })
+            .await
+    }
     async fn delete_entity(
         &self,
         request: Request<wire::DeleteEntityRequest>,
@@ -412,7 +420,9 @@ pub fn classify(error: &SubmitError) -> BackendErrorKind {
             | BrokerError::SubscriptionConfig(_)
             | BrokerError::EntityPathReserved
             | BrokerError::DeadLetterQueueIsReserved => BackendErrorKind::InvalidArgument,
-            BrokerError::SubscriptionLimitExceeded { .. } => BackendErrorKind::FailedPrecondition,
+            BrokerError::SubscriptionLimitExceeded { .. } | BrokerError::StaleEntityBinding => {
+                BackendErrorKind::FailedPrecondition
+            }
             _ => BackendErrorKind::Internal,
         },
         _ => BackendErrorKind::Internal,
