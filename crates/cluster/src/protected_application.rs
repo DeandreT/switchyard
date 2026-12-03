@@ -1,6 +1,9 @@
 //! Exclusive non-serving application fixture. It persists a trusted local
 //! commitment, never runs Raft or admits peer traffic, and has no server bridge.
 
+mod rotation;
+pub use rotation::RotatingProtectedApplication;
+
 use std::{
     path::Path,
     sync::{Arc, Mutex},
@@ -114,7 +117,16 @@ impl ProtectedApplication {
             key,
         )
         .map_err(FixtureError::from)?;
-        let index = authority.attach(Arc::new(Mutex::new(storage)), true)?;
+        Self::bootstrap(authority, Arc::new(Mutex::new(storage)), identity, local)
+    }
+
+    fn bootstrap(
+        authority: LocalApplicationIndex,
+        storage: Arc<Mutex<FixtureStore>>,
+        identity: ConsensusIdentity,
+        local: u64,
+    ) -> Result<Self, ApplicationError> {
+        let index = authority.attach(storage, true)?;
         let consensus = ConsensusStore::bootstrap(
             ConsensusView(index.local_log_view(LogFamily::Consensus, true)),
             identity,
@@ -143,7 +155,22 @@ impl ProtectedApplication {
         )
         .map_err(FixtureError::from)?;
         let storage = Arc::new(Mutex::new(storage));
-        let index = authority.attach(Arc::clone(&storage), false)?;
+        let owner = Self::recover(authority, storage.clone(), identity, local)?;
+        storage
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?
+            .start_epoch(key)
+            .map_err(FixtureError::from)?;
+        Ok(owner)
+    }
+
+    fn recover(
+        authority: LocalApplicationIndex,
+        storage: Arc<Mutex<FixtureStore>>,
+        identity: ConsensusIdentity,
+        local: u64,
+    ) -> Result<Self, ApplicationError> {
+        let index = authority.attach(storage, false)?;
         let consensus = ConsensusStore::open(
             ConsensusView(index.local_log_view(LogFamily::Consensus, true)),
             identity,
@@ -152,11 +179,6 @@ impl ProtectedApplication {
         )?;
         let owner = Self::assemble(index, consensus)?;
         owner.validate_reopen()?;
-        storage
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned)?
-            .start_epoch(key)
-            .map_err(FixtureError::from)?;
         Ok(owner)
     }
 
