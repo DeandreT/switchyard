@@ -30,7 +30,14 @@ impl<S: StateStore> StateMachine<S> {
     ) -> Result<Option<QueueConfig>, BrokerError> {
         self.store()
             .get(&keys::queue_config(namespace, entity))?
-            .map(|raw| codec::queue::decode_endpoint(entity, &raw).map_err(BrokerError::from))
+            .map(|raw| {
+                codec::queue::decode_endpoint(entity, &raw).map_err(|error| match error {
+                    codec::queue::EndpointProfileError::Codec(error) => error.into(),
+                    codec::queue::EndpointProfileError::WrongEndpoint => {
+                        BrokerError::TopicTopologyCorrupt
+                    }
+                })
+            })
             .transpose()
     }
 

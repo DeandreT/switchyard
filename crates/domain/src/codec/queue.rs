@@ -13,12 +13,22 @@ pub const VALUE_FORMAT_V3: u8 = 3;
 // V4 is the separate capacity-owned profile, never an ordinary queue record.
 const SESSION_SUBSCRIPTION_PROFILE: u8 = 5;
 
+#[derive(Debug)]
+pub(crate) enum EndpointProfileError {
+    Codec(CodecError),
+    WrongEndpoint,
+}
+
+fn session_subscription(entity: &EntityPath, config: &QueueConfig) -> bool {
+    entity.is_subscription() && !entity.is_dead_letter_queue() && config.requires_session
+}
+
 pub(crate) fn encode_endpoint(
     entity: &EntityPath,
     config: &QueueConfig,
 ) -> Result<Vec<u8>, CodecError> {
     let inner = encode(config)?;
-    if entity.is_subscription() && !entity.is_dead_letter_queue() && config.requires_session {
+    if session_subscription(entity, config) {
         let mut bytes = vec![SESSION_SUBSCRIPTION_PROFILE];
         bytes.extend(inner);
         Ok(bytes)
@@ -32,13 +42,11 @@ pub(crate) fn encode_endpoint(
 pub(crate) fn decode_endpoint(
     entity: &EntityPath,
     bytes: &[u8],
-) -> Result<QueueConfig, CodecError> {
-    let inner = bytes
-        .strip_prefix(&[SESSION_SUBSCRIPTION_PROFILE])
-        .unwrap_or(bytes);
-    let config = decode(inner)?;
-    if encode_endpoint(entity, &config)? != bytes {
-        return Err(CodecError::Decode);
+) -> Result<QueueConfig, EndpointProfileError> {
+    let wrapped = bytes.strip_prefix(&[SESSION_SUBSCRIPTION_PROFILE]);
+    let config = decode(wrapped.unwrap_or(bytes)).map_err(EndpointProfileError::Codec)?;
+    if session_subscription(entity, &config) != wrapped.is_some() {
+        return Err(EndpointProfileError::WrongEndpoint);
     }
     Ok(config)
 }
