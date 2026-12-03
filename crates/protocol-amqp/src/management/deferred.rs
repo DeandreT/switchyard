@@ -10,7 +10,7 @@ use serde_amqp::{
     primitives::{Binary, OrderedMap, Symbol, Uuid},
 };
 
-use crate::Broker;
+use crate::{Broker, BrokerRejection};
 
 use super::{
     ASSOCIATED_LINK_NAME_PROPERTY, ConnectionManagement, ManagementResponse, SESSION_ID, map_body,
@@ -161,7 +161,7 @@ pub(super) async fn receive_by_sequence_number<B: Broker>(
         }
     }
     if staged {
-        return delete_staged(
+        let mut result = delete_staged(
             message_id,
             tracking_id,
             &binding,
@@ -172,6 +172,15 @@ pub(super) async fn receive_by_sequence_number<B: Broker>(
         )
         .await
         .unwrap_or(response);
+        // The uncertainty description adds wire metadata to the measured
+        // success. Preserve the error if a partial payload no longer fits.
+        if result.status_code != 200
+            && !matches!(result.body, Value::Null)
+            && reply_limit.is_some_and(|limit| super::response_size(&result) > limit)
+        {
+            result.body = Value::Null;
+        }
+        return result;
     }
     for delivery in deliveries {
         if delivery.lock.is_some() {
@@ -193,10 +202,9 @@ pub(super) async fn receive_by_sequence_number<B: Broker>(
 /// Deletes measured, locked deliveries of a staged receive-and-delete.
 ///
 /// Returns `None` when all were deleted, so the measured response stands.
-/// Otherwise only deleted messages are returned; the others keep their locks,
-/// so none is lost or duplicated. Each lock counted a delivery: on expiry it
-/// returns to the deferred set, or dead-letters with MaxDeliveryCountExceeded
-/// once that count reaches the queue's limit.
+/// On a definite refusal, only confirmed deletions are returned. On an
+/// unknown outcome, stop immediately and return an error with any confirmed
+/// deletions; never present the failed or unattempted items as delivered.
 async fn delete_staged<B: Broker>(
     message_id: MessageId,
     tracking_id: Option<String>,
@@ -241,6 +249,16 @@ async fn delete_staged<B: Broker>(
                         ),
                     )
                 });
+            }
+            Err(rejection @ BrokerRejection::MutationOutcomeUnknown) => {
+                let mut response =
+                    ManagementResponse::from_rejection(message_id, tracking_id, &rejection);
+                if !deleted.is_empty()
+                    && let Ok(entries) = encode_deliveries(&deleted)
+                {
+                    response.body = map_body(MESSAGES, Value::List(entries));
+                }
+                return Some(response);
             }
             Err(rejection) => {
                 failure.get_or_insert_with(|| {
@@ -606,6 +624,8 @@ mod tests {
     struct RecordingBroker {
         commands: Arc<Mutex<Vec<CommandKind>>>,
         rejection: Arc<Mutex<Option<crate::BrokerRejection>>>,
+        staged_deliveries: Vec<Delivery>,
+        unknown_completion: Option<SequenceNumber>,
     }
 
     impl RecordingBroker {
@@ -641,6 +661,8 @@ mod tests {
         {
             let commands = Arc::clone(&self.commands);
             let rejection = Arc::clone(&self.rejection);
+            let staged_deliveries = self.staged_deliveries.clone();
+            let unknown_completion = self.unknown_completion;
             async move {
                 commands
                     .lock()
@@ -655,7 +677,12 @@ mod tests {
                 }
                 let outcome = match &kind {
                     CommandKind::ReceiveDeferred { .. } => {
-                        CommandOutcome::DeferredReceived(Vec::new())
+                        CommandOutcome::DeferredReceived(staged_deliveries)
+                    }
+                    CommandKind::Complete { sequence, .. }
+                        if Some(*sequence) == unknown_completion =>
+                    {
+                        return Err(BrokerRejection::MutationOutcomeUnknown);
                     }
                     CommandKind::Complete { .. } => CommandOutcome::Completed,
                     CommandKind::Defer { .. } | CommandKind::DeferWithPatch { .. } => {
@@ -1017,6 +1044,73 @@ mod tests {
             envelope: None,
             origin: domain::DeliveryOrigin::Deferred,
         }
+    }
+
+    #[tokio::test]
+    async fn staged_delete_reports_unknown_after_a_known_completion() {
+        let broker = RecordingBroker {
+            staged_deliveries: (7..=9).map(|n| locked_delivery(n, n, 1_000)).collect(),
+            unknown_completion: Some(SequenceNumber::new(8)),
+            ..RecordingBroker::default()
+        };
+        let management = ConnectionManagement::new();
+        let mut request = receive_request(0);
+        request.body = body([
+            (
+                SEQUENCE_NUMBERS,
+                Value::Array(Array::from(vec![
+                    Value::Long(7),
+                    Value::Long(8),
+                    Value::Long(9),
+                ])),
+            ),
+            (RECEIVER_SETTLE_MODE, Value::Uint(0)),
+        ]);
+        let response = receive_by_sequence_number(
+            &request,
+            MessageId::Ulong(1),
+            None,
+            &NamespaceName::new("local").unwrap(),
+            &EntityPath::new("orders").unwrap(),
+            &broker,
+            &management,
+            super::super::ReplyRoute::Attached { limit: Some(4_096) },
+        )
+        .await;
+        assert_eq!(response.status_code, 500);
+        assert_eq!(response.error_condition, Some(crate::INTERNAL_ERROR));
+        assert!(
+            response
+                .status_description
+                .contains("do not automatically resubmit")
+        );
+
+        let mut confirmed = locked_delivery(7, 7, 1_000);
+        confirmed.lock = None;
+        assert_eq!(
+            response.body,
+            map_body(
+                MESSAGES,
+                Value::List(encode_deliveries(&[confirmed]).unwrap())
+            )
+        );
+        let commands = broker.commands();
+        let [
+            CommandKind::ReceiveDeferred { mode, .. },
+            CommandKind::Complete {
+                sequence: first, ..
+            },
+            CommandKind::Complete {
+                sequence: ambiguous,
+                ..
+            },
+        ] = commands.as_slice()
+        else {
+            panic!("expected a retained lock and exactly two original completions: {commands:?}");
+        };
+        assert_eq!(*mode, ReceiveMode::PeekLock);
+        assert_eq!(*first, SequenceNumber::new(7));
+        assert_eq!(*ambiguous, SequenceNumber::new(8));
     }
 
     #[tokio::test]
