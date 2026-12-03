@@ -261,7 +261,11 @@ impl<'a> TimerWorker<'a> {
         shutdown: &Shutdown,
         report: &mut SweepReport,
     ) -> Result<(), SubmitError> {
-        self.activate_scheduled(namespace, entity, shutdown, report)?;
+        // Sends to a dead-letter queue are refused and dead-letter moves enter
+        // ready. Do not spend an original on its permanently empty schedule.
+        if !entity.is_dead_letter_queue() {
+            self.activate_scheduled(namespace, entity, shutdown, report)?;
+        }
         self.expire_duplicate_history(namespace, entity, shutdown, report)?;
         self.expire_locks(namespace, entity, shutdown, report)?;
         self.expire_messages(namespace, entity, shutdown, report)?;
@@ -876,6 +880,67 @@ mod tests {
                 .sweep_once()?
                 .queues_swept,
             6
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dead_letter_sweep_skips_activation_and_still_expires_locks() -> Result<(), SubmitError> {
+        struct CountingClock {
+            clock: ManualClock,
+            samples: Arc<AtomicUsize>,
+        }
+
+        impl Clock for CountingClock {
+            fn now(&self) -> Timestamp {
+                self.samples.fetch_add(1, Ordering::Relaxed);
+                self.clock.now()
+            }
+        }
+
+        let clock = ManualClock::at(1_000);
+        let samples = Arc::new(AtomicUsize::new(0));
+        let broker = Broker::spawn(LocalProposer::new(
+            StateMachine::new(MemoryStore::default()),
+            CountingClock {
+                clock: clock.clone(),
+                samples: samples.clone(),
+            },
+        ));
+        let handle = broker.handle();
+        let namespace = NamespaceName::new("tenant").unwrap();
+        let queue = EntityPath::new("orders").unwrap();
+        let dead_letter = queue.dead_letter_queue().unwrap();
+        handle.submit_blocking(
+            namespace.clone(),
+            queue.clone(),
+            CommandKind::CreateQueue {
+                config: QueueConfig::default(),
+            },
+        )?;
+        send_expiring(&broker, &namespace, &queue, 1, 0)?;
+        let worker = TimerWorker::new(&handle);
+        assert_eq!(worker.sweep_once()?.messages_dead_lettered, 1);
+        let outcome = handle.submit_blocking(
+            namespace.clone(),
+            dead_letter.clone(),
+            CommandKind::Receive {
+                mode: ReceiveMode::PeekLock,
+                lock_duration_millis: Some(1_000),
+                session: None,
+            },
+        )?;
+        assert!(matches!(outcome, CommandOutcome::Received(Some(_))));
+
+        clock.advance(1_000);
+        let before = samples.load(Ordering::Relaxed);
+        let mut report = SweepReport::default();
+        worker.sweep_queue(&namespace, &dead_letter, &Shutdown::default(), &mut report)?;
+        assert_eq!(report.locks_returned_to_ready, 1);
+        assert_eq!(
+            samples.load(Ordering::Relaxed) - before,
+            4,
+            "only history and expiry commands may acquire an original in the shadow"
         );
         Ok(())
     }
