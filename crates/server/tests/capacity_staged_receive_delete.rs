@@ -21,7 +21,7 @@ use protocol_amqp::{AmqpListener, AmqpListenerExit, AmqpListenerRetirement};
 use server::{Broker, CapacityTestProposer, LocalProposer, ManualClock};
 use std::{
     error::Error,
-    future::poll_fn,
+    future::{Future, poll_fn},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
