@@ -213,9 +213,10 @@ pub(crate) fn validate_admission<S: StateStore>(
     owner: &CapacityOwner,
 ) -> Result<(), BrokerError> {
     let image = store.snapshot()?;
-    if store
-        .get(&keys::queue_config(owner.namespace(), owner.parent()))?
-        .is_some()
+    let profile = store.get(&keys::queue_config(owner.namespace(), owner.parent()))?;
+    if profile
+        .as_ref()
+        .is_some_and(|raw| raw.first() == Some(&capacity_fence::PROFILE_VERSION))
     {
         validate_owned_image(store, owner, image.entries()).map(|_| ())
     } else {

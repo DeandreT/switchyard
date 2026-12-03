@@ -481,7 +481,13 @@ fn prepare_create<S: StateStore>(
         OwnerImage::load(store, owner)?;
         return Err(BrokerError::QueueAlreadyExists.into());
     }
-    if raw_parent.is_none() {
+    // A real topic collision is handled by ordinary creation rather than
+    // confusing the topic's legitimate profile or state with orphan data.
+    if raw_parent.is_none()
+        && store
+            .get(&keys::topic_config(owner.namespace(), owner.parent()))?
+            .is_none()
+    {
         for endpoint in [owner.parent(), owner.shadow()] {
             if let Some(raw) = store.get(&keys::queue_counters(owner.namespace(), endpoint))? {
                 let counters: QueueCounters = codec::decode(&raw).map_err(|_| corrupt())?;

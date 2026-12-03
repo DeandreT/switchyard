@@ -7,9 +7,10 @@ use domain::{
     BrokerError, Command, CommandKind as C, CommandOutcome as O, DurableProposal, EntityPath,
     IndexedApplyError, IndexedApplyOutcome, MessageContent, MessageState, NamespaceName,
     QueueCapacity, QueueConfig, QueueConfigError, QueueConfigUpdate, RawMessage, ReceiveMode,
-    SequenceNumber, StateMachine, Timestamp,
+    SequenceNumber, StateMachine, Timestamp, TopicConfig,
     capacity_conservation::{CapacityHarness, CapacityIndexedHarness, TestOriginal},
     capacity_fence::CapacityIntent,
+    keys,
     retained_accounting::{CapacityOwner, keys::usage},
 };
 use sha2::{Digest, Sha256};
@@ -351,5 +352,88 @@ fn creation_refuses_unsupported_profiles_and_never_adopts_v7() -> Result {
     ));
     assert_eq!(store.snapshot()?, legacy);
     assert!(store.get(&usage(&owner))?.is_none());
+    Ok(())
+}
+
+#[test]
+fn indexed_admission_reopens_ordinary_same_name_without_adoption() -> Result {
+    use IndexedApplyOutcome::{AlreadyApplied, Applied, Refused};
+
+    let owner = owner()?;
+    let ordinary = |time, kind| {
+        TestOriginal::Ordinary(DurableProposal::unbound(Command::new(
+            owner.namespace().clone(),
+            owner.parent().clone(),
+            Timestamp::from_millis(time),
+            kind,
+        )))
+    };
+    let finite = TestOriginal::Owned(intent(&owner, 3, create(LIMIT))?);
+    for (create_ordinary, created, collision) in [
+        (
+            C::CreateQueue {
+                config: QueueConfig::default(),
+            },
+            O::QueueCreated,
+            BrokerError::QueueAlreadyExists,
+        ),
+        (
+            C::CreateTopic {
+                config: TopicConfig::default(),
+            },
+            O::TopicCreated,
+            BrokerError::EntityAlreadyExists,
+        ),
+    ] {
+        let provider = DurableProvider::temporary()?;
+        let store = provider.open()?;
+        let mut writer = CapacityIndexedHarness::open_for_admission(store.clone(), owner.clone())?;
+        assert_eq!(
+            writer.apply(1, &ordinary(1, create_ordinary))?,
+            Applied(created)
+        );
+        writer.apply(2, &ordinary(2, send("legacy", 1)))?;
+        let before = store.snapshot()?;
+        assert_eq!(writer.apply(3, &finite)?, Refused(collision));
+        let committed = store.snapshot()?;
+        checkpoint_only(&before, &committed);
+        assert!(store.get(&usage(&owner))?.is_none());
+        drop(writer);
+        drop(store);
+
+        let store = provider.open()?;
+        let mut writer = CapacityIndexedHarness::open_for_admission(store.clone(), owner.clone())?;
+        assert_eq!(writer.applied_index()?, 3);
+        assert_eq!(writer.apply(3, &finite)?, AlreadyApplied);
+        assert_eq!(store.snapshot()?, committed);
+        assert!(store.get(&usage(&owner))?.is_none());
+        let queued = match writer.apply(
+            4,
+            &ordinary(
+                4,
+                C::SendContent {
+                    content: raw("after-reopen", 1, true),
+                },
+            ),
+        )? {
+            Applied(O::Sent { sequence }) => sequence,
+            Applied(O::Published { sequences, .. }) => {
+                assert_eq!(sequences.len(), 1);
+                sequences[0]
+            }
+            outcome => panic!("unexpected ordinary send result: {outcome:?}"),
+        };
+        assert_eq!(queued, SequenceNumber::new(2));
+        drop(writer);
+
+        let key = keys::queue_counters(owner.namespace(), owner.parent());
+        store.apply(WriteBatch::default().put(key, vec![0xff]))?;
+        let malformed = store.snapshot()?;
+        assert!(matches!(
+            CapacityIndexedHarness::open_for_admission(store.clone(), owner.clone()),
+            Err(IndexedApplyError::Domain(BrokerError::CapacityStateCorrupt))
+        ));
+        assert_eq!(store.snapshot()?, malformed);
+    }
     Ok(())
 }
