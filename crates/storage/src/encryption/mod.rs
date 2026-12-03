@@ -10,6 +10,7 @@ use std::{collections::BTreeMap, path::Path};
 
 use thiserror::Error;
 
+use crate::durable::PROTECTED_FIXTURE_KEY_PREFIX;
 use crate::{FjallStore, Key, MemoryStore, Mutation, StateStore, StorageError, Value, WriteBatch};
 use codec::{DataKey, Epoch, KeyRef, MAX_KEY, MAX_VALUE, OVERHEAD, open_value};
 
@@ -21,7 +22,6 @@ pub(super) const MAX_EPOCHS: usize = 64;
 const MAX_ROWS: usize = 4096;
 const MAX_PHYSICAL_BYTES: usize = 32 * 1024 * 1024;
 const PAGE: usize = 32;
-const INVENTORY_PREFIX: &[u8] = b"key/";
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -185,7 +185,7 @@ impl FixtureStore {
         let mut historical = BTreeMap::new();
         for (address, wrapped) in inventory {
             let reference = address
-                .strip_prefix(INVENTORY_PREFIX)
+                .strip_prefix(PROTECTED_FIXTURE_KEY_PREFIX)
                 .ok_or(Error::Corrupt)?;
             let reference = KeyRef::decode(reference)?;
             historical.insert(reference, key.unwrap(&scope, reference, &wrapped)?);
@@ -236,7 +236,7 @@ impl FixtureStore {
             if let Some((address, wrapped)) = native.fixture_inventory()?.first() {
                 let reference = KeyRef::decode(
                     address
-                        .strip_prefix(INVENTORY_PREFIX)
+                        .strip_prefix(PROTECTED_FIXTURE_KEY_PREFIX)
                         .ok_or(Error::Corrupt)?,
                 )?;
                 key.unwrap(&self.scope, reference, wrapped)?;
@@ -246,7 +246,7 @@ impl FixtureStore {
             self.historical.contains_key(&reference)
         })?;
         if let Backend::Fjall(native) = &self.backend {
-            let mut address = INVENTORY_PREFIX.to_vec();
+            let mut address = PROTECTED_FIXTURE_KEY_PREFIX.to_vec();
             address.extend_from_slice(&epoch.reference.encode());
             self.retired = true;
             native.persist_fixture_key(address, wrapped)?;

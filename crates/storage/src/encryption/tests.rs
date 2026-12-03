@@ -132,7 +132,15 @@ fn durable_inventory_and_corruption_refuse_without_logical_writes() {
     reopened.apply(batch, |_| Ok(Record::Clock)).unwrap();
     let new_frame = reopened.ciphertext(b"a").unwrap().unwrap();
     assert_ne!(&new_frame[9..41], &first[9..41]);
+    assert_eq!(&first[41..53], &[0; 12]);
     assert_eq!(&new_frame[41..53], &[0; 12]);
+    // The encrypted payload, unlike its tag, is independent of the changed AAD.
+    // With identical plaintext and nonce the two writer keys must not yield
+    // the same ciphertext.
+    assert_ne!(
+        &new_frame[57..new_frame.len() - 16],
+        &first[57..first.len() - 16]
+    );
     drop(reopened);
 
     let mut modified = first.clone();
@@ -189,4 +197,61 @@ fn unprotected_directory_is_neither_adopted_nor_modified() {
     ));
     let ordinary = FjallStore::open(dir.path()).unwrap();
     assert_eq!(ordinary.get(b"a").unwrap(), Some(plaintext));
+}
+
+#[test]
+fn ordinary_open_cannot_adopt_a_relabelled_or_unmarked_protected_directory() {
+    use crate::durable::{FORMAT_VERSION_KEY, PROTECTED_FIXTURE_KEY_PREFIX, recover_existing};
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = WrappingKey::generate(1).unwrap();
+    let mut fixture = FixtureStore::create_fjall(dir.path(), scope(), &key).unwrap();
+    let journal_key = b"\xF0protected-fixture";
+    fixture
+        .apply(
+            WriteBatch::default().put(journal_key.to_vec(), b"isolated original".to_vec()),
+            |_| Ok(Record::Journal),
+        )
+        .unwrap();
+    let ciphertext = fixture.ciphertext(journal_key).unwrap().unwrap();
+    drop(fixture);
+    for marker in [Some(crate::STORE_FORMAT_V3.to_be_bytes()), None] {
+        let (db, meta, records) = recover_existing(dir.path()).unwrap();
+        let mut batch = db.batch().durability(Some(fjall::PersistMode::SyncAll));
+        match marker {
+            Some(bytes) => batch.insert(&meta, FORMAT_VERSION_KEY, bytes.to_vec()),
+            None => batch.remove(&meta, FORMAT_VERSION_KEY),
+        }
+        batch.commit().unwrap();
+        let inventory = meta
+            .prefix(PROTECTED_FIXTURE_KEY_PREFIX)
+            .map(|guard| guard.into_inner().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(inventory.len(), 1);
+        drop((db, meta, records));
+
+        assert!(matches!(
+            FjallStore::open(dir.path()),
+            Err(StorageError::CorruptMetadata { .. })
+        ));
+        let (db, meta, records) = recover_existing(dir.path()).unwrap();
+        assert_eq!(
+            meta.get(FORMAT_VERSION_KEY)
+                .unwrap()
+                .map(|bytes| bytes.to_vec()),
+            marker.map(|bytes| bytes.to_vec())
+        );
+        assert_eq!(
+            meta.prefix(PROTECTED_FIXTURE_KEY_PREFIX)
+                .map(|guard| guard.into_inner().unwrap())
+                .collect::<Vec<_>>(),
+            inventory
+        );
+        assert_eq!(
+            records.get(journal_key).unwrap().unwrap().to_vec(),
+            ciphertext
+        );
+        assert_eq!(records.iter().count(), 1);
+        drop((db, meta, records));
+    }
 }

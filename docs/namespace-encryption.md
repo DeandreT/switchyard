@@ -10,7 +10,9 @@ owner and ephemeral wrapping keys. Only test code adapts it to local F0/F1/F2
 persistence. It cannot be opened by the ordinary stores, registered with a
 driver, or exported through the legacy snapshot path. It deliberately refuses
 anchors. It leaves physical index keys unchanged and does not qualify a
-protected serving profile or existing data.
+protected serving profile or existing data. Reserved wrapped-key inventory also
+blocks ordinary Fjall open if the fixture's marker is relabeled as format 3
+or removed.
 
 Fixture profile `0x53594501`, envelope version `1`: version (one byte),
 wrapping-key version (nonzero big-endian u64), data-key ID (32 bytes), nonce
