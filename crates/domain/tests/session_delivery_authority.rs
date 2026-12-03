@@ -125,7 +125,7 @@ fn check_session_delivery<P: StoreProvider>(provider: P) -> Result {
             &bound(14, guarded(&foreign.hold(), complete.clone()))?
         )?,
         IndexedApplyOutcome::Refused(BrokerError::SessionLockNotHeld {
-            session_id: foreign.session_id
+            session_id: foreign.session_id.clone()
         })
     );
     assert_eq!(domain_image(&raw)?, before);
@@ -183,16 +183,11 @@ fn check_session_delivery<P: StoreProvider>(provider: P) -> Result {
     // A stale grant takes precedence over a bad message token, and deterministic
     // refusal checkpoints the exact original intent without domain effects.
     let before = domain_image(&raw)?;
-    let expired = bound(
-        190,
-        guarded(
-            &hold,
-            CommandKind::Complete {
-                sequence,
-                lock_token: LockToken::new(u64::MAX),
-            },
-        ),
-    )?;
+    let wrong_token = CommandKind::Complete {
+        sequence,
+        lock_token: LockToken::new(u64::MAX),
+    };
+    let expired = bound(190, guarded(&hold, wrong_token.clone()))?;
     assert_eq!(
         apply(&mut writer, &expired)?,
         IndexedApplyOutcome::Refused(BrokerError::SessionLockExpired {
@@ -215,7 +210,7 @@ fn check_session_delivery<P: StoreProvider>(provider: P) -> Result {
     assert_eq!(
         writer.apply(
             expired_index,
-            &bound(190, guarded(&foreign.hold(), complete.clone()))?
+            &bound(190, guarded(&foreign.hold(), wrong_token))?
         ),
         Err(IndexedApplyError::ConflictingProposal {
             index: expired_index
