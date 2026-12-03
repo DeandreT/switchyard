@@ -173,7 +173,7 @@ pub(super) fn parse_duration(value: &str) -> Result<u64, Error> {
     Ok(total)
 }
 
-pub(super) struct Bounded(Vec<u8>);
+pub(super) struct Bounded(Vec<u8>, usize);
 
 impl Bounded {
     pub(super) fn into_bytes(self) -> Vec<u8> {
@@ -183,7 +183,7 @@ impl Bounded {
 
 impl Write for Bounded {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > XML_BYTES.saturating_sub(self.0.len()) {
+        if bytes.len() > self.1.saturating_sub(self.0.len()) {
             return Err(io::Error::other("XML output bound"));
         }
         self.0.extend_from_slice(bytes);
@@ -196,7 +196,11 @@ impl Write for Bounded {
 }
 
 pub(super) fn writer() -> Writer<Bounded> {
-    Writer::new(Bounded(Vec::with_capacity(XML_BYTES)))
+    writer_bounded(XML_BYTES)
+}
+
+pub(super) fn writer_bounded(limit: usize) -> Writer<Bounded> {
+    Writer::new(Bounded(Vec::with_capacity(limit.min(XML_BYTES)), limit))
 }
 
 pub(super) fn scalar(
@@ -214,7 +218,11 @@ pub(super) fn scalar(
 }
 
 pub(super) fn valid_scalar(value: &str) -> bool {
-    value.len() <= 512 && value.chars().all(|c| {
+    value.len() <= 512 && valid_xml_text(value)
+}
+
+pub(super) fn valid_xml_text(value: &str) -> bool {
+    value.chars().all(|c| {
         matches!(c, '\u{9}' | '\u{A}' | '\u{D}' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
     })
 }

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use message_content::{Limits, Value, decode_value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -60,6 +61,28 @@ impl CorrelationValue {
 
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
+    }
+
+    /// Decode an AMQP scalar for management projection, without changing its type.
+    pub fn decode_scalar(&self) -> Option<Value> {
+        let value = decode_value(
+            self.as_bytes(),
+            Limits {
+                max_bytes: MAX_CORRELATION_VALUE_BYTES,
+                max_depth: 1,
+                max_nodes: 1,
+                max_work: MAX_CORRELATION_VALUE_BYTES + 16,
+            },
+        )
+        .ok()?;
+        match value {
+            Value::Null
+            | Value::List(_)
+            | Value::Map(_)
+            | Value::Array(_)
+            | Value::Described { .. } => None,
+            _ => Some(value),
+        }
     }
 
     /// Restores already-capped proposal intent without applying current policy.

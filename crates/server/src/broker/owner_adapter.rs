@@ -44,6 +44,16 @@ pub(super) trait OwnerAdapter: Send + 'static {
         ))
     }
 
+    fn atom_rule_read(
+        &self,
+        _: &NamespaceName,
+        _: &EntityPath,
+        _: &SubscriptionName,
+        _: RuleQuery,
+    ) -> Result<Vec<RuleDefinition>, Refusal> {
+        Err(Refusal::Unsupported)
+    }
+
     fn supports_queue_transactions(&self) -> bool {
         false
     }
@@ -320,6 +330,31 @@ impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
         transaction: QueueTransaction,
     ) -> Result<Vec<CommandOutcome>, protocol_amqp::BrokerRejection> {
         self.0.propose_queue_transaction(transaction)
+    }
+
+    fn atom_rule_read(
+        &self,
+        namespace: &NamespaceName,
+        topic: &EntityPath,
+        subscription: &SubscriptionName,
+        query: RuleQuery,
+    ) -> Result<Vec<RuleDefinition>, Refusal> {
+        let machine = self.0.machine();
+        let member = machine
+            .admin_subscription(namespace, topic, subscription)
+            .map_err(|_| Refusal::Internal)?
+            .ok_or(Refusal::NotFound)?;
+        let mut rules = machine
+            .admin_rule_catalog(namespace, &member.path)
+            .map_err(|_| Refusal::Internal)?
+            .into_iter();
+        match query {
+            RuleQuery::Get(name) => Ok(rules.find(|rule| rule.name == name).into_iter().collect()),
+            RuleQuery::List { skip, limit } if (1..=domain::MAX_RULE_PAGE).contains(&limit) => {
+                Ok(rules.skip(skip as usize).take(limit as usize).collect())
+            }
+            RuleQuery::List { .. } => Err(Refusal::Invalid),
+        }
     }
 
     fn admin_get(
