@@ -28,6 +28,31 @@ const READY: u8 = 1;
 const REFUSE: u8 = 2;
 const HELLO_BYTES: usize = 8 + 32 + 2 * 8;
 
+#[cfg(feature = "consensus-driver-testkit")]
+pub(super) fn trace(voter: u64, event: &str, detail: impl std::fmt::Display) {
+    if std::env::var_os("SWITCHYARD_TRACE_FORWARDING").is_some() {
+        eprintln!(
+            "forwarding voter={voter} {:?} {event}: {detail}",
+            Instant::now()
+        );
+    }
+}
+
+#[cfg(feature = "consensus-driver-testkit")]
+fn trace_link(voter: u64, stream: &TcpStream, event: &str, detail: impl std::fmt::Display) {
+    if std::env::var_os("SWITCHYARD_TRACE_FORWARDING").is_some() {
+        trace(
+            voter,
+            event,
+            format_args!(
+                "{:?} -> {:?}; {detail}",
+                stream.local_addr(),
+                stream.peer_addr()
+            ),
+        );
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ForwardError {
     #[error(
@@ -334,6 +359,13 @@ impl ForwardRouter {
         if remaining == 0 {
             return Err(AttemptError::Terminal(PrimaryError::Unavailable));
         }
+        #[cfg(feature = "consensus-driver-testkit")]
+        trace_link(
+            self.replica.0.local(),
+            &stream,
+            "READY received",
+            format_args!("{remaining} ns left"),
+        );
         // Bytes after READY may enter the authoritative owner. From here only
         // an intact explicit pre-admission reply can allow another attempt.
         let ambiguous = || {
@@ -350,11 +382,38 @@ impl ForwardRouter {
             }
             stream.write_u64(remaining).await?;
             wire::send(&mut stream, bytes).await?;
+            #[cfg(feature = "consensus-driver-testkit")]
+            trace_link(
+                self.replica.0.local(),
+                &stream,
+                "request frame written",
+                bytes.len(),
+            );
             wire::receive(&mut stream, wire::REPLY_BYTES).await
         })
         .await
-        .map_err(|_| ambiguous())?
-        .map_err(|_| ambiguous())?;
+        .map_err(|_error| {
+            #[cfg(feature = "consensus-driver-testkit")]
+            trace_link(self.replica.0.local(), &stream, "exchange deadline", _error);
+            ambiguous()
+        })?
+        .map_err(|_error| {
+            #[cfg(feature = "consensus-driver-testkit")]
+            trace_link(
+                self.replica.0.local(),
+                &stream,
+                "exchange IO or reply decode failure",
+                _error,
+            );
+            ambiguous()
+        })?;
+        #[cfg(feature = "consensus-driver-testkit")]
+        trace_link(
+            self.replica.0.local(),
+            &stream,
+            "typed reply received",
+            response.kind(),
+        );
         response.into_result(work, self.placement.identity.namespace())
     }
 }
@@ -381,15 +440,31 @@ async fn incoming(
         // original deadline, never reset it or require cross-process clock epochs.
         let sent = Instant::now();
         stream.write_u8(READY).await?;
+        #[cfg(feature = "consensus-driver-testkit")]
+        trace_link(replica.0.local(), &stream, "READY written", "");
         let budget = Duration::from_nanos(stream.read_u64().await?);
         if budget.is_zero() || budget > MAX_BUDGET {
             return Err(io::Error::from(io::ErrorKind::InvalidData));
         }
         let deadline = (sent + budget).min(read_deadline);
         let request = bounded(deadline, wire::receive(&mut stream, wire::REQUEST_BYTES)).await?;
+        #[cfg(feature = "consensus-driver-testkit")]
+        trace_link(
+            replica.0.local(),
+            &stream,
+            "request frame decoded",
+            format_args!(
+                "remaining {:?}",
+                deadline.saturating_duration_since(Instant::now())
+            ),
+        );
         Ok(Some((request, deadline)))
     })
-    .await?
+    .await
+    .inspect_err(|_error| {
+        #[cfg(feature = "consensus-driver-testkit")]
+        trace_link(replica.0.local(), &stream, "inbound frame failure", _error);
+    })?
     else {
         return Ok(());
     };
@@ -404,7 +479,11 @@ async fn incoming(
                 biased;
                 // FIN/extra bytes cancel the borrower, never an original
                 // already protected by the primary's admission gate.
-                _ = stream.read_u8() => return Ok(()),
+                _ = stream.read_u8() => {
+                    #[cfg(feature = "consensus-driver-testkit")]
+                    trace_link(replica.0.local(), &stream, "borrower disconnected before reply", "");
+                    return Ok(());
+                }
                 result = attempt_local(&replica, work, deadline) => result,
             };
             (result, failed)
@@ -418,16 +497,54 @@ async fn incoming(
     if matches!(result, Ok(Reply::Mutation(_)))
         && lose_mutation_reply.swap(false, std::sync::atomic::Ordering::AcqRel)
     {
+        trace_link(
+            replica.0.local(),
+            &stream,
+            "fixture drops applied reply",
+            "",
+        );
         return Ok(());
     }
     let encoded = wire::Response::from_result(result)
         .ok()
-        .and_then(|response| wire::encode(&response, wire::REPLY_BYTES).ok());
+        .and_then(|response| {
+            #[cfg(feature = "consensus-driver-testkit")]
+            trace_link(
+                replica.0.local(),
+                &stream,
+                "owner response",
+                response.kind(),
+            );
+            wire::encode(&response, wire::REPLY_BYTES).ok()
+        });
     let bytes = match encoded {
         Some(bytes) => bytes,
-        None => wire::encode(&wire::Response::Error(failed), wire::REPLY_BYTES)?,
+        None => {
+            #[cfg(feature = "consensus-driver-testkit")]
+            trace_link(
+                replica.0.local(),
+                &stream,
+                "response encoding refused",
+                &failed,
+            );
+            wire::encode(&wire::Response::Error(failed), wire::REPLY_BYTES)?
+        }
     };
-    bounded(deadline, wire::send(&mut stream, &bytes)).await
+    bounded(deadline, wire::send(&mut stream, &bytes))
+        .await
+        .inspect(|()| {
+            #[cfg(feature = "consensus-driver-testkit")]
+            trace_link(
+                replica.0.local(),
+                &stream,
+                "response frame written",
+                bytes.len(),
+            );
+        })
+        .inspect_err(|_error| {
+            #[cfg(feature = "consensus-driver-testkit")]
+            trace_link(replica.0.local(), &stream, "response write failed", _error);
+        })
 }
 
 async fn bounded<T>(deadline: Instant, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {

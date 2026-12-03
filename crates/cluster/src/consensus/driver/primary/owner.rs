@@ -203,6 +203,12 @@ impl<B: ConsensusBackend> Engine<B> {
             return Ok(());
         }
         let before = self.core.raft.raft_log.last_index();
+        #[cfg(feature = "consensus-driver-testkit")]
+        super::loopback::trace(
+            self.core.raft.id,
+            "mutation admission gate won after Raft index",
+            before,
+        );
         match self.core.propose(Vec::new(), encoded.clone()) {
             Ok(()) => {}
             Err(raft::Error::ProposalDropped) => {
@@ -219,6 +225,8 @@ impl<B: ConsensusBackend> Engine<B> {
         let (original, receipt) = Original::new(encoded, Vec::new(), term, request.credit);
         self.application.track(original, index)?;
         self.persist_ready()?;
+        #[cfg(feature = "consensus-driver-testkit")]
+        super::loopback::trace(self.core.raft.id, "mutation Raft entry persisted", index);
         let _ = request.reply.send(Ok(Answer::Admitted(receipt)));
         Ok(())
     }

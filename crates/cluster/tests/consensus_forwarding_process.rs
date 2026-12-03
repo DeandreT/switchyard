@@ -540,6 +540,7 @@ impl Process {
             .args(["--exact", "forwarding_child", "--nocapture"])
             .env("SWITCHYARD_FORWARDING_FIXTURE", path)
             .env("SWITCHYARD_FORWARDING_VOTER", id.to_string())
+            .env("SWITCHYARD_TRACE_FORWARDING", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

@@ -92,6 +92,22 @@ pub(super) enum Value {
 }
 
 impl Response {
+    #[cfg(feature = "consensus-driver-testkit")]
+    pub(super) fn kind(&self) -> &'static str {
+        match self {
+            Self::Reroute => "pre-admission redirect",
+            Self::Error(PrimaryError::Unknown) => "unknown",
+            Self::Error(PrimaryError::Unavailable) => "pre-admission unavailable",
+            Self::Error(_) => "request refused",
+            Self::Mutation {
+                outcome: IndexedApplyOutcome::Refused(_),
+                ..
+            } => "indexed refusal",
+            Self::Mutation { .. } => "mutation receipt",
+            Self::Read { .. } => "consistent read",
+        }
+    }
+
     pub(super) fn from_result(result: Result<Reply, AttemptError>) -> Result<Self, PrimaryError> {
         Ok(match result {
             Ok(Reply::Read(result)) => {
