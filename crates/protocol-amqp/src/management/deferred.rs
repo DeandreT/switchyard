@@ -296,7 +296,8 @@ async fn abandon_session_delivery(
 /// Returns `None` when all were deleted, so the measured response stands.
 /// On a definite refusal, only confirmed deletions are returned. On an
 /// unknown outcome, stop immediately and return an error with any confirmed
-/// deletions; never present the failed or unattempted items as delivered.
+/// deletions. Recover only locks whose Complete definitely did not reach the
+/// broker. An authority refusal cannot authorize a second settlement.
 async fn delete_staged<B: Broker>(
     message_id: MessageId,
     tracking_id: Option<String>,
@@ -366,7 +367,7 @@ async fn delete_staged<B: Broker>(
                     response.body = map_body(MESSAGES, Value::List(entries));
                 }
                 // The ambiguous original may have completed; only the
-                // untouched tail (and earlier definite refusals) can unwind.
+                // untouched tail can unwind.
                 omitted.extend(
                     pending.filter_map(|(delivery, lock)| {
                         Some((delivery.sequence, lock?.token, None))
@@ -375,7 +376,9 @@ async fn delete_staged<B: Broker>(
                 return Some(with_omitted(response, omitted));
             }
             Err(rejection) => {
-                omitted.push((delivery.sequence, lock.token, None));
+                if rejection == BrokerRejection::RequestRetired {
+                    omitted.push((delivery.sequence, lock.token, None));
+                }
                 failure.get_or_insert_with(|| {
                     ManagementResponse::from_rejection(
                         message_id.clone(),

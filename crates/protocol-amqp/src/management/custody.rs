@@ -134,9 +134,7 @@ impl<B: Broker> Broker for RequestBroker<B> {
         kind: CommandKind,
     ) -> Result<CommandOutcome, BrokerRejection> {
         if !self.control.begin() {
-            return Err(BrokerRejection::Unavailable(
-                "management request retired before bound submission".into(),
-            ));
+            return Err(BrokerRejection::RequestRetired);
         }
         self.actual.submit_bound(binding, kind).await
     }

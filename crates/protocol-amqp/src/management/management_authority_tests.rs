@@ -838,14 +838,15 @@ async fn deferred_management_delivery_retains_grant_across_renewal_expiry_and_re
 #[tokio::test(flavor = "current_thread")]
 async fn staged_deferred_delete_keeps_one_binding_through_hidden_receive_and_stale_complete() {
     for durable in [false, true] {
-        for session in [false, true] {
+        for (session, replace_grant) in [(false, false), (true, false), (true, true)] {
             let mut actor = Actor::new(durable, session);
             let (sequence, hold) = prepare_deferred(&actor, session);
             let management = ConnectionManagement::new();
             if let Some(hold) = &hold {
                 install_hold(&management, &actor, hold.clone()).await;
             }
-            let witness = Witness::new(&actor);
+            let mut witness = Witness::new(&actor);
+            witness.actual.session_owned_receives = session;
             witness.after_deferred.store(true, Ordering::SeqCst);
             let binding = actor.authority().binding().clone();
             let broker = RequestBroker::with_sender(witness.clone(), Arc::new(Ok(binding.clone())));
@@ -859,13 +860,37 @@ async fn staged_deferred_delete_keeps_one_binding_through_hidden_receive_and_sta
                 Some(128 * 1024),
             ));
             tokio::select! { _ = original.as_mut() => panic!("original receive result hidden"), () = witness.reached.notified() => {} }
-            drift(&actor, &actor.entity);
+            let replacement = if replace_grant {
+                let hold = hold.as_ref().unwrap();
+                assert_eq!(
+                    actor.intent(CommandKind::ReleaseSession {
+                        session: hold.clone(),
+                    }),
+                    CommandOutcome::SessionReleased
+                );
+                let replacement = actor.accept();
+                assert_ne!(hold, &replacement);
+                install_hold(&management, &actor, replacement.clone()).await;
+                Some(replacement)
+            } else {
+                drift(&actor, &actor.entity);
+                assert_ne!(capture(&actor, &actor.entity), binding);
+                None
+            };
             let before = actor.snapshot();
             let observed = counts(&actor);
             witness.release.notify_one();
-            not_found(&original.as_mut().await);
+            let response = original.as_mut().await;
+            if let Some(replacement) = replacement {
+                assert_eq!(response.status_code, 410);
+                assert_eq!(response.error_condition, Some(crate::SESSION_LOCK_LOST));
+                assert_eq!(actor.session().lock.unwrap().token, replacement.token);
+                assert_eq!(actor.snapshot(), before);
+            } else {
+                not_found(&response);
+                no_effects(&actor, &before, observed);
+            }
             drop(original);
-            no_effects(&actor, &before, observed);
             let operations = witness.operations.lock().unwrap().clone();
             let [(_, CommandKind::ReceiveDeferred { .. }), (_, complete)] = &operations[..] else {
                 panic!("expected one deferred receive and one completion: {operations:?}");
@@ -887,10 +912,17 @@ async fn staged_deferred_delete_keeps_one_binding_through_hidden_receive_and_sta
                     .await
                     .is_empty()
             );
-            assert!(matches!(
-                actor.message(sequence).unwrap().state,
-                MessageState::Locked { .. }
-            ));
+            let state = actor.message(sequence).unwrap().state;
+            if let Some(hold) = &hold {
+                assert!(matches!(
+                    state,
+                    MessageState::SessionLocked { token, session_token, .. }
+                        if session_token == hold.token
+                            && matches!(complete, CommandKind::Complete { lock_token, .. } if *lock_token == token)
+                ));
+            } else {
+                assert!(matches!(state, MessageState::Locked { .. }));
+            }
             drop(broker);
             drop(witness);
             actor.reopen(&before);
