@@ -366,12 +366,28 @@ impl wire::entity_service_server::EntityService for OwnedRpc {
         self.call(async move { rpc.list_entities(request).await })
             .await
     }
+    async fn update_entity(
+        &self,
+        request: Request<wire::UpdateEntityRequest>,
+    ) -> Result<Response<wire::Operation>, Status> {
+        let rpc = self.rpc.clone();
+        self.call(async move { rpc.update_entity(request).await })
+            .await
+    }
     async fn delete_entity(
         &self,
         request: Request<wire::DeleteEntityRequest>,
     ) -> Result<Response<wire::Operation>, Status> {
         let rpc = self.rpc.clone();
         self.call(async move { rpc.delete_entity(request).await })
+            .await
+    }
+    async fn get_entity_generation(
+        &self,
+        request: Request<wire::GetEntityGenerationRequest>,
+    ) -> Result<Response<wire::EntityGeneration>, Status> {
+        let rpc = self.rpc.clone();
+        self.call(async move { rpc.get_entity_generation(request).await })
             .await
     }
 }
@@ -415,7 +431,9 @@ pub fn classify(error: &SubmitError) -> BackendErrorKind {
             | BrokerError::SubscriptionConfig(_)
             | BrokerError::EntityPathReserved
             | BrokerError::DeadLetterQueueIsReserved => BackendErrorKind::InvalidArgument,
-            BrokerError::SubscriptionLimitExceeded { .. } => BackendErrorKind::FailedPrecondition,
+            BrokerError::SubscriptionLimitExceeded { .. } | BrokerError::StaleEntityBinding => {
+                BackendErrorKind::FailedPrecondition
+            }
             _ => BackendErrorKind::Internal,
         },
         _ => BackendErrorKind::Internal,
@@ -447,6 +465,20 @@ impl AdminListenerService {
         namespace: NamespaceName,
         admission_timeout: Duration,
     ) -> Self {
+        let lifecycle_enabled = broker.native_lifecycle_namespace().is_some();
+        let mut backend = AdminService::new(namespace, broker);
+        if lifecycle_enabled {
+            let mut epoch = [0; admin_api::LIFECYCLE_EPOCH_BYTES];
+            if rustls::crypto::ring::default_provider()
+                .secure_random
+                .fill(&mut epoch)
+                .is_ok()
+            {
+                backend = backend.with_lifecycle_epoch(epoch);
+            } else {
+                tracing::error!("native lifecycle disabled: could not create a listener epoch");
+            }
+        }
         let (signal, _) = watch::channel(false);
         let (cleanup, _) = watch::channel(false);
         let retirement = AdminRetirement {
@@ -473,7 +505,7 @@ impl AdminListenerService {
         Self {
             listener: Some(listener),
             config,
-            backend: AdminService::new(namespace, broker),
+            backend,
             retirement,
             cleanup,
             connections: JoinSet::new(),

@@ -21,9 +21,10 @@ use domain::{EntityPath, NamespaceName, PlacementGroupId};
 use serde::{Deserialize, Serialize};
 
 pub use service::{
-    CreateEntityRequest, EntityAddress, EntityBackend, EntityOptions, EntityPage, EntityProfile,
-    EntityService, EntityTarget, GetEntityRequest, ListEntitiesRequest, ServiceError,
-    UnsupportedFeature,
+    CreateEntityRequest, EntityAddress, EntityBackend, EntityGeneration, EntityLifecycleRequest,
+    EntityOptions, EntityPage, EntityProfile, EntityRetirementOutcome, EntityService, EntityTarget,
+    EntityUpdateOptions, GetEntityRequest, LIFECYCLE_EPOCH_BYTES, ListEntitiesRequest,
+    ServiceError, UnsupportedFeature,
 };
 
 pub const PROTOBUF_PACKAGE: &str = "switchyard.admin.v1";

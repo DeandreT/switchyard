@@ -1,10 +1,10 @@
 # switchyardctl
 
-Native administration uses the generated `switchyard.admin.v1` EntityService
-client over certificate- and hostname-verified HTTPS/h2. It supports Create,
-Get and List for queues, topics and explicit subscriptions, and the native rule
-service below. The server must already have its opt-in administration listener
-configured. The CLI does not sign tokens or activate AMQP CBS or Atom.
+Native administration uses the generated `switchyard.admin.v1` clients over
+certificate- and hostname-verified HTTPS/h2. It supports Create, Get and List
+for queues, topics and explicit subscriptions and provides the native rule
+service below. Entity Update and Delete require `--admin-entity-lifecycle`.
+The CLI does not sign tokens or activate AMQP CBS or Atom.
 
 Supply an HTTPS **origin**, logical namespace, PEM trust-anchor file and a
 regular token file containing one namespace-root Manage JWT. The endpoint host,
@@ -43,8 +43,28 @@ Use `queue get PATH`, `topic get PATH` or `subscription get TOPIC NAME`.
 Get refuses a returned entity of a different kind than the command requested.
 `subscription list` selects explicit subscriptions across topics.
 
+Use the same addresses with `update`, `generation`, or `delete`. Update only
+changes supplied fields; use `--unlimited-default-ttl` to clear the default
+lifetime. The successful state `updated` acknowledges the patch. Before a
+Delete, read the current generation and listener epoch (for example,
+`queue generation orders`) and supply both:
+`queue delete orders --expected-generation N --listener-epoch BASE64`.
+Reuse both original values on retry; refreshing them can select a different
+entity. An epoch stops matching after a listener restart, including with
+durable storage.
+Delete returns `hidden` when the definition is no longer visible; bounded
+cleanup may still be in progress. Neither mutation response is a job handle.
+
 Successful commands emit one JSON object. Unavailable entity fields are `null`,
-not invented zero values. List emits `{"entities":[...],"continuation":null}`
+not invented zero values. On the explicitly selected fixed finite-topic owner,
+`topic get` and `topic list` report `max_size_bytes` and `used_logical_bytes` as
+exact byte counts, including numeric `0` for an empty topic. Usage counts
+retained message and index bytes, not disk usage. Ordinary definitions and
+historical finite-queue metadata do not report either field. These commands do
+not select a store owner or enable capacity changes; native capacity create and
+resize are not supported.
+
+List emits `{"entities":[...],"continuation":null}`
 only after the whole traversal succeeds. Page size is 1–100 (default 100), and
 the page budget is 1–10,000 (default 100), counting empty continuing pages.
 `--continuation BASE64` supplies opaque initial cursor bytes; the CLI only
@@ -54,7 +74,8 @@ capped at 1 MiB. JSON output is capped by `--max-output-bytes` (default 4 MiB,
 range 1 KiB–16 MiB), and `--timeout-secs` bounds the entire network operation,
 including connection and all pages (default 30, range 1–300). Budget exhaustion,
 deadline, cursor cycle or RPC error returns nonzero with no partial catalog on
-stdout. A failed/timed-out Create can still have committed: Get before retrying.
+stdout. A failed or timed-out mutation can still have committed. Check the
+current state before retrying, especially if another operator can recreate a name.
 Errors preserve the server's status classification without echoing peer
 messages, metadata, token contents or transport Debug output.
 

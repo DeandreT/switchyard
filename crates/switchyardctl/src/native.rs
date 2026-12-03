@@ -9,7 +9,10 @@ use std::{
     time::Duration,
 };
 
-use admin_api::wire::{self, entity_service_client::EntityServiceClient};
+use admin_api::{
+    LIFECYCLE_EPOCH_BYTES,
+    wire::{self, entity_service_client::EntityServiceClient},
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
@@ -63,6 +66,20 @@ enum EntityCommand {
         path: String,
     },
     List(Paging),
+    Update {
+        path: String,
+        #[command(flatten)]
+        options: PatchOptions,
+    },
+    /// Read the current generation for a subsequent Delete.
+    Generation {
+        path: String,
+    },
+    Delete {
+        path: String,
+        #[command(flatten)]
+        authority: DeleteAuthority,
+    },
 }
 #[derive(Debug, Args)]
 pub struct SubscriptionCommands {
@@ -83,6 +100,23 @@ enum SubscriptionCommand {
     },
     /// List explicit subscriptions across topics in this namespace.
     List(Paging),
+    Update {
+        topic: String,
+        name: String,
+        #[command(flatten)]
+        options: PatchOptions,
+    },
+    /// Read the current generation for a subsequent Delete.
+    Generation {
+        topic: String,
+        name: String,
+    },
+    Delete {
+        topic: String,
+        name: String,
+        #[command(flatten)]
+        authority: DeleteAuthority,
+    },
 }
 
 #[derive(Debug, Default, Args)]
@@ -99,9 +133,39 @@ pub struct Options {
     requires_session: Option<bool>,
     #[arg(long, action = clap::ArgAction::Set)]
     requires_duplicate_detection: Option<bool>,
-    /// Zero retains the native API's default-history meaning.
+    /// Duplicate-detection history in milliseconds.
     #[arg(long)]
     duplicate_detection_history_millis: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+pub struct PatchOptions {
+    #[arg(long)]
+    default_ttl_millis: Option<u64>,
+    /// Remove the existing default TTL limit.
+    #[arg(long, conflicts_with = "default_ttl_millis")]
+    unlimited_default_ttl: bool,
+    #[arg(long)]
+    lock_duration_millis: Option<u64>,
+    #[arg(long)]
+    max_delivery_count: Option<u32>,
+    #[arg(long)]
+    max_message_bytes: Option<u64>,
+    #[arg(long, action = clap::ArgAction::Set)]
+    requires_session: Option<bool>,
+    #[arg(long, action = clap::ArgAction::Set)]
+    requires_duplicate_detection: Option<bool>,
+    #[arg(long)]
+    duplicate_detection_history_millis: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+pub struct DeleteAuthority {
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    expected_generation: u64,
+    /// The base64 epoch from the same generation response.
+    #[arg(long)]
+    listener_epoch: String,
 }
 
 #[derive(Debug, Args)]
@@ -142,6 +206,9 @@ pub enum Operation {
     Create(Kind, Address, Options),
     Get(Kind, Address),
     List(Kind, Paging),
+    Update(Kind, Address, PatchOptions),
+    Generation(Kind, Address),
+    Delete(Kind, Address, DeleteAuthority),
 }
 pub struct Address {
     path: String,
@@ -172,6 +239,15 @@ impl EntityCommands {
             }
             EntityCommand::Get { path } => Operation::Get(kind, Address::entity(path)),
             EntityCommand::List(paging) => Operation::List(kind, paging),
+            EntityCommand::Update { path, options } => {
+                Operation::Update(kind, Address::entity(path), options)
+            }
+            EntityCommand::Generation { path } => {
+                Operation::Generation(kind, Address::entity(path))
+            }
+            EntityCommand::Delete { path, authority } => {
+                Operation::Delete(kind, Address::entity(path), authority)
+            }
         }
     }
 }
@@ -191,6 +267,27 @@ impl SubscriptionCommands {
                 Operation::Get(Kind::Subscription, Address::subscription(topic, name))
             }
             SubscriptionCommand::List(paging) => Operation::List(Kind::Subscription, paging),
+            SubscriptionCommand::Update {
+                topic,
+                name,
+                options,
+            } => Operation::Update(
+                Kind::Subscription,
+                Address::subscription(topic, name),
+                options,
+            ),
+            SubscriptionCommand::Generation { topic, name } => {
+                Operation::Generation(Kind::Subscription, Address::subscription(topic, name))
+            }
+            SubscriptionCommand::Delete {
+                topic,
+                name,
+                authority,
+            } => Operation::Delete(
+                Kind::Subscription,
+                Address::subscription(topic, name),
+                authority,
+            ),
         }
     }
 }
@@ -270,7 +367,7 @@ fn rpc_error(status: tonic::Status) -> String {
         tonic::Code::Unimplemented => "requested entity option or operation is unsupported",
         tonic::Code::FailedPrecondition => "server precondition refused the operation",
         tonic::Code::DeadlineExceeded => {
-            "RPC deadline exceeded; a submitted create may have completed"
+            "RPC deadline exceeded; a submitted mutation may have completed"
         }
         tonic::Code::ResourceExhausted => "server capacity or response limit reached",
         _ => "server could not complete the operation",
@@ -306,12 +403,18 @@ impl Output {
                 .map_err(|_| "cannot encode entity output".to_owned())?,
         )
     }
+    fn operation(&mut self, result: wire::Operation) -> Result<(), String> {
+        self.append(
+            &serde_json::to_vec(&json!({"state": result.state}))
+                .map_err(|_| "cannot encode operation output".to_owned())?,
+        )
+    }
 }
 
 pub fn run(connection: Connection, operation: Operation) -> Result<(), String> {
     run_authenticated(
         connection,
-        "command deadline exceeded; a submitted create may have completed",
+        "command deadline exceeded; a submitted mutation may have completed",
         |channel, namespace, authorization, mut output| async move {
             let mut client =
                 EntityServiceClient::new(channel).max_decoding_message_size(MAX_RESPONSE);
@@ -358,6 +461,88 @@ pub fn run(connection: Connection, operation: Operation) -> Result<(), String> {
                         return Err("entity exists with a different kind than requested".into());
                     }
                     output.entity(entity)?;
+                }
+                Operation::Update(kind, address, options) => {
+                    use wire::update_entity_request::DefaultTtl;
+                    let default_ttl = if options.unlimited_default_ttl {
+                        Some(DefaultTtl::UnlimitedDefaultTtl(true))
+                    } else {
+                        options.default_ttl_millis.map(DefaultTtl::DefaultTtlMillis)
+                    };
+                    let body = wire::UpdateEntityRequest {
+                        namespace,
+                        path: address.path,
+                        kind: kind.wire() as i32,
+                        subscription_topic: address.topic,
+                        subscription_name: address.name,
+                        default_ttl,
+                        lock_duration_millis: options.lock_duration_millis,
+                        max_delivery_count: options.max_delivery_count,
+                        max_message_bytes: options.max_message_bytes,
+                        requires_session: options.requires_session,
+                        requires_duplicate_detection: options.requires_duplicate_detection,
+                        duplicate_detection_history_millis: options
+                            .duplicate_detection_history_millis,
+                        ..Default::default()
+                    };
+                    output.operation(
+                        client
+                            .update_entity(request(body, &authorization))
+                            .await
+                            .map_err(rpc_error)?
+                            .into_inner(),
+                    )?;
+                }
+                Operation::Generation(kind, address) => {
+                    let body = wire::GetEntityGenerationRequest {
+                        namespace,
+                        path: address.path,
+                        kind: kind.wire() as i32,
+                        subscription_topic: address.topic,
+                        subscription_name: address.name,
+                    };
+                    let result = client
+                        .get_entity_generation(request(body, &authorization))
+                        .await
+                        .map_err(rpc_error)?
+                        .into_inner();
+                    if result.generation == 0
+                        || result.listener_epoch.len() != LIFECYCLE_EPOCH_BYTES
+                    {
+                        return Err("invalid server generation response".into());
+                    }
+                    output.append(
+                        &serde_json::to_vec(&json!({
+                            "generation": result.generation,
+                            "listener_epoch": STANDARD.encode(result.listener_epoch),
+                        }))
+                        .map_err(|_| "cannot encode entity generation".to_owned())?,
+                    )?;
+                }
+                Operation::Delete(kind, address, authority) => {
+                    let mut epoch = [0; LIFECYCLE_EPOCH_BYTES + 2];
+                    let decoded = STANDARD
+                        .decode_slice(&authority.listener_epoch, &mut epoch)
+                        .map_err(|_| "invalid base64 listener epoch")?;
+                    if decoded != LIFECYCLE_EPOCH_BYTES {
+                        return Err("invalid listener epoch length".into());
+                    }
+                    let body = wire::DeleteEntityRequest {
+                        namespace,
+                        path: address.path,
+                        kind: kind.wire() as i32,
+                        subscription_topic: address.topic,
+                        subscription_name: address.name,
+                        expected_generation: Some(authority.expected_generation),
+                        listener_epoch: epoch[..decoded].to_vec(),
+                    };
+                    output.operation(
+                        client
+                            .delete_entity(request(body, &authorization))
+                            .await
+                            .map_err(rpc_error)?
+                            .into_inner(),
+                    )?;
                 }
                 Operation::List(kind, paging) => {
                     let mut continuation = match paging.continuation {
