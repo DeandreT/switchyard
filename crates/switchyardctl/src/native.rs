@@ -11,6 +11,7 @@ use std::{
 
 use admin_api::{
     LIFECYCLE_EPOCH_BYTES,
+    rpc::{MUTATION_OUTCOME_UNKNOWN, RETIREMENT_OUTCOME_UNKNOWN},
     wire::{self, entity_service_client::EntityServiceClient},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -375,6 +376,22 @@ fn rpc_error(status: tonic::Status) -> String {
     format!("{}: {hint}", status.code())
 }
 
+fn mutation_rpc_error(status: tonic::Status) -> String {
+    // Recognize only the exact native signals, and emit CLI-owned text.
+    if status.code() == tonic::Code::Internal
+        && matches!(
+            status.message(),
+            MUTATION_OUTCOME_UNKNOWN | RETIREMENT_OUTCOME_UNKNOWN
+        )
+    {
+        return format!(
+            "{}: mutation may have committed or applied; do not automatically resubmit",
+            status.code()
+        );
+    }
+    rpc_error(status)
+}
+
 fn entity_json(entity: wire::Entity) -> Value {
     json!({"namespace":entity.namespace,"path":entity.path,"kind":wire::EntityKind::try_from(entity.kind).map(|k| k.as_str_name()).unwrap_or("UNKNOWN"),
         "placement_group_id":entity.placement_group_id,"max_size_bytes":entity.max_size_bytes,"used_logical_bytes":entity.used_logical_bytes,
@@ -467,7 +484,7 @@ pub fn run(connection: Connection, operation: Operation) -> Result<(), String> {
                     let entity = client
                         .create_entity(request(body, &authorization))
                         .await
-                        .map_err(rpc_error)?
+                        .map_err(mutation_rpc_error)?
                         .into_inner();
                     output.created_entity(kind, entity)?;
                 }
@@ -514,7 +531,7 @@ pub fn run(connection: Connection, operation: Operation) -> Result<(), String> {
                     let result = client
                         .update_entity(request(body, &authorization))
                         .await
-                        .map_err(rpc_error)?
+                        .map_err(mutation_rpc_error)?
                         .into_inner();
                     let confirmation = (result.state == "updated")
                         .then_some("server acknowledged the entity update");
@@ -566,7 +583,7 @@ pub fn run(connection: Connection, operation: Operation) -> Result<(), String> {
                     let result = client
                         .delete_entity(request(body, &authorization))
                         .await
-                        .map_err(rpc_error)?
+                        .map_err(mutation_rpc_error)?
                         .into_inner();
                     let confirmation = (result.state == "hidden")
                         .then_some("server confirmed the entity was hidden");
@@ -812,6 +829,36 @@ mod tests {
         let error = rpc_error(status);
         assert!(error.contains("credential rejected"));
         assert!(!error.contains("REFLECTED-CREDENTIAL"));
+    }
+
+    #[test]
+    fn mutation_rpc_error_recognizes_only_known_internal_statuses() {
+        use tonic::{Code, Status};
+
+        let unknown = format!(
+            "{}: mutation may have committed or applied; do not automatically resubmit",
+            Code::Internal
+        );
+        let generic = format!("{}: server could not complete the operation", Code::Internal);
+        for message in [MUTATION_OUTCOME_UNKNOWN, RETIREMENT_OUTCOME_UNKNOWN] {
+            let mut status = Status::with_details(
+                Code::Internal,
+                message,
+                b"REFLECTED-DETAILS".as_slice().into(),
+            );
+            status
+                .metadata_mut()
+                .insert("secret", "REFLECTED-CREDENTIAL".parse().unwrap());
+            assert_eq!(mutation_rpc_error(status.clone()), unknown);
+            assert_eq!(rpc_error(status), generic);
+        }
+
+        let reflected = format!("{MUTATION_OUTCOME_UNKNOWN}\nBearer REFLECTED-CREDENTIAL");
+        for message in ["entity operation failed", reflected.as_str()] {
+            assert_eq!(mutation_rpc_error(Status::internal(message)), generic);
+        }
+        let refused = Status::invalid_argument(MUTATION_OUTCOME_UNKNOWN);
+        assert_eq!(mutation_rpc_error(refused.clone()), rpc_error(refused));
     }
 
     #[test]
