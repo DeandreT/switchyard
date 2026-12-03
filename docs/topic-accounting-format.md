@@ -70,6 +70,22 @@ leaves the charged placeholder available for retry or cancellation. This
 strict cap does not reserve future space or guarantee that a growth
 transition can run while the ledger is full.
 
+## Explicit local broker
+
+`Broker::spawn_finite_topic` selects one finite `TopicLedger` as the local
+broker's only writer. Opening and validating a durable ledger precedes
+selection. The owner thread stamps commands, handles bound AMQP requests,
+runs retirement pages and exposes the existing timer catalog. The ordinary
+and replicated owners do not open or route to this ledger. Queue transactions
+and public definition commands are unavailable in this mode.
+
+The timer distinguishes capacity-deferred topic activation from a failed
+command or saturated backlog. It leaves the due placeholder in place, does
+not request an immediate retry merely because it was over capacity, and
+reconsiders it on a later sweep. Settlement or cancellation can free
+retained bytes. The local broker uses the ordinary bound retirement job;
+recreation advances the generation and retains the finite limit.
+
 ## Bounded retirement and reopen
 
 The explicitly bound retirement command hides the ordinary catalog before

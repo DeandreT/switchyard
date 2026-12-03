@@ -45,6 +45,7 @@ mod owner_adapter;
 use owner_adapter::{LocalAdapter, OwnerAdapter};
 #[cfg(feature = "capacity-conservation-test-support")]
 pub(crate) mod capacity_test_adapter;
+mod finite_topic;
 mod replicated_adapter;
 use replicated_adapter::ReplicatedAdapter;
 
@@ -241,6 +242,7 @@ pub struct BrokerHandle {
     watchers: Arc<Watchers>,
     retirement_namespace: Option<NamespaceName>,
     supports_queue_transactions: bool,
+    allows_native_admin_create: bool,
 }
 
 /// The one request sender every handle shares, emptied when the broker stops.
@@ -271,6 +273,10 @@ impl RequestSlot {
 }
 
 impl BrokerHandle {
+    pub(crate) fn allows_native_admin_create(&self) -> bool {
+        self.allows_native_admin_create
+    }
+
     /// Queues `request`, dropping the borrowed sender before the caller waits
     /// for its reply; see [`RequestSlot`].
     async fn enqueue(&self, request: Request) -> Result<(), SubmitError> {
@@ -625,6 +631,7 @@ impl Broker {
 
     fn spawn_core(mut proposer: impl OwnerAdapter, mut cleanup: Option<Cleanup>) -> Self {
         let supports_queue_transactions = proposer.supports_queue_transactions();
+        let allows_native_admin_create = proposer.allows_native_admin_create();
         let (requests, incoming) = flume::bounded::<Request>(COMMAND_QUEUE_DEPTH);
         let watchers = Arc::new(Watchers::default());
         let watching = Arc::clone(&watchers);
@@ -797,6 +804,7 @@ impl Broker {
                 watchers,
                 retirement_namespace,
                 supports_queue_transactions,
+                allows_native_admin_create,
             },
             owner: Some(owner),
         }
@@ -918,9 +926,9 @@ fn protocol_rejection(error: SubmitError) -> protocol_amqp::BrokerRejection {
         SubmitError::Propose(ProposeError::Broker(refused)) => {
             protocol_amqp::BrokerRejection::Refused(refused)
         }
-        SubmitError::Propose(ProposeError::Primary(PrimaryError::Unknown)) => {
-            protocol_amqp::BrokerRejection::MutationOutcomeUnknown
-        }
+        SubmitError::Propose(
+            ProposeError::Primary(PrimaryError::Unknown) | ProposeError::LocalTopicOutcomeUnknown,
+        ) => protocol_amqp::BrokerRejection::MutationOutcomeUnknown,
         SubmitError::Propose(ProposeError::Primary(PrimaryError::Unavailable)) => {
             protocol_amqp::BrokerRejection::QuorumUnavailable
         }

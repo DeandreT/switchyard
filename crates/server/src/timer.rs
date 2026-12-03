@@ -76,6 +76,9 @@ pub struct SweepReport {
     pub queues_swept: usize,
     pub topics_swept: usize,
     pub scheduled_activated: u32,
+    /// Topic activations refused by the exact retained-byte limit. Retry on
+    /// the next normal sweep rather than treating the same due row as work.
+    pub topic_activations_deferred_for_capacity: u32,
     pub duplicate_history_removed: u32,
     pub locks_returned_to_ready: u32,
     pub messages_dead_lettered: u32,
@@ -97,6 +100,7 @@ impl SweepReport {
     /// True when the sweep changed nothing, which is the steady state.
     pub fn is_idle(&self) -> bool {
         self.scheduled_activated == 0
+            && self.topic_activations_deferred_for_capacity == 0
             && self.duplicate_history_removed == 0
             && self.locks_returned_to_ready == 0
             && self.messages_dead_lettered == 0
@@ -173,9 +177,19 @@ impl<'a> TimerWorker<'a> {
         let previous_work_remaining = std::mem::take(&mut report.work_remaining);
         report.topics_swept = topics.len();
         for (namespace, entity) in topics {
-            if let Err(error) = self.activate_scheduled_topic(&namespace, &entity, report) {
-                record_entity_failure(report, &error)?;
-                warn!(%namespace, %entity, %error, "topic activation failed; continuing sweep");
+            match self.activate_scheduled_topic(&namespace, &entity, report) {
+                Ok(()) => {}
+                Err(SubmitError::Propose(ProposeError::Broker(
+                    domain::BrokerError::RetainedCapacityExceeded { .. },
+                ))) => {
+                    report.topic_activations_deferred_for_capacity = report
+                        .topic_activations_deferred_for_capacity
+                        .saturating_add(1);
+                }
+                Err(error) => {
+                    record_entity_failure(report, &error)?;
+                    warn!(%namespace, %entity, %error, "topic activation failed; continuing sweep");
+                }
             }
             // Independent commands: corrupt due work must not pin history forever.
             if let Err(error) = self.expire_duplicate_history(&namespace, &entity, report) {
@@ -436,6 +450,8 @@ impl<'a> TimerWorker<'a> {
                         queues = report.queues_swept,
                         topics = report.topics_swept,
                         scheduled_activated = report.scheduled_activated,
+                        topic_activations_deferred_for_capacity =
+                            report.topic_activations_deferred_for_capacity,
                         duplicate_history_removed = report.duplicate_history_removed,
                         locks_returned_to_ready = report.locks_returned_to_ready,
                         messages_dead_lettered = report.messages_dead_lettered,
