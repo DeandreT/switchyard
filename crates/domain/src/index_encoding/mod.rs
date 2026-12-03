@@ -16,10 +16,7 @@ use crate::{
 };
 use codec::CHECK;
 pub use codec::IndexSecret;
-pub use composition::{
-    LocalApplicationIndex, LocalLogView, LogFamily, admits_ordinary_delivery,
-    ordinary_delivery_binding,
-};
+pub use composition::{LocalApplicationIndex, LocalLogView, LogFamily, OrdinaryQueueOriginal};
 use store::{Authority, IndexStore};
 
 #[derive(Debug, Error)]
@@ -163,10 +160,11 @@ impl ProtectedIndexFixture {
                 | CommandKind::ExpireSessionLocks,
             )
             | (false, CommandKind::Receive { .. }) => Ok(()),
-            (true, CommandKind::Receive { .. } | CommandKind::Complete { .. }) => {
-                let binding =
-                    ordinary_delivery_binding(original).ok_or(FixtureError::Unsupported)?;
-                if admits_ordinary_delivery(&StateMachine::new(self.view.clone()), binding)
+            (true, _) => {
+                let ordinary =
+                    OrdinaryQueueOriginal::classify(original).ok_or(FixtureError::Unsupported)?;
+                if ordinary
+                    .admits(&StateMachine::new(self.view.clone()))
                     .map_err(Error::from)?
                 {
                     Ok(())

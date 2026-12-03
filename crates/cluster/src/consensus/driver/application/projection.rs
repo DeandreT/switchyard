@@ -189,10 +189,7 @@ impl Policy {
         namespace: &NamespaceName,
         data: &[u8],
     ) -> Result<bool, ApplicationError> {
-        use domain::{
-            DurableProposalAuthority,
-            index_encoding::{admits_ordinary_delivery, ordinary_delivery_binding},
-        };
+        use domain::{DurableProposalAuthority, index_encoding::OrdinaryQueueOriginal};
 
         let Self::Committed(p) = self else {
             return Ok(true);
@@ -207,8 +204,8 @@ impl Policy {
             return Ok(true);
         };
         let machine = StateMachine::new(p.hub.readonly());
-        if let Some(binding) = ordinary_delivery_binding(&proposal) {
-            return Ok(admits_ordinary_delivery(&machine, binding)?);
+        if let Some(ordinary) = OrdinaryQueueOriginal::classify(&proposal) {
+            return Ok(ordinary.admits(&machine)?);
         }
         match machine.bind_entity(namespace, entity) {
             Ok(actual) => Ok(&actual == expected),
