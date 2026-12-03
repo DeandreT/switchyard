@@ -290,6 +290,15 @@ impl Authenticated {
 }
 
 #[cfg(test)]
+pub(crate) async fn write_test_hello(
+    stream: &mut TcpStream,
+    claim: Claim,
+) -> Result<(), TransportError> {
+    stream.write_all(&Hello::fresh(claim)?.wire).await?;
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) async fn send_with_mismatched_frame_tag(
     identity: &ConsensusIdentity,
     source: Claim,

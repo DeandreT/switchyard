@@ -148,6 +148,17 @@ async fn bind(
             .map_err(TransportError::from)?,
     ];
     let prepared = prepare_group(&identity, &entity, stores, &options, limits, fresh)?;
+    if !fresh && matches!(profile, StoreProfile::Rotating) {
+        for voter in &prepared {
+            voter
+                .physical
+                .lock()
+                .map_err(|_| storage::StorageError::LockPoisoned)?
+                .check_rotation_activation()
+                .map_err(FixtureError::from)
+                .map_err(ApplicationError::from)?;
+        }
+    }
     let claims = array::from_fn(|i| prepared[i].claim);
     let listeners = admit_group(
         &identity,
