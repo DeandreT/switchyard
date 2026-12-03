@@ -14,7 +14,7 @@ SPEC.loader.exec_module(matrix)
 
 
 class RunnerControls(unittest.TestCase):
-    def run_matrix(self, selected, failures=(), empty=()):
+    def run_matrix(self, selected, failures=(), empty=(), profile="data"):
         called = []
 
         def run(command, **kwargs):
@@ -27,7 +27,7 @@ class RunnerControls(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "evidence"
-            argv = ["runner", "--output", str(output), "--jobs", "1"]
+            argv = ["runner", "--output", str(output), "--jobs", "1", "--profile", profile]
             for cell in selected:
                 argv.extend(["--cell", cell])
             with patch("sys.argv", argv), patch.object(matrix.subprocess, "run", side_effect=run):
@@ -53,6 +53,16 @@ class RunnerControls(unittest.TestCase):
         code, _, rows = self.run_matrix(selected, empty=selected)
         self.assertEqual(code, 1)
         self.assertEqual(rows[0]["outcome"], "failed")
+
+    def test_transaction_profile_runs_only_four_dedicated_tcp_cells(self):
+        cells = list(matrix.TRANSACTION_CELLS)
+        code, called, rows = self.run_matrix([], failures=[cells[0]], profile="transactions")
+        self.assertEqual((code, called), (1, cells))
+        self.assertEqual(
+            [row["command"][row["command"].index("--test") + 1] for row in rows],
+            ["amqp_dotnet_transactions"] * 4,
+        )
+        self.assertEqual([row["outcome"] for row in rows], ["failed", "passed", "passed", "passed"])
 
     def test_missing_cargo_fails_every_selected_cell(self):
         with tempfile.TemporaryDirectory() as directory:
