@@ -28,6 +28,8 @@ pub enum BrokerRejection {
     /// The fixed group could not admit the request. A failed link binding
     /// should be retried by reattaching, before retaining link authority.
     QuorumUnavailable,
+    /// Request custody retired before this command reached the broker.
+    RequestRetired,
     /// The original may already have committed. It is unsafe to retry it.
     MutationOutcomeUnknown,
     /// A presented workload certificate's nonrenewable connection lease ended.
@@ -44,6 +46,9 @@ impl std::fmt::Display for BrokerRejection {
             Self::QuorumUnavailable => {
                 formatter.write_str("primary or quorum unavailable before admission")
             }
+            Self::RequestRetired => formatter.write_str(
+                "broker unavailable: management request retired before bound submission",
+            ),
             Self::MutationOutcomeUnknown => formatter
                 .write_str("mutation may have committed or applied; do not automatically resubmit"),
             #[cfg(feature = "workload-tls")]
@@ -64,7 +69,9 @@ impl BrokerRejection {
             Self::InvalidRequest(_) => crate::INVALID_FIELD,
             // Not the client's fault and worth retrying, which is what this
             // condition tells an SDK.
-            Self::Unavailable(_) | Self::QuorumUnavailable => crate::RESOURCE_LOCKED,
+            Self::Unavailable(_) | Self::QuorumUnavailable | Self::RequestRetired => {
+                crate::RESOURCE_LOCKED
+            }
             Self::MutationOutcomeUnknown => crate::INTERNAL_ERROR,
             #[cfg(feature = "workload-tls")]
             Self::AuthorizationExpired => "amqp:unauthorized-access",

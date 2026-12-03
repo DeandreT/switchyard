@@ -232,7 +232,9 @@ fn validate_row(
                     let primary = keys::message(n, path, *sequence);
                     let raw = image.row(&primary).ok_or(Error::CorruptRecord)?;
                     let record = codec::message::decode(raw).map_err(|_| Error::CorruptRecord)?;
-                    let MessageState::Locked { token, .. } = record.state else {
+                    let (MessageState::Locked { token, .. }
+                    | MessageState::SessionLocked { token, .. }) = record.state
+                    else {
                         return Err(Error::CorruptRecord.into());
                     };
                     require_local_token(local, token)?;

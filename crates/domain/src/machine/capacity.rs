@@ -300,9 +300,11 @@ pub(crate) fn record_rows(
             record.scheduled_enqueue_at.ok_or_else(corrupt)?,
             s,
         )),
-        MessageState::Locked { locked_until, .. } => {
-            indexes.push(keys::lock(n, endpoint, locked_until, s))
-        }
+        MessageState::Locked { locked_until, .. }
+        | MessageState::SessionLocked {
+            check_at: locked_until,
+            ..
+        } => indexes.push(keys::lock(n, endpoint, locked_until, s)),
     }
     for key in indexes {
         result.push((checked(capacity_fence::data_key(&key))?, Vec::new()));

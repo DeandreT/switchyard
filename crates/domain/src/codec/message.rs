@@ -72,6 +72,14 @@ enum State {
         locked_until: u64,
         origin: Origin,
     },
+    // Appended for V15 receives. Older variants and content layouts are frozen.
+    SessionLocked {
+        token: u64,
+        // Moving the index must not increase the retained bytes of a delivery.
+        check_at: [u8; 8],
+        origin: Origin,
+        session_token: u64,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -138,6 +146,9 @@ struct Entry<'a> {
 /// an overlay; V2 refuses an AMQP record that also carries a separate body,
 /// duplicate overlay names and empty overlay values.
 pub fn encode(record: &MessageRecord) -> Result<Vec<u8>, CodecError> {
+    if !valid_session_lock(record) {
+        return Err(CodecError::Encode);
+    }
     let removals = record.envelope.as_ref().map_or(&[][..], |e| e.removals());
     if removals.len() > crate::MAX_SQL_ACTION_PATCH_PROPERTIES {
         return Err(CodecError::Encode);
@@ -244,7 +255,9 @@ pub fn encode(record: &MessageRecord) -> Result<Vec<u8>, CodecError> {
 /// record. V2/V3 framing is exact.
 pub fn decode(bytes: &[u8]) -> Result<MessageRecord, CodecError> {
     let (record, unused) = read(bytes)?;
-    if record.format != MessageRecordFormat::V1 && !unused.is_empty() {
+    if !valid_session_lock(&record)
+        || (record.format != MessageRecordFormat::V1 && !unused.is_empty())
+    {
         return Err(CodecError::Decode);
     }
     Ok(record)
@@ -387,11 +400,18 @@ impl State {
             } => Self::Locked {
                 token: token.as_u64(),
                 locked_until: locked_until.as_millis(),
-                origin: match origin {
-                    DeliveryOrigin::Ready => Origin::Ready,
-                    DeliveryOrigin::Deferred => Origin::Deferred,
-                    DeliveryOrigin::Scheduled => Origin::Scheduled,
-                },
+                origin: Origin::capture(*origin),
+            },
+            MessageState::SessionLocked {
+                token,
+                check_at,
+                origin,
+                session_token,
+            } => Self::SessionLocked {
+                token: token.as_u64(),
+                check_at: check_at.as_millis().to_be_bytes(),
+                origin: Origin::capture(*origin),
+                session_token: session_token.as_u64(),
             },
         }
     }
@@ -408,12 +428,54 @@ impl State {
             } => MessageState::Locked {
                 token: LockToken::new(token),
                 locked_until: Timestamp::from_millis(locked_until),
-                origin: match origin {
-                    Origin::Ready => DeliveryOrigin::Ready,
-                    Origin::Deferred => DeliveryOrigin::Deferred,
-                    Origin::Scheduled => DeliveryOrigin::Scheduled,
-                },
+                origin: origin.restore(),
             },
+            Self::SessionLocked {
+                token,
+                check_at,
+                origin,
+                session_token,
+            } => MessageState::SessionLocked {
+                token: LockToken::new(token),
+                check_at: Timestamp::from_millis(u64::from_be_bytes(check_at)),
+                origin: origin.restore(),
+                session_token: LockToken::new(session_token),
+            },
+        }
+    }
+}
+
+fn valid_session_lock(record: &MessageRecord) -> bool {
+    match record.state {
+        MessageState::SessionLocked {
+            token,
+            origin,
+            session_token,
+            ..
+        } => {
+            record.session_id.is_some()
+                && origin != DeliveryOrigin::Scheduled
+                && session_token.as_u64() != 0
+                && session_token.as_u64() < token.as_u64()
+        }
+        _ => true,
+    }
+}
+
+impl Origin {
+    fn capture(origin: DeliveryOrigin) -> Self {
+        match origin {
+            DeliveryOrigin::Ready => Self::Ready,
+            DeliveryOrigin::Deferred => Self::Deferred,
+            DeliveryOrigin::Scheduled => Self::Scheduled,
+        }
+    }
+
+    fn restore(self) -> DeliveryOrigin {
+        match self {
+            Self::Ready => DeliveryOrigin::Ready,
+            Self::Deferred => DeliveryOrigin::Deferred,
+            Self::Scheduled => DeliveryOrigin::Scheduled,
         }
     }
 }

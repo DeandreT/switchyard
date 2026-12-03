@@ -88,6 +88,71 @@ fn queue_config() -> QueueConfig {
     }
 }
 
+#[test]
+fn rescheduling_live_session_locks_does_not_hide_the_next_timer_page() -> Result<(), Box<dyn Error>>
+{
+    let runtime = Runtime::new(
+        testkit::MemoryProvider::new(),
+        QueueConfig {
+            requires_session: true,
+            ..queue_config()
+        },
+    )?;
+    let session_id = SessionId::new("orders")?;
+    let CommandOutcome::SessionAccepted(Some(grant)) =
+        runtime.propose(CommandKind::AcceptSession {
+            session_id: Some(session_id.clone()),
+            lock_duration_millis: None,
+        })?
+    else {
+        panic!("the named session is granted");
+    };
+    let session = grant.hold();
+    let binding = runtime
+        .handle
+        .bind_entity_blocking(runtime.namespace.clone(), runtime.entity.clone())?;
+    for i in 0..=TIMER_SCAN_LIMIT {
+        runtime.propose(CommandKind::Send {
+            message_id: format!("locked-{i}"),
+            body: Vec::new(),
+            time_to_live_millis: None,
+            session_id: Some(session_id.clone()),
+            scheduled_enqueue_at: None,
+            envelope: None,
+        })?;
+        assert!(matches!(
+            runtime.handle.submit_bound_blocking(
+                binding.clone(),
+                CommandKind::ReceiveUnderSessionLock {
+                    session: session.clone(),
+                    deferred_sequences: None,
+                },
+            )?,
+            CommandOutcome::Received(Some(_))
+        ));
+    }
+    runtime.clock.set(16_000);
+    runtime.propose(CommandKind::RenewSessionLock {
+        session,
+        lock_duration_millis: None,
+    })?;
+    runtime.clock.set(31_000);
+    let sweep = runtime.sweep()?;
+    assert_eq!(sweep.lock_checks_rescheduled as usize, TIMER_SCAN_LIMIT + 1);
+    assert_eq!(sweep.locks_returned_to_ready, 0);
+    assert_eq!(sweep.sessions_released, 0);
+    assert_eq!(sweep.commands_failed, 0);
+    assert!(!sweep.work_remaining);
+    assert!(runtime.sweep()?.is_idle());
+
+    runtime.clock.set(46_000);
+    let sweep = runtime.sweep()?;
+    assert_eq!(sweep.locks_returned_to_ready as usize, TIMER_SCAN_LIMIT + 1);
+    assert_eq!(sweep.sessions_released, 1);
+    assert_eq!(sweep.commands_failed, 0);
+    Ok(())
+}
+
 // ---- the suite -------------------------------------------------------------
 
 fn a_sweep_returns_a_message_whose_lock_elapsed<P: StoreProvider>(

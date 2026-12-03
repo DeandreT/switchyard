@@ -807,7 +807,7 @@ fn partial<P: StoreProvider>(provider: P) {
                     record.scheduled_enqueue_at = Some(deadline);
                     keys::scheduled(&f.namespace, &f.queue, deadline, record.sequence)
                 }
-                MessageState::Locked { .. } => {
+                MessageState::Locked { .. } | MessageState::SessionLocked { .. } => {
                     keys::lock(&f.namespace, &f.queue, deadline, record.sequence)
                 }
             };

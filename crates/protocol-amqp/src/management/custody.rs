@@ -100,6 +100,10 @@ impl<B> RequestBroker<B> {
     pub(super) fn control(&self) -> OperationControl {
         self.control.clone()
     }
+
+    pub(super) fn actual(&self) -> &B {
+        &self.actual
+    }
 }
 
 impl<B: Broker> Broker for RequestBroker<B> {
@@ -130,9 +134,7 @@ impl<B: Broker> Broker for RequestBroker<B> {
         kind: CommandKind,
     ) -> Result<CommandOutcome, BrokerRejection> {
         if !self.control.begin() {
-            return Err(BrokerRejection::Unavailable(
-                "management request retired before bound submission".into(),
-            ));
+            return Err(BrokerRejection::RequestRetired);
         }
         self.actual.submit_bound(binding, kind).await
     }
@@ -264,6 +266,21 @@ pub(super) struct RequestCustody<'a> {
 }
 
 impl RequestCustody<'_> {
+    pub(super) fn take_unpublished_deferred(
+        &mut self,
+    ) -> Option<super::deferred::UnpublishedDeferred> {
+        if let Some(response) = self.response.as_mut() {
+            response.unpublished_deferred.take()
+        } else {
+            self.request_packet
+                .as_mut()?
+                .result
+                .as_mut()?
+                .unpublished_deferred
+                .take()
+        }
+    }
+
     pub(super) fn capture_request(&mut self) {
         self.request_packet = Some(
             self.request

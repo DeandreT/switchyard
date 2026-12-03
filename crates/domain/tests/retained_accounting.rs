@@ -82,6 +82,7 @@ fn rows(owner: &CapacityOwner, entity: &EntityPath, record: &MessageRecord) -> V
         MessageState::Locked { locked_until, .. } => {
             rows.push((keys::lock(n, entity, locked_until, s), vec![]))
         }
+        MessageState::SessionLocked { .. } => panic!("unsupported capacity profile"),
     }
     rows
 }

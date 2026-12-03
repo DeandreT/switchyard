@@ -413,6 +413,7 @@ fn project_rules(
         error_condition: Some(crate::MESSAGE_SIZE_EXCEEDED),
         tracking_id: tracking_id.clone(),
         body: Value::Null,
+        unpublished_deferred: None,
     };
     // One page, not an unbounded projection followed by silent truncation. The
     // fixed envelope is encoded once; extra container-width growth costs <= 16.

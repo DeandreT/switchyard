@@ -614,7 +614,10 @@ fn ordinary_deterministic_refusal(kind: &CommandKind, error: &BrokerError) -> bo
         ),
         E::LockTokenExhausted => matches!(
             kind,
-            C::Receive { .. } | C::ReceiveDeferred { .. } | C::AcceptSession { .. }
+            C::Receive { .. }
+                | C::ReceiveDeferred { .. }
+                | C::ReceiveUnderSessionLock { .. }
+                | C::AcceptSession { .. }
         ),
         // Bare catalog cap errors have no proof of a validated full reader.
         // Unmatched errors, including future variants, never advance the index.

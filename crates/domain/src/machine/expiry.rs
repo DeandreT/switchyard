@@ -2,7 +2,7 @@
 
 use storage::{StateStore, WriteBatch};
 
-use crate::{BrokerError, Command, CommandOutcome, DeadLetterReason, MessageState, keys};
+use crate::{BrokerError, Command, CommandOutcome, DeadLetterReason, MessageState, codec, keys};
 
 use super::{EXPIRED_DESCRIPTION, StateMachine, TIMER_SCAN_LIMIT, exceeded_delivery_limit};
 
@@ -22,6 +22,7 @@ impl<S: StateStore> StateMachine<S> {
         let mut returned_to_ready = 0;
         let mut dead_lettered = 0;
         let mut deleted = 0;
+        let mut rescheduled = 0;
         for (key, value) in locks {
             let (locked_until, sequence) =
                 keys::trailing_deadline(&key).ok_or(BrokerError::MalformedIndexKey)?;
@@ -29,9 +30,43 @@ impl<S: StateStore> StateMachine<S> {
                 break;
             }
 
-            let record = self.selected_message(command, sequence, &key, &value)?;
-            let origin = match record.state {
-                MessageState::Locked { origin, .. } => origin,
+            let mut record = self.selected_message(command, sequence, &key, &value)?;
+            let origin = match &mut record.state {
+                MessageState::Locked { origin, .. } => *origin,
+                MessageState::SessionLocked {
+                    check_at,
+                    origin,
+                    session_token,
+                    ..
+                } => {
+                    if *check_at != locked_until {
+                        return Err(BrokerError::MalformedIndexKey);
+                    }
+                    let session_id = record
+                        .session_id
+                        .as_ref()
+                        .ok_or(BrokerError::SessionRequired)?;
+                    let grant = self.load_session(command, session_id)?;
+                    if let Some(grant) = grant.live_lock_at(command.issued_at)
+                        && grant.token == *session_token
+                    {
+                        // Renewal changes only the grant. When this ordered
+                        // candidate is first due, move it out of the scan.
+                        *check_at = grant.locked_until;
+                        batch.push_delete(key);
+                        batch.push_put(
+                            keys::lock(namespace, entity, grant.locked_until, sequence),
+                            Vec::new(),
+                        );
+                        batch.push_put(
+                            keys::message(namespace, entity, sequence),
+                            codec::message::encode(&record)?,
+                        );
+                        rescheduled += 1;
+                        continue;
+                    }
+                    *origin
+                }
                 _ => return Err(BrokerError::MessageNotLocked { sequence }),
             };
 
@@ -58,10 +93,19 @@ impl<S: StateStore> StateMachine<S> {
             }
         }
 
-        Ok(CommandOutcome::LocksExpired {
-            returned_to_ready,
-            dead_lettered,
-            deleted,
+        Ok(if rescheduled == 0 {
+            CommandOutcome::LocksExpired {
+                returned_to_ready,
+                dead_lettered,
+                deleted,
+            }
+        } else {
+            CommandOutcome::LocksExpiredWithReschedules {
+                returned_to_ready,
+                dead_lettered,
+                deleted,
+                rescheduled,
+            }
         })
     }
 
@@ -109,7 +153,10 @@ impl<S: StateStore> StateMachine<S> {
                 // or lock expiry. Deferred messages are checked only when a
                 // client explicitly retrieves their sequence. Scheduled
                 // messages never enter the expiry index before activation.
-                MessageState::Locked { .. } | MessageState::Deferred | MessageState::Scheduled => {
+                MessageState::Locked { .. }
+                | MessageState::SessionLocked { .. }
+                | MessageState::Deferred
+                | MessageState::Scheduled => {
                     batch.push_delete(key);
                     index_entries_retired += 1;
                 }

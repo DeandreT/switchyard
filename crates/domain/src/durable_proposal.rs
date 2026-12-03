@@ -1,6 +1,6 @@
 //! A frozen persistence envelope, not a client authentication or grant format.
 //!
-//! V1 through V10, V13 and V14 carry intent, including intent the state machine may refuse.
+//! V1 through V10 and V13 through V15 carry intent, including intent the state machine may refuse.
 //! Decoding does not consult the catalog, acquire authority, apply a command, or
 //! parse message content.
 //! The byte ceiling bounds encoded input/output and copied variable data, not
@@ -15,6 +15,7 @@ mod v10;
 mod v12;
 mod v13;
 mod v14;
+mod v15;
 mod v2;
 mod v3;
 mod v4;
@@ -62,7 +63,10 @@ impl DurableProposal {
                 command: command.clone(),
                 binding: Some(binding.clone()),
             })?;
-        } else if matches!(command.kind, CommandKind::SessionDelivery(_)) {
+        } else if matches!(
+            command.kind,
+            CommandKind::SessionDelivery(_) | CommandKind::ReceiveUnderSessionLock { .. }
+        ) {
             v13::validate(&binding, &command)?;
         } else if v14::carries(&command.kind) {
             v14::validate(&binding, &command)?;
@@ -97,9 +101,15 @@ impl DurableProposal {
     /// subscription updates naming that setting use V8.
     /// Azure-text-ID sends require V9.
     /// Settlement and renewal carrying session authority require V13.
+    /// Receiving a delivery that shares the session deadline requires V15.
     /// No proposal format uses the ordinary Command serde shape.
     pub fn encode(&self) -> Result<Vec<u8>, DurableProposalError> {
-        if v14::carries(&self.command.kind) {
+        if matches!(
+            self.command.kind,
+            CommandKind::ReceiveUnderSessionLock { .. }
+        ) {
+            v15::encode(self)
+        } else if v14::carries(&self.command.kind) {
             v14::encode(self)
         } else if let CommandKind::SessionDelivery(delivery) = &self.command.kind {
             v13::encode(self, delivery)
@@ -136,14 +146,16 @@ impl DurableProposal {
             return Err(DurableProposalError::Malformed);
         }
         let version = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        if !matches!(version, 1..=10 | 13 | 14) {
+        if !matches!(version, 1..=10 | 13..=15) {
             return Err(DurableProposalError::UnsupportedVersion(version));
         }
         let length = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
         if length != bytes.len() - HEADER_BYTES {
             return Err(DurableProposalError::Malformed);
         }
-        if version == 14 {
+        if version == 15 {
+            v15::decode(bytes)
+        } else if version == 14 {
             v14::decode(bytes)
         } else if version == 13 {
             v13::decode(bytes)

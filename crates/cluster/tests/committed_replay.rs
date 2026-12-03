@@ -41,6 +41,8 @@ mod filter_discard;
 mod fixtures;
 #[path = "committed_replay/patched_dispositions.rs"]
 mod patched_dispositions;
+#[path = "committed_replay/session_renewal.rs"]
+mod session_renewal;
 #[path = "committed_replay/sql_rules.rs"]
 mod sql_rules;
 #[path = "committed_replay/topic_duplicates.rs"]
