@@ -353,7 +353,9 @@ impl Handler for ClosedRoutes {
             return Err(Refusal::Invalid);
         }
         Err(match head.profile {
-            Profile::RuntimeUnavailable => Refusal::RuntimeUnavailable,
+            Profile::RuntimeUnavailable | Profile::TopicDefinitions { .. } => {
+                Refusal::RuntimeUnavailable
+            }
             _ => Refusal::Unsupported,
         })
     }

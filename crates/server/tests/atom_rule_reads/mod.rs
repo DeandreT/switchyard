@@ -156,6 +156,12 @@ async fn real_https_rule_reads_scope_errors_and_paging_do_not_mutate_fjall() {
             ),
             ("GET", &format!("{CATALOG}?{GET}&$skip=0"), "member", 400),
             (
+                "GET",
+                &format!("{page}&definition-only=true"),
+                "member",
+                400,
+            ),
+            (
                 "PUT",
                 &format!("{CATALOG}/Z-Selected?api-version=2024-05"),
                 "operator",

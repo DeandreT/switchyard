@@ -381,9 +381,9 @@ pub fn classify(error: &SubmitError) -> BackendErrorKind {
         SubmitError::Propose(ProposeError::Primary(PrimaryError::Unavailable)) => {
             BackendErrorKind::Unavailable
         }
-        SubmitError::Propose(ProposeError::Primary(PrimaryError::Unknown)) => {
-            BackendErrorKind::MutationOutcomeUnknown
-        }
+        SubmitError::Propose(
+            ProposeError::Primary(PrimaryError::Unknown) | ProposeError::LocalTopicOutcomeUnknown,
+        ) => BackendErrorKind::MutationOutcomeUnknown,
         SubmitError::Propose(
             ProposeError::ClockWentBackward { .. }
             | ProposeError::Primary(PrimaryError::ClockRegression { .. }),

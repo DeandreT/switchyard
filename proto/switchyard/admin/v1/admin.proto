@@ -161,6 +161,8 @@ message Entity {
   EntityKind kind = 3;
   // Unavailable fields are absent, never fabricated zero/empty values.
   optional string placement_group_id = 4;
+  // Present for reads from an explicitly selected finite topic owner.
+  // Logical usage is exact retained message and index bytes, not disk use.
   optional uint64 max_size_bytes = 5;
   optional uint64 used_logical_bytes = 6;
   bool requires_duplicate_detection = 7;

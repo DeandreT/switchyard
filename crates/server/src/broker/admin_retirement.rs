@@ -55,6 +55,9 @@ impl BrokerHandle {
         &self,
         namespace: &NamespaceName,
     ) -> Result<(), RetirementError> {
+        if !self.allows_native_admin_create() {
+            return Err(RetirementError::Unsupported);
+        }
         match self.retirement_namespace.as_ref() {
             None => Err(RetirementError::Unsupported),
             Some(scope) if scope != namespace => Err(RetirementError::ForeignNamespace),

@@ -11,6 +11,24 @@ use crate::atom::xml::{
 };
 
 pub(super) fn write(description: Node<'_, '_>, replace: bool) -> Result<TopicWrite, Error> {
+    parse_write(description, replace, false).map(|(write, _)| write)
+}
+
+pub(super) const MIB: u64 = 1024 * 1024;
+
+pub(super) fn finite_write(
+    description: Node<'_, '_>,
+    replace: bool,
+) -> Result<(TopicWrite, u64), Error> {
+    let (write, limit) = parse_write(description, replace, true)?;
+    Ok((write, limit.ok_or(Error::Invalid)?))
+}
+
+fn parse_write(
+    description: Node<'_, '_>,
+    replace: bool,
+    finite: bool,
+) -> Result<(TopicWrite, Option<u64>), Error> {
     if description.tag_name().name() != "TopicDescription" {
         return Err(Error::Invalid);
     }
@@ -18,6 +36,7 @@ pub(super) fn write(description: Node<'_, '_>, replace: bool) -> Result<TopicWri
     let mut size = None;
     let mut duplicate_detection = None;
     let mut duplicate_history = None;
+    let mut capacity = None;
     for (name, value) in fields(description)? {
         match name {
             "DefaultMessageTimeToLive" if value == UNLIMITED => {}
@@ -47,7 +66,15 @@ pub(super) fn write(description: Node<'_, '_>, replace: bool) -> Result<TopicWri
                 duplicate_history = Some(millis);
             }
             // Request defaults emitted by both SDK pins; never report phantom capacity.
-            "MaxSizeInMegabytes" if value == "1024" => {}
+            "MaxSizeInMegabytes" if !finite && value == "1024" => {}
+            "MaxSizeInMegabytes" if finite => {
+                let mib = number::<u64>(value)?;
+                let bytes = mib.checked_mul(MIB).ok_or(Error::Invalid)?;
+                if !valid_finite_limit(bytes) {
+                    return Err(Error::Invalid);
+                }
+                capacity = Some(bytes);
+            }
             "EnableBatchedOperations" if value == "true" => {}
             "FilteringMessagesBeforePublishing"
             | "IsAnonymousAccessible"
@@ -67,14 +94,17 @@ pub(super) fn write(description: Node<'_, '_>, replace: bool) -> Result<TopicWri
         let lifetime = ttl.map_or(QueueTimeToLiveUpdate::Unlimited, |millis| {
             QueueTimeToLiveUpdate::Finite { millis }
         });
-        return Ok(TopicWrite::Update {
-            update: TopicConfigUpdate {
-                default_time_to_live_millis: Some(lifetime),
-                max_message_bytes: size,
+        return Ok((
+            TopicWrite::Update {
+                update: TopicConfigUpdate {
+                    default_time_to_live_millis: Some(lifetime),
+                    max_message_bytes: size,
+                },
+                requires_duplicate_detection,
+                duplicate_detection_history_millis: duplicate_history,
             },
-            requires_duplicate_detection,
-            duplicate_detection_history_millis: duplicate_history,
-        });
+            capacity,
+        ));
     }
     let defaults = TopicConfig::default();
     let config = TopicConfig {
@@ -86,7 +116,11 @@ pub(super) fn write(description: Node<'_, '_>, replace: bool) -> Result<TopicWri
         ..defaults
     };
     check_profile(config).map_err(|_| Error::Invalid)?;
-    Ok(TopicWrite::Create(config))
+    Ok((TopicWrite::Create(config), capacity))
+}
+
+pub(super) fn valid_finite_limit(bytes: u64) -> bool {
+    (1024 * MIB..=5120 * MIB).contains(&bytes) && bytes.is_multiple_of(1024 * MIB)
 }
 
 pub(super) fn check_profile(config: TopicConfig) -> Result<(), Error> {
@@ -104,10 +138,48 @@ pub(super) fn check_profile(config: TopicConfig) -> Result<(), Error> {
 }
 
 pub(super) fn entry(path: &EntityPath, config: TopicConfig) -> Result<Vec<u8>, Error> {
-    check_profile(config)?;
+    document(Some((path, config, None)), false)
+}
+
+pub(super) fn finite_entry(
+    path: &EntityPath,
+    config: TopicConfig,
+    limit: u64,
+) -> Result<Vec<u8>, Error> {
+    document(Some((path, config, Some(limit))), false)
+}
+
+pub(super) fn finite_feed(
+    entry: Option<(&EntityPath, TopicConfig, u64)>,
+) -> Result<Vec<u8>, Error> {
+    document(
+        entry.map(|(path, config, limit)| (path, config, Some(limit))),
+        true,
+    )
+}
+
+fn document(
+    entry: Option<(&EntityPath, TopicConfig, Option<u64>)>,
+    feed: bool,
+) -> Result<Vec<u8>, Error> {
+    if let Some((_, config, limit)) = entry {
+        check_profile(config)?;
+        if limit.is_some_and(|limit| !valid_finite_limit(limit)) {
+            return Err(Error::Unsupported);
+        }
+    }
     let mut w = writer();
     let result = (|| -> io::Result<()> {
         w.write_event(Event::Decl(BytesDecl::new("1.0", Some("utf-8"), None)))?;
+        if feed {
+            w.write_event(Event::Start(
+                BytesStart::new("feed").with_attributes([("xmlns", ATOM)]),
+            ))?;
+        }
+        let Some((path, config, limit)) = entry else {
+            w.write_event(Event::End(BytesEnd::new("feed")))?;
+            return Ok(());
+        };
         w.write_event(Event::Start(
             BytesStart::new("entry").with_attributes([("xmlns", ATOM)]),
         ))?;
@@ -145,8 +217,14 @@ pub(super) fn entry(path: &EntityPath, config: TopicConfig) -> Result<Vec<u8>, E
             "MaxMessageSizeInKilobytes",
             &(config.max_message_bytes / 1024).to_string(),
         )?;
+        if let Some(limit) = limit {
+            scalar(&mut w, "MaxSizeInMegabytes", &(limit / MIB).to_string())?;
+        }
         for name in ["TopicDescription", "content", "entry"] {
             w.write_event(Event::End(BytesEnd::new(name)))?;
+        }
+        if feed {
+            w.write_event(Event::End(BytesEnd::new("feed")))?;
         }
         Ok(())
     })();
