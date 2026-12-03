@@ -839,7 +839,10 @@ mod tests {
             "{}: mutation may have committed or applied; do not automatically resubmit",
             Code::Internal
         );
-        let generic = format!("{}: server could not complete the operation", Code::Internal);
+        let generic = format!(
+            "{}: server could not complete the operation",
+            Code::Internal
+        );
         for message in [MUTATION_OUTCOME_UNKNOWN, RETIREMENT_OUTCOME_UNKNOWN] {
             let mut status = Status::with_details(
                 Code::Internal,
