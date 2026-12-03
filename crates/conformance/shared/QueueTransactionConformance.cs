@@ -1,3 +1,4 @@
+using System.Diagnostics.Tracing;
 using System.Transactions;
 using Azure;
 using Azure.Core.Amqp;
@@ -45,6 +46,9 @@ internal static class QueueTransactionConformance
             await sender.SendMessageAsync(Message("commit-b"), cancellation);
             using (var outside = new TransactionScope(TransactionScopeOption.Suppress, TransactionScopeAsyncFlowOption.Enabled))
             {
+                ServiceBusReceivedMessage? stillLocked = await observerReceiver.PeekMessageAsync(1, cancellation);
+                Require(stillLocked?.MessageId == "settlement-seed" && stillLocked.SequenceNumber == 1,
+                    "completed seed disappeared before discharge");
                 ServiceBusReceivedMessage? hidden = await observerReceiver.PeekMessageAsync(2, cancellation);
                 Require(hidden is null, "staged message became visible before discharge");
                 outside.Complete();
@@ -55,28 +59,26 @@ internal static class QueueTransactionConformance
         await ObserveCommitted(observerReceiver, "commit-b", 3, cancellation);
 
         Console.WriteLine("SDK_TRANSACTION_PHASE explicit-scope-rollback");
-        using (TransactionScope abort = Begin())
-        {
-            await sender.SendMessageAsync(Message("rolled-back"), cancellation);
-            // Disposing the original scope without Complete asks the SDK to abort.
-        }
+        await RollBack(
+            "scope-disposal",
+            () => sender.SendMessageAsync(Message("rolled-back"), cancellation),
+            cancellation);
 
         Console.WriteLine("SDK_TRANSACTION_PHASE reject-cross-primary");
-        using (TransactionScope crossQueue = Begin())
+        await RollBack("cross-primary", async () =>
         {
             await sender.SendMessageAsync(Message("cross-queue-first"), cancellation);
             await MustRefuse(
                 () => otherSender.SendMessageAsync(Message("cross-queue-second"), cancellation),
                 "cross-primary", "transaction requires the same retained ordinary primary");
-        }
+        }, cancellation);
 
         Console.WriteLine("SDK_TRANSACTION_PHASE reject-batch-envelope");
-        using (TransactionScope batch = Begin())
-        {
-            await MustRefuse(
+        await RollBack("batch-envelope",
+            () => MustRefuse(
                 () => sender.SendMessagesAsync([Message("batch-first"), Message("batch-second")], cancellation),
-                "batch-envelope", "unsupported transactional transfer or disposition");
-        }
+                "batch-envelope", "unsupported transactional transfer or disposition"),
+            cancellation);
         Require(await observerReceiver.PeekMessageAsync(4, cancellation) is null,
             "rollback or unsupported transaction made a message visible");
         Console.WriteLine("SDK_QUEUE_TRANSACTIONS_VERIFIED commit=2-sends+complete rollback=1-send refused=cross-primary,batch-envelope");
@@ -85,8 +87,26 @@ internal static class QueueTransactionConformance
 
     private static TransactionScope Begin() =>
         new(TransactionScopeOption.RequiresNew,
-            new TransactionOptions { Timeout = TimeSpan.FromSeconds(30) },
+            new TransactionOptions
+            {
+                IsolationLevel = IsolationLevel.Serializable,
+                Timeout = TimeSpan.FromSeconds(30),
+            },
             TransactionScopeAsyncFlowOption.Enabled);
+
+    private static async Task RollBack(string phase, Func<Task> stage, CancellationToken cancellation)
+    {
+        using var observation = new RollbackObservation();
+        using (TransactionScope scope = Begin())
+        {
+            observation.Track(Transaction.Current!.TransactionInformation.LocalIdentifier);
+            await stage();
+        }
+        // Both pins send fail=true asynchronously from their rollback
+        // callback. Scope disposal alone is not the coordinator's answer.
+        await observation.WaitAsync(cancellation);
+        Console.WriteLine($"SDK_TRANSACTION_ROLLBACK_ACKNOWLEDGED phase={phase}");
+    }
 
     private static ServiceBusMessage Message(string id)
     {
@@ -147,5 +167,45 @@ internal static class QueueTransactionConformance
         {
             throw new InvalidOperationException(message);
         }
+    }
+
+    private sealed class RollbackObservation : EventListener
+    {
+        private readonly TaskCompletionSource completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private volatile string? transaction;
+
+        internal void Track(string localTransactionId) => transaction = localTransactionId;
+
+        protected override void OnEventSourceCreated(EventSource eventSource)
+        {
+            if (eventSource.Name == "Azure-Messaging-ServiceBus")
+            {
+                EnableEvents(eventSource, EventLevel.Informational);
+            }
+        }
+
+        protected override void OnEventWritten(EventWrittenEventArgs data)
+        {
+            if (data.EventSource.Name != "Azure-Messaging-ServiceBus" ||
+                data.EventName is not ("TransactionDischarged" or "TransactionDischargeException") ||
+                data.Payload is not { Count: 3 } payload ||
+                payload[0] is not string local || local != transaction)
+            {
+                return;
+            }
+            // Pinned SDKs emit this success event only after the original
+            // controller DischargeAsync succeeds. Ignore uncorrelated events.
+            if (data.EventName == "TransactionDischarged" && payload[2] is true)
+            {
+                completion.TrySetResult();
+            }
+            else
+            {
+                completion.TrySetException(new InvalidOperationException("SDK rollback discharge failed"));
+            }
+        }
+
+        internal Task WaitAsync(CancellationToken cancellation) =>
+            completion.Task.WaitAsync(TimeSpan.FromSeconds(10), cancellation);
     }
 }

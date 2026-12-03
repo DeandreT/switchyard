@@ -100,9 +100,12 @@ python3 crates/conformance/run-sdk-matrix.py --profile transactions --output /pa
 ```
 
 Each cell exercises same-queue commit of singular sends and peek-lock
-completion, scope-disposal rollback, and refusal of a cross-queue operation
-and an AMQP batch envelope. The native inspection checks original AMQP
-envelopes and the exact remaining messages before the broker is joined;
+completion, checking both operations are provisional from a separate SDK
+connection. Scope-disposal rollback requires the pinned SDK's correlated
+discharge acknowledgment. Cross-queue operations and AMQP batch envelopes
+must return the expected broker refusal through the client. The native
+inspection checks original AMQP envelopes and the exact remaining messages
+before the broker is joined;
 Fjall also compares logical records after reopening. This is an opt-in
 qualification, not a claim that either pin passes. It does not exercise WSS,
 distributed transactions, or transaction API calls on topics or sessions.
