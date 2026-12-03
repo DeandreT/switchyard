@@ -264,6 +264,21 @@ pub(super) struct RequestCustody<'a> {
 }
 
 impl RequestCustody<'_> {
+    pub(super) fn take_unpublished_deferred(
+        &mut self,
+    ) -> Option<super::deferred::UnpublishedDeferred> {
+        if let Some(response) = self.response.as_mut() {
+            response.unpublished_deferred.take()
+        } else {
+            self.request_packet
+                .as_mut()?
+                .result
+                .as_mut()?
+                .unpublished_deferred
+                .take()
+        }
+    }
+
     pub(super) fn capture_request(&mut self) {
         self.request_packet = Some(
             self.request

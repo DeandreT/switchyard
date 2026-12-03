@@ -1848,3 +1848,229 @@ async fn actual_request_detach_drains_begun_session_mutation_without_a_new_ackno
         }
     }
 }
+
+fn defer_session_message(actor: &Actor, hold: &SessionHold) -> SequenceNumber {
+    assert!(matches!(
+        actor.intent(CommandKind::Send {
+            message_id: "deferred-session-message".into(),
+            body: vec![1],
+            time_to_live_millis: None,
+            session_id: Some(hold.session_id.clone()),
+            scheduled_enqueue_at: None,
+            envelope: None,
+        }),
+        CommandOutcome::Sent { .. }
+    ));
+    let CommandOutcome::Received(Some(delivery)) = actor.intent(CommandKind::Receive {
+        mode: ReceiveMode::PeekLock,
+        lock_duration_millis: None,
+        session: Some(hold.clone()),
+    }) else {
+        panic!("the session received its message");
+    };
+    assert_eq!(
+        actor.intent(CommandKind::Defer {
+            sequence: delivery.sequence,
+            lock_token: delivery.lock.unwrap().token,
+            replacement_envelope: None,
+        }),
+        CommandOutcome::Deferred
+    );
+    delivery.sequence
+}
+
+fn deferred_session_request(sequence: SequenceNumber) -> Message {
+    request(
+        RECEIVE_BY_SEQUENCE_NUMBER_OPERATION,
+        true,
+        [
+            (SESSION_ID, Value::String(session_id().as_str().to_owned())),
+            (
+                "sequence-numbers",
+                Value::Array(Array::from(vec![Value::Long(sequence.as_u64() as i64)])),
+            ),
+            ("receiver-settle-mode", Value::Uint(1)),
+        ],
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pending_session_renewal_keeps_a_second_request_authorized_past_the_old_horizon() {
+    let actor = Actor::new(false, true);
+    let hold = actor.accept();
+    let sequence = defer_session_message(&actor, &hold);
+    let management = ConnectionManagement::new();
+    install_hold(&management, &actor, hold.clone()).await;
+    let real_broker = &actor.actual.as_ref().unwrap().handle;
+    let delivered = process_request(
+        &deferred_session_request(sequence),
+        MessageId::Ulong(87),
+        &actor.namespace,
+        &actor.entity,
+        real_broker,
+        &management,
+        None,
+    )
+    .await;
+    assert_eq!(delivered.status_code, 200);
+    let MessageState::SessionLocked { token, .. } = actor.message(sequence).unwrap().state else {
+        panic!("the real broker installed a V15 deferred delivery");
+    };
+    let renewal = request(
+        RENEW_SESSION_LOCK_OPERATION,
+        true,
+        [(SESSION_ID, Value::String(session_id().as_str().to_owned()))],
+    );
+    actor.clock.set(31_000);
+    let broker = actor.request_broker();
+    let mut pending = PendingOperation::new(
+        process_request(
+            &renewal,
+            MessageId::Ulong(87),
+            &actor.namespace,
+            &actor.entity,
+            &broker,
+            &management,
+            None,
+        ),
+        broker.control(),
+    );
+    assert_eq!(
+        paused_broker_result(&mut pending, &actor).await,
+        Ok(CommandOutcome::SessionLockRenewed {
+            locked_until: domain::Timestamp::from_millis(91_000)
+        })
+    );
+    let registration = management.registered_session_owner(LINK).await.unwrap();
+    registration.identity.lock().unwrap().until = Instant::now();
+    actor.clock.set(66_000);
+    let confirmed = timeout(
+        WAIT,
+        process_request(
+            &request(
+                UPDATE_DISPOSITION_OPERATION,
+                true,
+                [
+                    (SESSION_ID, Value::String(session_id().as_str().to_owned())),
+                    (LOCK_TOKENS, token_value(token)),
+                    ("disposition-status", Value::String("completed".into())),
+                ],
+            ),
+            MessageId::Ulong(87),
+            &actor.namespace,
+            &actor.entity,
+            real_broker,
+            &management,
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(confirmed.status_code, 200, "{confirmed:?}");
+    assert_eq!(actor.message(sequence), None);
+    actor.result_gate.release();
+    assert_eq!(take_response(&mut pending).await.status_code, 200);
+    let renewed = registration.identity.lock().unwrap();
+    assert_eq!(renewed.renewals_in_flight, 0);
+    assert!(renewed.until > Instant::now());
+    assert_eq!(actor.session().lock.unwrap().token, hold.token);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn deferred_reply_route_loss_before_handoff_releases_the_exact_delivery() {
+    deferred_reply_handoff(true).await;
+    deferred_reply_handoff(false).await;
+}
+
+async fn deferred_reply_handoff(lose_route: bool) {
+    let actor = Actor::new(false, true);
+    let hold = actor.accept();
+    let sequence = defer_session_message(&actor, &hold);
+    let management = ConnectionManagement::new();
+    install_hold(&management, &actor, hold.clone()).await;
+    let (_route, responses) = management.register_reply_route("lost-replies".into()).await;
+    let mut responses = Some(responses);
+    let (mut wire, endpoint) = Wire::new(Role::Sender, 0, ReceiverSettleMode::First).await;
+    let LinkEndpoint::Receiver(receiver) = endpoint else {
+        panic!("an actual request-link receiver");
+    };
+    let mut message = deferred_session_request(sequence);
+    message.properties = Some(Properties {
+        message_id: Some(MessageId::Ulong(87)),
+        reply_to: Some("lost-replies".into()),
+        ..Default::default()
+    });
+    wire.request_message(&message).await;
+    wire.barrier().await;
+    actor.gate.arm(
+        keys::message(&actor.namespace, &actor.entity, sequence),
+        true,
+    );
+    let mut serving = Box::pin(serve_management_requests(
+        receiver,
+        actor.namespace.clone(),
+        actor.entity.clone(),
+        actor.actual.as_ref().unwrap().handle.clone(),
+        Arc::clone(&management),
+        None,
+    ));
+    drive_to_apply(serving.as_mut(), &actor.gate).await;
+    if lose_route {
+        drop(responses.take());
+    }
+    actor.gate.release_all();
+    if let Some(responses) = responses.as_mut() {
+        let response = timeout(WAIT, async {
+            tokio::select! {
+                _ = serving.as_mut() => panic!("the request link is still open"),
+                response = responses.recv() => response.expect("the reply owner took the response"),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(response.status_code, 200);
+        assert!(response.unpublished_deferred.is_none());
+    } else {
+        timeout(WAIT, async {
+            tokio::select! {
+                _ = serving.as_mut() => panic!("the request link is still open"),
+                () = async {
+                    loop {
+                        let changed = actor.gate.changed.notified();
+                        tokio::pin!(changed);
+                        changed.as_mut().enable();
+                        if actor.gate.progress.lock().unwrap().commits >= 2 {
+                            break;
+                        }
+                        changed.await;
+                    }
+                } => {}
+            }
+        })
+        .await
+        .expect("the original V15 lock and original-grant abandon both committed");
+    }
+    wire.detach().await;
+    timeout(WAIT, serving.as_mut()).await.unwrap().unwrap();
+    drop(serving);
+    wire.stop().await;
+    if lose_route {
+        assert_eq!(
+            actor.message(sequence).unwrap().state,
+            MessageState::Deferred
+        );
+        assert!(
+            management
+                .request_response_deliveries
+                .read()
+                .await
+                .is_empty()
+        );
+    } else {
+        assert!(
+            matches!(actor.message(sequence).unwrap().state, MessageState::SessionLocked { session_token, .. } if session_token == hold.token)
+        );
+        assert_eq!(management.request_response_deliveries.read().await.len(), 1);
+    }
+    assert_eq!(actor.session().lock.unwrap().token, hold.token);
+}

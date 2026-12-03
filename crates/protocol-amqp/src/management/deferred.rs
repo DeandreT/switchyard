@@ -13,8 +13,9 @@ use serde_amqp::{
 use crate::{Broker, BrokerRejection};
 
 use super::{
-    ASSOCIATED_LINK_NAME_PROPERTY, ConnectionManagement, ManagementResponse, SESSION_ID, map_body,
-    map_value, requested_session, session_lookup_response, string_map_value, string_property,
+    ASSOCIATED_LINK_NAME_PROPERTY, ConnectionManagement, ManagementResponse,
+    RequestResponseDeliveryRegistration, SESSION_ID, map_body, map_value, requested_session,
+    session_lookup_response, string_map_value, string_property,
 };
 
 pub const RECEIVE_BY_SEQUENCE_NUMBER_OPERATION: &str = "com.microsoft:receive-by-sequence-number";
@@ -68,9 +69,9 @@ pub(super) async fn receive_by_sequence_number<B: Broker>(
         Err(response) => return response,
     };
 
-    // A receive-and-delete is irreversible. Without a reply link its limit is
-    // unknown and a deleted message could never be answered, so it is refused
-    // before anything changes. Peek-lock needs no link: its locks expire.
+    // Without a reply link its limit is unknown. Receive-and-delete would
+    // lose the messages; session PeekLock could retain unpublished tokens
+    // across renewals. Only ordinary expiring PeekLock can proceed.
     let reply_limit = match reply_route {
         super::ReplyRoute::Attached { limit } => limit,
         super::ReplyRoute::Pending { address }
@@ -158,7 +159,7 @@ pub(super) async fn receive_by_sequence_number<B: Broker>(
             );
         }
     };
-    let response = ManagementResponse::accepted(
+    let mut response = ManagementResponse::accepted(
         message_id.clone(),
         tracking_id.clone(),
         map_body(MESSAGES, Value::List(entries)),
@@ -202,9 +203,11 @@ pub(super) async fn receive_by_sequence_number<B: Broker>(
         }
         return result;
     }
+    let mut registered = Vec::new();
     for delivery in deliveries {
-        if delivery.lock.is_some() {
-            management
+        if let Some(lock) = delivery.lock {
+            let sequence = delivery.sequence;
+            let registration = management
                 .register_deferred_delivery(
                     entity.clone(),
                     delivery,
@@ -213,10 +216,43 @@ pub(super) async fn receive_by_sequence_number<B: Broker>(
                     tokio::time::Instant::now(),
                 )
                 .await;
+            if hold.is_some() {
+                registered.push((sequence, lock.token, registration));
+            }
         }
     }
-
+    if let Some(session) = hold
+        && !registered.is_empty()
+    {
+        response.unpublished_deferred = Some(UnpublishedDeferred {
+            binding,
+            session,
+            registered,
+        });
+    }
     response
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct UnpublishedDeferred {
+    binding: EntityBinding,
+    session: SessionHold,
+    registered: Vec<(
+        SequenceNumber,
+        LockToken,
+        RequestResponseDeliveryRegistration,
+    )>,
+}
+
+impl UnpublishedDeferred {
+    pub(super) async fn abandon(self, broker: &impl Broker, management: &ConnectionManagement) {
+        for (sequence, token, registration) in self.registered {
+            management
+                .unregister_request_response_delivery(&registration)
+                .await;
+            abandon_session_delivery(broker, &self.binding, &self.session, sequence, token).await;
+        }
+    }
 }
 
 async fn abandon_unpublished_session_deliveries<B: Broker>(
@@ -236,20 +272,30 @@ async fn abandon_unpublished_session_deliveries<B: Broker>(
         else {
             continue;
         };
-        let result = crate::broker::submit_delivery(
-            broker,
-            binding,
-            CommandKind::Abandon {
-                sequence: delivery.sequence,
-                lock_token: lock.token,
-                replacement_envelope: None,
-            },
-            Some(session),
-        )
-        .await;
-        if !matches!(result, Ok(CommandOutcome::Abandoned { .. })) {
-            tracing::debug!(sequence = %delivery.sequence, ?result, "unpublished deferred delivery abandon did not complete");
-        }
+        abandon_session_delivery(broker, binding, session, delivery.sequence, lock.token).await;
+    }
+}
+
+async fn abandon_session_delivery(
+    broker: &impl Broker,
+    binding: &EntityBinding,
+    session: &SessionHold,
+    sequence: SequenceNumber,
+    lock_token: LockToken,
+) {
+    let result = crate::broker::submit_delivery(
+        broker,
+        binding,
+        CommandKind::Abandon {
+            sequence,
+            lock_token,
+            replacement_envelope: None,
+        },
+        Some(session),
+    )
+    .await;
+    if !matches!(result, Ok(CommandOutcome::Abandoned { .. })) {
+        tracing::debug!(%sequence, ?result, "unpublished deferred delivery abandon did not complete");
     }
 }
 
@@ -1243,7 +1289,7 @@ mod tests {
             entity: entity.clone(),
             hold: hold.clone(),
             binding: fixture_binding(&entity),
-            identity: Arc::new(Mutex::new(session_horizon)),
+            identity: Arc::new(Mutex::new(super::super::SessionTokenHorizon::new(started))),
         };
         management
             .register_deferred_delivery(
@@ -1261,6 +1307,15 @@ mod tests {
             .expect("the live grant remains the broker's authority");
         assert_eq!(selected.session, Some(hold));
 
+        let renewal = super::super::PendingSessionRenewal::start(&registration.identity);
+        assert!(
+            management
+                .request_response_delivery_at(&entity, LockToken::new(9), session_horizon)
+                .await
+                .is_some(),
+            "an unresolved renewal may already have extended the original grant"
+        );
+        renewal.finish(false);
         assert_eq!(
             management
                 .request_response_delivery_at(&entity, LockToken::new(9), session_horizon)

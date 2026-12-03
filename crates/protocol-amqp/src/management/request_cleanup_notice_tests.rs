@@ -665,6 +665,7 @@ async fn request_status_and_report_are_non_faults(durable: bool) {
                 &receiver,
                 Ok(Ok(None)),
                 Some(&notice),
+                async |_| {},
             ))
             .catch_unwind(),
         );

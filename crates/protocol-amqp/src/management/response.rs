@@ -16,6 +16,8 @@ pub(crate) struct ManagementResponse {
     pub(super) error_condition: Option<&'static str>,
     pub(super) tracking_id: Option<String>,
     pub(super) body: Value,
+    /// Kept only by the request owner until its reply is handed off.
+    pub(super) unpublished_deferred: Option<super::deferred::UnpublishedDeferred>,
 }
 
 impl ManagementResponse {
@@ -31,6 +33,7 @@ impl ManagementResponse {
             error_condition: None,
             tracking_id,
             body,
+            unpublished_deferred: None,
         }
     }
 
@@ -42,6 +45,7 @@ impl ManagementResponse {
             error_condition: None,
             tracking_id,
             body: Value::Null,
+            unpublished_deferred: None,
         }
     }
 
@@ -57,6 +61,7 @@ impl ManagementResponse {
             error_condition: None,
             tracking_id,
             body: Value::Null,
+            unpublished_deferred: None,
         }
     }
 
@@ -74,6 +79,7 @@ impl ManagementResponse {
             error_condition: Some(crate::INVALID_FIELD),
             tracking_id,
             body: Value::Null,
+            unpublished_deferred: None,
         }
     }
 
@@ -89,6 +95,7 @@ impl ManagementResponse {
             error_condition: Some("amqp:unauthorized-access"),
             tracking_id,
             body: Value::Null,
+            unpublished_deferred: None,
         }
     }
 
@@ -115,6 +122,7 @@ impl ManagementResponse {
             error_condition: Some(condition),
             tracking_id,
             body: Value::Null,
+            unpublished_deferred: None,
         }
     }
 
@@ -130,6 +138,7 @@ impl ManagementResponse {
             error_condition: Some(crate::MESSAGE_LOCK_LOST),
             tracking_id,
             body: Value::Null,
+            unpublished_deferred: None,
         }
     }
 
@@ -145,6 +154,7 @@ impl ManagementResponse {
             error_condition: Some(crate::SESSION_LOCK_LOST),
             tracking_id,
             body: Value::Null,
+            unpublished_deferred: None,
         }
     }
 
@@ -165,6 +175,7 @@ impl ManagementResponse {
             error_condition: Some(crate::MESSAGE_SIZE_EXCEEDED),
             tracking_id,
             body: Value::Null,
+            unpublished_deferred: None,
         }
     }
 
@@ -180,6 +191,7 @@ impl ManagementResponse {
             error_condition: Some(crate::INTERNAL_ERROR),
             tracking_id,
             body: Value::Null,
+            unpublished_deferred: None,
         }
     }
 

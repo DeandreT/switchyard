@@ -166,6 +166,17 @@ fn session_owned_locks_replay_and_reopen_alongside_legacy_deliveries() -> TestRe
     originals.extend([
         bound_intent(92_000, guarded(&replacement, complete(1, 7))),
         bound_intent(92_000, guarded(&latest, complete(1, 7))),
+        bound_intent(
+            92_000,
+            guarded(
+                &replacement,
+                CommandKind::Abandon {
+                    sequence: sequence(1),
+                    lock_token: LockToken::new(7),
+                    replacement_envelope: None,
+                },
+            ),
+        ),
         make(151_000, CommandKind::ExpireLocks),
     ]);
     let expired = originals.len() as u64;
@@ -269,7 +280,7 @@ fn session_owned_locks_replay_and_reopen_alongside_legacy_deliveries() -> TestRe
         matches!(retired_delivery.as_ref().unwrap().state, MessageState::SessionLocked { token, session_token, .. }
         if token == LockToken::new(7) && session_token == replacement.token)
     );
-    assert_eq!(replay.replay_batch(2)?, progress(expired - 1, total, 2));
+    assert_eq!(replay.replay_batch(3)?, progress(expired - 1, total, 3));
     assert_eq!(message(&fixture, &entity, 1)?, retired_delivery);
     assert_eq!(replay.replay_batch(1)?, progress(expired, total, 1));
     assert_eq!(
