@@ -52,6 +52,7 @@ pub(in crate::consensus::driver) struct Original {
     pub term: u64,
     pub index: AtomicU64,
     reply: Mutex<Option<oneshot::Sender<Result<ApplicationResult, ApplicationError>>>>,
+    receipt_trace: tracing::Span,
     _credit: Credit,
 }
 impl Original {
@@ -68,6 +69,7 @@ impl Original {
             term,
             index: AtomicU64::new(0),
             reply: Mutex::new(Some(tx)),
+            receipt_trace: crate::consensus::driver::receipt_span(),
             _credit: credit,
         });
         (
@@ -79,13 +81,41 @@ impl Original {
         )
     }
     pub fn finish(&self, result: Result<ApplicationResult, ApplicationError>) {
+        self.publish(result, "driver refusal");
+    }
+
+    fn publish(&self, result: Result<ApplicationResult, ApplicationError>, frontier: &'static str) {
         if let Some(reply) = self
             .reply
             .lock()
             .expect("original application reply")
             .take()
         {
-            let _ = reply.send(result);
+            if self.receipt_trace.is_disabled() {
+                let _ = reply.send(result);
+                return;
+            }
+            let ordinal = result.as_ref().ok().map(|value| value.application_ordinal);
+            let outcome = match &result {
+                Ok(value) => match &value.outcome {
+                    domain::IndexedApplyOutcome::Applied(domain::CommandOutcome::Received(
+                        Some(_),
+                    )) => "delivery granted",
+                    domain::IndexedApplyOutcome::Applied(domain::CommandOutcome::Received(
+                        None,
+                    )) => "empty",
+                    domain::IndexedApplyOutcome::Applied(_) => "unexpected applied outcome",
+                    domain::IndexedApplyOutcome::Refused(_) => "indexed refusal",
+                    domain::IndexedApplyOutcome::AlreadyApplied => "already applied",
+                },
+                Err(_) => "no receipt",
+            };
+            let delivered = reply.send(result).is_ok();
+            self.receipt_trace.in_scope(|| {
+                tracing::debug!(target: "switchyard_receipt", term = self.term,
+                    index = self.index.load(Ordering::Acquire), ?ordinal, outcome, frontier, delivered,
+                    "original completion");
+            });
         }
     }
 }
@@ -129,7 +159,7 @@ impl Shared {
         original.index.store(index, Ordering::Release);
         let mut publication = self.publication.lock().expect("application originals");
         if publication.retired {
-            original.finish(Err(ApplicationError::Unknown));
+            original.publish(Err(ApplicationError::Unknown), "already retired");
         }
         publication.pending.push(original);
     }
@@ -137,7 +167,7 @@ impl Shared {
         let publication = self.publication.lock().expect("application originals");
         for o in &publication.pending {
             if !leader || o.term != term {
-                o.finish(Err(ApplicationError::Unknown));
+                o.publish(Err(ApplicationError::Unknown), "leadership fence");
             }
         }
     }
@@ -147,7 +177,7 @@ impl Shared {
         let mut publication = self.publication.lock().expect("application originals");
         publication.retired = true;
         for o in &publication.pending {
-            o.finish(Err(ApplicationError::Unknown));
+            o.publish(Err(ApplicationError::Unknown), "owner retired");
         }
     }
     pub fn close(&self) {
@@ -167,7 +197,10 @@ impl Shared {
             .pending
             .retain(|o| {
                 if o.index.load(Ordering::Acquire) <= raft {
-                    o.finish(Err(ApplicationError::Unknown));
+                    o.publish(
+                        Err(ApplicationError::Unknown),
+                        "applied prefix without indexed completion",
+                    );
                     false
                 } else {
                     true
@@ -195,14 +228,22 @@ impl Shared {
                 || o.data.as_slice() != entry.data.as_ref()
                 || o.context.as_slice() != entry.context.as_ref()
             {
-                o.finish(Err(ApplicationError::Unknown));
+                let frontier = if publication.retired || !leader || o.term != term {
+                    "indexed completion fenced"
+                } else {
+                    "indexed completion did not match original"
+                };
+                o.publish(Err(ApplicationError::Unknown), frontier);
             } else {
-                o.finish(Ok(ApplicationResult {
-                    term,
-                    raft_index: entry.index,
-                    application_ordinal: ordinal,
-                    outcome,
-                }));
+                o.publish(
+                    Ok(ApplicationResult {
+                        term,
+                        raft_index: entry.index,
+                        application_ordinal: ordinal,
+                        outcome,
+                    }),
+                    "indexed completion",
+                );
             }
         }
     }

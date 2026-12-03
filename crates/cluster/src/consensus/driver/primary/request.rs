@@ -103,6 +103,7 @@ pub(in crate::consensus::driver) struct Request {
     pub(super) deadline: Instant,
     admission: Arc<AtomicU8>,
     pub(super) reply: oneshot::Sender<Result<Answer, AttemptError>>,
+    pub(super) receipt_trace: tracing::Span,
 }
 
 impl Request {
@@ -126,6 +127,17 @@ impl Request {
     }
 
     pub(super) fn reject(self, reason: AttemptError) {
+        if !self.receipt_trace.is_disabled() {
+            self.receipt_trace.in_scope(|| {
+                let outcome = match &reason {
+                    AttemptError::Reroute => "redirect",
+                    AttemptError::Terminal(PrimaryError::Unavailable) => "unavailable",
+                    AttemptError::Terminal(PrimaryError::Unknown) => "unknown",
+                    AttemptError::Terminal(_) => "refused",
+                };
+                tracing::debug!(target: "switchyard_receipt", outcome, "owner rejected admission");
+            });
+        }
         let _ = self.reply.send(Err(reason));
     }
 }
@@ -150,6 +162,7 @@ pub(super) async fn attempt(
             deadline,
             admission,
             reply,
+            receipt_trace: crate::consensus::driver::receipt_span(),
         })
         .map_err(|error| match error {
             AdmissionError::Retired => AttemptError::Reroute,
@@ -157,6 +170,13 @@ pub(super) async fn attempt(
         })?;
     match timeout_at(deadline, receiver).await {
         Ok(Ok(result)) => result,
-        Ok(Err(_)) | Err(_) => Err(AttemptError::Terminal(cancel.cancel())),
+        other => {
+            let error = cancel.cancel();
+            if !crate::consensus::driver::receipt_span().is_disabled() {
+                tracing::debug!(target: "switchyard_receipt", deadline_expired = other.is_err(),
+                    unknown = error == PrimaryError::Unknown, "admission wait ended without reply");
+            }
+            Err(AttemptError::Terminal(error))
+        }
     }
 }

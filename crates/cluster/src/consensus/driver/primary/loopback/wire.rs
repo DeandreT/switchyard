@@ -33,11 +33,11 @@ impl Request {
         }
     }
 
-    pub(super) fn into_work(self, namespace: &NamespaceName) -> Result<Work, PrimaryError> {
+    pub(super) fn into_work(self, namespace: &NamespaceName) -> Result<(Work, bool), PrimaryError> {
         match self {
             Self::Read(query) => {
                 query.validate()?;
-                Ok(Work::Read(query))
+                Ok((Work::Read(query), false))
             }
             Self::Mutation(bytes) => {
                 let proposal = DurableProposal::decode(&bytes)?;
@@ -56,7 +56,19 @@ impl Request {
                 }
                 // Do not reconstruct authority or send different bytes to the
                 // actual primary. It stamps the admitted command as usual.
-                Ok(Work::Mutate(Arc::from(bytes)))
+                let trace = tracing::enabled!(target: "switchyard_receipt", tracing::Level::DEBUG)
+                    && matches!(proposal.authority(), DurableProposalAuthority::Bound(_))
+                    && matches!(
+                        proposal.command().kind,
+                        CommandKind::Receive {
+                            mode: domain::ReceiveMode::PeekLock,
+                            session: None,
+                            ..
+                        }
+                    )
+                    && std::env::var("SWITCHYARD_TRACE_RECEIVE_ENTITY")
+                        .is_ok_and(|entity| entity == proposal.command().entity.as_str());
+                Ok((Work::Mutate(Arc::from(bytes)), trace))
             }
         }
     }
@@ -92,7 +104,6 @@ pub(super) enum Value {
 }
 
 impl Response {
-    #[cfg(feature = "consensus-driver-testkit")]
     pub(super) fn kind(&self) -> &'static str {
         match self {
             Self::Reroute => "pre-admission redirect",
@@ -308,7 +319,7 @@ mod tests {
             .unwrap()
         };
         let valid = make(namespace.clone(), Timestamp::UNIX_EPOCH);
-        let Work::Mutate(bytes) = Request::Mutation(valid.clone())
+        let (Work::Mutate(bytes), _) = Request::Mutation(valid.clone())
             .into_work(&namespace)
             .unwrap()
         else {

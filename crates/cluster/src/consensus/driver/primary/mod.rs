@@ -358,6 +358,11 @@ async fn attempt_local(
     deadline: Instant,
 ) -> Result<Reply, AttemptError> {
     let status = replica.driver_status();
+    let receipt_trace = super::receipt_span();
+    if !receipt_trace.is_disabled() {
+        tracing::debug!(target: "switchyard_receipt", voter = replica.0.local(), role = ?status.role,
+            term = status.term, leader = status.leader_id, ?deadline, "local owner dispatch");
+    }
     if status.retired {
         return Err(AttemptError::Reroute);
     }
@@ -365,7 +370,13 @@ async fn attempt_local(
         Answer::Read(result) => Ok(Reply::Read(result)),
         Answer::Admitted(mut receipt) => match timeout_at(deadline, receipt.wait()).await {
             Ok(Ok(result)) => Ok(Reply::Mutation(result)),
-            _ => Err(AttemptError::Terminal(PrimaryError::Unknown)),
+            other => {
+                if !receipt_trace.is_disabled() {
+                    tracing::debug!(target: "switchyard_receipt", deadline_expired = other.is_err(),
+                        "admitted receipt wait ended without indexed result");
+                }
+                Err(AttemptError::Terminal(PrimaryError::Unknown))
+            }
         },
     }
 }

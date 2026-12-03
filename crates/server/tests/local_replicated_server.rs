@@ -129,6 +129,15 @@ impl Process {
             .env_remove("SWITCHYARD_TEST_HOLD_REPLICA_OPEN")
             .stdout(file.try_clone()?)
             .stderr(file);
+        if std::env::var_os("SWITCHYARD_TRACE_RECEIVE_WITNESS").is_some() {
+            command
+                .env(
+                    "RUST_LOG",
+                    "info,server::timer=debug,server::admin_listener=debug,switchyard::local_replication=debug,switchyard_receipt=debug",
+                )
+                .env("SWITCHYARD_TRACE_RECEIVE_LINK", "scheduled")
+                .env("SWITCHYARD_TRACE_RECEIVE_ENTITY", "orders");
+        }
         configure(&mut command);
         let child = command.spawn()?;
         Ok(Self {
@@ -537,13 +546,26 @@ async fn timer_delivery(session: &mut Session, orders: &mut Sender) -> Result {
         orders.send(scheduled).await?,
         Outcome::Accepted(_)
     ));
-    assert!(
-        timeout(Duration::from_millis(200), receiver.recv())
-            .await
-            .is_err()
-    );
+    let describe = |receiver: &Receiver, error: amqp::EngineError| {
+        let detach = receiver.detach_error();
+        let condition = detach.as_ref().map(|error| &error.condition);
+        format!(
+            "voter=3 link=scheduled waiting Receive failed: {error}; detach condition={condition:?}"
+        )
+    };
+    match timeout(Duration::from_millis(200), receiver.recv()).await {
+        Err(_) => {}
+        Ok(Err(error)) => return Err(describe(&receiver, error).into()),
+        Ok(Ok(_)) => return Err("scheduled transfer arrived during the no-delivery probe".into()),
+    }
     eprintln!("timer phase: await activated AMQP transfer");
-    let activated = receiver.recv().await?;
+    let activated = receiver
+        .recv()
+        .await
+        .map_err(|error| describe(&receiver, error))?;
+    if std::env::var_os("SWITCHYARD_TRACE_RECEIVE_WITNESS").is_some() {
+        eprintln!("receipt client voter=3 link=scheduled transfer received");
+    }
     assert_message(activated.message(), "scheduled");
     assert!(SystemClock.now().as_millis() >= u64::try_from(due)?);
     receiver.accept(&activated).await?;

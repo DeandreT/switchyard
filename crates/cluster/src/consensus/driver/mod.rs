@@ -24,6 +24,18 @@ use thiserror::Error;
 use super::{ConsensusError, ConsensusIdentity, MAX_CONSENSUS_ENTRY_BYTES, RetainedLogLimits};
 use crate::transport::{FrameCodec, TransportError, TransportLimits};
 
+fn receipt_span() -> tracing::Span {
+    let span = tracing::Span::current();
+    if span
+        .metadata()
+        .is_some_and(|meta| meta.target() == "switchyard_receipt")
+    {
+        span
+    } else {
+        tracing::Span::none()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DriverOptions {
     pub transport: TransportLimits,

@@ -14,6 +14,7 @@ use tokio::{
     task::JoinSet,
     time::{Instant, timeout_at},
 };
+use tracing::{Instrument, Span, debug};
 
 use super::{
     AttemptError, PrimaryError, PrimaryReplica, PrimaryRouter, Reply, Role, Target, Work,
@@ -337,6 +338,10 @@ impl ForwardRouter {
         }
         let ingress = self.replica.0.local();
         let status = self.replica.driver_status();
+        if !crate::consensus::driver::receipt_span().is_disabled() {
+            debug!(target: "switchyard_receipt", voter = ingress, role = ?status.role,
+                term = status.term, leader = status.leader_id, ?deadline, "ingress routing");
+        }
         let mut order = [0, 1, 2];
         order.sort_by_key(|&slot| {
             let id = self.placement.identity.voters()[slot].id;
@@ -374,10 +379,9 @@ impl ForwardRouter {
         slot: usize,
         deadline: Instant,
     ) -> Result<Reply, AttemptError> {
-        let hello = self.placement.hello(
-            self.replica.0.local(),
-            self.placement.identity.voters()[slot].id,
-        );
+        let target = self.placement.identity.voters()[slot].id;
+        let hello = self.placement.hello(self.replica.0.local(), target);
+        let receipt = crate::consensus::driver::receipt_span();
         let mut stream = timeout_at(deadline, async {
             let mut stream = TcpStream::connect(self.placement.addresses[slot]).await?;
             stream.write_all(&hello).await?;
@@ -387,14 +391,29 @@ impl ForwardRouter {
             }
         })
         .await
-        .map_err(|_| AttemptError::Reroute)?
-        .map_err(|_| AttemptError::Reroute)?;
+        .map_err(|_| {
+            if !receipt.is_disabled() {
+                debug!(target: "switchyard_receipt", target, "forwarding deadline before READY");
+            }
+            AttemptError::Reroute
+        })?
+        .map_err(|error| {
+            if !receipt.is_disabled() {
+                debug!(target: "switchyard_receipt", target, kind = ?error.kind(),
+                    "forwarding refused or closed before READY");
+            }
+            AttemptError::Reroute
+        })?;
 
         let remaining = deadline
             .saturating_duration_since(Instant::now())
             .as_nanos() as u64;
         if remaining == 0 {
             return Err(AttemptError::Terminal(PrimaryError::Unavailable));
+        }
+        if !receipt.is_disabled() {
+            debug!(target: "switchyard_receipt", ingress = ?stream.local_addr(),
+                owner = ?stream.peer_addr(), remaining_ns = remaining, "forwarding handoff");
         }
         #[cfg(feature = "consensus-driver-testkit")]
         trace_link(
@@ -419,6 +438,9 @@ impl ForwardRouter {
             }
             stream.write_u64(remaining).await?;
             wire::send(&mut stream, bytes).await?;
+            if !receipt.is_disabled() {
+                debug!(target: "switchyard_receipt", "forwarded request written");
+            }
             #[cfg(feature = "consensus-driver-testkit")]
             trace_link(
                 self.replica.0.local(),
@@ -430,11 +452,18 @@ impl ForwardRouter {
         })
         .await
         .map_err(|_error| {
+            if !receipt.is_disabled() {
+                debug!(target: "switchyard_receipt", "ingress reply deadline");
+            }
             #[cfg(feature = "consensus-driver-testkit")]
             trace_link(self.replica.0.local(), &stream, "exchange deadline", _error);
             ambiguous()
         })?
         .map_err(|_error| {
+            if !receipt.is_disabled() {
+                debug!(target: "switchyard_receipt", kind = ?_error.kind(),
+                    "ingress reply I/O or decode failure");
+            }
             #[cfg(feature = "consensus-driver-testkit")]
             trace_link(
                 self.replica.0.local(),
@@ -451,7 +480,17 @@ impl ForwardRouter {
             "typed reply received",
             response.kind(),
         );
-        response.into_result(work, self.placement.identity.namespace())
+        let reply_kind = (!receipt.is_disabled()).then(|| response.kind());
+        let result = response.into_result(work, self.placement.identity.namespace());
+        if !receipt.is_disabled() {
+            if let Ok(Reply::Mutation(value)) = &result {
+                debug!(target: "switchyard_receipt", term = value.term, index = value.raft_index,
+                    ordinal = value.application_ordinal, "ingress received indexed reply");
+            } else {
+                debug!(target: "switchyard_receipt", ?reply_kind, "ingress received terminal reply");
+            }
+        }
+        result
     }
 }
 
@@ -506,8 +545,16 @@ async fn incoming(
         return Ok(());
     };
     let namespace = placement.identity.namespace();
+    let mut receipt = Span::none();
     let (result, failed) = match wire::Request::into_work(request, namespace) {
-        Ok(work) => {
+        Ok((work, trace)) => {
+            if trace {
+                receipt = tracing::debug_span!(
+                    target: "switchyard_receipt", "forwarded_receive",
+                    voter = replica.0.local(), ingress = ?stream.peer_addr(),
+                    owner = ?stream.local_addr()
+                );
+            }
             let failed = match work {
                 Work::Read(_) => PrimaryError::Unavailable,
                 Work::Mutate(_) => PrimaryError::Unknown,
@@ -517,11 +564,14 @@ async fn incoming(
                 // FIN/extra bytes cancel the borrower, never an original
                 // already protected by the primary's admission gate.
                 _ = stream.read_u8() => {
+                    if !receipt.is_disabled() {
+                        receipt.in_scope(|| debug!(target: "switchyard_receipt", "forwarding borrower closed before reply"));
+                    }
                     #[cfg(feature = "consensus-driver-testkit")]
                     trace_link(replica.0.local(), &stream, "borrower disconnected before reply", "");
                     return Ok(());
                 }
-                result = attempt_local(&replica, work, deadline) => result,
+                result = attempt_local(&replica, work, deadline).instrument(receipt.clone()) => result,
             };
             (result, failed)
         }
@@ -557,6 +607,11 @@ async fn incoming(
     let bytes = match encoded {
         Some(bytes) => bytes,
         None => {
+            if !receipt.is_disabled() {
+                receipt.in_scope(
+                    || debug!(target: "switchyard_receipt", "owner reply encoding failed"),
+                );
+            }
             #[cfg(feature = "consensus-driver-testkit")]
             trace_link(
                 replica.0.local(),
@@ -567,7 +622,7 @@ async fn incoming(
             wire::encode(&wire::Response::Error(failed), wire::REPLY_BYTES)?
         }
     };
-    bounded(deadline, wire::send(&mut stream, &bytes))
+    let sent = bounded(deadline, wire::send(&mut stream, &bytes))
         .await
         .inspect(|()| {
             #[cfg(feature = "consensus-driver-testkit")]
@@ -581,7 +636,14 @@ async fn incoming(
         .inspect_err(|_error| {
             #[cfg(feature = "consensus-driver-testkit")]
             trace_link(replica.0.local(), &stream, "response write failed", _error);
-        })
+        });
+    if !receipt.is_disabled() {
+        receipt.in_scope(|| {
+            debug!(target: "switchyard_receipt", error_kind = ?sent.as_ref().err().map(io::Error::kind),
+                "owner reply write completed");
+        });
+    }
+    sent
 }
 
 async fn bounded<T>(deadline: Instant, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {

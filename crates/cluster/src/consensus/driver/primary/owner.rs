@@ -82,6 +82,13 @@ impl Pending {
 
 impl<B: ConsensusBackend> Engine<B> {
     pub fn queue_primary(&mut self, request: Request) -> Result<(), DriverError> {
+        if !request.receipt_trace.is_disabled() {
+            request.receipt_trace.in_scope(|| {
+                tracing::debug!(target: "switchyard_receipt", voter = self.core.raft.id,
+                    role = ?self.core.raft.state, term = self.core.raft.term,
+                    requested_term = request.term, "owner dequeued request");
+            });
+        }
         if !request.live() {
             return Ok(());
         }
@@ -203,6 +210,12 @@ impl<B: ConsensusBackend> Engine<B> {
             return Ok(());
         }
         let before = self.core.raft.raft_log.last_index();
+        if !request.receipt_trace.is_disabled() {
+            request.receipt_trace.in_scope(|| {
+                tracing::debug!(target: "switchyard_receipt", term, previous_index = before,
+                    "owner won admission gate");
+            });
+        }
         #[cfg(feature = "consensus-driver-testkit")]
         super::loopback::trace(
             self.core.raft.id,
@@ -222,12 +235,20 @@ impl<B: ConsensusBackend> Engine<B> {
             return Err(DriverError::Bound("primary proposal index"));
         }
         self.primary.last_stamp = Some((term, issued_at));
-        let (original, receipt) = Original::new(encoded, Vec::new(), term, request.credit);
+        let receipt_trace = request.receipt_trace;
+        let (original, receipt) =
+            receipt_trace.in_scope(|| Original::new(encoded, Vec::new(), term, request.credit));
         self.application.track(original, index)?;
         self.persist_ready()?;
         #[cfg(feature = "consensus-driver-testkit")]
         super::loopback::trace(self.core.raft.id, "mutation Raft entry persisted", index);
-        let _ = request.reply.send(Ok(Answer::Admitted(receipt)));
+        let delivered = request.reply.send(Ok(Answer::Admitted(receipt))).is_ok();
+        if !receipt_trace.is_disabled() {
+            receipt_trace.in_scope(|| {
+                tracing::debug!(target: "switchyard_receipt", term, index, delivered,
+                    "owner persisted proposal and offered receipt");
+            });
+        }
         Ok(())
     }
 }

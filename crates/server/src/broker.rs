@@ -106,6 +106,7 @@ enum Request {
         binding: EntityBinding,
         kind: Box<CommandKind>,
         reply: flume::Sender<Result<CommandOutcome, ProposeError>>,
+        receipt_trace: tracing::Span,
     },
     ApplyQueueTransaction {
         transaction: QueueTransaction,
@@ -498,6 +499,7 @@ impl BrokerHandle {
             binding,
             kind: Box::new(kind),
             reply,
+            receipt_trace: tracing::Span::none(),
         })?;
         outcome
             .recv()
@@ -512,10 +514,15 @@ impl BrokerHandle {
         kind: CommandKind,
     ) -> Result<CommandOutcome, SubmitError> {
         let (reply, outcome) = flume::bounded(1);
+        let receipt_trace = match kind {
+            CommandKind::Receive { .. } => tracing::Span::current(),
+            _ => tracing::Span::none(),
+        };
         self.enqueue(Request::ApplyBound {
             binding,
             kind: Box::new(kind),
             reply,
+            receipt_trace,
         })
         .await
         .map_err(|_| SubmitError::BrokerStopped)?;
@@ -732,8 +739,10 @@ impl Broker {
                             binding,
                             kind,
                             reply,
+                            receipt_trace,
                         } => {
-                            let outcome = proposer.propose_bound(&binding, *kind);
+                            let outcome =
+                                receipt_trace.in_scope(|| proposer.propose_bound(&binding, *kind));
                             if let Ok(outcome) = outcome.as_ref() {
                                 watching.notify_outcome(
                                     binding.namespace(),
