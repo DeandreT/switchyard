@@ -577,3 +577,6 @@ async fn spawned_opaque_paging_empty_pages_cycles_budgets_and_deadline() -> Resu
     .await?;
     Ok(())
 }
+
+#[path = "native_tls/capacity.rs"]
+mod capacity;

@@ -44,7 +44,15 @@ Get refuses a returned entity of a different kind than the command requested.
 `subscription list` selects explicit subscriptions across topics.
 
 Successful commands emit one JSON object. Unavailable entity fields are `null`,
-not invented zero values. List emits `{"entities":[...],"continuation":null}`
+not invented zero values. On the explicitly selected fixed finite-topic owner,
+`topic get` and `topic list` report `max_size_bytes` and `used_logical_bytes` as
+exact byte counts, including numeric `0` for an empty topic. Usage counts
+retained message and index bytes, not disk usage. Ordinary definitions and
+historical finite-queue metadata do not report either field. These commands do
+not select a store owner or enable capacity changes; native capacity create and
+resize are not supported.
+
+List emits `{"entities":[...],"continuation":null}`
 only after the whole traversal succeeds. Page size is 1–100 (default 100), and
 the page budget is 1–10,000 (default 100), counting empty continuing pages.
 `--continuation BASE64` supplies opaque initial cursor bytes; the CLI only
