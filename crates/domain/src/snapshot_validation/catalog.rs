@@ -10,7 +10,7 @@ use crate::{
     codec::{self, message::CanonicalError},
     identifier::SUBSCRIPTION_PATH_SEGMENT,
     keys,
-    machine::decode_catalog_owner,
+    machine::decode_catalog_head,
 };
 
 use super::{CatalogValidation, SnapshotCatalogError};
@@ -22,14 +22,20 @@ struct Located<T> {
     value: T,
 }
 
-struct Catalog<'a> {
+struct Catalog {
     report: CatalogValidation,
     queues: BTreeMap<Scope, Located<QueueConfig>>,
     topics: BTreeMap<Scope, Located<TopicConfig>>,
     counters: BTreeMap<Scope, usize>,
-    heads: BTreeMap<Scope, Located<&'a [u8]>>,
+    heads: BTreeMap<Scope, Located<OwnerHead>>,
     memberships: BTreeMap<Scope, Located<Scope>>,
     rules: Vec<(Scope, Located<RuleDefinition>)>,
+}
+
+struct OwnerHead {
+    kind: EntityBindingKind,
+    generation: u64,
+    retired: bool,
 }
 
 /// Validates every catalog row and companion in one complete logical image.
@@ -53,8 +59,8 @@ pub fn validate_catalog(
     Ok(catalog.report)
 }
 
-impl<'a> Catalog<'a> {
-    fn read(records: &'a [(Key, Value)]) -> Result<Self, SnapshotCatalogError> {
+impl Catalog {
+    fn read(records: &[(Key, Value)]) -> Result<Self, SnapshotCatalogError> {
         for (row, (key, _)) in records.iter().enumerate() {
             if key.is_empty() {
                 return Err(SnapshotCatalogError::EmptyKey { row });
@@ -178,9 +184,20 @@ impl<'a> Catalog<'a> {
                     ));
                 }
                 0x11 => {
-                    catalog
-                        .heads
-                        .insert(entity_parts(key, row)?, Located { row, value });
+                    let scope = entity_parts(key, row)?;
+                    let (kind, generation, retired) = decode_catalog_head(value)
+                        .map_err(|_| invalid_value(row, "owner head is not canonical"))?;
+                    catalog.heads.insert(
+                        scope,
+                        Located {
+                            row,
+                            value: OwnerHead {
+                                kind,
+                                generation,
+                                retired,
+                            },
+                        },
+                    );
                 }
                 _ => return Err(SnapshotCatalogError::UnsupportedTag { row, tag }),
             }
@@ -297,6 +314,25 @@ impl<'a> Catalog<'a> {
 
     fn validate_heads(&self) -> Result<(), SnapshotCatalogError> {
         for (scope, head) in &self.heads {
+            if head.value.retired {
+                let (_, kind, shadow) = queue_owner(&scope.1).ok_or_else(|| {
+                    inconsistent(head.row, "retired owner has an unsupported path")
+                })?;
+                let matching_kind = head.value.kind == kind
+                    || (kind == EntityBindingKind::Queue
+                        && head.value.kind == EntityBindingKind::Topic);
+                if shadow
+                    || !matching_kind
+                    || self.queues.contains_key(scope)
+                    || self.topics.contains_key(scope)
+                {
+                    return Err(invalid_value(
+                        head.row,
+                        "retired head conflicts with the catalog",
+                    ));
+                }
+                continue;
+            }
             let kind = if self.topics.contains_key(scope) {
                 EntityBindingKind::Topic
             } else if self.queues.contains_key(scope) {
@@ -312,8 +348,9 @@ impl<'a> Catalog<'a> {
             } else {
                 return Err(inconsistent(head.row, "owner head has no catalog owner"));
             };
-            decode_catalog_owner(head.value, kind)
-                .map_err(|_| invalid_value(head.row, "owner head is not canonical and live"))?;
+            if head.value.kind != kind {
+                return Err(invalid_value(head.row, "owner head has the wrong kind"));
+            }
         }
         Ok(())
     }
@@ -321,7 +358,22 @@ impl<'a> Catalog<'a> {
     fn validate_counters(&self) -> Result<(), SnapshotCatalogError> {
         for (scope, row) in &self.counters {
             if !self.queues.contains_key(scope) && !self.topics.contains_key(scope) {
-                return Err(inconsistent(*row, "counter has no catalog endpoint"));
+                let retained = queue_owner(&scope.1).is_some_and(|(owner, _, shadow)| {
+                    self.heads
+                        .get(&(scope.0.clone(), owner))
+                        .is_some_and(|head| {
+                            head.value.retired
+                                || (shadow
+                                    && head.value.kind == EntityBindingKind::Topic
+                                    && head.value.generation > 1)
+                        })
+                });
+                if !retained {
+                    return Err(inconsistent(
+                        *row,
+                        "counter has no catalog endpoint or tombstone",
+                    ));
+                }
             }
         }
         Ok(())
