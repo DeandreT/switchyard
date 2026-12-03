@@ -2,4 +2,5 @@
 pub mod https;
 pub mod queue;
 pub mod subscription_get;
+pub mod topic;
 mod xml;

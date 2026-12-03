@@ -1,8 +1,4 @@
-using System.Security.Cryptography;
 using System.Text.Json;
-using Azure;
-using Azure.Core;
-using Azure.Core.Pipeline;
 using Azure.Messaging.ServiceBus;
 using Azure.Messaging.ServiceBus.Administration;
 using static FixtureInputs;
@@ -11,27 +7,10 @@ internal static class QueueDefinitionControls
 {
     internal static async Task RunAsync(FixtureInputs inputs)
     {
-        var endpoint = new Uri(Required("SWITCHYARD_ATOM_QUEUE_ENDPOINT"), UriKind.Absolute);
-        Require(endpoint.Scheme == "https" && endpoint.Host == "127.0.0.1" && !endpoint.IsDefaultPort
-            && endpoint.PathAndQuery == "/" && endpoint.UserInfo == "" && endpoint.Fragment == "",
-            "require an isolated IPv4 HTTPS endpoint");
-        byte[] pin = Convert.FromHexString(Required("SWITCHYARD_ATOM_QUEUE_LEAF_SHA256"));
-        Require(pin.Length == 32, "invalid fixture leaf pin");
-        string token = Required("SWITCHYARD_ATOM_QUEUE_TOKEN");
         string queue = $"sdk-queue-{inputs.Selector}";
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        using var client = new HttpClient(new HttpClientHandler
-        {
-            UseProxy = false,
-            UseCookies = false,
-            AllowAutoRedirect = false,
-            ServerCertificateCustomValidationCallback = (request, cert, _, _) =>
-                request.RequestUri is not null && endpoint.IsBaseOf(request.RequestUri)
-                && cert is not null && CryptographicOperations.FixedTimeEquals(SHA256.HashData(cert.RawData), pin),
-        });
-        var transport = new LoopbackTransport(endpoint, new HttpClientTransport(client));
-        var admin = new ServiceBusAdministrationClient("fixture.invalid", new Token(token),
-            new ServiceBusAdministrationClientOptions { Transport = transport, Retry = { MaxRetries = 0 } });
+        using var loopback = new DefinitionLoopback(6, "/" + queue);
+        var admin = loopback.Admin;
 
         var options = new CreateQueueOptions(queue)
         {
@@ -68,7 +47,7 @@ internal static class QueueDefinitionControls
             throw new InvalidOperationException("runtime data was fabricated");
         }
         catch (ArgumentException) { }
-        Require(transport.Requests.SequenceEqual(new[]
+        Require(loopback.Requests.SequenceEqual(new[]
         {
             $"PUT start api-version={inputs.ApiVersion}",
             $"GET read api-version={inputs.ApiVersion}&enrich=False",
@@ -80,51 +59,8 @@ internal static class QueueDefinitionControls
         Console.WriteLine("SWITCHYARD_ATOM_QUEUE_OBSERVATION " + JsonSerializer.Serialize(new
         {
             schema = 1, nonce = Environment.GetEnvironmentVariable("SWITCHYARD_SDK_NONCE"),
-            selector = inputs.Selector, requests = transport.Requests, profile = final.Value.Name,
+            selector = inputs.Selector, requests = loopback.Requests, profile = final.Value.Name,
         }));
     }
 
-    private static string Required(string name) => Environment.GetEnvironmentVariable(name)
-        ?? throw new InvalidOperationException($"missing fixture setting {name}");
-
-    private sealed class Token(string value) : TokenCredential
-    {
-        public override AccessToken GetToken(TokenRequestContext request, CancellationToken cancellation)
-        {
-            cancellation.ThrowIfCancellationRequested();
-            return new AccessToken(value, DateTimeOffset.UtcNow.AddMinutes(2));
-        }
-
-        public override ValueTask<AccessToken> GetTokenAsync(TokenRequestContext request, CancellationToken cancellation)
-            => ValueTask.FromResult(GetToken(request, cancellation));
-    }
-
-    private sealed class LoopbackTransport(Uri endpoint, HttpClientTransport wire) : HttpPipelineTransport
-    {
-        internal List<string> Requests { get; } = [];
-        public override Request CreateRequest() => wire.CreateRequest();
-        public override void Process(HttpMessage message)
-        {
-            Route(message);
-            wire.Process(message);
-        }
-        public override ValueTask ProcessAsync(HttpMessage message)
-        {
-            Route(message);
-            return wire.ProcessAsync(message);
-        }
-
-        private void Route(HttpMessage message)
-        {
-            var original = message.Request.Uri.ToUri();
-            Require(original.Scheme == "https" && original.Host == "fixture.invalid" && original.IsDefaultPort
-                && original.AbsolutePath.StartsWith("/sdk-queue-", StringComparison.Ordinal)
-                && Requests.Count < 6, "unexpected route or retry");
-            string condition = message.Request.Headers.TryGetValue("If-Match", out string? match)
-                ? match == "*" ? "replace" : "unexpected"
-                : message.Request.Method == RequestMethod.Put ? "start" : "read";
-            Requests.Add($"{message.Request.Method} {condition} {original.Query.TrimStart('?')}");
-            message.Request.Uri.Reset(new Uri(endpoint, original.PathAndQuery));
-        }
-    }
 }

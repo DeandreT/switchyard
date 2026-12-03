@@ -21,12 +21,15 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use admin_api::{EntityTarget, ServiceError, UnsupportedFeature, atom::queue::QueueWrite};
+use admin_api::{
+    EntityTarget, ServiceError, UnsupportedFeature, atom::queue::QueueWrite,
+    atom::topic::TopicWrite,
+};
 use cluster::consensus::driver::primary::{PrimaryError, PrimaryRouter};
 use domain::{
     AdminCatalogCursor, AdminCatalogEntry, AdminCatalogKind, AdminCatalogPage, CommandKind,
     CommandOutcome, EntityBinding, EntityBindingKind, EntityPath, NamespaceName, QueueConfig,
-    Timestamp,
+    Timestamp, TopicConfig,
 };
 use storage::StateStore;
 use thiserror::Error;
@@ -58,6 +61,12 @@ enum Request {
         path: EntityPath,
         write: QueueWrite,
         reply: flume::Sender<Result<QueueConfig, AdminError>>,
+    },
+    AtomTopicWrite {
+        namespace: NamespaceName,
+        path: EntityPath,
+        write: TopicWrite,
+        reply: flume::Sender<Result<TopicConfig, AdminError>>,
     },
     AdminGet {
         namespace: NamespaceName,
@@ -270,6 +279,27 @@ impl BrokerHandle {
     ) -> Result<QueueConfig, AdminError> {
         let (reply, result) = flume::bounded(1);
         self.enqueue(Request::AtomQueueWrite {
+            namespace,
+            path,
+            write,
+            reply,
+        })
+        .await
+        .map_err(ServiceError::Backend)?;
+        result
+            .recv_async()
+            .await
+            .map_err(|_| ServiceError::Backend(SubmitError::BrokerStopped))?
+    }
+
+    pub(crate) async fn atom_topic_write(
+        &self,
+        namespace: NamespaceName,
+        path: EntityPath,
+        write: TopicWrite,
+    ) -> Result<TopicConfig, AdminError> {
+        let (reply, result) = flume::bounded(1);
+        self.enqueue(Request::AtomTopicWrite {
             namespace,
             path,
             write,
@@ -583,6 +613,14 @@ impl Broker {
                             reply,
                         } => {
                             let _ = reply.send(proposer.atom_queue_write(&namespace, &path, write));
+                        }
+                        Request::AtomTopicWrite {
+                            namespace,
+                            path,
+                            write,
+                            reply,
+                        } => {
+                            let _ = reply.send(proposer.atom_topic_write(&namespace, &path, write));
                         }
                         Request::AdminGet {
                             namespace,

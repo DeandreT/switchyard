@@ -2,16 +2,16 @@ use std::{process::Stdio, sync::Arc, time::Duration};
 
 use admin_api::atom::{
     https::{Configuration, HttpsListener},
-    queue::QueueDefinitions,
+    topic::TopicDefinitions,
 };
 use auth::{JwtPolicy, ResourceScope};
 use domain::{
     CommandKind, CommandOutcome, EntityPath, NamespaceName, QueueConfig, ReceiveMode, StateMachine,
-    keys,
+    SubscriptionConfig, SubscriptionName, TopicConfig, keys,
 };
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
-use server::{Broker, LocalProposer, ManualClock, classify_admin_error};
+use server::{Broker, BrokerHandle, LocalProposer, ManualClock, classify_admin_error};
 use sha2::{Digest, Sha256};
 use storage::StateStore;
 use testkit::{DurableProvider, MemoryProvider, StoreProvider};
@@ -63,7 +63,7 @@ impl Fixture {
             StateMachine::new(store),
             ManualClock::at(1),
         ));
-        let handler = QueueDefinitions::new(namespace, broker.handle(), classify_admin_error);
+        let handler = TopicDefinitions::new(namespace, broker.handle(), classify_admin_error);
         let listener = HttpsListener::with_handler(socket, cfg, Arc::new(handler));
         Self {
             listener,
@@ -79,6 +79,18 @@ impl Fixture {
             .unwrap();
         assert!(self.listener.take_failure().is_none());
         drop(self.broker);
+    }
+
+    fn connector(&self) -> TlsConnector {
+        let mut roots = RootCertStore::empty();
+        roots.add(self.cert.der().clone()).unwrap();
+        TlsConnector::from(Arc::new(
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        ))
     }
 }
 
@@ -110,15 +122,7 @@ async fn ordinary_queue<P: StoreProvider>(provider: P) {
     let store = provider.open().unwrap();
     let before = store.snapshot().unwrap();
     let mut fixture = Fixture::open(store.clone()).await;
-    let mut roots = RootCertStore::empty();
-    roots.add(fixture.cert.der().clone()).unwrap();
-    let client = TlsConnector::from(Arc::new(
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    ));
+    let client = fixture.connector();
     let port = fixture.port;
     let namespace = NamespaceName::new("tenant").unwrap();
     let path = EntityPath::new("orders").unwrap();
@@ -329,10 +333,34 @@ async fn real_https_queue_definitions_on_memory_and_reopened_fjall() {
 #[tokio::test]
 #[ignore = "requires the two approved .NET pin builds and custody arguments"]
 async fn pinned_clients_create_get_and_update_on_real_loopback_https() {
-    let raw = std::env::var("SWITCHYARD_ATOM_QUEUE_SDK_ARGS").unwrap();
+    let provider = DurableProvider::temporary().unwrap().preserving_failures();
+    let machine = pinned_clients(
+        &provider,
+        "SWITCHYARD_ATOM_QUEUE_SDK_ARGS",
+        "queue-definitions",
+    )
+    .await;
+    for selector in ["declared-current", "previous"] {
+        let queue = machine
+            .admin_queue(
+                &NamespaceName::new("tenant").unwrap(),
+                &EntityPath::new(format!("sdk-queue-{selector}")).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(queue.config.max_delivery_count, 17);
+        assert_eq!(queue.config.default_time_to_live_millis, None);
+    }
+}
+
+async fn pinned_clients(
+    provider: &DurableProvider,
+    args_variable: &str,
+    mode: &str,
+) -> StateMachine<impl StateStore> {
+    let raw = std::env::var(args_variable).unwrap();
     let args: Vec<Vec<String>> = serde_json::from_str(&raw).unwrap();
     assert_eq!(args.len(), 2);
-    let provider = DurableProvider::temporary().unwrap().preserving_failures();
     let mut fixture = Fixture::open(provider.open().unwrap()).await;
     let retirement = fixture.listener.retirement_handle();
     let port = fixture.port;
@@ -341,13 +369,32 @@ async fn pinned_clients_create_get_and_update_on_real_loopback_https() {
         for (entry, selector) in args.into_iter().zip(["declared-current", "previous"]) {
             assert_eq!(entry.len(), 6);
             assert!(std::path::Path::new(&entry[0]).is_absolute() && entry[1] == selector);
+            if mode == "topic-definitions" {
+                let ns = NamespaceName::new("tenant").unwrap();
+                let path = EntityPath::new(format!("sdk-propagation-{selector}")).unwrap();
+                let broker = fixture.broker.handle();
+                broker
+                    .submit(
+                        ns.clone(),
+                        path.clone(),
+                        CommandKind::CreateTopic {
+                            config: TopicConfig {
+                                max_message_bytes: 256 * 1024,
+                                ..TopicConfig::default()
+                            },
+                        },
+                    )
+                    .await
+                    .unwrap();
+                create_children(&broker, &ns, &path).await;
+            }
             let random =
                 ring::rand::generate::<[u8; 32]>(&ring::rand::SystemRandom::new()).unwrap();
             let nonce: String = random.expose().iter().map(|b| format!("{b:02x}")).collect();
             let mut command = Command::new("dotnet");
             command
                 .args(&entry)
-                .arg("queue-definitions")
+                .arg(mode)
                 .stdin(Stdio::null())
                 .kill_on_drop(true)
                 .env("SWITCHYARD_SDK_NONCE", nonce)
@@ -375,16 +422,202 @@ async fn pinned_clients_create_get_and_update_on_real_loopback_https() {
     };
     tokio::join!(fixture.listener.serve(), clients);
     fixture.finish().await;
-    let machine = StateMachine::new(provider.open().unwrap());
-    for selector in ["declared-current", "previous"] {
-        let queue = machine
-            .admin_queue(
-                &NamespaceName::new("tenant").unwrap(),
-                &EntityPath::new(format!("sdk-queue-{selector}")).unwrap(),
+    StateMachine::new(provider.open().unwrap())
+}
+
+const TOPIC_BODY: &str = concat!(
+    r#"<entry xmlns="http://www.w3.org/2005/Atom"><content type="application/xml">"#,
+    r#"<TopicDescription xmlns="http://schemas.microsoft.com/netservices/2010/10/servicebus/connect">"#,
+    "<RequiresDuplicateDetection>true</RequiresDuplicateDetection>",
+    "<DuplicateDetectionHistoryTimeWindow>PT2M</DuplicateDetectionHistoryTimeWindow>",
+    "<MaxMessageSizeInKilobytes>256</MaxMessageSizeInKilobytes>",
+    "</TopicDescription></content></entry>",
+);
+
+fn children() -> [(SubscriptionName, SubscriptionConfig); 2] {
+    [("first", Some(42_000), 23), ("second", None, 14)].map(|(name, ttl, count)| {
+        (
+            SubscriptionName::new(name).unwrap(),
+            SubscriptionConfig {
+                default_time_to_live_millis: ttl,
+                max_delivery_count: count,
+                ..SubscriptionConfig::default()
+            },
+        )
+    })
+}
+
+async fn create_children(broker: &BrokerHandle, namespace: &NamespaceName, topic: &EntityPath) {
+    for (name, config) in children() {
+        broker
+            .submit(
+                namespace.clone(),
+                topic.clone(),
+                CommandKind::CreateSubscription { name, config },
             )
-            .unwrap()
+            .await
             .unwrap();
-        assert_eq!(queue.config.max_delivery_count, 17);
-        assert_eq!(queue.config.default_time_to_live_millis, None);
+    }
+}
+
+fn assert_children(
+    machine: &StateMachine<impl StateStore>,
+    ns: &NamespaceName,
+    topic: &EntityPath,
+) {
+    for (name, expected) in children() {
+        let path = topic.subscription(&name).unwrap();
+        let shadow = path.dead_letter_queue().unwrap();
+        assert_eq!(
+            machine
+                .admin_subscription(ns, topic, &name)
+                .unwrap()
+                .unwrap()
+                .config,
+            expected
+        );
+        for path in [path, shadow] {
+            assert_eq!(
+                machine
+                    .queue_config(ns, &path)
+                    .unwrap()
+                    .unwrap()
+                    .max_message_bytes,
+                32 * 1024
+            );
+        }
+    }
+}
+
+async fn ordinary_topic<P: StoreProvider>(provider: P) {
+    let store = provider.open().unwrap();
+    let mut fixture = Fixture::open(store.clone()).await;
+    let client = fixture.connector();
+    let port = fixture.port;
+    let ns = NamespaceName::new("tenant").unwrap();
+    let path = EntityPath::new("events").unwrap();
+    let orders = EntityPath::new("orders").unwrap();
+    let broker = fixture.broker.handle();
+    let retirement = fixture.listener.retirement_handle();
+    let calls = async {
+        let create = "Content-Type: application/atom+xml\r\n";
+        let update = "Content-Type: application/atom+xml\r\nIf-Match: *\r\n";
+        let put = "/events?api-version=2021-05";
+        let get = "/events?api-version=2021-05&enrich=False";
+        let empty = store.snapshot().unwrap();
+        let response = exchange(&client, port, "PUT", put, "entity", create, TOPIC_BODY).await;
+        assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
+        let response = exchange(&client, port, "PUT", put, "operator", update, TOPIC_BODY).await;
+        assert!(response.starts_with("HTTP/1.1 404 "), "{response}");
+        assert_eq!(store.snapshot().unwrap(), empty);
+        let response = exchange(&client, port, "PUT", put, "operator", create, TOPIC_BODY).await;
+        assert!(response.starts_with("HTTP/1.1 201 "), "{response}");
+        assert!(response.contains("<TopicDescription "), "{response}");
+        create_children(&broker, &ns, &path).await;
+        broker
+            .submit(
+                ns.clone(),
+                orders,
+                CommandKind::CreateQueue {
+                    config: QueueConfig::default(),
+                },
+            )
+            .await
+            .unwrap();
+        let before = store.snapshot().unwrap();
+        let change = TOPIC_BODY.replace(">256<", ">32<");
+        let unsupported = change.replace(
+            "</TopicDescription>",
+            "<EnablePartitioning>true</EnablePartitioning></TopicDescription>",
+        );
+        let immutable = change.replace(">PT2M<", ">PT3M<");
+        let finite = change.replace(
+            "</TopicDescription>",
+            "<MaxSizeInMegabytes>2048</MaxSizeInMegabytes></TopicDescription>",
+        );
+        for body in [&unsupported, &immutable, &finite] {
+            let response = exchange(&client, port, "PUT", put, "operator", update, body).await;
+            assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
+            assert_eq!(store.snapshot().unwrap(), before);
+        }
+        let response = exchange(
+            &client,
+            port,
+            "PUT",
+            "/orders?api-version=2024-05",
+            "operator",
+            update,
+            &change,
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 404 "), "{response}");
+        let response = exchange(&client, port, "PUT", put, "operator", update, BODY).await;
+        assert!(response.starts_with("HTTP/1.1 404 "), "{response}");
+        assert_eq!(store.snapshot().unwrap(), before);
+        let response = exchange(&client, port, "PUT", put, "operator", update, &change).await;
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        let response = exchange(&client, port, "GET", get, "operator", "", "").await;
+        assert!(
+            response.starts_with("HTTP/1.1 200 ")
+                && response.contains("<MaxMessageSizeInKilobytes>32</MaxMessageSizeInKilobytes>"),
+            "{response}"
+        );
+        for unavailable in [
+            "MaxSizeInMegabytes",
+            "CountDetails",
+            "SubscriptionCount",
+            "SizeInBytes",
+        ] {
+            assert!(!response.contains(unavailable), "{response}");
+        }
+        retirement.request();
+    };
+    tokio::join!(fixture.listener.serve(), calls);
+    fixture.finish().await;
+    drop(store);
+    let machine = StateMachine::new(provider.open().unwrap());
+    let config = machine.admin_topic(&ns, &path).unwrap().unwrap().config;
+    assert_eq!(config.max_message_bytes, 32 * 1024);
+    assert_eq!(config.duplicate_detection_history_millis, 120_000);
+    assert_children(&machine, &ns, &path);
+}
+
+#[tokio::test]
+async fn real_https_topic_definitions_propagate_child_size_on_memory_and_reopened_fjall() {
+    ordinary_topic(MemoryProvider::new()).await;
+    ordinary_topic(DurableProvider::temporary().unwrap().preserving_failures()).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the two approved .NET pin builds and custody arguments"]
+async fn pinned_topic_clients_propagate_child_size_on_real_loopback_https() {
+    let provider = DurableProvider::temporary().unwrap().preserving_failures();
+    let machine = pinned_clients(
+        &provider,
+        "SWITCHYARD_ATOM_TOPIC_SDK_ARGS",
+        "topic-definitions",
+    )
+    .await;
+    let namespace = NamespaceName::new("tenant").unwrap();
+    for selector in ["declared-current", "previous"] {
+        let path = EntityPath::new(format!("sdk-topic-{selector}")).unwrap();
+        let config = machine
+            .admin_topic(&namespace, &path)
+            .unwrap()
+            .unwrap()
+            .config;
+        assert_eq!(config.max_message_bytes, 64 * 1024);
+        assert_eq!(config.default_time_to_live_millis, None);
+        assert!(config.requires_duplicate_detection);
+        assert_eq!(config.duplicate_detection_history_millis, 120_000);
+        let path = EntityPath::new(format!("sdk-propagation-{selector}")).unwrap();
+        let config = machine
+            .admin_topic(&namespace, &path)
+            .unwrap()
+            .unwrap()
+            .config;
+        assert_eq!(config.default_time_to_live_millis, Some(10_000));
+        assert_eq!(config.max_message_bytes, 32 * 1024);
+        assert_children(&machine, &namespace, &path);
     }
 }
