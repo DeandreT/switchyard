@@ -5,7 +5,7 @@ use admin_api::atom::{
 };
 use domain::{EntityBinding, EntityBindingKind, MessageInput};
 use server::{Clock, RetirementStart, RetirementStatus};
-use storage::{Key, StoreSnapshot, Value};
+use storage::{Key, MemoryStore, StoreSnapshot, Value};
 use tokio::sync::Notify;
 
 use super::{queue_delete::HideOnlyClock, *};
