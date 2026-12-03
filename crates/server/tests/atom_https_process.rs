@@ -24,6 +24,16 @@ fn address() -> SocketAddr {
         .local_addr()
         .unwrap()
 }
+
+fn bound_address(log: &str, message: &str) -> Option<SocketAddr> {
+    log.lines()
+        .find(|line| line.contains(message))?
+        .split_ascii_whitespace()
+        .find_map(|field| field.strip_prefix("address="))?
+        .parse()
+        .ok()
+}
+
 struct Process {
     child: Child,
     amqp: SocketAddr,
@@ -60,9 +70,11 @@ impl Process {
         environment: &[(&str, &str)],
     ) -> TestResult<(Self, EntityServiceClient<Channel>)> {
         write_credentials(root, identity)?;
-        let (amqp, native, atom) = (address(), address(), address());
+        // Let the child allocate each port and keep it bound. Reserving a
+        // parent-side port and dropping it before spawn races other tests.
+        let ephemeral = SocketAddr::from(([127, 0, 0, 1], 0));
         let log = File::create(root.join("process.log"))?;
-        let mut command = command(root, amqp, native, atom);
+        let mut command = command(root, ephemeral, ephemeral, ephemeral);
         let child = command
             .args(extra)
             .envs(environment.iter().copied())
@@ -73,9 +85,9 @@ impl Process {
             .spawn()?;
         let mut process = Self {
             child,
-            amqp,
-            native,
-            atom,
+            amqp: ephemeral,
+            native: ephemeral,
+            atom: ephemeral,
         };
         let token = admin_tls::sign(admin_tls::claims("operator"));
         let deadline = Instant::now() + WAIT;
@@ -87,7 +99,12 @@ impl Process {
                 )
                 .into());
             }
-            if let Ok(mut rpc) = admin_tls::client(native, &identity.ca_pem, "localhost").await
+            let log = fs::read_to_string(root.join("process.log"))?;
+            if let (Some(amqp), Some(native), Some(atom)) = (
+                bound_address(&log, "accepting AMQP connections"),
+                bound_address(&log, "native administration TLS listener bound"),
+                bound_address(&log, "Atom HTTPS listener bound"),
+            ) && let Ok(mut rpc) = admin_tls::client(native, &identity.ca_pem, "localhost").await
                 && rpc
                     .list_entities(admin_tls::request(admin_tls::list(), &token))
                     .await
@@ -96,10 +113,15 @@ impl Process {
                     .await
                     .is_ok_and(|response| response.starts_with("HTTP/1.1 501"))
             {
+                process.amqp = amqp;
+                process.native = native;
+                process.atom = atom;
                 return Ok((process, rpc));
             }
             if Instant::now() >= deadline {
-                return Err("actual authenticated boundary observation expired".into());
+                return Err(
+                    format!("actual authenticated boundary observation expired: {log}").into(),
+                );
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

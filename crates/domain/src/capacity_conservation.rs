@@ -10,7 +10,7 @@ use crate::{
     codec, keys,
     machine::{
         PreparationFailure,
-        capacity::{self, OwnerImage},
+        capacity::{self, Execution, OwnerImage},
     },
     retained_accounting::{CapacityOwner, RetainedUsage, keys::usage, usage_codec},
 };
@@ -34,35 +34,15 @@ impl TestGenesis {
         let owner = CapacityOwner::new(namespace.clone(), parent.clone(), 1)
             .map_err(|_| BrokerError::CapacityStateCorrupt)?;
         let memory = MemoryStore::default();
-        StateMachine::new(memory.clone()).apply(&Command::new(
+        let original = DurableProposal::unbound(Command::new(
             namespace,
             parent,
             Timestamp::UNIX_EPOCH,
             CommandKind::CreateQueue { config },
-        ))?;
-        let mut batch = WriteBatch::default();
-        for endpoint in [owner.parent(), owner.shadow()] {
-            let selected = if endpoint == owner.parent() {
-                config
-            } else {
-                config.dead_letter_shadow()
-            };
-            batch.push_put(
-                keys::queue_config(owner.namespace(), endpoint),
-                capacity_fence::encode_profile(&owner, endpoint, &selected)
-                    .map_err(|_| BrokerError::CapacityStateCorrupt)?,
-            );
-        }
-        batch.push_put(
-            usage(&owner),
-            usage_codec::encode(
-                &owner,
-                RetainedUsage::new(1, 0, 0, 0).map_err(|_| BrokerError::CapacityStateCorrupt)?,
-            )
-            .map_err(|_| BrokerError::CapacityStateCorrupt)?,
-        );
-        memory.apply(batch)?;
-        OwnerImage::load(&memory, &owner)?;
+        ));
+        let intent = CapacityIntent::capture(owner.clone(), original)
+            .map_err(|_| BrokerError::InvalidEntityBinding)?;
+        CapacityHarness::create(memory.clone(), &intent)?;
         Ok(Self {
             owner,
             config,
@@ -163,10 +143,6 @@ impl TestGenesis {
         store: &S,
         initial: bool,
     ) -> Result<(), BrokerError> {
-        let selected = OwnerImage::load(store, &self.owner)?;
-        if selected.config != self.config {
-            return Err(BrokerError::CapacityStateCorrupt);
-        }
         let image = store.snapshot()?;
         if initial {
             let domain = image
@@ -179,38 +155,73 @@ impl TestGenesis {
                 return Err(BrokerError::CapacityStateCorrupt);
             }
         }
-        let mut logical = Vec::new();
-        for (key, value) in image.entries() {
-            if key == &usage(&self.owner) {
-                continue;
-            }
-            if key.first() == Some(&capacity_fence::DATA_TAG) {
-                let original = capacity_fence::original_key(key)
-                    .map_err(|_| BrokerError::CapacityStateCorrupt)?;
-                let scope =
-                    keys::entity_scope_parts(original).ok_or(BrokerError::CapacityStateCorrupt)?;
-                if scope.0 != self.owner.namespace().as_str()
-                    || (scope.1 != self.owner.parent().as_str()
-                        && scope.1 != self.owner.shadow().as_str())
-                {
-                    return Err(BrokerError::CapacityStateCorrupt);
-                }
-                logical.push((original.to_vec(), value.clone()));
-            } else if [self.owner.parent(), self.owner.shadow()]
-                .iter()
-                .any(|e| *key == keys::queue_config(self.owner.namespace(), e))
-            {
-                let (_, endpoint) =
-                    keys::catalog_entity_parts(key).ok_or(BrokerError::CapacityStateCorrupt)?;
-                let config = capacity_fence::decode_profile(&self.owner, &endpoint, value)
-                    .map_err(|_| BrokerError::CapacityStateCorrupt)?;
-                logical.push((key.clone(), codec::queue::encode(&config)?));
-            } else {
-                logical.push((key.clone(), value.clone()));
-            }
+        let config = validate_owned_image(store, &self.owner, image.entries())?;
+        if config != self.config {
+            return Err(BrokerError::CapacityStateCorrupt);
         }
-        logical.sort_by(|a, b| a.0.cmp(&b.0));
-        crate::snapshot_validation::validate_complete_state(&logical)
+        Ok(())
+    }
+}
+
+fn validate_owned_image<S: StateStore>(
+    store: &S,
+    owner: &CapacityOwner,
+    entries: &[(storage::Key, storage::Value)],
+) -> Result<QueueConfig, BrokerError> {
+    let image = OwnerImage::load(store, owner)?;
+    let parent_key = keys::queue_config(owner.namespace(), owner.parent());
+    let shadow_key = keys::queue_config(owner.namespace(), owner.shadow());
+    let mut logical = Vec::new();
+    for (key, value) in entries {
+        if key == &usage(owner) {
+            continue;
+        }
+        if key.first() == Some(&capacity_fence::DATA_TAG) {
+            let original =
+                capacity_fence::original_key(key).map_err(|_| BrokerError::CapacityStateCorrupt)?;
+            let scope =
+                keys::entity_scope_parts(original).ok_or(BrokerError::CapacityStateCorrupt)?;
+            if scope.0 != owner.namespace().as_str()
+                || (scope.1 != owner.parent().as_str() && scope.1 != owner.shadow().as_str())
+            {
+                return Err(BrokerError::CapacityStateCorrupt);
+            }
+            logical.push((original.to_vec(), value.clone()));
+        } else if key == &parent_key || key == &shadow_key {
+            let endpoint = if key == &parent_key {
+                owner.parent()
+            } else {
+                owner.shadow()
+            };
+            let config = capacity_fence::decode_profile(owner, endpoint, value)
+                .map_err(|_| BrokerError::CapacityStateCorrupt)?;
+            logical.push((key.clone(), codec::queue::encode(&config)?));
+        } else {
+            logical.push((key.clone(), value.clone()));
+        }
+    }
+    logical.sort_by(|a, b| a.0.cmp(&b.0));
+    crate::snapshot_validation::validate_complete_state(&logical)
+        .map_err(|_| BrokerError::CapacityStateCorrupt)?;
+    Ok(image.config)
+}
+
+/// An explicit indexed owner can reopen before its finite create has applied
+/// (for example after a checkpoint-only refusal), or after it has applied.
+pub(crate) fn validate_admission<S: StateStore>(
+    store: &S,
+    owner: &CapacityOwner,
+) -> Result<(), BrokerError> {
+    let image = store.snapshot()?;
+    let profile = store.get(&keys::queue_config(owner.namespace(), owner.parent()))?;
+    if profile
+        .as_ref()
+        .is_some_and(|raw| raw.first() == Some(&capacity_fence::PROFILE_VERSION))
+    {
+        validate_owned_image(store, owner, image.entries()).map(|_| ())
+    } else {
+        capacity_fence::check_command(store, owner.namespace(), owner.parent())?;
+        crate::snapshot_validation::validate_complete_state(image.entries())
             .map_err(|_| BrokerError::CapacityStateCorrupt)?;
         Ok(())
     }
@@ -220,23 +231,58 @@ impl TestGenesis {
 #[derive(Debug)]
 pub struct CapacityHarness<S> {
     store: S,
-    genesis: TestGenesis,
+    owner: CapacityOwner,
+    execution: Execution,
     usable: bool,
 }
 
 impl<S: StateStore> CapacityHarness<S> {
     pub fn open(store: S, genesis: TestGenesis) -> Result<Self, BrokerError> {
+        Self::require_unindexed(&store)?;
+        genesis.validate(&store, false)?;
+        Ok(Self::new(store, genesis.owner, Execution::Conservation))
+    }
+
+    /// Executes an unbound finite V11 creation on an exclusive standalone
+    /// store. Legacy queues elsewhere in the store are not adopted or relabeled.
+    pub fn create(store: S, intent: &CapacityIntent) -> Result<Self, BrokerError> {
+        Self::require_unindexed(&store)?;
+        if !matches!(
+            intent.original().command().kind,
+            CommandKind::CreateQueue { .. }
+        ) {
+            return Err(BrokerError::CapacityStateUnsupported);
+        }
+        capacity_fence::check_recovery(&store)?;
+        let mut writer = Self::new(store, intent.owner().clone(), Execution::Admission);
+        writer.apply(intent)?;
+        Ok(writer)
+    }
+
+    /// Reopens an explicitly selected finite V11 owner and proves its actual
+    /// rows, profile pair and ledger before returning a writer.
+    pub fn open_created(store: S, owner: CapacityOwner) -> Result<Self, BrokerError> {
+        Self::require_unindexed(&store)?;
+        validate_owned_image(&store, &owner, store.snapshot()?.entries())?;
+        Ok(Self::new(store, owner, Execution::Admission))
+    }
+
+    fn require_unindexed(store: &S) -> Result<(), BrokerError> {
         // An unindexed test actor never adopts an indexed/journal-owned store.
         if !store.scan_prefix(&[0xF0], 1)?.is_empty() || !store.scan_prefix(&[0xF1], 1)?.is_empty()
         {
             return Err(BrokerError::CapacityStateUnsupported);
         }
-        genesis.validate(&store, false)?;
-        Ok(Self {
+        Ok(())
+    }
+
+    fn new(store: S, owner: CapacityOwner, execution: Execution) -> Self {
+        Self {
             store,
-            genesis,
+            owner,
+            execution,
             usable: true,
-        })
+        }
     }
 
     fn require_usable(&self) -> Result<(), BrokerError> {
@@ -248,7 +294,7 @@ impl<S: StateStore> CapacityHarness<S> {
     }
 
     pub fn owner(&self) -> &CapacityOwner {
-        self.genesis.owner()
+        &self.owner
     }
 
     /// Full selected-owner validation, before the caller observes any clock.
@@ -260,7 +306,7 @@ impl<S: StateStore> CapacityHarness<S> {
         self.require_usable()?;
         let image = OwnerImage::load(&self.store, self.owner())?;
         image.binding(binding)?;
-        capacity::check_kind(kind)
+        self.execution.check_kind(kind)
     }
 
     pub fn bind(&self, target: &EntityPath) -> Result<EntityBinding, BrokerError> {
@@ -288,8 +334,8 @@ impl<S: StateStore> CapacityHarness<S> {
         if intent.owner() != self.owner() {
             return Err(BrokerError::InvalidEntityBinding);
         }
-        let (outcome, batch) =
-            capacity::prepare(&self.store, intent).map_err(PreparationFailure::into_broker)?;
+        let (outcome, batch) = capacity::prepare(&self.store, intent, self.execution)
+            .map_err(PreparationFailure::into_broker)?;
         if !batch.is_empty() {
             self.usable = false;
             self.store.apply(batch)?;

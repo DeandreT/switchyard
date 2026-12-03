@@ -41,5 +41,11 @@ jobs:
           cargo test --workspace --locked -- --skip malformed_and_oversized_content_refuses_and_leaves_the_store_unchanged
       - name: Build
         run: cargo build --workspace --locked
+      - name: Explicit standalone queue capacity
+        run: |
+          cargo test -p domain --features capacity-conservation-test-support --locked --test capacity_admission --test capacity_conservation --test capacity_framing
+          cargo test -p cluster --features capacity-conservation-test-support --locked --test capacity_replay
+          cargo test -p server --features capacity-conservation-test-support --locked --test capacity_staged_receive_delete --no-run --message-format=json > "$RUNNER_TEMP/standalone-capacity-artifact.json"
+          python3 tools/bounded_test.py --timeout 180 --stacks --cargo-artifacts "$RUNNER_TEMP/standalone-capacity-artifact.json" --test-target capacity_staged_receive_delete -- --nocapture
       - name: Validate protobuf
         run: protoc --descriptor_set_out=/tmp/switchyard-admin.pb proto/switchyard/admin/v1/admin.proto

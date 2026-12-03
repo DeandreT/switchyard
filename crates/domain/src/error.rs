@@ -23,6 +23,8 @@ pub enum BrokerError {
     CapacityStateUnsupported,
     #[error("capacity-owned state is corrupt or has incompatible ownership")]
     CapacityStateCorrupt,
+    #[error("retained-capacity accounting overflowed or underflowed")]
+    CapacityArithmeticCorrupt,
     #[error("capacity-owned queue has no usage row; implicit rebuild is forbidden")]
     CapacityUsageMissing,
     #[error("entity does not exist")]

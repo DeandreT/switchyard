@@ -129,6 +129,14 @@ impl<S: StateStore> IndexedWriter<S> {
                         .validate(&store, false)
                         .map_err(IndexedApplyError::Domain)?;
                 }
+                #[cfg(feature = "capacity-conservation-test-support")]
+                OpenPolicy::Admission(owner) => {
+                    if owner_version != VERSION {
+                        return Err(corrupt("capacity admission does not support anchors"));
+                    }
+                    crate::capacity_conservation::validate_admission(&store, owner)
+                        .map_err(IndexedApplyError::Domain)?;
+                }
             }
             Some(checkpoint)
         };
@@ -402,15 +410,18 @@ enum OpenPolicy {
     Ordinary,
     #[cfg(feature = "capacity-conservation-test-support")]
     Conservation(crate::capacity_conservation::TestGenesis),
+    #[cfg(feature = "capacity-conservation-test-support")]
+    Admission(crate::retained_accounting::CapacityOwner),
 }
 
-/// Explicit feature-only owner around the same indexed commit core. The sealed
-/// genesis is the only no-checkpoint exception; ordinary open remains closed.
+/// Explicit feature-only owner around the same indexed commit core. Only
+/// conservation replay takes a sealed genesis instead of empty initial state.
 #[cfg(feature = "capacity-conservation-test-support")]
 #[derive(Debug)]
 pub struct CapacityIndexedHarness<S> {
     inner: IndexedWriter<S>,
-    genesis: crate::capacity_conservation::TestGenesis,
+    owner: crate::retained_accounting::CapacityOwner,
+    execution: crate::machine::capacity::Execution,
 }
 
 #[cfg(feature = "capacity-conservation-test-support")]
@@ -419,8 +430,31 @@ impl<S: StateStore> CapacityIndexedHarness<S> {
         store: S,
         genesis: crate::capacity_conservation::TestGenesis,
     ) -> Result<Self, IndexedApplyError> {
-        let inner = IndexedWriter::open_core(store, OpenPolicy::Conservation(genesis.clone()))?;
-        Ok(Self { inner, genesis })
+        let owner = genesis.owner().clone();
+        let inner = IndexedWriter::open_core(store, OpenPolicy::Conservation(genesis))?;
+        Ok(Self {
+            inner,
+            owner,
+            execution: crate::machine::capacity::Execution::Conservation,
+        })
+    }
+    /// Starts at index zero on an empty domain image, or validates the actual
+    /// indexed image on reopen. No seed rows or checkpoints are fabricated.
+    pub fn open_for_admission(
+        store: S,
+        owner: crate::retained_accounting::CapacityOwner,
+    ) -> Result<Self, IndexedApplyError> {
+        if !store.scan_prefix(&[0xF0], 1)?.is_empty() {
+            return Err(IndexedApplyError::Domain(
+                BrokerError::CapacityStateUnsupported,
+            ));
+        }
+        let inner = IndexedWriter::open_core(store, OpenPolicy::Admission(owner.clone()))?;
+        Ok(Self {
+            inner,
+            owner,
+            execution: crate::machine::capacity::Execution::Admission,
+        })
     }
     pub fn applied_index(&self) -> Result<u64, IndexedApplyError> {
         self.inner.applied_index()
@@ -442,7 +476,7 @@ impl<S: StateStore> CapacityIndexedHarness<S> {
     ) -> Result<IndexedApplyOutcome, IndexedApplyError> {
         use crate::capacity_conservation::TestOriginal;
         let digest = checksum(PROPOSAL_HASH_SCOPE, &original.encode()?);
-        let owner = self.genesis.owner();
+        let owner = &self.owner;
         self.inner.apply_core(
             index,
             digest,
@@ -458,7 +492,7 @@ impl<S: StateStore> CapacityIndexedHarness<S> {
                     if intent.owner() != owner {
                         return Err(BrokerError::InvalidEntityBinding.into());
                     }
-                    crate::machine::capacity::prepare(machine.store(), intent)
+                    crate::machine::capacity::prepare(machine.store(), intent, self.execution)
                 }
             },
         )
