@@ -253,8 +253,11 @@ flowchart TD
     Log --> Voters[Three voters: fsync replayable entry]
     Voters --> Quorum{Quorum durable?}
     Quorum -->|Yes| Apply[Deterministic atomic apply]
-    Apply --> Ack[Leader returns matching result]
-    Quorum -->|Not confirmed for this request| Unknown[Unknown outcome]
+    Apply --> Result[Leader produces matching result]
+    Result --> Receipt{Client receives matching result?}
+    Receipt -->|Yes| Known[Known outcome]
+    Receipt -->|No| Unknown[Unknown outcome]
+    Quorum -->|Not confirmed for this request| Unknown
 ```
 
 ### Placement And Durability
