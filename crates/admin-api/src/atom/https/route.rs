@@ -36,6 +36,7 @@ impl Address {
 pub enum Profile {
     DefinitionSingleton,
     DefinitionWrite,
+    DefinitionDelete,
     RuntimeUnavailable,
     Unsupported,
 }
@@ -150,6 +151,9 @@ pub(super) fn profile(uri: &Uri, address: &Address, method: &Method) -> Result<P
     }
     if matches!(address, Address::Unsupported) {
         return Ok(Profile::Unsupported);
+    }
+    if method == Method::DELETE && matches!(address, Address::Entity(_)) && values.len() == 1 {
+        return Ok(Profile::DefinitionDelete);
     }
     if method == Method::PUT && matches!(address, Address::Entity(_)) && values.len() == 1 {
         return Ok(Profile::DefinitionWrite);

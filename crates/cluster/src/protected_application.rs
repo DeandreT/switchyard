@@ -362,6 +362,20 @@ impl ProtectedApplication {
             .ok_or(ApplicationError::Corrupt("missing F2 original"))
     }
 
+    #[cfg(any(test, feature = "protected-peer-fixture"))]
+    pub(crate) fn peer_claim(&self) -> Result<([u8; 32], u64, u32, [u8; 32]), ApplicationError> {
+        self.require_usable()?;
+        let group = self.consensus.identity().fingerprint();
+        let (profile, epoch) = self.index.local_peer_profile(&group)?;
+        Ok((group, self.consensus.local_id(), profile, epoch))
+    }
+
+    #[cfg(any(test, feature = "protected-peer-fixture"))]
+    pub(crate) fn retained_peer_original(&self, ordinal: u64) -> Result<Entry, ApplicationError> {
+        self.require_usable()?;
+        self.entry(ordinal)
+    }
+
     fn f0(&self, view: &LocalLogView, ordinal: u64) -> Result<Value, ApplicationError> {
         let key = journal::entry_key(ordinal);
         let bytes = view

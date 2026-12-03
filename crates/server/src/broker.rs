@@ -223,6 +223,7 @@ fn makes_deliverable(outcome: &CommandOutcome) -> bool {
 pub struct BrokerHandle {
     requests: Arc<RequestSlot>,
     watchers: Arc<Watchers>,
+    retirement_namespace: Option<NamespaceName>,
     supports_queue_transactions: bool,
 }
 
@@ -567,6 +568,7 @@ impl Broker {
         let (requests, incoming) = flume::bounded::<Request>(COMMAND_QUEUE_DEPTH);
         let watchers = Arc::new(Watchers::default());
         let watching = Arc::clone(&watchers);
+        let retirement_namespace = cleanup.as_ref().map(|cleanup| cleanup.namespace().clone());
         let owner = thread::Builder::new()
             .name(String::from("switchyard-broker"))
             .spawn(move || {
@@ -714,6 +716,7 @@ impl Broker {
             handle: BrokerHandle {
                 requests: Arc::new(RequestSlot(RwLock::new(Some(requests)))),
                 watchers,
+                retirement_namespace,
                 supports_queue_transactions,
             },
             owner: Some(owner),

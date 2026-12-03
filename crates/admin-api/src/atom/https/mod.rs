@@ -449,6 +449,22 @@ impl Boundary {
         }
         // Profile decisions (and every trusted handler callback) follow auth.
         let profile = route::profile(&parts.uri, &address, &parts.method)?;
+        if profile == Profile::DefinitionDelete
+            && [
+                "if-match",
+                "if-none-match",
+                "if-modified-since",
+                "if-unmodified-since",
+                "servicebussupplementaryauthorization",
+                "servicebusdlqsupplementaryauthorization",
+                "servicebus-supplementaryauthorization",
+                "servicebus-dlq-supplementaryauthorization",
+            ]
+            .into_iter()
+            .any(|name| parts.headers.contains_key(name))
+        {
+            return Err(Refusal::Invalid);
+        }
         let queue_replace = if profile == Profile::DefinitionWrite {
             if [
                 "if-none-match",

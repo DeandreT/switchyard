@@ -37,7 +37,7 @@ pub use crate::{
         ImageInstallLimits, ImageInstallReceipt, OfflineImageOwner, PreparedImageInstall,
     },
     memory::MemoryStore,
-    topic_charge::TopicChargeFjallStore,
+    topic_charge::{TopicChargeFjallStore, TopicChargeFjallWriter},
 };
 
 pub type Key = Vec<u8>;
