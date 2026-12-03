@@ -160,6 +160,21 @@ struct RequestResponseDelivery {
     session_registration: Option<Weak<()>>,
 }
 
+impl PartialEq for RequestResponseDelivery {
+    fn eq(&self, other: &Self) -> bool {
+        self.managed == other.managed
+            && self.registration == other.registration
+            && self.expires_at == other.expires_at
+            && match (&self.session_registration, &other.session_registration) {
+                (Some(left), Some(right)) => Weak::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for RequestResponseDelivery {}
+
 fn request_response_deadline(now: Instant, lock_duration_millis: u64) -> Instant {
     now.checked_add(Duration::from_millis(lock_duration_millis))
         // Queue validation caps lock durations well below Instant's range. If
