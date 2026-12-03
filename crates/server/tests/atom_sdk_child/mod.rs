@@ -2,7 +2,7 @@ use std::{path::Path, process::Stdio, time::Duration};
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::OffsetDateTime;
 use tokio::process::Command;
 
 pub const SELECTORS: [&str; 2] = ["declared-current", "previous"];
@@ -35,7 +35,7 @@ pub async fn run(
             "entry": entry[0], "entry_sha256": entry[4], "approval_sha256": entry[5],
         })
     );
-    let started_utc = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
+    let started_unix_ns = OffsetDateTime::now_utc().unix_timestamp_nanos();
     let mut child = Command::new("dotnet")
         .args(entry)
         .arg(mode)
@@ -69,8 +69,8 @@ pub async fn run(
         "SWITCHYARD_ATOM_EXIT {}",
         json!({
             "schema": 1, "nonce": nonce, "selector": selector, "mode": mode,
-            "pid": pid, "started_utc": started_utc,
-            "finished_utc": OffsetDateTime::now_utc().format(&Rfc3339).unwrap(),
+            "pid": pid, "started_unix_ns": started_unix_ns,
+            "finished_unix_ns": OffsetDateTime::now_utc().unix_timestamp_nanos(),
             "code": status.code(), "signal": signal, "timed_out": timed_out,
         })
     );
