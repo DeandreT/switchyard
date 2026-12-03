@@ -218,10 +218,10 @@ impl Policy {
         namespace: &NamespaceName,
         entries: &[Entry],
     ) -> Result<(), ApplicationError> {
-        if let Self::Committed(p) = self {
-            if let Some(entity) = &p.protected_entity {
-                super::protected::check_entries(namespace, entity, entries)?;
-            }
+        if let Self::Committed(p) = self
+            && let Some(entity) = &p.protected_entity
+        {
+            super::protected::check_entries(namespace, entity, entries)?;
         }
         Ok(())
     }

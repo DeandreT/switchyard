@@ -445,16 +445,20 @@ async fn protected_raft_refuses_an_ordinary_frame_at_its_live_listener() {
         .unwrap();
     let (tasks, handles) = launch(peers);
     let [source, destination, _] = fixture.identity.voters();
-    let mut entry = Entry::default();
-    entry.index = 1;
-    entry.term = 1;
-    entry.data = fixture.create().into();
-    let mut append = Message::default();
+    let entry = Entry {
+        index: 1,
+        term: 1,
+        data: fixture.create().into(),
+        ..Entry::default()
+    };
+    let mut append = Message {
+        from: source.id,
+        to: destination.id,
+        term: 1,
+        commit: 1,
+        ..Message::default()
+    };
     append.set_msg_type(MessageType::MsgAppend);
-    append.from = source.id;
-    append.to = destination.id;
-    append.term = 1;
-    append.commit = 1;
     append.mut_entries().push(entry);
     let wire = FrameCodec::new(fixture.identity.clone(), source.id, options().transport)
         .unwrap()
