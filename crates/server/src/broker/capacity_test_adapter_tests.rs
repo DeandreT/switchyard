@@ -3,7 +3,7 @@
 
 use super::*;
 use domain::{
-    BrokerError, MessageContent, QueueCapacity, QueueConfig, RawMessage, ReceiveMode,
+    BrokerError, MessageContent, QueueCapacity, QueueConfig, RawMessage, ReceiveMode, StateMachine,
     capacity_conservation::TestGenesis,
 };
 use std::{
@@ -18,6 +18,8 @@ use std::{
 };
 use storage::{Key, StorageError, StoreSnapshot, Value, WriteBatch};
 use testkit::{DurableProvider, MemoryProvider, StoreProvider};
+
+use crate::ManualClock;
 
 #[path = "../../../domain/tests/support/capacity_oracle.rs"]
 mod oracle;
@@ -258,4 +260,89 @@ fn memory_captured_stale_receiver_before_clock() -> TestResult {
 #[test]
 fn fjall_captured_stale_receiver_before_clock() -> TestResult {
     captured_stale(DurableProvider::temporary()?)
+}
+
+#[test]
+fn capacity_owner_refuses_raw_retirement_before_clock_and_writes() -> TestResult {
+    let provider = DurableProvider::temporary()?;
+    let store = provider.open()?;
+    let namespace = NamespaceName::new("tenant")?;
+    let genesis = TestGenesis::new(
+        namespace.clone(),
+        EntityPath::new("finite")?,
+        QueueConfig {
+            capacity: QueueCapacity::Finite {
+                max_size_bytes: 1024 * 1024,
+            },
+            ..QueueConfig::default()
+        },
+    )?;
+    genesis.initialize(&store)?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let clock_reads = Arc::new(AtomicUsize::new(0));
+    let observed = CountApply {
+        inner: store.clone(),
+        calls: calls.clone(),
+        clock_reads: clock_reads.clone(),
+    };
+    let harness = CapacityHarness::open(observed, genesis)?;
+    // Reopen validation correctly refuses pending retirement. Seed the real job
+    // after validating the clean fixture but before starting any owner thread.
+    let seed = LocalProposer::new(StateMachine::new(store.clone()), ManualClock::at(10));
+    let live = EntityPath::new("live")?;
+    let pending = EntityPath::new("pending")?;
+    for path in [&live, &pending] {
+        assert_eq!(
+            seed.propose(
+                &namespace,
+                path,
+                CommandKind::CreateQueue {
+                    config: QueueConfig::default(),
+                },
+            )?,
+            CommandOutcome::QueueCreated,
+        );
+    }
+    seed.propose(&namespace, &pending, send())?;
+    let pending_binding = seed.bind_entity(&namespace, &pending)?;
+    let generation = pending_binding.generation();
+    assert_eq!(
+        seed.propose_bound(&pending_binding, CommandKind::BeginEntityRetirement)?,
+        CommandOutcome::EntityRetirementStarted { generation },
+    );
+    let live_binding = seed.bind_entity(&namespace, &live)?;
+    drop(seed);
+
+    let before = store.snapshot()?;
+    calls.store(0, Ordering::SeqCst);
+    clock_reads.store(0, Ordering::SeqCst);
+    let clock = SpyClock(Arc::new(AtomicUsize::new(0)));
+    let broker = Broker::spawn_capacity_test(CapacityTestProposer::new(harness, clock.clone()));
+    let handle = broker.handle();
+    let refused = Err(SubmitError::Propose(
+        BrokerError::InvalidEntityBinding.into(),
+    ));
+    assert_eq!(
+        handle.submit_bound_blocking(live_binding, CommandKind::BeginEntityRetirement),
+        refused,
+    );
+    assert_eq!(store.snapshot()?, before);
+    assert_eq!(
+        handle.submit_blocking(
+            namespace.clone(),
+            pending.clone(),
+            CommandKind::ContinueEntityRetirement { generation },
+        ),
+        refused,
+    );
+    assert_eq!(store.snapshot()?, before);
+    assert_eq!(clock.0.load(Ordering::SeqCst), 0);
+    assert_eq!(clock_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    drop(broker);
+    assert_eq!(
+        StateMachine::new(store).retirement_generation(&namespace, &pending)?,
+        Some(generation),
+    );
+    Ok(())
 }

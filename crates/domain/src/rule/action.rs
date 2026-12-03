@@ -135,6 +135,10 @@ pub enum SqlActionProperty {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum SqlActionCompileError {
     #[error(transparent)]
     Sql(#[from] SqlCompileError),

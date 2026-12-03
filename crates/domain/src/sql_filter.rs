@@ -137,6 +137,10 @@ impl SqlProgram {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum SqlCompileLimit {
     SourceBytes,
     SourceUtf16Units,
@@ -151,12 +155,26 @@ pub enum SqlCompileLimit {
     LikePatternBytes,
 }
 
+// The reply decoder resolves a name to a compiler-owned static descriptor;
+// it does not borrow that descriptor from the input frame.
+type SqlFeatureName = &'static str;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum SqlCompileError {
     #[error("invalid SQL predicate syntax")]
     Syntax,
     #[error("unsupported SQL predicate: {feature}")]
-    Unsupported { feature: &'static str },
+    Unsupported {
+        #[cfg_attr(
+            feature = "local-primary-replies",
+            serde(deserialize_with = "crate::local_primary_reply::sql_feature")
+        )]
+        feature: SqlFeatureName,
+    },
     #[error("SQL LIKE escape must contain exactly one Unicode scalar")]
     InvalidLikeEscape,
     #[error("SQL LIKE pattern ends with an unpaired escape")]

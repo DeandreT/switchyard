@@ -1,5 +1,8 @@
 //! Private drivers for the one Broker owner loop. No public trait injection.
 
+use domain::BrokerError;
+
+use super::admin_retirement::CleanupScan;
 use super::*;
 
 pub(super) trait OwnerAdapter: Send + 'static {
@@ -53,6 +56,25 @@ pub(super) trait OwnerAdapter: Send + 'static {
         limit: usize,
     ) -> Result<Vec<(NamespaceName, EntityPath)>, ProposeError>;
     fn last_applied_time(&self) -> Result<Timestamp, ProposeError>;
+    fn admin_retire(
+        &mut self,
+        _binding: EntityBinding,
+    ) -> Result<RetirementStart, RetirementError> {
+        Err(RetirementError::Unsupported)
+    }
+    fn admin_retirement_status(
+        &self,
+        _receipt: RetirementReceipt,
+    ) -> Result<RetirementStatus, RetirementError> {
+        Err(RetirementError::Unsupported)
+    }
+    fn cleanup_retirement_page(
+        &mut self,
+        _namespace: &NamespaceName,
+        _scan: &mut CleanupScan,
+    ) -> Result<bool, RetirementError> {
+        Err(RetirementError::Unsupported)
+    }
 }
 
 pub(super) struct LocalAdapter<S, C>(pub(super) LocalProposer<S, C>);
@@ -156,6 +178,7 @@ impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
         target: &EntityPath,
         kind: CommandKind,
     ) -> Result<CommandOutcome, ProposeError> {
+        require_ordinary_command(&kind)?;
         self.0.propose(namespace, target, kind)
     }
     fn propose_bound(
@@ -163,6 +186,7 @@ impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
         binding: &EntityBinding,
         kind: CommandKind,
     ) -> Result<CommandOutcome, ProposeError> {
+        require_ordinary_command(&kind)?;
         self.0.propose_bound(binding, kind)
     }
     fn queues_after(
@@ -187,5 +211,33 @@ impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
     }
     fn last_applied_time(&self) -> Result<Timestamp, ProposeError> {
         self.0.machine().last_applied_time().map_err(Into::into)
+    }
+
+    fn admin_retire(&mut self, binding: EntityBinding) -> Result<RetirementStart, RetirementError> {
+        admin_retirement::begin(&self.0, binding)
+    }
+
+    fn admin_retirement_status(
+        &self,
+        receipt: RetirementReceipt,
+    ) -> Result<RetirementStatus, RetirementError> {
+        admin_retirement::status(&self.0, receipt)
+    }
+
+    fn cleanup_retirement_page(
+        &mut self,
+        namespace: &NamespaceName,
+        scan: &mut CleanupScan,
+    ) -> Result<bool, RetirementError> {
+        admin_retirement::page(&self.0, namespace, scan)
+    }
+}
+
+pub(super) fn require_ordinary_command(kind: &CommandKind) -> Result<(), ProposeError> {
+    match kind {
+        CommandKind::BeginEntityRetirement | CommandKind::ContinueEntityRetirement { .. } => {
+            Err(BrokerError::InvalidEntityBinding.into())
+        }
+        _ => Ok(()),
     }
 }

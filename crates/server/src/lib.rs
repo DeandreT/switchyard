@@ -31,7 +31,10 @@ pub use crate::{
     admin_listener::{
         AdminListenerService, AdminRetirement, AdminTlsConfig, classify as classify_admin_error,
     },
-    broker::{Broker, BrokerHandle, SubmitError},
+    broker::{
+        Broker, BrokerHandle, RetirementError, RetirementReceipt, RetirementStart,
+        RetirementStatus, SubmitError,
+    },
     clock::{Clock, ManualClock, SystemClock},
     proposer::{DEFAULT_MAX_CLOCK_REGRESSION_MILLIS, LocalProposer, ProposeError},
     shutdown::{

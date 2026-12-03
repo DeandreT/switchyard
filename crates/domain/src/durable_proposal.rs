@@ -241,6 +241,10 @@ fn decode_version<'a, T: serde::Deserialize<'a> + serde::Serialize>(
 }
 
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum DurableProposalError {
     #[error("durable proposal exceeds the one-MiB envelope limit")]
     TooLarge,

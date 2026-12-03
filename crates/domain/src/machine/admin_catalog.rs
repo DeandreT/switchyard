@@ -25,6 +25,10 @@ pub const MAX_ADMIN_CATALOG_SCAN: usize = 256;
 
 /// Which public entity kinds an administration page selects.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum AdminCatalogKind {
     /// Ordinary queues only, never subscription backing queues or DLQs.
     Queues,
@@ -38,6 +42,10 @@ pub enum AdminCatalogKind {
 
 /// An ordinary queue's selected, validated public configuration.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct AdminQueue {
     /// Canonical queue path, without an internal suffix.
     pub path: EntityPath,
@@ -47,6 +55,10 @@ pub struct AdminQueue {
 
 /// A topic's selected, validated public configuration.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct AdminTopic {
     /// Canonical topic path.
     pub path: EntityPath,
@@ -56,6 +68,10 @@ pub struct AdminTopic {
 
 /// One explicit subscription with its parent-derived backing profile checked.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct AdminSubscription {
     /// Canonical parent topic path.
     pub topic: EntityPath,
@@ -69,6 +85,10 @@ pub struct AdminSubscription {
 
 /// One public entity in a namespace administration page.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum AdminCatalogEntry {
     /// An ordinary queue.
     Queue(AdminQueue),
@@ -80,6 +100,10 @@ pub enum AdminCatalogEntry {
 
 /// A bounded read result, valid only under the caller's serialized-read contract.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct AdminCatalogPage {
     /// Selected entries; any selected corruption rejects the entire page.
     pub entries: Vec<AdminCatalogEntry>,
@@ -94,7 +118,22 @@ pub struct AdminCatalogPage {
 /// They may be round-tripped during this process/version and are strictly
 /// validated before use. Deleting the position row does not invalidate the cursor.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(feature = "local-primary-replies", serde(try_from = "Vec<u8>"))]
 pub struct AdminCatalogCursor(Vec<u8>);
+
+#[cfg(feature = "local-primary-replies")]
+impl TryFrom<Vec<u8>> for AdminCatalogCursor {
+    type Error = AdminCatalogError;
+
+    fn try_from(bytes: Vec<u8>) -> Result<Self, Self::Error> {
+        parse_cursor(&bytes)?;
+        Ok(Self(bytes))
+    }
+}
 
 impl AdminCatalogCursor {
     /// Parses a canonical position, refusing unsupported, malformed or oversized bytes.
@@ -127,6 +166,10 @@ impl AdminCatalogCursor {
 
 /// Invalid requests, selected catalog corruption, or an underlying read failure.
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum AdminCatalogError {
     /// A page must request between one and the documented maximum entries.
     #[error(
@@ -151,6 +194,7 @@ pub enum AdminCatalogError {
     CorruptCatalog,
     /// The backend could not complete a read.
     #[error(transparent)]
+    #[cfg_attr(feature = "local-primary-replies", serde(skip))]
     Storage(#[from] StorageError),
 }
 

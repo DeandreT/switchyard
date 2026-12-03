@@ -349,6 +349,7 @@ impl MessageRecord {
 
 /// One message handed to a receiver.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "local-primary-replies", derive(Serialize, Deserialize))]
 pub struct Delivery {
     pub sequence: SequenceNumber,
     pub message_id: String,
@@ -367,10 +368,15 @@ pub struct Delivery {
     /// queue.
     pub dead_letter: Option<DeadLetterInfo>,
     /// The lossless protocol-native message, when one accompanied the send.
+    #[cfg_attr(
+        feature = "local-primary-replies",
+        serde(with = "crate::local_primary_reply::envelope")
+    )]
     pub envelope: Option<MessageEnvelope>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "local-primary-replies", derive(Serialize, Deserialize))]
 pub struct DeliveryLock {
     pub token: LockToken,
     pub locked_until: Timestamp,

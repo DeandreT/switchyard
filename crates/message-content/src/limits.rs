@@ -21,6 +21,10 @@ pub struct Limits {
 
 /// Bounded, non-recursive errors: no user-provided tree or payload is formatted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum Error {
     ByteLimit,
     DepthLimit,

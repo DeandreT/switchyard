@@ -24,6 +24,12 @@ pub(super) enum Intent {
 }
 
 impl Intent {
+    pub(super) fn kind(&self) -> &CommandKind {
+        match self {
+            Self::Named(_, kind) | Self::Bound(_, kind) => kind,
+        }
+    }
+
     /// A bounded representation for local forwarding only. The placeholder
     /// is not sampled from a clock and never reaches the Raft proposal path.
     pub(super) fn encode(self, namespace: &NamespaceName) -> Result<Arc<[u8]>, PrimaryError> {

@@ -10,12 +10,12 @@ Fresh bootstrap still requires a physically empty store; reopen consumes a
 finished owner and retains its placement and clock. There is no placement update,
 membership change, store adoption or cross-group operation.
 
-The request path is process-local. Replication and ReadIndex heartbeats run over
-the existing TCP peer transport between the real Raft owners. A router uses
-diagnostics only to order candidates. Each call tries each fixed voter at most
-once under the caller's one absolute deadline; a role or term mismatch can
-redirect before admission. There is no ongoing election wait or automatic
-resubmission after a mutation may have started.
+`PrimaryRouter::new` is process-local. Replication and ReadIndex heartbeats run
+over the existing TCP peer transport between the real Raft owners. A router
+uses diagnostics only to order candidates. Each call tries each fixed voter
+at most once under the caller's deadline; a role or term mismatch can redirect
+before admission. There is no ongoing election wait or automatic resubmission
+after a mutation may have started.
 
 ## Mutation and read authority
 
@@ -89,6 +89,38 @@ traffic. Other operations and the byte limit can stop an owner sooner. Use short
 fixture runs with disposable stores; longer-lived operation requires compatible
 retention and recovery.
 
+## Private loopback forwarding
+
+`ForwardOwner::bind` is an explicit alternative to the process-local
+constructor. Give each process its own replica owner and one of three fixed
+IPv4 loopback forwarding addresses, in voter-ID order. Replication uses its
+own existing endpoints. A follower can submit a typed command or quorum read
+without moving the client, link state, or session custody. Forwarded proposals
+carry the existing canonical unstamped bytes, including retained binding and
+V13 session grant. The destination never forwards the request again; it must
+win current-term admission locally and apply through the existing owner.
+
+Each exchange handles one request, with four in-flight exchanges per direction,
+a little over one MiB for the framed request and 16 MiB for the reply. The
+receiver anchors its deadline before it gives ingress permission to send;
+the remaining duration can only shorten the original deadline, and at most
+five seconds are allowed. Loss after handoff is `Unknown` for a mutation;
+only known pre-admission redirects can try another voter. Oversized or
+unrepresentable post-admission responses do not become success. Retain the
+original `ForwardOwner` across cancellation and call `finish` before retiring
+its replica. The loopback fingerprint checks shape and placement; it does not
+authenticate peers. The exchange is for isolated same-build fixtures: no
+mixing versions, production activation, external listener or proxy.
+
+The loopback profile refuses direct receive-and-delete, both ordinary and
+by sequence, before admission. A delivery or batch can exceed the reply
+bound, so deleting it before that reply is measured would lose the payload
+even on a healthy connection. Use the existing bounded peek-lock, measure,
+and complete path where the listener has a peer size limit. A server consumer
+that would submit direct delete (for example without a peer size limit) needs
+that staged path before this profile can claim its receive-and-delete mode.
+Ordinary standalone and process-local routing retain their existing behavior.
+
 ## Qualification
 
 `cargo test --locked -p cluster --test consensus_primary --features consensus-driver-testkit`
@@ -101,5 +133,10 @@ elected majority. The baseline placement/binding case also
 runs without the testkit. `cargo test --locked -p server --test replicated_broker`
 exercises cloned handles plus actual administration and timer calls with three
 real owners and stores in one process. The explicit loopback executable path,
-cross-process ingress and three-process consumer/shutdown qualification are
-separate increments.
+and actual three-process server consumer/shutdown qualification are separate.
+`cargo test --locked -p cluster --test consensus_forwarding_process --features consensus-driver-testkit`
+exercises typed follower requests across three independent processes and
+stores, including refusal of direct delete without consuming the message,
+typed SQL refusals, a staged V13 completion and consistent read. It compares
+the original stamped bytes in all three journals, and counts one forwarding
+attempt for a deliberately lost reply after apply.

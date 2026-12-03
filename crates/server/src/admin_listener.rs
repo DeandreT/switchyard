@@ -391,6 +391,7 @@ pub fn classify(error: &SubmitError) -> BackendErrorKind {
         SubmitError::Propose(ProposeError::Primary(
             PrimaryError::WrongNamespace
             | PrimaryError::InvalidCommand(_)
+            | PrimaryError::UnstagedReceiveDelete
             | PrimaryError::InvalidRead,
         )) => BackendErrorKind::InvalidArgument,
         SubmitError::Propose(ProposeError::Broker(error)) => match error {
