@@ -111,10 +111,14 @@ impl Fixture {
             owner.apply_next().unwrap(),
             Some(IndexedApplyOutcome::Applied(CommandOutcome::QueueCreated)),
         );
+        self.bound_send()
+    }
+
+    fn bound_send(&self) -> DurableProposal {
         // Obtain the actual same generation through the existing authority
         // constructor; no reconstructed raw fields or synthetic checkpoint.
         let control = StateMachine::new(MemoryStore::default());
-        control.apply(&command).unwrap();
+        control.apply(&self.create_command()).unwrap();
         let binding = control
             .bind_entity(self.identity.namespace(), &self.entity)
             .unwrap();
@@ -218,6 +222,13 @@ fn one_fjall_owner_replays_exact_original_into_protected_indexes_and_checkpoint(
 fn preadmission_refusal_and_committed_business_refusal_have_distinct_boundaries() {
     let fixture = Fixture::new();
     let mut owner = fixture.create();
+    let before_create = ordered_rows(&owner);
+    assert!(matches!(
+        owner.persist_local_original(&fixture.bound_send().encode().unwrap(), CONTEXT),
+        Err(ApplicationError::Fixture(FixtureError::Unsupported))
+    ));
+    assert_eq!(progress(&owner), (0, 0, 0, 0));
+    assert_eq!(ordered_rows(&owner), before_create);
     fixture.seed(&mut owner);
     let original_rows = ordered_rows(&owner);
     let mut foreign = fixture.send(None);

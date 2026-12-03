@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 use storage::encryption::{Error, FixtureStore, Record, Scope};
 use storage::{Key, Mutation, StateStore, StorageError, StoreSnapshot, Value, WriteBatch};
 
-use crate::{EntityPath, IndexedWriter, NamespaceName, keys};
+use crate::{EntityBinding, EntityPath, IndexedWriter, NamespaceName, StateMachine, keys};
 
 use super::{
     Authority, FixtureError, IndexSecret, IndexStore, ProtectedIndexFixture,
@@ -136,6 +136,20 @@ impl ProtectedIndexFixture {
             return Err(Error::Corrupt.into());
         }
         Ok(self.writer.latest_applied_digest()?)
+    }
+
+    pub fn verify_local_binding(&self, expected: &EntityBinding) -> Result<(), FixtureError> {
+        let authority = &self.view.authority;
+        let actual = StateMachine::new(self.view.clone())
+            .bind_entity(&authority.namespace, &authority.entity)
+            .map_err(|error| match error {
+                crate::BrokerError::Storage(source) => Error::from(source).into(),
+                _ => FixtureError::Unsupported,
+            })?;
+        if &actual != expected {
+            return Err(FixtureError::Unsupported);
+        }
+        Ok(())
     }
 
     pub fn verify_local_original(

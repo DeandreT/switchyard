@@ -241,12 +241,14 @@ impl ProtectedApplication {
         if !supported {
             return Err(FixtureError::Unsupported.into());
         }
-        if let DurableProposalAuthority::Bound(binding) = original.authority()
-            && (binding.kind() != EntityBindingKind::Queue
+        if let DurableProposalAuthority::Bound(binding) = original.authority() {
+            if binding.kind() != EntityBindingKind::Queue
                 || binding.owner() != &command.entity
-                || binding.generation() != 1)
-        {
-            return Err(FixtureError::Unsupported.into());
+                || binding.generation() != 1
+            {
+                return Err(FixtureError::Unsupported.into());
+            }
+            self.index.verify_local_binding(binding)?;
         }
         if original.encode()?.as_slice() != bytes {
             return Err(ApplicationError::Corrupt("noncanonical original"));
