@@ -58,6 +58,16 @@ impl Process {
         endpoints: &[SocketAddr; 12],
         voters: &[Json],
     ) -> Result<Self> {
+        Self::start_with(root, voter, endpoints, voters, |_| {})
+    }
+
+    fn start_with(
+        root: &Path,
+        voter: usize,
+        endpoints: &[SocketAddr; 12],
+        voters: &[Json],
+        configure: impl FnOnce(&mut Command),
+    ) -> Result<Self> {
         let store = root.join(format!("store-{voter}"));
         let log = root.join(format!("voter-{voter}.log"));
         let placement = root.join(format!("placement-{voter}.json"));
@@ -76,7 +86,8 @@ impl Process {
         // Elect with the first two voters before starting voter 3. During
         // this fixture only voter 3's timer should ever tick.
         let sweep = if voter == 3 { "1000" } else { "120000" };
-        let child = Command::new(env!("CARGO_BIN_EXE_switchyard"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_switchyard"));
+        command
             .args([
                 "--mode",
                 "development",
@@ -115,9 +126,11 @@ impl Process {
             )
             .env("NO_COLOR", "1")
             .env("TOKIO_WORKER_THREADS", "2")
+            .env_remove("SWITCHYARD_TEST_HOLD_REPLICA_OPEN")
             .stdout(file.try_clone()?)
-            .stderr(file)
-            .spawn()?;
+            .stderr(file);
+        configure(&mut command);
+        let child = command.spawn()?;
         Ok(Self {
             child,
             amqp,
@@ -206,6 +219,84 @@ fn assert_shutdown(status: ExitStatus, log: &str) -> &str {
     log.lines()
         .find(|line| line.contains("local replica and store joined"))
         .unwrap()
+}
+
+fn write_admin_identity(path: &Path) -> Result<String> {
+    let CertifiedKey { cert, key_pair } = generate_simple_self_signed(vec!["localhost".into()])?;
+    let cert = cert.pem();
+    fs::write(path.join("cert.pem"), &cert)?;
+    fs::write(path.join("key.pem"), key_pair.serialize_pem())?;
+    fs::write(path.join("policy.json"), admin_tls::policy().to_string())?;
+    Ok(cert)
+}
+
+fn reserve_placement() -> ([SocketAddr; 12], Vec<Json>) {
+    let sockets: [_; 12] = std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    let endpoints = sockets
+        .each_ref()
+        .map(|socket| socket.local_addr().unwrap());
+    let voters = endpoints
+        .chunks_exact(4)
+        .enumerate()
+        .map(|(i, addresses)| {
+            json!({
+                "id": i + 1,
+                "raft": addresses[0],
+                "forward": addresses[1],
+            })
+        })
+        .collect();
+    (endpoints, voters)
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn signal_during_replica_open_keeps_the_original_and_deadline() -> Result {
+    for release in [true, false] {
+        let root = tempfile::tempdir()?;
+        write_admin_identity(root.path())?;
+        let (endpoints, voters) = reserve_placement();
+        let mut process = Process::start_with(root.path(), 1, &endpoints, &voters, |command| {
+            command
+                .stdin(std::process::Stdio::piped())
+                .env("SWITCHYARD_TEST_HOLD_REPLICA_OPEN", "1");
+        })?;
+        let hold = process.child.stdin.take().expect("piped fixture gate");
+        process
+            .wait_log(|line| line.contains("replica store open held for fixture"))
+            .await?;
+        process.signal()?;
+        process
+            .wait_log(|line| line.contains("shutting down during replica startup"))
+            .await?;
+        if release {
+            drop(hold);
+            let (status, log) = process.wait().await?;
+            assert!(status.success(), "{log}");
+            assert!(!log.contains("accepting AMQP connections"), "{log}");
+            let startup = log.find("shutdown stage finished stage=replica-startup");
+            let joined = log.find("local replica and store joined");
+            assert!(startup.is_some() && startup < joined, "{log}");
+            assert!(joined < log.find("shutdown complete"), "{log}");
+            assert!(process.store.join("version").is_file());
+            drop(ConsensusFjallStore::open(&process.store)?);
+        } else {
+            let (status, log) = process.wait().await?;
+            drop(hold);
+            assert_eq!(
+                status.code(),
+                Some(i32::from(server::SHUTDOWN_EXPIRED_EXIT_CODE)),
+                "{log}"
+            );
+            assert!(
+                log.contains("the shutdown budget expired during the replica-startup stage"),
+                "{log}"
+            );
+            assert!(!log.contains("shutdown complete"), "{log}");
+            assert!(!process.store.exists(), "{log}");
+        }
+    }
+    Ok(())
 }
 
 fn create(path: &str) -> wire::CreateEntityRequest {
@@ -631,28 +722,9 @@ async fn qualify() -> Result {
         .tempdir()?;
     let path = root.path();
     println!("local replicated server fixture: {}", path.display());
-    let CertifiedKey { cert, key_pair } = generate_simple_self_signed(vec!["localhost".into()])?;
-    let cert = cert.pem();
-    fs::write(path.join("cert.pem"), &cert)?;
-    fs::write(path.join("key.pem"), key_pair.serialize_pem())?;
-    fs::write(path.join("policy.json"), admin_tls::policy().to_string())?;
+    let cert = write_admin_identity(path)?;
     let token = admin_tls::sign(admin_tls::claims("operator"));
-    let sockets: [_; 12] = std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").unwrap());
-    let endpoints = sockets
-        .each_ref()
-        .map(|socket| socket.local_addr().unwrap());
-    let voters: Vec<_> = endpoints
-        .chunks_exact(4)
-        .enumerate()
-        .map(|(i, addresses)| {
-            json!({
-                "id": i + 1,
-                "raft": addresses[0],
-                "forward": addresses[1],
-            })
-        })
-        .collect();
-    drop(sockets);
+    let (endpoints, voters) = reserve_placement();
     let mut first = Process::start(path, 1, &endpoints, &voters)?;
     first
         .wait_log(|line| line.contains("accepting AMQP connections"))

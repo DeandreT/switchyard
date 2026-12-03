@@ -712,21 +712,23 @@ fn run() -> Result<(), StartupError> {
 
         // All original owners stay here if select cancels another accept
         // borrower. Any terminal transport retires the others immediately.
-        let serving = serve_all_transports(&mut service, admin.as_mut(), atom.as_mut(), &trigger);
         let replication_error = if trigger.started().is_some() {
             // A startup signal retired admission before these pumps ever ran.
             None
-        } else if let Some(owners) = replication.as_mut() {
-            tokio::select! {
-                () = serving => None,
-                error = owners.failed() => {
-                    trigger.request();
-                    Some(error)
-                }
-            }
         } else {
-            serving.await;
-            None
+            let serving = serve_all_transports(&mut service, admin.as_mut(), atom.as_mut(), &trigger);
+            if let Some(owners) = replication.as_mut() {
+                tokio::select! {
+                    () = serving => None,
+                    error = owners.failed() => {
+                        trigger.request();
+                        Some(error)
+                    }
+                }
+            } else {
+                serving.await;
+                None
+            }
         };
         let started = trigger.started().unwrap_or_else(Instant::now);
         let budget = ShutdownBudget::new(started, shutdown_timeout);

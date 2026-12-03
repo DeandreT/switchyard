@@ -146,7 +146,15 @@ impl Configuration {
             ApplicationLimits::default(),
             clock,
             true,
-            || ConsensusFjallStore::open(directory),
+            || {
+                #[cfg(debug_assertions)]
+                if std::env::var_os("SWITCHYARD_TEST_HOLD_REPLICA_OPEN").is_some() {
+                    // Closing the fixture's pipe releases the native open.
+                    info!("replica store open held for fixture");
+                    let _ = std::io::stdin().read_exact(&mut [0]);
+                }
+                ConsensusFjallStore::open(directory)
+            },
         )
         .await
         .map_err(runtime_error)?;
