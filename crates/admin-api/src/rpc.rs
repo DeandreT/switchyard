@@ -2,16 +2,15 @@
 
 mod conversion;
 
-use std::{
-    num::NonZeroU64,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use auth::{JwtError, JwtPolicy, Permission, ResourceScope};
 use domain::AdminCatalogError;
 use tonic::{Request, Response, Status, metadata::MetadataMap};
 
-use crate::{EntityBackend, EntityRetirementOutcome, EntityService, ServiceError, wire};
+use crate::{
+    EntityBackend, EntityGeneration, EntityRetirementOutcome, EntityService, ServiceError, wire,
+};
 
 /// A deliberately small, public-safe classification, never a backend's message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -322,18 +321,29 @@ where
         let request = request.into_inner();
         let generation = request
             .expected_generation
-            .and_then(NonZeroU64::new)
+            .filter(|generation| *generation != 0)
             .ok_or_else(invalid)?;
+        let listener_epoch = request
+            .listener_epoch
+            .as_slice()
+            .try_into()
+            .map_err(|_| invalid())?;
         match self
             .service
-            .delete(request.try_into()?, generation)
+            .delete(
+                request.try_into()?,
+                EntityGeneration {
+                    generation,
+                    listener_epoch,
+                },
+            )
             .await
             .map_err(|e| self.status(e))?
         {
             // A successful reply proves the hide, not eventual cleanup completion.
             EntityRetirementOutcome::Hidden => Ok(Response::new(operation("hidden"))),
             EntityRetirementOutcome::StaleGeneration => Err(Status::failed_precondition(
-                "entity generation no longer matches",
+                "entity generation or listener lifetime no longer matches",
             )),
             EntityRetirementOutcome::WaitingForSubscription => Err(Status::failed_precondition(
                 "a subscription retirement is still in progress",
@@ -352,12 +362,15 @@ where
         if !self.service.supports_lifecycle() {
             return Err(Status::unimplemented("entity generation unavailable"));
         }
-        let generation = self
+        let current = self
             .service
             .generation(request.into_inner().try_into()?)
             .await
             .map_err(|error| self.status(error))?;
-        Ok(Response::new(wire::EntityGeneration { generation }))
+        Ok(Response::new(wire::EntityGeneration {
+            generation: current.generation,
+            listener_epoch: current.listener_epoch.to_vec(),
+        }))
     }
 }
 

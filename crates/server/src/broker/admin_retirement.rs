@@ -51,6 +51,27 @@ pub enum RetirementError {
 }
 
 impl BrokerHandle {
+    pub(crate) async fn native_update(
+        &self,
+        namespace: NamespaceName,
+        path: EntityPath,
+        command: CommandKind,
+    ) -> Result<CommandOutcome, AdminError> {
+        let (reply, result) = flume::bounded(1);
+        self.enqueue(Request::NativeEntityUpdate {
+            namespace,
+            path,
+            command: Box::new(command),
+            reply,
+        })
+        .await
+        .map_err(ServiceError::Backend)?;
+        result
+            .recv_async()
+            .await
+            .map_err(|_| ServiceError::Backend(SubmitError::BrokerStopped))?
+    }
+
     pub(crate) fn native_lifecycle_namespace(&self) -> Option<&NamespaceName> {
         self.retirement_namespace
             .as_ref()
@@ -106,6 +127,30 @@ impl BrokerHandle {
             .await
             .map_err(|_| RetirementError::BrokerStopped)?
     }
+}
+
+pub(super) fn update(
+    owner: &mut impl OwnerAdapter,
+    namespace: &NamespaceName,
+    path: EntityPath,
+    command: CommandKind,
+) -> Result<CommandOutcome, AdminError> {
+    let updating_queue = matches!(command, CommandKind::UpdateQueue { .. });
+    let result = owner.propose(namespace, &path, command);
+    if updating_queue
+        && matches!(
+            result,
+            Err(ProposeError::Broker(BrokerError::EntityMetadataCorrupt))
+        )
+    {
+        // Check healthy absence in the same turn: a hidden queue retains its
+        // owner head, and a replacement must not alter the error classification.
+        let target = EntityTarget::Entity(path);
+        if matches!(owner.admin_get(namespace, target.clone()), Ok(None)) {
+            return Err(ServiceError::NotFound { target });
+        }
+    }
+    result.map_err(|error| crate::admin::lifecycle_error(error.into()))
 }
 
 pub(super) struct Cleanup {

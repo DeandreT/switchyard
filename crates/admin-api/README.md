@@ -44,11 +44,13 @@ empty continuing pages. They are not durable cursors or cross-page snapshots.
 The explicitly selected ordinary local lifecycle profile supports partial
 Update and bounded Delete. Update requires an exact kind and distinguishes
 omitted TTL, finite TTL, and unlimited TTL. Read a generation with
-`GetEntityGeneration`; Delete requires that generation and the same exact
-entity address and kind. Keep the original generation on retry. Delete
-passes a retained binding to the owner and returns `hidden` after the
-catalog hide, before cleanup necessarily ends. Other owner profiles refuse
-these lifecycle RPCs.
+`GetEntityGeneration`; Delete requires the same exact entity address, kind,
+generation, and opaque listener epoch. Reuse the original generation and
+epoch on retry. A new listener starts a fresh epoch, including on durable
+restart, so a previously captured request cannot hide a replacement at a
+reused generation. Delete passes a retained binding to the owner and returns
+`hidden` once the catalog entry is gone. Cleanup may still be running.
+Other owner profiles refuse these lifecycle RPCs.
 
 Runtime codec is `tonic-prost`; build generation is `tonic-prost-build`. Tonic's
 explicit transport/router/codegen and ring TLS features use the workspace's

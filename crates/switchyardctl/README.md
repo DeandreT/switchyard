@@ -46,9 +46,12 @@ Get refuses a returned entity of a different kind than the command requested.
 Use the same addresses with `update`, `generation`, or `delete`. Update only
 changes supplied fields; use `--unlimited-default-ttl` to clear the default
 lifetime. The successful state `updated` acknowledges the patch. Before a
-Delete, read the current generation (for example, `queue generation orders`)
-and supply it as `queue delete orders --expected-generation N`. Reuse the
-same generation on retry; reading a new one can select a different entity.
+Delete, read the current generation and listener epoch (for example,
+`queue generation orders`) and supply both:
+`queue delete orders --expected-generation N --listener-epoch BASE64`.
+Reuse both original values on retry; refreshing them can select a different
+entity. An epoch stops matching after a listener restart, including with
+durable storage.
 Delete returns `hidden` when the definition is no longer visible; bounded
 cleanup may still be in progress. Neither mutation response is a job handle.
 

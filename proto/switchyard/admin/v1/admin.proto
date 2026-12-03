@@ -184,6 +184,8 @@ message GetEntityGenerationRequest {
 
 message EntityGeneration {
   uint64 generation = 1;
+  // Opaque discriminator for this native listener lifetime.
+  bytes listener_epoch = 2;
 }
 
 message DeleteEntityRequest {
@@ -196,6 +198,8 @@ message DeleteEntityRequest {
   // Required generation obtained from GetEntityGeneration. A retry must keep
   // the same generation to avoid deleting a replacement at the same path.
   optional uint64 expected_generation = 6;
+  // Required from the same GetEntityGeneration reply as expected_generation.
+  bytes listener_epoch = 7;
 }
 
 message Entity {

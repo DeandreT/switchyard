@@ -462,6 +462,20 @@ impl AdminListenerService {
         namespace: NamespaceName,
         admission_timeout: Duration,
     ) -> Self {
+        let lifecycle_enabled = broker.native_lifecycle_namespace().is_some();
+        let mut backend = AdminService::new(namespace, broker);
+        if lifecycle_enabled {
+            let mut epoch = [0; admin_api::LIFECYCLE_EPOCH_BYTES];
+            if rustls::crypto::ring::default_provider()
+                .secure_random
+                .fill(&mut epoch)
+                .is_ok()
+            {
+                backend = backend.with_lifecycle_epoch(epoch);
+            } else {
+                tracing::error!("native lifecycle disabled: could not create a listener epoch");
+            }
+        }
         let (signal, _) = watch::channel(false);
         let (cleanup, _) = watch::channel(false);
         let retirement = AdminRetirement {
@@ -487,7 +501,7 @@ impl AdminListenerService {
         Self {
             listener: Some(listener),
             config,
-            backend: AdminService::new(namespace, broker),
+            backend,
             retirement,
             cleanup,
             connections: JoinSet::new(),

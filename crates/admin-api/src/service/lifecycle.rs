@@ -1,9 +1,15 @@
-use std::num::NonZeroU64;
-
 use domain::{
     CommandKind, CommandOutcome, EntityBinding, EntityBindingKind, QueueConfigUpdate,
     QueueTimeToLiveUpdate, SubscriptionConfigUpdate, TopicConfigUpdate,
 };
+
+pub const LIFECYCLE_EPOCH_BYTES: usize = 16;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EntityGeneration {
+    pub generation: u64,
+    pub listener_epoch: [u8; LIFECYCLE_EPOCH_BYTES],
+}
 
 use super::{
     EntityAddress, EntityBackend, EntityKind, EntityService, EntityTarget, ServiceError,
@@ -40,8 +46,14 @@ pub struct EntityUpdateOptions {
 }
 
 impl<B: EntityBackend> EntityService<B> {
+    /// The native listener supplies a fresh epoch and shares it across its connections.
+    pub fn with_lifecycle_epoch(mut self, epoch: [u8; LIFECYCLE_EPOCH_BYTES]) -> Self {
+        self.lifecycle_epoch = Some(epoch);
+        self
+    }
+
     pub(crate) fn supports_lifecycle(&self) -> bool {
-        self.backend.supports_lifecycle()
+        self.lifecycle_epoch.is_some() && self.backend.supports_lifecycle()
     }
 
     pub async fn update(
@@ -94,10 +106,10 @@ impl<B: EntityBackend> EntityService<B> {
     pub async fn delete(
         &self,
         request: EntityLifecycleRequest,
-        expected_generation: NonZeroU64,
+        expected: EntityGeneration,
     ) -> Result<EntityRetirementOutcome, ServiceError<B::Error>> {
-        let binding = self.lifecycle_binding(request).await?;
-        if binding.generation() != expected_generation.get() {
+        let (binding, current) = self.lifecycle_binding(request).await?;
+        if current != expected {
             return Ok(EntityRetirementOutcome::StaleGeneration);
         }
         #[cfg(feature = "workload-tls")]
@@ -108,15 +120,18 @@ impl<B: EntityBackend> EntityService<B> {
     pub async fn generation(
         &self,
         request: EntityLifecycleRequest,
-    ) -> Result<u64, ServiceError<B::Error>> {
-        Ok(self.lifecycle_binding(request).await?.generation())
+    ) -> Result<EntityGeneration, ServiceError<B::Error>> {
+        Ok(self.lifecycle_binding(request).await?.1)
     }
 
     async fn lifecycle_binding(
         &self,
         request: EntityLifecycleRequest,
-    ) -> Result<EntityBinding, ServiceError<B::Error>> {
+    ) -> Result<(EntityBinding, EntityGeneration), ServiceError<B::Error>> {
         self.check_namespace(request.namespace)?;
+        let listener_epoch = self.lifecycle_epoch.ok_or(ServiceError::Unsupported(
+            UnsupportedFeature::DefinitionProfile,
+        ))?;
         let target = lifecycle_address(request.address, request.kind)?;
         let expected = match request.kind {
             EntityKind::Queue => EntityBindingKind::Queue,
@@ -136,7 +151,11 @@ impl<B: EntityBackend> EntityService<B> {
         {
             return Err(ServiceError::NotFound { target });
         }
-        Ok(binding)
+        let generation = EntityGeneration {
+            generation: binding.generation(),
+            listener_epoch,
+        };
+        Ok((binding, generation))
     }
 }
 

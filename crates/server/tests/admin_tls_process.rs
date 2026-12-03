@@ -293,15 +293,18 @@ async fn opted_in_tls_lifecycle_checks_scope_and_persists_the_update_and_hide() 
     let current = rpc
         .get_entity_generation(request(generation.clone(), &token))
         .await?
-        .into_inner()
-        .generation;
+        .into_inner();
+    assert_eq!(
+        current.listener_epoch.len(),
+        admin_api::LIFECYCLE_EPOCH_BYTES
+    );
     let delete = wire::DeleteEntityRequest {
         namespace: "tenant".into(),
         kind: EntityKind::Subscription.into(),
         subscription_topic: Some("events".into()),
         subscription_name: Some("workers".into()),
-        expected_generation: Some(current),
-        ..Default::default()
+        expected_generation: Some(current.generation),
+        listener_epoch: current.listener_epoch.clone(),
     };
     assert_eq!(
         rpc.delete_entity(request(delete.clone(), &denied))
@@ -332,11 +335,25 @@ async fn opted_in_tls_lifecycle_checks_scope_and_persists_the_update_and_hide() 
             .code(),
         Code::InvalidArgument,
     );
+    assert_eq!(
+        rpc.delete_entity(request(
+            wire::DeleteEntityRequest {
+                listener_epoch: Vec::new(),
+                ..delete.clone()
+            },
+            &token,
+        ))
+        .await
+        .unwrap_err()
+        .code(),
+        Code::InvalidArgument,
+    );
     let wrong_kind = wire::DeleteEntityRequest {
         namespace: "tenant".into(),
         path: "events".into(),
         kind: EntityKind::Queue.into(),
-        expected_generation: Some(current),
+        expected_generation: Some(current.generation),
+        listener_epoch: current.listener_epoch.clone(),
         ..Default::default()
     };
     assert_eq!(
@@ -406,15 +423,14 @@ async fn opted_in_tls_lifecycle_checks_scope_and_persists_the_update_and_hide() 
         }
     })
     .await??;
+    let replacement = rpc
+        .get_entity_generation(request(generation, &token))
+        .await?
+        .into_inner();
+    assert_eq!(replacement.generation, current.generation + 1);
+    assert_ne!(replacement.listener_epoch, current.listener_epoch);
     assert_eq!(
-        rpc.get_entity_generation(request(generation, &token))
-            .await?
-            .into_inner()
-            .generation,
-        current + 1,
-    );
-    assert_eq!(
-        rpc.delete_entity(request(delete, &token))
+        rpc.delete_entity(request(delete.clone(), &token))
             .await
             .unwrap_err()
             .code(),
@@ -425,6 +441,18 @@ async fn opted_in_tls_lifecycle_checks_scope_and_persists_the_update_and_hide() 
             .await?
             .into_inner(),
         recreated,
+    );
+    let fresh_delete = wire::DeleteEntityRequest {
+        expected_generation: Some(replacement.generation),
+        listener_epoch: replacement.listener_epoch,
+        ..delete
+    };
+    assert_eq!(
+        rpc.delete_entity(request(fresh_delete, &token))
+            .await?
+            .into_inner()
+            .state,
+        "hidden"
     );
     reopened.signal(Signal::TERM)?;
     assert_eq!(reopened.wait().await?, 0);

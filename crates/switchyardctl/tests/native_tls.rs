@@ -143,10 +143,10 @@ struct Real {
 }
 impl Real {
     async fn start() -> Result<Self> {
-        Self::with_lifecycle(false).await
+        Self::with_lifecycle(false, TcpListener::bind("127.0.0.1:0").await?).await
     }
 
-    async fn with_lifecycle(enabled: bool) -> Result<Self> {
+    async fn with_lifecycle(enabled: bool, socket: TcpListener) -> Result<Self> {
         let CertifiedKey { cert, key_pair } =
             generate_simple_self_signed(vec!["localhost".into()])?;
         let config = AdminTlsConfig::new(
@@ -165,7 +165,6 @@ impl Real {
         } else {
             Broker::spawn(proposer)
         };
-        let socket = TcpListener::bind("127.0.0.1:0").await?;
         let files = Files::new(&cert.pem(), socket.local_addr()?.port())?;
         let mut admin = AdminListenerService::new(socket, config, broker.handle(), namespace, WAIT);
         let retirement = admin.retirement_handle();
@@ -193,7 +192,9 @@ impl Real {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spawned_lifecycle_updates_and_hides_the_exact_kind_over_tls() -> Result {
-    let real = Real::with_lifecycle(true).await?;
+    let socket = TcpListener::bind("127.0.0.1:0").await?;
+    let address = socket.local_addr()?;
+    let real = Real::with_lifecycle(true, socket).await?;
     let cli = &real.files;
     cli.ok(&[
         "queue",
@@ -207,9 +208,12 @@ async fn spawned_lifecycle_updates_and_hides_the_exact_kind_over_tls() -> Result
     let namespace = NamespaceName::new("tenant")?;
     let path = EntityPath::new("orders")?;
     let binding = handle.bind_entity(namespace.clone(), path.clone()).await?;
-    let generation = cli.ok(&["queue", "generation", "orders"]).await?;
-    assert_eq!(generation["generation"], binding.generation());
+    let authority = cli.ok(&["queue", "generation", "orders"]).await?;
+    assert_eq!(authority["generation"], binding.generation());
     let generation = binding.generation().to_string();
+    let listener_epoch = authority["listener_epoch"]
+        .as_str()
+        .expect("listener epoch");
     let CommandOutcome::Sent { sequence } = handle
         .submit(
             namespace.clone(),
@@ -252,6 +256,8 @@ async fn spawned_lifecycle_updates_and_hides_the_exact_kind_over_tls() -> Result
             "orders",
             "--expected-generation",
             &generation,
+            "--listener-epoch",
+            listener_epoch,
         ],
         "not found",
     )
@@ -262,6 +268,8 @@ async fn spawned_lifecycle_updates_and_hides_the_exact_kind_over_tls() -> Result
         "orders",
         "--expected-generation",
         &generation,
+        "--listener-epoch",
+        listener_epoch,
     ];
     let hidden = cli.ok(&delete).await?;
     assert_eq!(hidden["state"], "hidden");
@@ -292,7 +300,35 @@ async fn spawned_lifecycle_updates_and_hides_the_exact_kind_over_tls() -> Result
         ))
     ));
     assert_eq!(cli.ok(&["queue", "get", "orders"]).await?, recreated);
-    real.finish().await
+    real.finish().await?;
+
+    // This new memory owner reuses both the TCP address and generation 1.
+    let fresh = Real::with_lifecycle(true, TcpListener::bind(address).await?).await?;
+    let cli = &fresh.files;
+    let replacement = cli.ok(&["queue", "create", "orders"]).await?;
+    let before = fresh.store.snapshot()?;
+    cli.fail(&delete, "server precondition refused").await?;
+    assert_eq!(fresh.store.snapshot()?, before);
+    assert_eq!(cli.ok(&["queue", "get", "orders"]).await?, replacement);
+    let renewed = cli.ok(&["queue", "generation", "orders"]).await?;
+    assert_eq!(renewed["generation"], authority["generation"]);
+    let renewed_epoch = renewed["listener_epoch"]
+        .as_str()
+        .expect("new listener epoch");
+    assert_ne!(renewed_epoch, listener_epoch);
+    let hidden = cli
+        .ok(&[
+            "queue",
+            "delete",
+            "orders",
+            "--expected-generation",
+            &generation,
+            "--listener-epoch",
+            renewed_epoch,
+        ])
+        .await?;
+    assert_eq!(hidden["state"], "hidden");
+    fresh.finish().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

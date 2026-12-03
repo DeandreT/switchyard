@@ -114,8 +114,10 @@ Missing/malformed/expired credentials are Unauthenticated; verified insufficient
 rights/scope or a foreign request namespace is PermissionDenied. Invalid entity
 requests/configuration are InvalidArgument, duplicates AlreadyExists, missing
 entities NotFound, and unsupported settings or profiles Unimplemented. Read
-the exact entity generation using `GetEntityGeneration` and retain it as the
-Delete precondition. The broker also rechecks its binding before committing.
+the exact entity generation and opaque listener epoch using
+`GetEntityGeneration`; both are required for Delete. Each new listener,
+including after durable reopen, issues a fresh epoch. The broker also
+rechecks its retained binding before committing.
 `hidden` acknowledges that the definition was removed from the live catalog;
 cleanup can still be running. A generation mismatch, stale binding, or a
 topic waiting for an existing subscription retirement

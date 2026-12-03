@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 use crate::{EntityDefinition, EntityKind};
 
 mod lifecycle;
-pub use lifecycle::{EntityLifecycleRequest, EntityRetirementOutcome, EntityUpdateOptions};
+pub use lifecycle::{
+    EntityGeneration, EntityLifecycleRequest, EntityRetirementOutcome, EntityUpdateOptions,
+    LIFECYCLE_EPOCH_BYTES,
+};
 
 /// Subscription components are validated separately, never parsed as an ordinary
 /// path (their composite can legitimately exceed the ordinary path length limit).
@@ -256,6 +259,7 @@ pub trait EntityBackend: Clone + Send + Sync {
 pub struct EntityService<B> {
     namespace: NamespaceName,
     backend: B,
+    lifecycle_epoch: Option<[u8; LIFECYCLE_EPOCH_BYTES]>,
     #[cfg(feature = "workload-tls")]
     connection: Option<crate::workload::Connection>,
 }
@@ -266,6 +270,7 @@ impl<B: EntityBackend> EntityService<B> {
         Self {
             namespace,
             backend,
+            lifecycle_epoch: None,
             #[cfg(feature = "workload-tls")]
             connection: None,
         }

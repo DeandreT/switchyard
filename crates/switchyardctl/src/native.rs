@@ -8,7 +8,10 @@ use std::{
     time::Duration,
 };
 
-use admin_api::wire::{self, entity_service_client::EntityServiceClient};
+use admin_api::{
+    LIFECYCLE_EPOCH_BYTES,
+    wire::{self, entity_service_client::EntityServiceClient},
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
@@ -73,8 +76,8 @@ enum EntityCommand {
     },
     Delete {
         path: String,
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
-        expected_generation: u64,
+        #[command(flatten)]
+        authority: DeleteAuthority,
     },
 }
 #[derive(Debug, Args)]
@@ -110,8 +113,8 @@ enum SubscriptionCommand {
     Delete {
         topic: String,
         name: String,
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
-        expected_generation: u64,
+        #[command(flatten)]
+        authority: DeleteAuthority,
     },
 }
 
@@ -156,6 +159,15 @@ pub struct PatchOptions {
 }
 
 #[derive(Debug, Args)]
+pub struct DeleteAuthority {
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    expected_generation: u64,
+    /// The base64 epoch from the same generation response.
+    #[arg(long)]
+    listener_epoch: String,
+}
+
+#[derive(Debug, Args)]
 pub struct Paging {
     #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=100))]
     page_size: u32,
@@ -195,7 +207,7 @@ pub enum Operation {
     List(Kind, Paging),
     Update(Kind, Address, PatchOptions),
     Generation(Kind, Address),
-    Delete(Kind, Address, u64),
+    Delete(Kind, Address, DeleteAuthority),
 }
 pub struct Address {
     path: String,
@@ -232,10 +244,9 @@ impl EntityCommands {
             EntityCommand::Generation { path } => {
                 Operation::Generation(kind, Address::entity(path))
             }
-            EntityCommand::Delete {
-                path,
-                expected_generation,
-            } => Operation::Delete(kind, Address::entity(path), expected_generation),
+            EntityCommand::Delete { path, authority } => {
+                Operation::Delete(kind, Address::entity(path), authority)
+            }
         }
     }
 }
@@ -270,11 +281,11 @@ impl SubscriptionCommands {
             SubscriptionCommand::Delete {
                 topic,
                 name,
-                expected_generation,
+                authority,
             } => Operation::Delete(
                 Kind::Subscription,
                 Address::subscription(topic, name),
-                expected_generation,
+                authority,
             ),
         }
     }
@@ -485,14 +496,27 @@ pub fn run(connection: Connection, operation: Operation) -> Result<(), String> {
                         subscription_topic: address.topic, subscription_name: address.name,
                     };
                     let result = client.get_entity_generation(request(body, &authorization)).await.map_err(rpc_error)?.into_inner();
-                    output.append(&serde_json::to_vec(&json!({"generation": result.generation}))
+                    if result.generation == 0 || result.listener_epoch.len() != LIFECYCLE_EPOCH_BYTES {
+                        return Err("invalid server generation response".into());
+                    }
+                    output.append(&serde_json::to_vec(&json!({
+                        "generation": result.generation,
+                        "listener_epoch": STANDARD.encode(result.listener_epoch),
+                    }))
                         .map_err(|_| "cannot encode entity generation".to_owned())?)?;
                 }
-                Operation::Delete(kind, address, generation) => {
+                Operation::Delete(kind, address, authority) => {
+                    let mut epoch = [0; LIFECYCLE_EPOCH_BYTES + 2];
+                    let decoded = STANDARD.decode_slice(&authority.listener_epoch, &mut epoch)
+                        .map_err(|_| "invalid base64 listener epoch")?;
+                    if decoded != LIFECYCLE_EPOCH_BYTES {
+                        return Err("invalid listener epoch length".into());
+                    }
                     let body = wire::DeleteEntityRequest {
                         namespace, path: address.path, kind: kind.wire() as i32,
                         subscription_topic: address.topic, subscription_name: address.name,
-                        expected_generation: Some(generation),
+                        expected_generation: Some(authority.expected_generation),
+                        listener_epoch: epoch[..decoded].to_vec(),
                     };
                     output.operation(client.delete_entity(request(body, &authorization)).await.map_err(rpc_error)?.into_inner())?;
                 }
