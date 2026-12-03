@@ -1142,6 +1142,216 @@ fn supported_original_versions_are_projected_without_reencoding_or_format_adopti
 }
 
 #[test]
+fn v14_session_subscription_and_publication_reopen_in_the_retained_application() {
+    for durable in [false, true] {
+        let (backend, directory) = fixture(durable);
+        let ns = NamespaceName::new("tenant").unwrap();
+        let topic = EntityPath::new("q").unwrap();
+        let name = domain::SubscriptionName::new("grouped").unwrap();
+        let subscription = topic.subscription(&name).unwrap();
+        let session = domain::SessionId::new("Cart").unwrap();
+        let (hub, mut store, mut p) = seeded(
+            backend,
+            &[entry(
+                1,
+                Some(CommandKind::CreateTopic {
+                    config: Default::default(),
+                }),
+            )],
+        );
+        p.recover(&store).unwrap();
+        let machine = domain::StateMachine::new(hub.readonly());
+        let binding = machine.bind_entity(&ns, &topic).unwrap();
+        let create = entry(
+            2,
+            Some(CommandKind::CreateSubscription {
+                name,
+                config: domain::SubscriptionConfig {
+                    requires_session: true,
+                    ..Default::default()
+                },
+            }),
+        );
+        let publication = DurableProposal::bound(domain::BoundCommand::new(
+            binding,
+            Command::new(
+                ns.clone(),
+                topic.clone(),
+                Timestamp::from_millis(3),
+                CommandKind::PublishSessionContent {
+                    messages: vec![domain::MessageContent::Raw(domain::RawMessage {
+                        message_id: "scheduled".into(),
+                        body: vec![1],
+                        session_id: Some(session.clone()),
+                        scheduled_enqueue_at: Some(Timestamp::from_millis(20)),
+                        ..Default::default()
+                    })],
+                },
+            ),
+        ))
+        .unwrap();
+        let scheduled = Entry {
+            data: publication.encode().unwrap().into(),
+            ..entry(3, None)
+        };
+        let originals = [create, scheduled];
+        store
+            .persist(
+                &originals,
+                Some(&HardState {
+                    term: 1,
+                    vote: 1,
+                    commit: 3,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        p.recover(&store).unwrap();
+        assert_eq!((p.a, p.r), (3, 3));
+        p.writer.verify_latest_applied(&publication).unwrap();
+        for entry in &originals {
+            assert_eq!(&entry.data[..8], b"SWDP\0\0\0\x0e");
+            let key = crate::journal::entry_key(entry.index);
+            let raw = hub.get(&key).unwrap().unwrap();
+            assert_eq!(
+                crate::journal::decode_entry(&key, &raw).unwrap().payload(),
+                entry.data.as_ref()
+            );
+        }
+
+        let subscription_binding = machine.bind_entity(&ns, &subscription).unwrap();
+        let session_command = |at, kind| {
+            DurableProposal::bound(domain::BoundCommand::new(
+                subscription_binding.clone(),
+                Command::new(
+                    ns.clone(),
+                    subscription.clone(),
+                    Timestamp::from_millis(at),
+                    kind,
+                ),
+            ))
+            .unwrap()
+        };
+        let activation = Entry {
+            data: proposal(CommandKind::ActivateScheduled, 20).into(),
+            ..entry(4, None)
+        };
+        let accept = session_command(
+            21,
+            CommandKind::AcceptSession {
+                session_id: Some(session.clone()),
+                lock_duration_millis: None,
+            },
+        );
+        let grant_entry = Entry {
+            data: accept.encode().unwrap().into(),
+            ..entry(5, None)
+        };
+        store
+            .persist(
+                &[activation, grant_entry],
+                Some(&HardState {
+                    term: 1,
+                    vote: 1,
+                    commit: 5,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        p.recover(&store).unwrap();
+        assert_eq!((p.a, p.r), (5, 5));
+        let ready = vec![domain::SequenceNumber::new(2)];
+        assert_eq!(
+            machine
+                .session_ready_sequences(&ns, &subscription, &session, 10)
+                .unwrap(),
+            ready
+        );
+        let grant = machine
+            .session(&ns, &subscription, &session)
+            .unwrap()
+            .unwrap();
+        let lock = grant.lock.expect("the named grant is retained");
+        let receive = session_command(
+            22,
+            CommandKind::Receive {
+                mode: domain::ReceiveMode::PeekLock,
+                lock_duration_millis: None,
+                session: Some(domain::SessionHold::new(session.clone(), lock.token)),
+            },
+        );
+        let receive_entry = Entry {
+            data: receive.encode().unwrap().into(),
+            ..entry(6, None)
+        };
+        store
+            .persist(
+                std::slice::from_ref(&receive_entry),
+                Some(&HardState {
+                    term: 1,
+                    vote: 1,
+                    commit: 6,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        drop(machine);
+        drop(p);
+        drop(store);
+        let backend = hub.into_backend().unwrap();
+        let backend = if let Some(directory) = &directory {
+            drop(backend);
+            Box::new(ConsensusFjallStore::open(directory.path()).unwrap())
+                as Box<dyn ConsensusBackend>
+        } else {
+            backend
+        };
+        let hub = Hub::new(backend, limits());
+        let (store, mut p) = recovered(&hub);
+        assert_eq!((p.a, p.r), (5, 5));
+        p.writer.verify_latest_applied(&accept).unwrap();
+        assert_eq!(store.read_entries(2, 2).unwrap(), originals);
+        let machine = domain::StateMachine::new(hub.readonly());
+        assert_eq!(
+            machine
+                .session_ready_sequences(&ns, &subscription, &session, 10)
+                .unwrap(),
+            ready,
+        );
+        assert_eq!(
+            machine.session(&ns, &subscription, &session).unwrap(),
+            Some(grant)
+        );
+        assert!(
+            machine
+                .scheduled_sequences(&ns, &topic, 10)
+                .unwrap()
+                .is_empty()
+        );
+        p.recover(&store).unwrap();
+        assert_eq!((p.a, p.r), (6, 6));
+        p.writer.verify_latest_applied(&receive).unwrap();
+        assert_eq!(store.read_entries(6, 1).unwrap(), vec![receive_entry]);
+        assert!(
+            machine
+                .session_ready_sequences(&ns, &subscription, &session, 10)
+                .unwrap()
+                .is_empty()
+        );
+        let received = machine
+            .message(&ns, &subscription, ready[0])
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            received.state,
+            domain::MessageState::Locked { .. }
+        ));
+        assert_eq!(received.session_id.as_ref(), Some(&session));
+        assert_eq!(received.body, [1]);
+    }
+}
+
+#[test]
 fn session_delivery_v13_replays_exactly_through_the_retained_application() {
     for (durable, sweep_message) in [(false, false), (false, true), (true, false), (true, true)] {
         let (backend, directory) = fixture(durable);

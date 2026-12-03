@@ -103,16 +103,36 @@ pub fn read_incoming_messages(
     message: &Message,
     encoded_message: &[u8],
 ) -> Result<IncomingMessages, ProtocolError> {
+    read_incoming_publication(message_format, message, encoded_message)
+        .map(|(messages, _)| messages)
+}
+
+pub(crate) fn read_incoming_publication(
+    message_format: u32,
+    message: &Message,
+    encoded_message: &[u8],
+) -> Result<(IncomingMessages, bool), ProtocolError> {
     match message_format {
-        0 => Ok(IncomingMessages::Single(MessageContent::AmqpTextIds(
-            encoded_message.to_vec(),
-        ))),
-        SERVICE_BUS_BATCH_MESSAGE_FORMAT => read_batch(message).map(IncomingMessages::Batch),
+        0 => Ok((
+            IncomingMessages::Single(MessageContent::AmqpTextIds(encoded_message.to_vec())),
+            has_session_id(message),
+        )),
+        SERVICE_BUS_BATCH_MESSAGE_FORMAT => {
+            let (messages, has_session) = read_batch(message)?;
+            Ok((IncomingMessages::Batch(messages), has_session))
+        }
         message_format => Err(ProtocolError::UnsupportedMessageFormat { message_format }),
     }
 }
 
-fn read_batch(message: &Message) -> Result<Vec<MessageContent>, ProtocolError> {
+fn has_session_id(message: &Message) -> bool {
+    message
+        .properties
+        .as_ref()
+        .is_some_and(|properties| properties.group_id.is_some())
+}
+
+fn read_batch(message: &Message) -> Result<(Vec<MessageContent>, bool), ProtocolError> {
     let Body::Data(sections) = &message.body else {
         return Err(ProtocolError::InvalidBatch {
             detail: String::from("the Service Bus batch body must contain only AMQP Data sections"),
@@ -124,17 +144,17 @@ fn read_batch(message: &Message) -> Result<Vec<MessageContent>, ProtocolError> {
         });
     }
 
-    sections
-        .iter()
-        .enumerate()
-        .map(|(index, encoded)| {
-            // Children arrive inside the sender's transfer: received checks.
-            decode_message(encoded).map_err(|error| ProtocolError::InvalidBatch {
-                detail: format!("child message {index} is not a complete AMQP message: {error}"),
-            })?;
-            Ok(MessageContent::AmqpTextIds(encoded.to_vec()))
-        })
-        .collect()
+    let mut contents = Vec::with_capacity(sections.len());
+    let mut has_session = false;
+    for (index, encoded) in sections.iter().enumerate() {
+        // Children arrive inside the sender's transfer: received checks.
+        let child = decode_message(encoded).map_err(|error| ProtocolError::InvalidBatch {
+            detail: format!("child message {index} is not a complete AMQP message: {error}"),
+        })?;
+        has_session |= has_session_id(&child);
+        contents.push(MessageContent::AmqpTextIds(encoded.to_vec()));
+    }
+    Ok((contents, has_session))
 }
 
 /// The application property Service Bus clients read a dead-letter reason from.

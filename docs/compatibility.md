@@ -53,7 +53,7 @@ Ambiguous collections require refusal until truthful combined runtime data is av
 | Duplicates | Exact non-empty message IDs across immediate/batch/scheduled offers on enabled ordinary queues and topics; bounded history expiry. Topic enablement/window are creation-only (default off/10 minutes, inclusive 20 seconds–7 days). |
 | Profiles | Domain-only partial ordinary-queue updates atomically validate/change parent and exact DLQ profiles plus Clock. No-op patches write nothing; owner, records/deadlines remain. Session/duplicate modes are immutable; lock/TTL/message-size/history/expiry-policy changes govern future work. |
 | Topic profiles | Domain-only parent-topic size/TTL and named-subscription lock/delivery-count/TTL/expiry-policy/filter-error-policy patches prove all listed children before changing profiles. Size propagates to backing queues/DLQs; topic TTL does not overwrite child TTL. No-op direct calls preserve Clock; no administration or protocol activation. |
-| Topics/rules | Non-session immediate/scheduled singular/batch fanout; placeholder peek/cancel; independent subscription queues. Durable `$Default`, actionless true/false/correlation, typed equality; create/delete/paginated AMQP rules. Bounded [SQL](sql-predicates.md) filters over the stored typed projection: `add-rule` stores any compilable `sql-filter` expression verbatim and refuses others with 400 and the compile error; `enumerate-rules` returns them as `sql-filter` with the exact text and compatibility level 20. The SDK expressions `1=1`/`1=0` stay true/false filters. [SQL actions](sql-actions.md) accept the SDK expression map for bounded REMOVE/literal SET; enumeration preserves original source with the distinct SQL action descriptor and int 20. Rule pages require top 1..100 and explicitly refuse oversized projection rather than truncating. |
+| Topics/rules | Immediate/scheduled singular/batch fanout; placeholder peek/cancel; independent ordinary and session-required subscription queues. Durable `$Default`, actionless true/false/correlation, typed equality; create/delete/paginated AMQP rules. Bounded [SQL](sql-predicates.md) filters over the stored typed projection: `add-rule` stores any compilable `sql-filter` expression verbatim and refuses others with 400 and the compile error; `enumerate-rules` returns them as `sql-filter` with the exact text and compatibility level 20. The SDK expressions `1=1`/`1=0` stay true/false filters. [SQL actions](sql-actions.md) accept the SDK expression map for bounded REMOVE/literal SET; enumeration preserves original source with the distinct SQL action descriptor and int 20. Rule pages require top 1..100 and explicitly refuse oversized projection rather than truncating. |
 | Time/identity | Bounded activation/lock/TTL/session-lock/history expiry. ASCII-folded namespace/entity/subscription addresses and SAS scope; session/placement IDs retain case. |
 | Local APIs | [Offline RS256 JWT](offline-jwt.md): pinned keys/local rights, issuer-qualified grants and explicit TLS server CBS configuration; opt-in [native TLS/h2 EntityService](../crates/server/README.md) requires namespace-root Manage at current time for every RPC. SAS/PLAIN retain verified namespace-host qualification. [SQL filter kernel](sql-predicates.md): bounded local grammar/errors, IN/LIKE/scalar arithmetic. [SQL actions](sql-actions.md): bounded REMOVE/literal SET, durable rules and isolated ordinary/batch/scheduled copies, including AMQP rule management. |
 | Storage | Paired Memory/Fjall semantics; Fjall journal fsync before applied outcomes; exclusive directory ownership. |
@@ -87,7 +87,7 @@ entity-size field are absent, and requests for them refuse. A queue profile carr
 its domain capacity mode, so a domain-created finite queue returns
 `capacity: finite` in its profile while the top-level size stays absent until
 [#28](https://github.com/DeandreT/switchyard/issues/28). Message size is not entity capacity;
-subscriptions inherit it from their topic. Topic sessions/duplicates and independent
+subscriptions inherit it from their topic. Topic-level session receivers and independent
 subscription message limits remain unsupported. Errors preserve typed catalog,
 domain, storage, clock, unexpected-outcome and stopped-owner information.
 
@@ -345,6 +345,17 @@ a zero-credit drain completion can answer the echo in the same frame.
 
 ### Atomicity And Lifecycle
 
+Session-required subscriptions are selected at domain creation with
+`SubscriptionConfig::requires_session`. Each owns its own session grants and
+ready order; named and next-available AMQP filters use the same retained grant
+as session queues. A matched copy with no SessionId goes straight to that
+subscription's DLQ with `Session ID is null` and no routing session or lifetime.
+Ordinary siblings still receive. Ordinary AMQP copies keep the sender's
+group-id in the original envelope without treating it as a routing or ordering
+guarantee. Rule/filter error handling retains its own precedence. Malformed
+input still refuses the entire batch; scheduled publications select the current
+subscription/rule snapshot at activation. The topic itself is send-only.
+
 AMQP data senders capture an opaque entity binding after address validation and
 Send authorization, before attach acceptance. Ordinary, batch and annotated
 scheduled transfers reuse that binding. A same-kind owner generation change
@@ -535,7 +546,15 @@ accepts V1 through V10 and V13. Existing bytes and recorded state stay unchanged
 older readers refuse V13. Rollback requires compatible readers or a coherent
 pre-feature journal/checkpoint image. The opt-in retained consensus application
 uses the same decoder for admission and for replay of committed originals.
-AMQP ingress sends every message as V9:
+Session subscription creation and session-bearing topic publication use V14,
+wrapping exact V1/V5/V8 creation or V4/V9 batch intent. Historical send
+proposals still refuse SessionId on topics. Session subscription backing
+profiles and session-bearing topic placeholders are fenced by queue profile V5
+and topic profile V3 respectively. The topic fence is retained through profile
+updates and after the placeholder is consumed. Older readers refuse those
+profiles and V14; rollback requires compatible readers or a coherent pre-feature
+state/journal/checkpoint image. Capacity-owned queue V4 and standalone proposal
+versions have separate fences. Other AMQP ingress sends use V9:
 a transfer as `SendContent`, and a
 Service Bus batch or scheduled-message request as `SendContentBatch` with each child's
 original bytes. Nothing new emits V1 sends; historical V1 sends still decode and replay
@@ -807,7 +826,7 @@ namespace/server; no quotas, fair multi-tenancy or production durability.
 
 | Scope | Missing |
 | --- | --- |
-| Semantics | SQL actions/parameters/functions beyond the kernel, session subscriptions/session-ID predicates, administrable TTL expiry policy, DLQ forwarding/resubmit, same-group transactions. |
+| Semantics | SQL actions/parameters/functions beyond the kernel, administrable TTL expiry policy, DLQ forwarding/resubmit, same-group transactions. |
 | Administration | Atom/XML beyond ordinary subscription definition Get, including collections/runtime, writes and rules; native Update/Delete and other native services. |
 | Security | Network OIDC, mTLS, policy/full RBAC, namespace KMS/encryption, tamper-evident audit. |
 | Production | Raft/placement, quotas/fairness, encrypted backup/restore, readiness/observability, release/performance evidence. |

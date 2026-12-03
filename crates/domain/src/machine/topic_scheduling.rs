@@ -60,7 +60,9 @@ impl<S: StateStore> StateMachine<S> {
         command: &Command,
         batch: &mut WriteBatch,
     ) -> Result<CommandOutcome, BrokerError> {
-        self.load_topic_config(command)?;
+        let (_, session_placeholders) = self
+            .topic_profile(&command.namespace, &command.entity)?
+            .ok_or(BrokerError::TopicNotFound)?;
         let namespace = &command.namespace;
         let topic = &command.entity;
         let scheduled_prefix = keys::scheduled_prefix(namespace, topic);
@@ -106,6 +108,9 @@ impl<S: StateStore> StateMachine<S> {
                     sequence: placeholder_sequence,
                 })?;
             validate_placeholder(&record, placeholder_sequence, enqueue_at)?;
+            if record.session_id.is_some() && !session_placeholders {
+                return Err(BrokerError::TopicTopologyCorrupt);
+            }
             let properties = filter_properties(&record_input(&record))?;
             let topic_lifetime = scheduled_lifetime(&record, enqueue_at);
             prepared.push((

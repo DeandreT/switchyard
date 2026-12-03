@@ -672,7 +672,8 @@ impl Kind {
             | CommandKind::CreateRuleWithAction { .. }
             | CommandKind::BeginEntityRetirement
             | CommandKind::ContinueEntityRetirement { .. }
-            | CommandKind::SessionDelivery(_) => {
+            | CommandKind::SessionDelivery(_)
+            | CommandKind::PublishSessionContent { .. } => {
                 return Err(Error::UnsupportedCommandVersion(1));
             }
         })
@@ -701,6 +702,7 @@ impl Kind {
                     default_time_to_live_millis: config.default_time_to_live_millis,
                     dead_lettering_on_message_expiration: true,
                     dead_lettering_on_filter_evaluation_exceptions: true,
+                    requires_session: false,
                 },
             },
             Self::CreateRule { name, filter } => CommandKind::CreateRule {
