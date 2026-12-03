@@ -67,7 +67,7 @@ internal static class QueueTransactionConformance
             await sender.SendMessageAsync(Message("cross-queue-first"), cancellation);
             await MustRefuse(
                 () => otherSender.SendMessageAsync(Message("cross-queue-second"), cancellation),
-                "cross-primary");
+                "cross-primary", "transaction requires the same retained ordinary primary");
         }
 
         Console.WriteLine("SDK_TRANSACTION_PHASE reject-batch-envelope");
@@ -75,7 +75,7 @@ internal static class QueueTransactionConformance
         {
             await MustRefuse(
                 () => sender.SendMessagesAsync([Message("batch-first"), Message("batch-second")], cancellation),
-                "batch-envelope");
+                "batch-envelope", "unsupported transactional transfer or disposition");
         }
         Require(await observerReceiver.PeekMessageAsync(4, cancellation) is null,
             "rollback or unsupported transaction made a message visible");
@@ -123,16 +123,17 @@ internal static class QueueTransactionConformance
             $"committed message {id} lost its SDK-visible envelope");
     }
 
-    private static async Task MustRefuse(Func<Task> send, string surface)
+    private static async Task MustRefuse(Func<Task> send, string surface, string expectedDescription)
     {
         try
         {
             await send();
         }
         catch (ServiceBusException exception) when (
-            !exception.IsTransient &&
-            exception.Reason is not ServiceBusFailureReason.ServiceTimeout and
-            not ServiceBusFailureReason.ServiceCommunicationProblem)
+            // Both pinned clients classify these AMQP conditions as GeneralError.
+            // Require the endpoint's specific refusal, not a generic failure.
+            exception.Reason == ServiceBusFailureReason.GeneralError &&
+            exception.Message.Contains(expectedDescription, StringComparison.Ordinal))
         {
             Console.WriteLine($"SDK_TRANSACTION_REFUSED surface={surface} reason={exception.Reason}");
             return;

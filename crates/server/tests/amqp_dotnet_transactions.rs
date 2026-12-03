@@ -218,7 +218,7 @@ fn verify_store<S: StateStore>(
             || properties.subject.as_deref() != Some("orders.transaction")
             || properties.content_type != Some(Symbol::from("application/octet-stream"))
             || properties.content_encoding != Some(Symbol::from("binary"))
-            || properties.user_id.as_ref().map(amqp::Binary::as_slice) != Some(&[1, 0, 255])
+            || properties.user_id != Some(vec![1, 0, 255].into())
         {
             return Err(format!("changed body, AMQP header, or properties on {id}").into());
         }
