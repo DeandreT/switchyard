@@ -553,7 +553,17 @@ async fn rule_entry_media_type_is_checked_after_rights_and_before_body_poll() ->
     );
     let operator = fixture::sign(fixture::claims("operator"));
     let sender = fixture::sign(fixture::claims("sender"));
-    for (target, token, media, length, expected) in [
+    let bad_media = [
+        "application/atom+xml;type=feed",
+        "application/atom+xml;type=entry;type=entry",
+        "application/atom+xml;type=entry;type=feed",
+        "application/atom+xml;type=entry;charset=utf-16",
+        "application/atom+xml;type=entry;charset=utf-8;charset=utf-16",
+        "application/atom+xml;type=entry;extra=ignored",
+        "application/atom+xml;type=\"entry",
+        "application/atom+xml;type=entry,",
+    ];
+    let refuses = [
         (RULE, sender.as_str(), "malformed", "5", Refusal::Forbidden),
         (RULE, operator.as_str(), ENTRY, "5", Refusal::TooLarge),
         (
@@ -563,63 +573,11 @@ async fn rule_entry_media_type_is_checked_after_rights_and_before_body_poll() ->
             "4",
             Refusal::Encoding,
         ),
-        (
-            RULE,
-            operator.as_str(),
-            "application/atom+xml;type=feed",
-            "4",
-            Refusal::Encoding,
-        ),
-        (
-            RULE,
-            operator.as_str(),
-            "application/atom+xml;type=entry;type=entry",
-            "4",
-            Refusal::Encoding,
-        ),
-        (
-            RULE,
-            operator.as_str(),
-            "application/atom+xml;type=entry;type=feed",
-            "4",
-            Refusal::Encoding,
-        ),
-        (
-            RULE,
-            operator.as_str(),
-            "application/atom+xml;type=entry;charset=utf-16",
-            "4",
-            Refusal::Encoding,
-        ),
-        (
-            RULE,
-            operator.as_str(),
-            "application/atom+xml;type=entry;charset=utf-8;charset=utf-16",
-            "4",
-            Refusal::Encoding,
-        ),
-        (
-            RULE,
-            operator.as_str(),
-            "application/atom+xml;type=entry;extra=ignored",
-            "4",
-            Refusal::Encoding,
-        ),
-        (
-            RULE,
-            operator.as_str(),
-            "application/atom+xml;type=\"entry",
-            "4",
-            Refusal::Encoding,
-        ),
-        (
-            RULE,
-            operator.as_str(),
-            "application/atom+xml;type=entry,",
-            "4",
-            Refusal::Encoding,
-        ),
-    ] {
+    ];
+    for (target, token, media, length, expected) in refuses
+        .into_iter()
+        .chain(bad_media.map(|media| (RULE, operator.as_str(), media, "4", Refusal::Encoding)))
+    {
         let (mut request, polls) = counted(Some(token), target, Method::PUT, b"body");
         request.headers_mut().insert(
             header::CONTENT_TYPE,

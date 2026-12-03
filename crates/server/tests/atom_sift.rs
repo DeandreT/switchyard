@@ -24,6 +24,7 @@ mod atom_http;
 
 const SIFT_SOURCE: &str = "5ee62ada4ac8901d5756c73c551dd42243a07c32";
 const SELECTOR: &str = "client::switchyard_management_gate::actual_management_client";
+const CREATE_SELECTOR: &str = "client::switchyard_management_gate::actual_rule_create_media_type";
 const CHILD_LIMIT: Duration = Duration::from_secs(40);
 const GET: &str = "?api-version=2021-05";
 const LIST: &str = "?api-version=2021-05&%24skip=0&%24top=100";
@@ -136,6 +137,21 @@ async fn seed(handle: &BrokerHandle, namespace: &NamespaceName) -> [EntityPath; 
 #[tokio::test]
 #[ignore = "requires the exact externally built pinned Sift management test executable"]
 async fn pinned_sift_management_uses_real_https_routes() {
+    exercise_sift(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the exact externally built pinned Sift management test executable"]
+async fn pinned_sift_rule_create_checks_media_then_refuses_unsupported_xml() {
+    exercise_sift(true).await;
+}
+
+async fn exercise_sift(create_only: bool) {
+    let selector = if create_only {
+        CREATE_SELECTOR
+    } else {
+        SELECTOR
+    };
     let binary = std::path::PathBuf::from(env::var_os("SWITCHYARD_SIFT_BINARY").unwrap());
     assert!(binary.is_absolute());
     assert_eq!(binary.canonicalize().unwrap(), binary);
@@ -238,7 +254,7 @@ async fn pinned_sift_management_uses_real_https_routes() {
         );
         let output = run_sift(
             Command::new(&binary)
-                .args([SELECTOR, "--ignored", "--exact", "--nocapture"])
+                .args([selector, "--ignored", "--exact", "--nocapture"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
@@ -303,7 +319,14 @@ async fn pinned_sift_management_uses_real_https_routes() {
     assert_eq!(observation["version"], "0.1.1");
     assert_eq!(observation["stock_loopback"], "constructor-refused");
     assert_eq!(
-        observation["requests"],
+        observation["pinned_create_content_type"],
+        "application/atom+xml;type=entry;charset=utf-8"
+    );
+    assert_eq!(observation["pinned_create_xml_declaration"], true);
+    assert_eq!(observation["pinned_create_empty_rule_action"], true);
+    let mut expected_requests = if create_only {
+        Vec::new()
+    } else {
         serde_json::json!([
             [
                 "DELETE",
@@ -334,20 +357,32 @@ async fn pinned_sift_management_uses_real_https_routes() {
                 format!("/sift-topic/subscriptions/workers/rules{LIST}"),
                 400
             ],
-            [
-                "PUT",
-                format!("/sift-topic/subscriptions/workers/rules/new-rule{GET}"),
-                415
-            ],
         ])
+        .as_array()
+        .unwrap()
+        .clone()
+    };
+    expected_requests.push(serde_json::json!([
+        "PUT",
+        format!("/sift-topic/subscriptions/workers/rules/new-rule{GET}"),
+        400
+    ]));
+    assert_eq!(
+        observation["requests"],
+        serde_json::Value::Array(expected_requests)
     );
-    assert_eq!(catalog_effect, "exact rule removed");
+    let durable_effect = if create_only {
+        "unchanged"
+    } else {
+        "exact rule removed"
+    };
+    assert_eq!(catalog_effect, durable_effect);
     assert!(sibling_present);
     println!(
         "SWITCHYARD_SIFT_CUSTODY {}",
         serde_json::json!({
             "schema": 1, "nonce": nonce, "source": SIFT_SOURCE, "binary": binary,
-            "sha256": sha256, "exit": output.exit, "durable_effect": "exact rule removed",
+            "sha256": sha256, "exit": output.exit, "durable_effect": durable_effect,
         })
     );
 }
