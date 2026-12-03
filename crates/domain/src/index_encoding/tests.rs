@@ -475,24 +475,21 @@ fn mixed_version_restore_keeps_index_epoch_fifo_and_applied_identity() {
             &keys,
             &image,
             |key| foreign.address(key),
-            |store| foreign.verify_index_image(store),
+            |store| foreign.verify_before_restore(store),
         ),
         Err(Error::Corrupt)
     ));
     assert!(!target.exists());
 
     let expected = authority();
+    let primary = keys::message(&ns(), &queue(), crate::SequenceNumber::new(1));
+    let clear = fixture.view.get(&primary).unwrap().unwrap();
     let orphan = fixture
         .view
         .with_store(|store| {
-            store.apply(
-                WriteBatch::default().delete(keys::message(
-                    &ns(),
-                    &queue(),
-                    crate::SequenceNumber::new(1),
-                )),
-                |key| fixture.view.authority.address(key),
-            )?;
+            store.apply(WriteBatch::default().delete(primary.clone()), |key| {
+                fixture.view.authority.address(key)
+            })?;
             store.capture_protected_image()
         })
         .unwrap();
@@ -503,7 +500,31 @@ fn mixed_version_restore_keeps_index_epoch_fifo_and_applied_identity() {
             &keys,
             &orphan,
             |key| expected.address(key),
-            |store| expected.verify_index_image(store),
+            |store| expected.verify_before_restore(store),
+        ),
+        Err(Error::Corrupt)
+    ));
+    assert!(!target.exists());
+    let checkpoint = fixture
+        .view
+        .with_store(|store| {
+            store.apply(
+                WriteBatch::default()
+                    .put(primary, clear)
+                    .delete(b"\xf1switchyard/replay\0\x01".to_vec()),
+                |key| fixture.view.authority.address(key),
+            )?;
+            store.capture_protected_image()
+        })
+        .unwrap();
+    assert!(matches!(
+        FixtureStore::restore_rotating_fjall(
+            &target,
+            expected.scope(store_id).unwrap(),
+            &keys,
+            &checkpoint,
+            |key| expected.address(key),
+            |store| expected.verify_before_restore(store),
         ),
         Err(Error::Corrupt)
     ));
@@ -514,7 +535,7 @@ fn mixed_version_restore_keeps_index_epoch_fifo_and_applied_identity() {
         &keys,
         &image,
         |key| expected.address(key),
-        |store| expected.verify_index_image(store),
+        |store| expected.verify_before_restore(store),
     )
     .unwrap();
     let mut restored = ProtectedIndexFixture::recover_view(expected, store).unwrap();
