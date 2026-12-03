@@ -91,7 +91,10 @@ PY
         --exact --ignored --nocapture > "$lane/sift-https.log" 2>&1 || status=$?
     printf 'gate=switchyard-sift-https exit=%s\n' "$status"
     test "$status" = 0 || exit "$status"
-    grep -Fx 'test pinned_sift_management_uses_real_https_routes ... ok' "$lane/sift-https.log"
+    # The exact selector must run once. With --nocapture, libtest may print
+    # evidence between the test's name and its progress result.
+    grep -F 'test result: ok. 1 passed; 0 failed;' "$lane/sift-https.log"
+    test "$(grep -c 'SWITCHYARD_SIFT_CUSTODY {' "$lane/sift-https.log")" = 1
     sha256sum -c "$lane/sift-executable.sha256"
     test "$(git rev-parse HEAD)" = "$head"
     test -z "$(git status --porcelain)"
