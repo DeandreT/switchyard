@@ -105,10 +105,15 @@ async fn queue_delete_wire_scope_and_hide_survive_fjall_reopen() {
         )
         .await
         .unwrap();
-    let mut fixture = delete_fixture(owner, handle).await;
+    let fixture = delete_fixture(owner, handle).await;
     let client = fixture.client();
     let port = fixture.port;
-    let retirement = fixture.listener.retirement_handle();
+    let Fixture {
+        mut listener,
+        broker,
+        ..
+    } = fixture;
+    let retirement = listener.retirement_handle();
     let calls = async {
         let path = "/orders?api-version=2024-05";
         let before = store.snapshot().unwrap();
@@ -141,6 +146,20 @@ async fn queue_delete_wire_scope_and_hide_survive_fjall_reopen() {
             ),
             (path, "entity", "If-Match: *\r\n", "", 400),
             (path, "entity", "If-Unmodified-Since: invalid\r\n", "", 400),
+            (
+                path,
+                "entity",
+                "ServiceBusDlqSupplementaryAuthorization: fixture\r\n",
+                "",
+                400,
+            ),
+            (
+                path,
+                "entity",
+                "ServiceBusSupplementaryAuthorization: fixture\r\n",
+                "",
+                400,
+            ),
             (path, "entity", "", "unexpected content", 415),
         ] {
             let reply = exchange(&client, port, "DELETE", target, who, headers, body).await;
@@ -149,10 +168,9 @@ async fn queue_delete_wire_scope_and_hide_survive_fjall_reopen() {
         assert_eq!(store.snapshot().unwrap(), before);
         clock.0.store(1, Ordering::SeqCst);
         let reply = exchange(&client, port, "DELETE", path, "entity", "", "").await;
-        assert!(
-            reply.starts_with("HTTP/1.1 200 ") && reply.ends_with("\r\n\r\n"),
-            "{reply}"
-        );
+        let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 "), "{reply}");
+        assert!(body.is_empty(), "{reply}");
         let reply = exchange(
             &client,
             port,
@@ -166,10 +184,18 @@ async fn queue_delete_wire_scope_and_hide_survive_fjall_reopen() {
         assert!(reply.starts_with("HTTP/1.1 404 "), "{reply}");
         let reply = exchange(&client, port, "DELETE", path, "entity", "", "").await;
         assert!(reply.starts_with("HTTP/1.1 404 "), "{reply}");
+        drop(broker);
+        let stopped = store.snapshot().unwrap();
+        let reply = exchange(&client, port, "DELETE", path, "entity", "", "").await;
+        assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
+        assert_eq!(store.snapshot().unwrap(), stopped);
         retirement.request();
     };
-    tokio::join!(fixture.listener.serve(), calls);
-    fixture.finish().await;
+    tokio::join!(listener.serve(), calls);
+    tokio::time::timeout(IO_LIMIT, listener.finish())
+        .await
+        .unwrap();
+    assert!(listener.take_failure().is_none());
     drop(store);
 
     let store = provider.open().unwrap();

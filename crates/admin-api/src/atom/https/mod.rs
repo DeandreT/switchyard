@@ -455,6 +455,8 @@ impl Boundary {
                 "if-none-match",
                 "if-modified-since",
                 "if-unmodified-since",
+                "servicebussupplementaryauthorization",
+                "servicebusdlqsupplementaryauthorization",
                 "servicebus-supplementaryauthorization",
                 "servicebus-dlq-supplementaryauthorization",
             ]
