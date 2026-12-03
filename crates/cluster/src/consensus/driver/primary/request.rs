@@ -102,7 +102,7 @@ pub(in crate::consensus::driver) struct Request {
 impl Request {
     pub(in crate::consensus::driver) fn charge(&self) -> usize {
         256 + match &self.work {
-            Work::Read(_) => domain::MAX_ENTITY_PATH_BYTES,
+            Work::Read(query) => query.variable_bytes(),
             Work::Mutate(bytes) => bytes.len(),
         }
     }

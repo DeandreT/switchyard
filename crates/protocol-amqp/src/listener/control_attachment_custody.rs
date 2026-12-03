@@ -20,9 +20,11 @@ use tokio::{
 use tracing::debug;
 
 use super::session_custody::{LeafKind, LeafResult, PreparedLeafTask};
-use super::{ConnectionRetirementRequest, error_for, management_entity, unauthorized_error};
+use super::{
+    ConnectionRetirementRequest, error_for, management_entity, rejection_error, unauthorized_error,
+};
 use crate::{
-    Broker,
+    Broker, BrokerRejection,
     authorization::ConnectionAuthorization,
     cbs::{CbsResponse, serve_cbs_replies_with_retirement, serve_cbs_requests_with_retirement},
     management::{
@@ -708,8 +710,9 @@ pub(crate) async fn serve_control_attachment<B: Broker>(
                     }
                     None => None,
                 };
-                // Capture request-link authority once, including refusal, after
-                // Send-or-Listen authorization and before native acceptance.
+                // Capture request-link authority once after Send-or-Listen
+                // authorization and before native acceptance. A quorum miss
+                // is transient; refuse this link so a fresh offer can bind.
                 // Parsing and per-operation permissions still take priority at
                 // request time; Listen-only management links remain accepted.
                 let sender = if attach.role == Role::Sender {
@@ -719,7 +722,12 @@ pub(crate) async fn serve_control_attachment<B: Broker>(
                         result = context.broker.bind_entity(context.namespace.clone(), entity.clone()) => result,
                     })
                 } else { None };
-                Ok((entity, link_authorization, sender))
+                match sender {
+                    Some(Err(BrokerRejection::QuorumUnavailable)) => {
+                        Err(rejection_error(&BrokerRejection::QuorumUnavailable))
+                    }
+                    _ => Ok((entity, link_authorization, sender)),
+                }
             }
             Err(error) => Err(error_for(amqp::AmqpError::InvalidField, error.to_string())),
         };

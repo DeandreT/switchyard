@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 pub mod consensus;
+#[cfg(test)]
+mod encryption_fixture;
 mod journal;
 mod replay;
 mod snapshot;

@@ -13,6 +13,8 @@
 
 mod consensus;
 mod durable;
+#[cfg(feature = "namespace-envelope-fixture")]
+pub mod encryption;
 mod format_upgrade;
 mod image_install;
 mod memory;

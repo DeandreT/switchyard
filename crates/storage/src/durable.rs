@@ -36,6 +36,11 @@ pub const CONSENSUS_STORE_FORMAT: u32 = 4;
 const RECORDS_KEYSPACE: &str = "records";
 const META_KEYSPACE: &str = "meta";
 pub(crate) const FORMAT_VERSION_KEY: &[u8] = b"format_version";
+pub(crate) const PROTECTED_FIXTURE_KEY_PREFIX: &[u8] = b"switchyard/fixture/key/";
+
+#[cfg(feature = "namespace-envelope-fixture")]
+#[path = "encryption/native.rs"]
+pub(crate) mod protected_fixture;
 
 pub struct FjallStore {
     database: Database,
@@ -72,12 +77,21 @@ impl FjallStore {
             .get(FORMAT_VERSION_KEY)
             .map_err(|error| StorageError::backend("read the store format version", &error))?
         {
-            Some(recorded) => require_format(&recorded, expected)?,
+            Some(recorded) => {
+                require_format(&recorded, expected)?;
+                if expected == ACTIVE_STORE_FORMAT
+                    && meta.prefix(PROTECTED_FIXTURE_KEY_PREFIX).next().is_some()
+                {
+                    return Err(StorageError::CorruptMetadata {
+                        detail: "ordinary open refuses protected fixture key inventory".into(),
+                    });
+                }
+            }
             None => {
                 // A missing marker does not prove this is a fresh store.
-                let metadata_entry = meta.iter().next().map(read_entry).transpose()?;
-                let record_entry = records.iter().next().map(read_entry).transpose()?;
-                if metadata_entry.is_some() || record_entry.is_some() {
+                if meta.iter().next().map(read_entry).transpose()?.is_some()
+                    || records.iter().next().map(read_entry).transpose()?.is_some()
+                {
                     return Err(StorageError::CorruptMetadata {
                         detail: String::from(
                             "unversioned store contains existing records or metadata",
