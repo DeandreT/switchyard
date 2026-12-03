@@ -26,6 +26,8 @@ use tokio_rustls::TlsConnector;
 mod admin_tls;
 #[path = "atom_queue_delete/mod.rs"]
 mod queue_delete;
+#[path = "atom_subscription_delete/mod.rs"]
+mod subscription_delete;
 
 const IO_LIMIT: Duration = Duration::from_secs(15);
 const BODY: &str = concat!(
@@ -58,13 +60,21 @@ impl Fixture {
     }
 
     async fn with_handler(broker: Broker, handler: impl admin_api::atom::https::Handler) -> Self {
+        Self::with_policy(broker, handler, admin_tls::policy()).await
+    }
+
+    async fn with_policy(
+        broker: Broker,
+        handler: impl admin_api::atom::https::Handler,
+        policy: serde_json::Value,
+    ) -> Self {
         let CertifiedKey { cert, key_pair } =
             generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
         let namespace = NamespaceName::new("tenant").unwrap();
         let cfg = Configuration::new(
             cert.pem().as_bytes(),
             key_pair.serialize_pem().as_bytes(),
-            JwtPolicy::from_json(&admin_tls::policy().to_string()).unwrap(),
+            JwtPolicy::from_json(&policy.to_string()).unwrap(),
             namespace.clone(),
             ResourceScope::parse(admin_tls::ROOT).unwrap(),
         )

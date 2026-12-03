@@ -1,6 +1,7 @@
 //! Real owner adapter for the transport-free administration service.
 
 mod queue_delete;
+mod subscription_delete;
 
 use admin_api::{
     EntityBackend, EntityService, EntityTarget, ServiceError,

@@ -9,6 +9,21 @@ impl QueueDeleteBackend for BrokerHandle {
         namespace: NamespaceName,
         path: EntityPath,
     ) -> Result<EntityBinding, Refusal> {
+        self.bind_atom_retirement(namespace, path).await
+    }
+
+    async fn hide_queue(&self, binding: EntityBinding) -> Result<(), Refusal> {
+        self.hide_atom_entity(EntityBindingKind::Queue, binding)
+            .await
+    }
+}
+
+impl BrokerHandle {
+    pub(super) async fn bind_atom_retirement(
+        &self,
+        namespace: NamespaceName,
+        path: EntityPath,
+    ) -> Result<EntityBinding, Refusal> {
         self.require_admin_retirement_scope(&namespace)
             .map_err(refusal)?;
         self.bind_entity(namespace, path).await.map_err(|error| {
@@ -19,12 +34,12 @@ impl QueueDeleteBackend for BrokerHandle {
         })
     }
 
-    async fn hide_queue(&self, binding: EntityBinding) -> Result<(), Refusal> {
-        match self
-            .admin_retire(EntityBindingKind::Queue, binding)
-            .await
-            .map_err(refusal)?
-        {
+    pub(super) async fn hide_atom_entity(
+        &self,
+        kind: EntityBindingKind,
+        binding: EntityBinding,
+    ) -> Result<(), Refusal> {
+        match self.admin_retire(kind, binding).await.map_err(refusal)? {
             RetirementStart::Hidden(_) => Ok(()),
             RetirementStart::WaitingForSubscription { .. } => Err(Refusal::Internal),
         }
