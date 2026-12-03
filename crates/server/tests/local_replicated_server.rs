@@ -68,18 +68,44 @@ impl Process {
         voters: &[Json],
         configure: impl FnOnce(&mut Command),
     ) -> Result<Self> {
+        Self::spawn(root, voter, endpoints, Some(voters), 0, configure)
+    }
+
+    fn reopen(
+        root: &Path,
+        voter: usize,
+        endpoints: &[SocketAddr; 12],
+        generation: u32,
+    ) -> Result<Self> {
+        Self::spawn(root, voter, endpoints, None, generation, |_| {})
+    }
+
+    fn spawn(
+        root: &Path,
+        voter: usize,
+        endpoints: &[SocketAddr; 12],
+        voters: Option<&[Json]>,
+        generation: u32,
+        configure: impl FnOnce(&mut Command),
+    ) -> Result<Self> {
         let store = root.join(format!("store-{voter}"));
-        let log = root.join(format!("voter-{voter}.log"));
+        let log = if voters.is_some() {
+            root.join(format!("voter-{voter}.log"))
+        } else {
+            root.join(format!("voter-{voter}-reopen-{generation}.log"))
+        };
         let placement = root.join(format!("placement-{voter}.json"));
-        fs::write(
-            &placement,
-            serde_json::to_vec(&json!({
-                "cluster": "server-fixture",
-                "group": "orders",
-                "local": voter,
-                "voters": voters,
-            }))?,
-        )?;
+        if let Some(voters) = voters {
+            fs::write(
+                &placement,
+                serde_json::to_vec(&json!({
+                    "cluster": "server-fixture",
+                    "group": "orders",
+                    "local": voter,
+                    "voters": voters,
+                }))?,
+            )?;
+        }
         let amqp = endpoints[4 * (voter - 1) + 2];
         let admin = endpoints[4 * (voter - 1) + 3];
         let file = File::create(&log)?;
@@ -129,6 +155,9 @@ impl Process {
             .env_remove("SWITCHYARD_TEST_HOLD_REPLICA_OPEN")
             .stdout(file.try_clone()?)
             .stderr(file);
+        if voters.is_none() {
+            command.arg("--local-replication-reopen");
+        }
         if std::env::var_os("SWITCHYARD_TRACE_RECEIVE_WITNESS").is_some() {
             command
                 .env(
@@ -735,6 +764,164 @@ fn assert_persisted(
 #[tokio::test]
 async fn follower_serves_real_consumers_and_joins_three_stores() -> Result {
     timeout(Duration::from_secs(75), qualify()).await?
+}
+
+#[tokio::test]
+async fn voter_and_group_restart_keep_the_original_native_message() -> Result {
+    timeout(Duration::from_secs(75), qualify_reopen()).await?
+}
+
+async fn qualify_reopen() -> Result {
+    let fixture = tempfile::Builder::new()
+        .prefix("switchyard-replicated-reopen-")
+        .disable_cleanup(std::env::var_os("SWITCHYARD_RETAIN_LOCAL_SERVER_FIXTURE").is_some())
+        .tempdir()?;
+    let root = fixture.path();
+    println!("local replicated restart fixture: {}", root.display());
+    let cert = write_admin_identity(root)?;
+    let token = admin_tls::sign(admin_tls::claims("operator"));
+    let (endpoints, placement) = reserve_placement();
+    let mut nodes = [
+        Process::start(root, 1, &endpoints, &placement)?,
+        Process::start(root, 2, &endpoints, &placement)?,
+        Process::start(root, 3, &endpoints, &placement)?,
+    ];
+    for node in &mut nodes {
+        node.wait_log(|line| line.contains("local replica observed primary"))
+            .await?;
+    }
+
+    let entity = timeout(WAIT, async {
+        let mut admin = admin_tls::client(nodes[2].admin, &cert, "localhost").await?;
+        let entity = admin
+            .create_entity(admin_tls::request(create("orders"), &token))
+            .await?
+            .into_inner();
+        let mut connection = Connection::builder()
+            .container_id("before-restart-sender")
+            .open(&format!("amqp://{}", nodes[2].amqp))
+            .await?;
+        let mut session = Session::begin(&mut connection).await?;
+        let mut sender = Sender::attach(&mut session, "before-restart", "orders").await?;
+        let outcome = sender
+            .send(message("retained-through-restart", None))
+            .await?;
+        assert!(matches!(outcome, Outcome::Accepted(_)));
+        connection.close().await?;
+        Ok::<_, Box<dyn Error>>(entity)
+    })
+    .await??;
+
+    eprintln!("restart phase: retire and reopen voter 3 on its original store");
+    nodes[2].signal()?;
+    let (status, log) = nodes[2].wait().await?;
+    println!(
+        "voter 3 initial: {status}; {}",
+        assert_shutdown(status, &log)
+    );
+    nodes[2] = Process::reopen(root, 3, &endpoints, 1)?;
+    nodes[2]
+        .wait_log(|line| line.contains("local replica observed primary"))
+        .await?;
+    timeout(WAIT, async {
+        let mut admin = admin_tls::client(nodes[2].admin, &cert, "localhost").await?;
+        assert_catalog(3, &mut admin, &token, std::slice::from_ref(&entity)).await
+    })
+    .await??;
+
+    eprintln!("restart phase: retire the full fixed group");
+    for node in &nodes {
+        node.signal()?;
+    }
+    for (index, node) in nodes.iter_mut().enumerate() {
+        let (status, log) = node.wait().await?;
+        println!(
+            "voter {} before group restart: {status}; {}",
+            index + 1,
+            assert_shutdown(status, &log)
+        );
+    }
+
+    eprintln!("restart phase: reopened singleton must still refuse a quorum read");
+    nodes[0] = Process::reopen(root, 1, &endpoints, 2)?;
+    nodes[0]
+        .wait_log(|line| line.contains("accepting AMQP connections"))
+        .await?;
+    timeout(WAIT, async {
+        let mut admin = admin_tls::client(nodes[0].admin, &cert, "localhost").await?;
+        let refused = admin
+            .list_entities(admin_tls::request(admin_tls::list(), &token))
+            .await
+            .expect_err("reopen does not confer a quorum");
+        assert_eq!(refused.code(), Code::Unavailable);
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await??;
+    nodes[1] = Process::reopen(root, 2, &endpoints, 2)?;
+    nodes[2] = Process::reopen(root, 3, &endpoints, 2)?;
+    for (index, node) in nodes.iter_mut().enumerate() {
+        node.wait_log(|line| line.contains("local replica observed primary"))
+            .await?;
+        timeout(WAIT, async {
+            let mut admin = admin_tls::client(node.admin, &cert, "localhost").await?;
+            assert_catalog(index + 1, &mut admin, &token, std::slice::from_ref(&entity)).await
+        })
+        .await??;
+    }
+
+    eprintln!("restart phase: settle the accepted pre-restart AMQP message");
+    timeout(WAIT, async {
+        let mut connection = Connection::builder()
+            .container_id("after-restart-receiver")
+            .open(&format!("amqp://{}", nodes[2].amqp))
+            .await?;
+        let mut session = Session::begin(&mut connection).await?;
+        let mut receiver = Receiver::attach(&mut session, "after-restart", "orders").await?;
+        let delivery = receiver.recv().await?;
+        assert_message(delivery.message(), "retained-through-restart");
+        receiver.accept(&delivery).await?;
+        receiver.close().await?;
+        connection.close().await?;
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await??;
+
+    for node in &nodes {
+        node.signal()?;
+    }
+    let mut projections = Vec::new();
+    for (index, node) in nodes.iter_mut().enumerate() {
+        let (status, log) = node.wait().await?;
+        println!(
+            "voter {} after group restart: {status}; {}",
+            index + 1,
+            assert_shutdown(status, &log)
+        );
+        projections.push(persisted(&node.store)?);
+    }
+    let namespace = NamespaceName::new(NAMESPACE)?;
+    let orders = EntityPath::new("orders")?;
+    let common = projections.iter().map(|(log, _)| log.len()).min().unwrap();
+    let (expected, _) = &projections[0];
+    for (originals, machine) in &projections {
+        assert_eq!(&originals[..common], &expected[..common]);
+        assert!(
+            machine
+                .message(&namespace, &orders, SequenceNumber::new(1))?
+                .is_none()
+        );
+    }
+    let mut sent = 0;
+    let mut completed = 0;
+    for bytes in &expected[..common] {
+        match &DurableProposal::decode(bytes)?.command().kind {
+            CommandKind::SendContent { .. } => sent += 1,
+            CommandKind::Complete { .. } => completed += 1,
+            _ => {}
+        }
+    }
+    assert_eq!((sent, completed), (1, 1));
+    Ok(())
 }
 
 async fn qualify() -> Result {

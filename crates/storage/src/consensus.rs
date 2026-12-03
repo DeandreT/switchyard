@@ -61,6 +61,14 @@ impl ConsensusFjallStore {
             inner: FjallStore::open_consensus(directory.as_ref())?,
         })
     }
+
+    /// Recover only an existing format-4 directory. This never creates a
+    /// database or keyspace or stamps a marker; native recovery still uses IO.
+    pub fn reopen(directory: impl AsRef<Path>) -> Result<Self, StorageError> {
+        Ok(Self {
+            inner: FjallStore::recover_consensus(directory.as_ref())?,
+        })
+    }
 }
 
 macro_rules! backend {
@@ -94,6 +102,27 @@ backend!(ConsensusFjallStore);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reopen_refuses_missing_empty_and_ordinary_directories() -> Result<(), StorageError> {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing");
+        assert!(ConsensusFjallStore::reopen(&missing).is_err());
+        assert!(!missing.exists());
+        let empty = tempfile::tempdir().unwrap();
+        assert!(ConsensusFjallStore::reopen(empty.path()).is_err());
+        assert!(std::fs::read_dir(empty.path()).unwrap().next().is_none());
+        let ordinary = tempfile::tempdir().unwrap();
+        drop(FjallStore::open(ordinary.path())?);
+        assert!(matches!(
+            ConsensusFjallStore::reopen(ordinary.path()),
+            Err(StorageError::UnsupportedStoreFormat {
+                found: crate::ACTIVE_STORE_FORMAT,
+                expected: crate::CONSENSUS_STORE_FORMAT,
+            })
+        ));
+        Ok(())
+    }
 
     #[test]
     fn native_legacy_image_and_snapshot_paths_explicitly_refuse_four() {

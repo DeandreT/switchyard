@@ -60,6 +60,7 @@ pub(super) struct Configuration {
     identity: ConsensusIdentity,
     forwarding: ForwardPlacement,
     directory: PathBuf,
+    reopen: bool,
 }
 
 impl Configuration {
@@ -70,6 +71,7 @@ impl Configuration {
         namespace: NamespaceName,
         listen: SocketAddr,
         admin: Option<SocketAddr>,
+        reopen: bool,
     ) -> Result<Self, StartupError> {
         if voters != 3 {
             return Err(invalid("requires --voters 3"));
@@ -114,6 +116,7 @@ impl Configuration {
             identity,
             forwarding,
             directory,
+            reopen,
         })
     }
 
@@ -126,6 +129,7 @@ impl Configuration {
             identity,
             forwarding,
             directory,
+            reopen,
         } = self;
         let listener = forwarding.bind(local).await.map_err(runtime_error)?;
         let samples = Arc::new(AtomicU64::new(0));
@@ -145,7 +149,7 @@ impl Configuration {
             DriverOptions::default(),
             ApplicationLimits::default(),
             clock,
-            true,
+            !reopen,
             || {
                 #[cfg(debug_assertions)]
                 if std::env::var_os("SWITCHYARD_TEST_HOLD_REPLICA_OPEN").is_some() {
@@ -153,7 +157,11 @@ impl Configuration {
                     info!("replica store open held for fixture");
                     let _ = std::io::stdin().read_exact(&mut [0]);
                 }
-                ConsensusFjallStore::open(directory)
+                if reopen {
+                    ConsensusFjallStore::reopen(directory)
+                } else {
+                    ConsensusFjallStore::open(directory)
+                }
             },
         )
         .await
@@ -396,6 +404,7 @@ mod tests {
             identity,
             forwarding,
             directory: directory.clone(),
+            reopen: false,
         };
         drop(raft);
         assert!(config.start(Duration::from_secs(10)).await.is_err());

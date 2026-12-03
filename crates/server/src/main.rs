@@ -62,6 +62,10 @@ struct Arguments {
     #[arg(long, hide = true, value_name = "PATH")]
     local_replication: Option<PathBuf>,
 
+    /// Reopen this voter's retained store instead of bootstrapping it.
+    #[arg(long, hide = true, requires = "local_replication")]
+    local_replication_reopen: bool,
+
     #[arg(long, default_value_t = DEFAULT_SWEEP_INTERVAL.as_millis() as u64)]
     sweep_interval_millis: u64,
 
@@ -548,6 +552,7 @@ fn run() -> Result<(), StartupError> {
             namespace.clone(),
             listen,
             arguments.admin_listen,
+            arguments.local_replication_reopen,
         )?)
     } else {
         None
