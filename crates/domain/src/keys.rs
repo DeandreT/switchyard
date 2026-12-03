@@ -50,7 +50,7 @@ pub(crate) const TAG_ENTITY_RETIREMENT: u8 = 0x14;
 
 const SEPARATOR: u8 = 0x00;
 
-fn entity_scope(tag: u8, namespace: &NamespaceName, entity: &EntityPath) -> Vec<u8> {
+pub(crate) fn entity_scope(tag: u8, namespace: &NamespaceName, entity: &EntityPath) -> Vec<u8> {
     let namespace = namespace.as_str().as_bytes();
     let entity = entity.as_str().as_bytes();
     let mut key = Vec::with_capacity(namespace.len() + entity.len() + 3);

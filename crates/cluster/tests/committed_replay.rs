@@ -91,6 +91,28 @@ fn adoption_and_adapter(durable: bool) -> TestResult {
     assert_eq!(fixture.trace().prefixes, vec![(vec![0xF1], 3)]);
     assert!(fixture.snapshot().is_empty());
     assert_eq!(fixture.control.clone_calls.load(Ordering::SeqCst), 0);
+
+    // Even an actual ledger-tagged row cannot mask an ownership read fault.
+    // Once that read works, the same image refuses before any write.
+    fixture.raw(WriteBatch::default().put(vec![0x15, 0xAA], vec![1]));
+    let before = fixture.snapshot();
+    fixture.reset();
+    assert!(
+        matches!(fixture.open(), Err(ReplayError::Indexed(IndexedApplyError::Storage(error))) if error == injected_error())
+    );
+    assert_eq!(fixture.trace().prefixes, vec![(vec![0xF1], 3)]);
+    assert!(fixture.trace().batches.is_empty());
+    assert_eq!(fixture.snapshot(), before);
+    fixture.control.prefix_fault.store(false, Ordering::SeqCst);
+    fixture.reset();
+    assert!(matches!(
+        fixture.open(),
+        Err(ReplayError::Indexed(
+            IndexedApplyError::UnsupportedTopicAccounting
+        ))
+    ));
+    assert!(fixture.trace().batches.is_empty());
+    assert_eq!(fixture.snapshot(), before);
     Ok(())
 }
 

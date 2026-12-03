@@ -37,6 +37,7 @@ mod session;
 mod sql_filter;
 mod time;
 mod topic;
+pub mod topic_accounting;
 
 pub use codec::CodecError;
 pub use command::{

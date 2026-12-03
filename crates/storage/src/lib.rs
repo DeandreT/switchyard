@@ -18,6 +18,7 @@ pub mod encryption;
 mod format_upgrade;
 mod image_install;
 mod memory;
+mod topic_charge;
 
 use thiserror::Error;
 
@@ -25,7 +26,7 @@ pub use crate::{
     consensus::{ConsensusBackend, ConsensusFjallStore, ConsensusMemoryStore},
     durable::{
         ACTIVE_STORE_FORMAT, CONSENSUS_STORE_FORMAT, FjallStore, STORE_FORMAT_V1, STORE_FORMAT_V2,
-        STORE_FORMAT_V3,
+        STORE_FORMAT_V3, TOPIC_CHARGE_STORE_FORMAT,
     },
     format_upgrade::{
         PreparedStoreFormatUpgrade, StoreFormatCommitError, StoreFormatInspection,
@@ -36,6 +37,7 @@ pub use crate::{
         ImageInstallLimits, ImageInstallReceipt, OfflineImageOwner, PreparedImageInstall,
     },
     memory::MemoryStore,
+    topic_charge::TopicChargeFjallStore,
 };
 
 pub type Key = Vec<u8>;
