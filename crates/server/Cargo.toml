@@ -26,6 +26,8 @@ hyper = { version = "1", features = ["server", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 protocol-amqp.workspace = true
 rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 storage.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["signal"] }
@@ -44,8 +46,6 @@ rcgen.workspace = true
 ring.workspace = true
 roxmltree = "=0.21.1"
 rustls.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 serde_amqp.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

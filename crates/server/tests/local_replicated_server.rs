@@ -1,0 +1,739 @@
+//! Real `switchyard` processes, each with its own listeners and Fjall store.
+#![cfg(target_os = "linux")]
+
+mod admin_tls;
+
+use std::{
+    error::Error,
+    fs::{self, File},
+    net::{SocketAddr, TcpListener},
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus},
+    time::Duration,
+};
+
+use admin_api::wire::{self, EntityKind, entity_service_client::EntityServiceClient};
+use amqp::{
+    Attach, Begin, Body, ClientConnection as Connection, ClientReceiver as Receiver,
+    ClientSender as Sender, ClientSession as Session, FilterSet, Flow, Frame, Header, Message,
+    MessageAnnotations, Open, Outcome, Performative, Properties, ProtocolHeader,
+    ReceiverSettleMode, Role, SenderSettleMode, Source, Symbol, Value, read_frame,
+    read_protocol_header, write_frame, write_protocol_header,
+};
+use cluster::{CommittedReplay, Journal};
+use domain::{
+    CommandKind, DeadLetterReason, DurableProposal, DurableProposalAuthority, EntityPath,
+    NamespaceName, ReceiveMode, SequenceNumber, StateMachine,
+};
+use rcgen::{CertifiedKey, generate_simple_self_signed};
+use rustix::process::{Pid, Signal, kill_process};
+use serde_json::{Value as Json, json};
+use server::{Clock, SystemClock};
+use storage::{ConsensusBackend, ConsensusFjallStore, MemoryStore, StateStore, WriteBatch};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::{sleep, timeout},
+};
+use tonic::{Code, transport::Channel};
+
+type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
+const WAIT: Duration = Duration::from_secs(15);
+const SHUTDOWN_SECONDS: u64 = 10;
+const NAMESPACE: &str = "tenant";
+
+struct Process {
+    child: Child,
+    amqp: SocketAddr,
+    admin: SocketAddr,
+    store: PathBuf,
+    log: PathBuf,
+}
+
+impl Process {
+    fn start(
+        root: &Path,
+        voter: usize,
+        endpoints: &[SocketAddr; 12],
+        voters: &[Json],
+    ) -> Result<Self> {
+        let store = root.join(format!("store-{voter}"));
+        let log = root.join(format!("voter-{voter}.log"));
+        let placement = root.join(format!("placement-{voter}.json"));
+        fs::write(
+            &placement,
+            serde_json::to_vec(&json!({
+                "cluster": "server-fixture",
+                "group": "orders",
+                "local": voter,
+                "voters": voters,
+            }))?,
+        )?;
+        let amqp = endpoints[4 * (voter - 1) + 2];
+        let admin = endpoints[4 * (voter - 1) + 3];
+        let file = File::create(&log)?;
+        // Elect with the first two voters before starting voter 3. During
+        // this fixture only voter 3's timer should ever tick.
+        let sweep = if voter == 3 { "1000" } else { "120000" };
+        let child = Command::new(env!("CARGO_BIN_EXE_switchyard"))
+            .args([
+                "--mode",
+                "development",
+                "--voters",
+                "3",
+                "--namespace",
+                NAMESPACE,
+                "--storage",
+                "fjall",
+                "--local-replication",
+            ])
+            .arg(placement)
+            .arg("--data-dir")
+            .arg(&store)
+            .args([
+                "--listen",
+                &amqp.to_string(),
+                "--admin-listen",
+                &admin.to_string(),
+                "--shutdown-timeout-secs",
+                &SHUTDOWN_SECONDS.to_string(),
+                "--admission-timeout-secs",
+                "30",
+                "--sweep-interval-millis",
+                sweep,
+            ])
+            .arg("--admin-tls-certificate")
+            .arg(root.join("cert.pem"))
+            .arg("--admin-tls-private-key")
+            .arg(root.join("key.pem"))
+            .arg("--admin-jwt-policy-file")
+            .arg(root.join("policy.json"))
+            .env("RUST_LOG", "info,server::timer=debug")
+            .env("NO_COLOR", "1")
+            .env("TOKIO_WORKER_THREADS", "2")
+            .stdout(file.try_clone()?)
+            .stderr(file)
+            .spawn()?;
+        Ok(Self {
+            child,
+            amqp,
+            admin,
+            store,
+            log,
+        })
+    }
+
+    async fn wait_log(&mut self, mut predicate: impl FnMut(&str) -> bool) -> Result<String> {
+        timeout(WAIT, async {
+            loop {
+                let log = fs::read_to_string(&self.log)?;
+                if let Some(line) = log.lines().find(|line| predicate(line)) {
+                    return Ok(line.to_owned());
+                }
+                if let Some(status) = self.child.try_wait()? {
+                    return Err(format!("{} exited {status}:\n{log}", self.log.display()).into());
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .map_err(|error| format!("waiting for {}: {error}", self.log.display()))?
+    }
+
+    fn signal(&self) -> Result {
+        kill_process(Pid::from_child(&self.child), Signal::TERM)?;
+        Ok(())
+    }
+
+    async fn wait(&mut self) -> Result<(ExitStatus, String)> {
+        let status = timeout(WAIT, async {
+            loop {
+                if let Some(status) = self.child.try_wait()? {
+                    return Ok::<_, std::io::Error>(status);
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await??;
+        Ok((status, fs::read_to_string(&self.log)?))
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn log_field(line: &str, key: &str) -> Option<u64> {
+    line.split_whitespace()
+        .find_map(|part| part.strip_prefix(key)?.strip_prefix('='))?
+        .parse()
+        .ok()
+}
+
+fn assert_shutdown(status: ExitStatus, log: &str) -> &str {
+    assert!(status.success(), "{status}:\n{log}");
+    let mut previous = None;
+    for needle in [
+        "shutdown stage finished stage=listener-admission",
+        "shutdown stage finished stage=protocol-cleanup",
+        "shutdown stage finished stage=timer",
+        "shutdown stage finished stage=broker",
+        "local forwarding owner joined",
+        "shutdown stage finished stage=forwarding",
+        "local replica and store joined",
+        "shutdown stage finished stage=replica",
+        "shutdown complete",
+    ] {
+        assert_eq!(log.matches(needle).count(), 1, "{needle}:\n{log}");
+        let position = log.find(needle);
+        assert!(position > previous, "{needle}:\n{log}");
+        previous = position;
+    }
+    let completed = log
+        .lines()
+        .find(|line| line.contains("shutdown complete"))
+        .unwrap();
+    assert!(log_field(completed, "elapsed_millis").unwrap() < SHUTDOWN_SECONDS * 1000);
+    log.lines()
+        .find(|line| line.contains("local replica and store joined"))
+        .unwrap()
+}
+
+fn create(path: &str) -> wire::CreateEntityRequest {
+    wire::CreateEntityRequest {
+        namespace: NAMESPACE.into(),
+        path: path.into(),
+        kind: EntityKind::Queue as i32,
+        requires_session: (path == "sessions").then_some(true),
+        ..Default::default()
+    }
+}
+
+async fn assert_catalog(
+    admin: &mut EntityServiceClient<Channel>,
+    token: &str,
+    expected: &[wire::Entity],
+) -> Result {
+    let listed = admin
+        .list_entities(admin_tls::request(admin_tls::list(), token))
+        .await?
+        .into_inner()
+        .entities;
+    assert_eq!(listed.len(), expected.len());
+    for entity in expected {
+        let get = wire::GetEntityRequest {
+            namespace: NAMESPACE.into(),
+            path: entity.path.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            &admin
+                .get_entity(admin_tls::request(get, token))
+                .await?
+                .into_inner(),
+            entity
+        );
+        assert!(listed.contains(entity));
+    }
+    Ok(())
+}
+
+fn message(id: &str, group: Option<&str>) -> Message {
+    Message::builder()
+        .properties(Properties {
+            message_id: Some(id.into()),
+            group_id: group.map(str::to_owned),
+            ..Default::default()
+        })
+        .body(Body::Data(vec![id.as_bytes().to_vec().into()]))
+        .build()
+}
+
+fn assert_message(message: &Message, expected: &str) {
+    assert_eq!(
+        message
+            .properties
+            .as_ref()
+            .and_then(|properties| properties.message_id.as_ref()),
+        Some(&expected.into()),
+    );
+    let Body::Data(sections) = &message.body else {
+        panic!("expected AMQP data");
+    };
+    let bytes: Vec<_> = sections
+        .iter()
+        .flat_map(|section| section.iter().copied())
+        .collect();
+    assert_eq!(bytes, expected.as_bytes());
+}
+
+async fn perform(
+    peer: &mut TcpStream,
+    channel: u16,
+    command: Performative,
+) -> Result<Performative> {
+    write_frame(
+        peer,
+        &Frame::Amqp {
+            channel,
+            performative: Some(command),
+            payload: Vec::new(),
+        },
+    )
+    .await?;
+    let Frame::Amqp {
+        performative: Some(reply),
+        ..
+    } = read_frame(peer).await?
+    else {
+        return Err("expected a peer performative".into());
+    };
+    Ok(reply)
+}
+
+async fn assert_direct_refusal(address: SocketAddr) -> Result {
+    // The test client always advertises a finite limit. Use raw Attach to
+    // actually exercise an absent max-message-size on a presettled link.
+    let mut peer = TcpStream::connect(address).await?;
+    write_protocol_header(&mut peer, ProtocolHeader::AMQP).await?;
+    assert_eq!(read_protocol_header(&mut peer).await?, ProtocolHeader::AMQP);
+    assert!(matches!(
+        perform(&mut peer, 0, Performative::Open(Open::new("direct-delete"))).await?,
+        Performative::Open(_)
+    ));
+    assert!(matches!(
+        perform(&mut peer, 1, Performative::Begin(Begin::default())).await?,
+        Performative::Begin(_)
+    ));
+    let attach = Attach {
+        name: "direct-delete".into(),
+        handle: 0,
+        role: Role::Receiver,
+        snd_settle_mode: SenderSettleMode::Settled,
+        rcv_settle_mode: ReceiverSettleMode::First,
+        source: Some(Source::builder().address("orders").build()),
+        target: None,
+        unsettled: None,
+        incomplete_unsettled: false,
+        initial_delivery_count: None,
+        max_message_size: None,
+        offered_capabilities: None,
+        desired_capabilities: None,
+        properties: None,
+    };
+    assert!(matches!(
+        perform(&mut peer, 1, Performative::Attach(Box::new(attach))).await?,
+        Performative::Attach(_)
+    ));
+    let flow = Flow {
+        incoming_window: u32::MAX,
+        outgoing_window: u32::MAX,
+        handle: Some(0),
+        delivery_count: Some(0),
+        link_credit: Some(1),
+        ..Flow::default()
+    };
+    let Performative::Detach(detach) = perform(&mut peer, 1, Performative::Flow(flow)).await?
+    else {
+        return Err("unstaged destructive receive did not detach".into());
+    };
+    assert!(
+        detach
+            .error
+            .and_then(|error| error.description)
+            .is_some_and(|description| description.contains("requires a staged peek-lock"))
+    );
+    Ok(())
+}
+
+async fn unsettled_and_staged(
+    session: &mut Session,
+    sender: &mut Sender,
+    ingress: SocketAddr,
+) -> Result {
+    let mut receiver = Receiver::attach(session, "ordinary", "orders").await?;
+    assert!(matches!(
+        sender.send(message("retry", None)).await?,
+        Outcome::Accepted(_)
+    ));
+    let first = receiver.recv().await?;
+    assert_message(first.message(), "retry");
+    receiver.release(&first).await?;
+    let second = receiver.recv().await?;
+    assert_message(second.message(), "retry");
+    assert_eq!(second.message().header.as_ref().unwrap().delivery_count, 1);
+    receiver.accept(&second).await?;
+    receiver.close().await?;
+
+    assert!(matches!(
+        sender.send(message("staged", None)).await?,
+        Outcome::Accepted(_)
+    ));
+    assert_direct_refusal(ingress).await?;
+    let mut staged = Receiver::builder()
+        .name("bounded-delete")
+        .source("orders")
+        .sender_settle_mode(SenderSettleMode::Settled)
+        .max_message_size(Some(4096))
+        .attach(session)
+        .await?;
+    assert_message(staged.recv().await?.message(), "staged");
+    staged.close().await?;
+    Ok(())
+}
+
+async fn session_delivery(session: &mut Session) -> Result<Receiver> {
+    let mut sender = Sender::attach(session, "session-sender", "sessions").await?;
+    assert!(matches!(
+        sender.send(message("session", Some("cart"))).await?,
+        Outcome::Accepted(_)
+    ));
+    let mut filter = FilterSet::default();
+    filter.insert(
+        Symbol::from(protocol_amqp::SESSION_FILTER),
+        Value::String("cart".into()),
+    );
+    let mut receiver = Receiver::builder()
+        .name("held-session")
+        .source(
+            amqp::Source::builder()
+                .address("sessions")
+                .filter(filter)
+                .build(),
+        )
+        .attach(session)
+        .await?;
+    let delivery = receiver.recv().await?;
+    assert_message(delivery.message(), "session");
+    receiver.accept(&delivery).await?;
+    // SIGTERM, rather than the fixture, closes this link and releases the grant.
+    Ok(receiver)
+}
+
+async fn timer_delivery(session: &mut Session, orders: &mut Sender) -> Result {
+    let mut expiry = Sender::attach(session, "ttl-sender", "expiry").await?;
+    let mut ttl = message("expires", None);
+    ttl.header = Some(Header {
+        ttl: Some(1500),
+        ..Header::default()
+    });
+    assert!(matches!(expiry.send(ttl).await?, Outcome::Accepted(_)));
+
+    let mut receiver = Receiver::attach(session, "scheduled", "orders").await?;
+    let mut scheduled = message("scheduled", None);
+    let due = i64::try_from(SystemClock.now().as_millis())? + 3000;
+    let mut annotations = MessageAnnotations::default();
+    annotations.insert("x-opt-scheduled-enqueue-time", Value::Timestamp(due.into()));
+    scheduled.message_annotations = Some(annotations);
+    assert!(matches!(
+        orders.send(scheduled).await?,
+        Outcome::Accepted(_)
+    ));
+    assert!(
+        timeout(Duration::from_millis(200), receiver.recv())
+            .await
+            .is_err()
+    );
+    let activated = receiver.recv().await?;
+    assert_message(activated.message(), "scheduled");
+    assert!(SystemClock.now().as_millis() >= u64::try_from(due)?);
+    receiver.accept(&activated).await?;
+    receiver.close().await?;
+    Ok(())
+}
+
+/// Read the *closed* format-4 directory. Copy only domain and indexed journal
+/// rows to memory, so validation cannot replay or repair the original store.
+fn persisted(path: &Path) -> Result<(Vec<Vec<u8>>, StateMachine<MemoryStore>)> {
+    let store = ConsensusFjallStore::open(path)?;
+    let mut batch = WriteBatch::default();
+    let mut cursor = Vec::new();
+    let mut rows = 0;
+    loop {
+        let page = store.scan_from(b"", &cursor, 64)?;
+        let Some((last, _)) = page.last() else {
+            break;
+        };
+        rows += page.len();
+        assert!(rows <= 4096, "fixture exceeded its inspection bound");
+        cursor = last.clone();
+        cursor.push(0);
+        for (key, value) in page {
+            if matches!(key[0], 0..=0x11 | 0xf0 | 0xf1) {
+                batch.push_put(key, value);
+            }
+        }
+    }
+    let mirror = MemoryStore::default();
+    mirror.apply(batch)?;
+    let replay = CommittedReplay::open(mirror.clone())?;
+    let applied = replay.applied_index()?;
+    assert!(applied > 0);
+    let journal = Journal::open(mirror.clone())?;
+    let mut originals = Vec::new();
+    for start in (1..=applied).step_by(64) {
+        for entry in journal.read_committed(start, 64)? {
+            if entry.index() <= applied {
+                originals.push(entry.payload().to_vec());
+            }
+        }
+    }
+    assert_eq!(originals.len() as u64, applied);
+    Ok((originals, StateMachine::new(mirror)))
+}
+
+fn assert_persisted(
+    replicas: &[(Vec<Vec<u8>>, StateMachine<MemoryStore>); 3],
+    leader: usize,
+    leader_samples: u64,
+) -> Result {
+    let common = replicas
+        .iter()
+        .map(|(originals, _)| originals.len())
+        .min()
+        .unwrap();
+    let leader_log = &replicas[leader - 1].0;
+    assert_eq!(leader_samples, leader_log.len() as u64);
+    let expected = &leader_log[..common];
+    for (originals, _) in replicas {
+        assert_eq!(&originals[..common], expected);
+    }
+    let ns = NamespaceName::new(NAMESPACE)?;
+    let orders = EntityPath::new("orders")?;
+    let sessions = EntityPath::new("sessions")?;
+    let expiry = EntityPath::new("expiry")?;
+    let sequence = SequenceNumber::new(1);
+    for (_, machine) in replicas {
+        for sequence in 1..=4 {
+            assert!(
+                machine
+                    .message(&ns, &orders, SequenceNumber::new(sequence))?
+                    .is_none()
+            );
+        }
+        assert!(machine.message(&ns, &sessions, sequence)?.is_none());
+        assert!(machine.message(&ns, &expiry, sequence)?.is_none());
+        let dead = machine
+            .dead_lettered_message(&ns, &expiry, sequence)?
+            .expect("timer moved TTL message");
+        assert_eq!(dead.message_id, "expires");
+        assert_eq!(
+            dead.dead_letter.unwrap().reason,
+            DeadLetterReason::TimeToLiveExpired
+        );
+    }
+    let proposals: Vec<_> = expected
+        .iter()
+        .map(|bytes| DurableProposal::decode(bytes))
+        .collect::<std::result::Result<_, _>>()?;
+    assert!(
+        proposals
+            .windows(2)
+            .all(|pair| pair[0].command().issued_at <= pair[1].command().issued_at)
+    );
+    assert_eq!(
+        proposals
+            .iter()
+            .filter(|proposal| matches!(proposal.command().kind, CommandKind::CreateQueue { .. }))
+            .count(),
+        3
+    );
+    assert_eq!(
+        proposals
+            .iter()
+            .filter(|proposal| matches!(proposal.command().kind, CommandKind::Send { .. }))
+            .count(),
+        5
+    );
+    assert!(!proposals.iter().any(|proposal| matches!(
+        proposal.command().kind,
+        CommandKind::Receive {
+            mode: ReceiveMode::ReceiveAndDelete,
+            ..
+        } | CommandKind::ReceiveDeferred {
+            mode: ReceiveMode::ReceiveAndDelete,
+            ..
+        }
+    )));
+    let (bytes, complete) = expected
+        .iter()
+        .zip(&proposals)
+        .find(|(_, proposal)| {
+            matches!(&proposal.command().kind, CommandKind::SessionDelivery(delivery)
+            if matches!(delivery.operation(), CommandKind::Complete { .. }))
+        })
+        .expect("a shared indexed session completion");
+    assert_eq!(&bytes[4..8], &13u32.to_be_bytes());
+    let DurableProposalAuthority::Bound(binding) = complete.authority() else {
+        panic!("V13 completion lost its entity binding");
+    };
+    assert_eq!(
+        binding,
+        &replicas[leader - 1].1.bind_entity(&ns, &sessions)?
+    );
+    let CommandKind::SessionDelivery(completed) = &complete.command().kind else {
+        unreachable!()
+    };
+    assert!(proposals.iter().any(|proposal| matches!(&proposal.command().kind,
+        CommandKind::SessionDelivery(delivery)
+            if delivery.hold() == completed.hold()
+                && proposal.authority() == complete.authority()
+                && matches!(delivery.operation(), CommandKind::Receive { mode: ReceiveMode::PeekLock, .. })
+    )));
+    assert!(
+        leader_log.iter().any(|bytes| matches!(
+            DurableProposal::decode(bytes).unwrap().command().kind,
+            CommandKind::ReleaseSession { ref session } if session == completed.hold()
+        )),
+        "shutdown cleanup released the original grant"
+    );
+    println!("three persisted projections share {common} exact applied originals, including V13");
+    Ok(())
+}
+
+#[tokio::test]
+async fn follower_serves_real_consumers_and_joins_three_stores() -> Result {
+    timeout(Duration::from_secs(75), qualify()).await?
+}
+
+async fn qualify() -> Result {
+    let root = tempfile::Builder::new()
+        .prefix("switchyard-local-server-")
+        .disable_cleanup(std::env::var_os("SWITCHYARD_RETAIN_LOCAL_SERVER_FIXTURE").is_some())
+        .tempdir()?;
+    let path = root.path();
+    println!("local replicated server fixture: {}", path.display());
+    let CertifiedKey { cert, key_pair } = generate_simple_self_signed(vec!["localhost".into()])?;
+    let cert = cert.pem();
+    fs::write(path.join("cert.pem"), &cert)?;
+    fs::write(path.join("key.pem"), key_pair.serialize_pem())?;
+    fs::write(path.join("policy.json"), admin_tls::policy().to_string())?;
+    let token = admin_tls::sign(admin_tls::claims("operator"));
+    let sockets: [_; 12] = std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    let endpoints = sockets
+        .each_ref()
+        .map(|socket| socket.local_addr().unwrap());
+    let voters: Vec<_> = endpoints
+        .chunks_exact(4)
+        .enumerate()
+        .map(|(i, addresses)| {
+            json!({
+                "id": i + 1,
+                "raft": addresses[0],
+                "forward": addresses[1],
+            })
+        })
+        .collect();
+    drop(sockets);
+    let mut first = Process::start(path, 1, &endpoints, &voters)?;
+    first
+        .wait_log(|line| line.contains("accepting AMQP connections"))
+        .await?;
+    let mut first_admin = admin_tls::client(first.admin, &cert, "localhost").await?;
+    let before = first_admin
+        .create_entity(admin_tls::request(create("no-quorum"), &token))
+        .await
+        .unwrap_err();
+    assert_eq!(before.code(), Code::Unavailable);
+    let mut second = Process::start(path, 2, &endpoints, &voters)?;
+    let initial = first
+        .wait_log(|line| line.contains("local replica observed primary"))
+        .await?;
+    let leader = usize::try_from(log_field(&initial, "leader").unwrap())?;
+    assert!((1..=2).contains(&leader));
+    let term = log_field(&initial, "term").unwrap();
+    let mut ingress = Process::start(path, 3, &endpoints, &voters)?;
+    let observed = ingress
+        .wait_log(|line| line.contains("local replica observed primary"))
+        .await?;
+    assert_eq!(log_field(&observed, "leader"), Some(leader as u64));
+    assert_eq!(log_field(&observed, "term"), Some(term));
+    let mut admin = admin_tls::client(ingress.admin, &cert, "localhost").await?;
+    let mut catalog = Vec::new();
+    for queue in ["orders", "sessions", "expiry"] {
+        catalog.push(
+            admin
+                .create_entity(admin_tls::request(create(queue), &token))
+                .await?
+                .into_inner(),
+        );
+    }
+    assert_catalog(&mut admin, &token, &catalog).await?;
+    let mut connection = Connection::builder()
+        .container_id("follower-consumer")
+        .open(format!("amqp://{}", ingress.amqp).as_str())
+        .await?;
+    let mut session = Session::begin(&mut connection).await?;
+    let mut sender = Sender::attach(&mut session, "orders-sender", "orders").await?;
+    timeout(
+        WAIT,
+        unsettled_and_staged(&mut session, &mut sender, ingress.amqp),
+    )
+    .await??;
+    let _held = timeout(WAIT, session_delivery(&mut session)).await??;
+    timeout(WAIT, timer_delivery(&mut session, &mut sender)).await??;
+    ingress
+        .wait_log(|line| {
+            line.contains("sweep applied timer work")
+                && log_field(line, "scheduled_activated") == Some(1)
+        })
+        .await?;
+    ingress
+        .wait_log(|line| {
+            line.contains("sweep applied timer work")
+                && log_field(line, "messages_dead_lettered") == Some(1)
+        })
+        .await?;
+    assert_catalog(&mut first_admin, &token, &catalog).await?;
+    let mut second_admin = admin_tls::client(second.admin, &cert, "localhost").await?;
+    assert_catalog(&mut second_admin, &token, &catalog).await?;
+
+    let mut handshaking = TcpStream::connect(ingress.amqp).await?;
+    handshaking.write_all(b"AMQP\0\x01\0\0").await?;
+    let mut header = [0; 8];
+    timeout(WAIT, handshaking.read_exact(&mut header)).await??;
+    assert_eq!(&header, b"AMQP\0\x01\0\0");
+    ingress.signal()?;
+    let (ingress_exit, ingress_log) = ingress.wait().await?;
+    let mut last = [0; 1];
+    assert_eq!(timeout(WAIT, handshaking.read(&mut last)).await??, 0);
+    first.signal()?;
+    second.signal()?;
+    let (first_exit, first_log) = first.wait().await?;
+    let (second_exit, second_log) = second.wait().await?;
+    let mut leader_samples = 0;
+    for (i, (exit, log)) in [
+        (first_exit, first_log),
+        (second_exit, second_log),
+        (ingress_exit, ingress_log),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let joined = assert_shutdown(*exit, log);
+        let samples = log_field(joined, "clock_samples").unwrap();
+        assert_eq!(log_field(joined, "term"), Some(term));
+        assert_eq!(samples > 0, i + 1 == leader);
+        if i + 1 == leader {
+            leader_samples = samples;
+        }
+        if i == 2 {
+            assert_eq!(log_field(joined, "leader"), Some(leader as u64));
+        }
+        println!("voter {}: {exit}; {joined}", i + 1);
+    }
+    assert_persisted(
+        &[
+            persisted(&first.store)?,
+            persisted(&second.store)?,
+            persisted(&ingress.store)?,
+        ],
+        leader,
+        leader_samples,
+    )
+}

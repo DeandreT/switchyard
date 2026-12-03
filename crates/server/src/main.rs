@@ -37,6 +37,7 @@ use tokio::time::Instant;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
+mod local_replication;
 #[cfg(feature = "workload-tls")]
 mod workload_startup;
 
@@ -59,6 +60,10 @@ struct Arguments {
 
     #[arg(long, default_value_t = 1)]
     voters: u16,
+
+    /// Private fixed-group loopback placement file for local qualification.
+    #[arg(long, hide = true, value_name = "PATH")]
+    local_replication: Option<PathBuf>,
 
     #[arg(long, default_value_t = DEFAULT_SWEEP_INTERVAL.as_millis() as u64)]
     sweep_interval_millis: u64,
@@ -117,7 +122,7 @@ struct Arguments {
     admission_timeout_secs: NonZeroU64,
 
     /// Seconds the whole shutdown may take after SIGTERM or SIGINT: stopping
-    /// admission, draining connections, stopping the timer and the broker. A
+    /// admission, draining connections, and joining the timer and owners. A
     /// shutdown that overruns exits with status 3 without waiting further.
     #[arg(
         long,
@@ -482,6 +487,11 @@ fn run() -> Result<(), StartupError> {
 
     let arguments = Arguments::parse();
     let mode = DeploymentMode::from(arguments.mode);
+    if mode == DeploymentMode::Production && arguments.local_replication.is_some() {
+        return Err(StartupError::LocalReplicationConfiguration(
+            "requires development mode".into(),
+        ));
+    }
     let cluster = ClusterConfig {
         mode,
         voters: arguments.voters,
@@ -522,6 +532,29 @@ fn run() -> Result<(), StartupError> {
     let admin_config = load_admin_config(&arguments)?;
     let atom_config = load_atom_config(&arguments)?;
     let namespace = namespace_from_hostname(&arguments.namespace)?;
+    let storage = storage_choice(&arguments)?;
+    let local = if let Some(path) = &arguments.local_replication {
+        let StorageChoice::Durable { directory } = &storage else {
+            return Err(StartupError::LocalReplicationConfiguration(
+                "requires --storage fjall and a separate --data-dir per voter".into(),
+            ));
+        };
+        if arguments.transport != TransportArgument::AmqpTcp || arguments.atom_listen.is_some() {
+            return Err(StartupError::LocalReplicationConfiguration(
+                "this profile exposes only native AMQP TCP and native administration".into(),
+            ));
+        }
+        Some(local_replication::Configuration::load(
+            path,
+            arguments.voters,
+            directory.clone(),
+            namespace.clone(),
+            listen,
+            arguments.admin_listen,
+        )?)
+    } else {
+        None
+    };
     #[cfg(feature = "workload-tls")]
     let (prepared_amqp, broker_slot) = workload_startup::amqp(
         &arguments,
@@ -533,7 +566,11 @@ fn run() -> Result<(), StartupError> {
         .enable_all()
         .build()
         .map_err(|error| StartupError::Runtime(error.to_string()))?;
-    let state = server::open(cluster, storage_choice(&arguments)?)?;
+    let standalone = if local.is_none() {
+        Some(server::open(cluster, storage)?)
+    } else {
+        None
+    };
 
     info!(
         ?mode,
@@ -542,23 +579,9 @@ fn run() -> Result<(), StartupError> {
         transport = ?arguments.transport,
         "configuration is valid"
     );
-    let broker = match state {
-        NodeState::Memory(machine) => Broker::spawn(LocalProposer::new(machine, SystemClock)),
-        NodeState::Durable(machine) => Broker::spawn(LocalProposer::new(machine, SystemClock)),
-    };
-    let handle = broker.handle();
-    #[cfg(feature = "workload-tls")]
-    broker_slot
-        .set(handle.clone())
-        .map_err(|_| StartupError::Runtime("AMQP broker already installed".into()))?;
-    let mut broker = Some(broker);
-    let mut timer = Some(
-        spawn_timer(
-            handle.clone(),
-            Duration::from_millis(arguments.sweep_interval_millis),
-        )
-        .map_err(|error| StartupError::Runtime(error.to_string()))?,
-    );
+    let mut broker = None;
+    let mut timer = None;
+    let mut replication = None;
     let shutdown_timeout = Duration::from_secs(arguments.shutdown_timeout_secs.get());
 
     let served = runtime.block_on(async {
@@ -590,6 +613,25 @@ fn run() -> Result<(), StartupError> {
             },
             _ => None,
         };
+        let started_broker = match (local, standalone) {
+            (Some(config), _) => {
+                let (broker, owners) = config.start(shutdown_timeout).await?;
+                replication = Some(owners);
+                broker
+            }
+            (None, Some(NodeState::Memory(machine))) => Broker::spawn(LocalProposer::new(machine, SystemClock)),
+            (None, Some(NodeState::Durable(machine))) => Broker::spawn(LocalProposer::new(machine, SystemClock)),
+            (None, None) => unreachable!("standalone storage was opened"),
+        };
+        let handle = started_broker.handle();
+        broker = Some(started_broker);
+        #[cfg(feature = "workload-tls")]
+        broker_slot
+            .set(handle.clone())
+            .map_err(|_| StartupError::Runtime("AMQP broker already installed".into()))?;
+        timer = Some(spawn_timer(handle.clone(), Duration::from_millis(arguments.sweep_interval_millis))
+            .map_err(|error| StartupError::Runtime(error.to_string()))?);
+
         // Every configured socket is bound before any serving family starts.
         let mut admin = admin_bound.map(|(socket, config)| AdminListenerService::new(socket, config, handle.clone(), namespace.clone(), Duration::from_secs(arguments.admission_timeout_secs.get())));
         if let Some(service) = &admin { info!(address = %service.local_addr().map_err(|error| StartupError::Runtime(error.to_string()))?, "native administration TLS listener bound; authenticated RPC required for readiness"); }
@@ -640,7 +682,19 @@ fn run() -> Result<(), StartupError> {
 
         // All original owners stay here if select cancels another accept
         // borrower. Any terminal transport retires the others immediately.
-        serve_all_transports(&mut service, admin.as_mut(), atom.as_mut(), &trigger).await;
+        let serving = serve_all_transports(&mut service, admin.as_mut(), atom.as_mut(), &trigger);
+        let replication_error = if let Some(owners) = replication.as_mut() {
+            tokio::select! {
+                () = serving => None,
+                error = owners.failed() => {
+                    trigger.request();
+                    Some(error)
+                }
+            }
+        } else {
+            serving.await;
+            None
+        };
         let started = trigger.started().unwrap_or_else(Instant::now);
         let budget = ShutdownBudget::new(started, shutdown_timeout);
         service.retirement_handle().request();
@@ -648,12 +702,13 @@ fn run() -> Result<(), StartupError> {
         if let Some(atom) = atom.as_ref() { atom.retirement_handle().request(); }
         let result = match shut_down_all_transports(&budget, &mut service, admin.as_mut(), atom.as_mut(), &mut timer, &mut broker).await {
             Ok(exit) => {
+                let owners = finish_replication(&budget, &mut replication, shutdown_timeout).await;
                 info!(
                     elapsed_millis =
                         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                     "shutdown complete"
                 );
-                match exit {
+                replication_error.map_or(owners, Err).and_then(|()| match exit {
                     Some(AmqpListenerExit::Complete(Err(AmqpListenerFailure::Accept(error)))) => {
                         Err(StartupError::Runtime(error.to_string()))
                     }
@@ -664,7 +719,7 @@ fn run() -> Result<(), StartupError> {
                             None => Ok(()),
                         },
                     },
-                }
+                })
             }
             Err(expired) => abandon_shutdown(expired, shutdown_timeout),
         };
@@ -673,11 +728,11 @@ fn run() -> Result<(), StartupError> {
         result
     });
 
-    // Reached with the timer or broker still running only when startup failed
-    // inside the runtime; a completed shutdown has already stopped both. The
+    // Reached with owners still running only when startup failed inside the
+    // runtime; a completed shutdown has joined them all. The
     // signal handlers are still installed, so this teardown gets the same
     // budget rather than an unbounded wait nobody can interrupt.
-    if timer.is_some() || broker.is_some() {
+    if timer.is_some() || broker.is_some() || replication.is_some() {
         let budget = ShutdownBudget::new(Instant::now(), shutdown_timeout);
         let stopped = runtime.block_on(stop_timer_and_broker(&budget, &mut timer, &mut broker));
         if let Err(expired) = stopped {
@@ -686,8 +741,31 @@ fn run() -> Result<(), StartupError> {
             }
             abandon_shutdown(expired, shutdown_timeout);
         }
+        let owners = runtime.block_on(finish_replication(
+            &budget,
+            &mut replication,
+            shutdown_timeout,
+        ));
+        if served.is_ok() {
+            return owners;
+        }
     }
     served
+}
+
+async fn finish_replication(
+    budget: &ShutdownBudget,
+    replication: &mut Option<local_replication::Running>,
+    shutdown_timeout: Duration,
+) -> Result<(), StartupError> {
+    if let Some(mut owners) = replication.take() {
+        match owners.finish(budget).await {
+            Ok(result) => result,
+            Err(expired) => abandon_shutdown(expired, shutdown_timeout),
+        }
+    } else {
+        Ok(())
+    }
 }
 
 /// The variable a debug build reads to hold the timer stage open for that

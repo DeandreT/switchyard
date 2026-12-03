@@ -1,0 +1,355 @@
+//! Explicit, same-host fixed-group startup. The broker only receives a router.
+
+use std::{
+    fs::File,
+    future::pending,
+    io::Read,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use cluster::consensus::{
+    ConsensusIdentity, Voter,
+    driver::{
+        DriverOptions,
+        application::ApplicationLimits,
+        primary::{ForwardOwner, ForwardPlacement, PrimaryClock, PrimaryOwner, PrimaryReplica},
+    },
+};
+use domain::NamespaceName;
+use serde::Deserialize;
+use server::{
+    Broker, Clock, DEFAULT_MAX_CLOCK_REGRESSION_MILLIS, ShutdownBudget, ShutdownExpired,
+    ShutdownStage, StartupError, SystemClock,
+};
+use storage::ConsensusFjallStore;
+use tokio::{
+    runtime::Handle,
+    sync::oneshot,
+    task::{JoinError, JoinHandle},
+    time::{Instant, sleep},
+};
+use tracing::info;
+
+const MAX_PLACEMENT_BYTES: u64 = 4096;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlacementFile {
+    cluster: String,
+    group: String,
+    local: u64,
+    voters: [VoterFile; 3],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoterFile {
+    id: u64,
+    raft: SocketAddr,
+    forward: SocketAddr,
+}
+
+pub(super) struct Configuration {
+    local: u64,
+    identity: ConsensusIdentity,
+    forwarding: ForwardPlacement,
+    directory: PathBuf,
+}
+
+impl Configuration {
+    pub(super) fn load(
+        path: &Path,
+        voters: u16,
+        directory: PathBuf,
+        namespace: NamespaceName,
+        listen: SocketAddr,
+        admin: Option<SocketAddr>,
+    ) -> Result<Self, StartupError> {
+        if voters != 3 {
+            return Err(invalid("requires --voters 3"));
+        }
+        if [Some(listen), admin].into_iter().flatten().any(
+            |address| !matches!(address, SocketAddr::V4(address) if address.ip().is_loopback()),
+        ) {
+            return Err(invalid(
+                "client listeners require explicit IPv4 loopback addresses",
+            ));
+        }
+        let mut bytes = Vec::new();
+        File::open(path)
+            .and_then(|file| file.take(MAX_PLACEMENT_BYTES + 1).read_to_end(&mut bytes))
+            .map_err(invalid)?;
+        if bytes.len() as u64 > MAX_PLACEMENT_BYTES {
+            return Err(invalid("placement file exceeds 4096 bytes"));
+        }
+        let mut file: PlacementFile = serde_json::from_slice(&bytes).map_err(invalid)?;
+        file.voters.sort_by_key(|voter| voter.id);
+        let forwarding = file.voters.each_ref().map(|voter| voter.forward);
+        let voters = file.voters.map(|voter| Voter {
+            id: voter.id,
+            endpoint: voter.raft,
+        });
+        for address in [Some(listen), admin].into_iter().flatten() {
+            if forwarding.contains(&address) || voters.iter().any(|voter| voter.endpoint == address)
+            {
+                return Err(invalid(
+                    "client listeners must be separate from peer endpoints",
+                ));
+            }
+        }
+        let identity =
+            ConsensusIdentity::new(file.cluster, file.group, namespace, voters).map_err(invalid)?;
+        if !identity.contains(file.local) {
+            return Err(invalid("local voter is not in the placement"));
+        }
+        let forwarding = ForwardPlacement::new(identity.clone(), forwarding).map_err(invalid)?;
+        Ok(Self {
+            local: file.local,
+            identity,
+            forwarding,
+            directory,
+        })
+    }
+
+    pub(super) async fn start(
+        self,
+        shutdown_timeout: Duration,
+    ) -> Result<(Broker, Running), StartupError> {
+        let Self {
+            local,
+            identity,
+            forwarding,
+            directory,
+        } = self;
+        let samples = Arc::new(AtomicU64::new(0));
+        let clock = PrimaryClock::new(
+            {
+                let samples = samples.clone();
+                move || {
+                    samples.fetch_add(1, Ordering::Relaxed);
+                    SystemClock.now()
+                }
+            },
+            DEFAULT_MAX_CLOCK_REGRESSION_MILLIS,
+        );
+        let (primary, replica) = PrimaryOwner::bind(
+            identity,
+            local,
+            DriverOptions::default(),
+            ApplicationLimits::default(),
+            clock,
+            true,
+            || ConsensusFjallStore::open(directory),
+        )
+        .await
+        .map_err(runtime_error)?;
+        let forwarded = ForwardOwner::bind(forwarding, replica.clone()).await;
+        let mut running = Running {
+            primary: Some(OwnerTask::spawn(|stop| {
+                run_primary(primary, replica, local, samples, stop)
+            })),
+            forwarding: None,
+        };
+        let (forwarding, router) = match forwarded {
+            Ok(bound) => bound,
+            Err(error) => {
+                let budget = ShutdownBudget::new(Instant::now(), shutdown_timeout);
+                match running.finish(&budget).await {
+                    Ok(result) => result?,
+                    Err(expired) => super::abandon_shutdown(expired, shutdown_timeout),
+                }
+                return Err(runtime_error(error));
+            }
+        };
+        running.forwarding = Some(OwnerTask::spawn(|stop| run_forwarding(forwarding, stop)));
+        Ok((Broker::spawn_replicated(router, Handle::current()), running))
+    }
+}
+
+fn invalid(error: impl std::fmt::Display) -> StartupError {
+    StartupError::LocalReplicationConfiguration(error.to_string())
+}
+
+fn runtime_error(error: impl std::fmt::Display) -> StartupError {
+    StartupError::Runtime(format!("local replication: {error}"))
+}
+
+type OwnerResult = Result<(), StartupError>;
+
+struct OwnerTask {
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<OwnerResult>,
+}
+
+impl OwnerTask {
+    fn spawn<F>(run: impl FnOnce(oneshot::Receiver<()>) -> F) -> Self
+    where
+        F: Future<Output = OwnerResult> + Send + 'static,
+    {
+        let (stop, requested) = oneshot::channel();
+        Self {
+            stop,
+            task: tokio::spawn(run(requested)),
+        }
+    }
+
+    async fn stop(self) -> OwnerResult {
+        let _ = self.stop.send(());
+        self.task.await.map_err(runtime_error)?
+    }
+}
+
+pub(super) struct Running {
+    forwarding: Option<OwnerTask>,
+    primary: Option<OwnerTask>,
+}
+
+impl Running {
+    /// Await only a borrower of each join handle. A server-side accept pump or
+    /// signal can win the select without detaching either original owner.
+    pub(super) async fn failed(&mut self) -> StartupError {
+        let (result, finished) = tokio::select! {
+            result = join(&mut self.forwarding) => (result, &mut self.forwarding),
+            result = join(&mut self.primary) => (result, &mut self.primary),
+        };
+        finished.take();
+        match result {
+            Ok(Err(error)) => error,
+            Err(error) => runtime_error(error),
+            Ok(Ok(())) => runtime_error("an owner stopped before shutdown was requested"),
+        }
+    }
+
+    pub(super) async fn finish(
+        &mut self,
+        budget: &ShutdownBudget,
+    ) -> Result<OwnerResult, ShutdownExpired> {
+        let forwarding = match self.forwarding.take() {
+            Some(task) => budget.stage(ShutdownStage::Forwarding, task.stop()).await?,
+            None => Ok(()),
+        };
+        let primary = match self.primary.take() {
+            Some(task) => budget.stage(ShutdownStage::Replica, task.stop()).await?,
+            None => Ok(()),
+        };
+        Ok(forwarding.and(primary))
+    }
+}
+
+async fn join(task: &mut Option<OwnerTask>) -> Result<OwnerResult, JoinError> {
+    match task {
+        Some(owner) => (&mut owner.task).await,
+        None => pending().await,
+    }
+}
+
+async fn run_forwarding(mut owner: ForwardOwner, stop: oneshot::Receiver<()>) -> OwnerResult {
+    let early = tokio::select! {
+        _ = stop => None,
+        result = owner.serve() => Some(result),
+    };
+    let report = owner.finish().await;
+    info!(?report, "local forwarding owner joined");
+    if report.panicked != 0 {
+        return Err(runtime_error("a forwarding exchange panicked"));
+    }
+    match early {
+        Some(Err(error)) => Err(runtime_error(error)),
+        Some(Ok(())) => Err(runtime_error("forwarding stopped serving")),
+        None => Ok(()),
+    }
+}
+
+async fn run_primary(
+    mut owner: PrimaryOwner,
+    replica: PrimaryReplica,
+    local: u64,
+    samples: Arc<AtomicU64>,
+    stop: oneshot::Receiver<()>,
+) -> OwnerResult {
+    let early = tokio::select! {
+        _ = stop => false,
+        _ = owner.run() => true,
+        never = observe_initial_primary(&replica, local) => match never {},
+    };
+    let report = owner.finish().await;
+    let status = replica.driver_status();
+    let result = match owner.error() {
+        Some(error) => Err(runtime_error(error)),
+        None if early || report.panics != 0 || report.listener_errors != 0 => Err(runtime_error(
+            "replica stopped serving or peer transport failed",
+        )),
+        None => Ok(()),
+    };
+    tokio::task::spawn_blocking(move || drop(owner))
+        .await
+        .map_err(runtime_error)?;
+    info!(
+        local,
+        term = status.term,
+        leader = status.leader_id,
+        applied = status.applied,
+        clock_samples = samples.load(Ordering::Relaxed),
+        ?report,
+        "local replica and store joined"
+    );
+    result
+}
+
+// Diagnostic only; requests still wait for quorum through the normal router.
+async fn observe_initial_primary(replica: &PrimaryReplica, local: u64) -> std::convert::Infallible {
+    loop {
+        let status = replica.driver_status();
+        if status.leader_id != 0 && status.applied != 0 {
+            info!(
+                local,
+                term = status.term,
+                leader = status.leader_id,
+                "local replica observed primary"
+            );
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    pending().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn replica_uses_only_the_budget_left_after_forwarding() {
+        let mut owners = Running {
+            forwarding: Some(OwnerTask::spawn(|stop| async move {
+                let _ = stop.await;
+                sleep(Duration::from_secs(3)).await;
+                Ok(())
+            })),
+            primary: Some(OwnerTask::spawn(|stop| async move {
+                let _ = stop.await;
+                sleep(Duration::from_secs(2)).await;
+                Ok(())
+            })),
+        };
+        let start = Instant::now();
+        let budget = ShutdownBudget::new(start, Duration::from_secs(10));
+        budget
+            .stage(ShutdownStage::Broker, sleep(Duration::from_secs(6)))
+            .await
+            .unwrap();
+        assert!(matches!(
+            owners.finish(&budget).await,
+            Err(ShutdownExpired {
+                stage: ShutdownStage::Replica
+            })
+        ));
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+    }
+}
