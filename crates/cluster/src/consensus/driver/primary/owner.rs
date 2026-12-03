@@ -81,7 +81,12 @@ impl Pending {
 }
 
 impl<B: ConsensusBackend> Engine<B> {
-    fn trace_primary_refusal(&self, request: &Request, reason: &'static str) {
+    fn trace_primary_refusal(
+        &self,
+        request: &Request,
+        reason: &'static str,
+        current_term_committed: Option<bool>,
+    ) {
         if request.receipt_trace.is_disabled() {
             return;
         }
@@ -90,7 +95,7 @@ impl<B: ConsensusBackend> Engine<B> {
             tracing::debug!(
                 target: "switchyard_receipt", reason, voter = raft.id,
                 term = raft.term, requested_term = request.term, role = ?raft.state,
-                current_term_committed = raft.commit_to_current_term(),
+                ?current_term_committed,
                 pending_reads = raft.pending_read_count(), read_limit = self.primary_read_limit(),
                 committed = raft.raft_log.committed, applied = raft.raft_log.applied,
                 "primary admission boundary"
@@ -107,12 +112,12 @@ impl<B: ConsensusBackend> Engine<B> {
             });
         }
         if !request.live() {
-            self.trace_primary_refusal(&request, "expired or canceled before ReadIndex");
+            self.trace_primary_refusal(&request, "expired or canceled before ReadIndex", None);
             return Ok(());
         }
         let term = self.core.raft.term;
         if self.core.raft.state != StateRole::Leader || request.term != term {
-            self.trace_primary_refusal(&request, "term or role changed before ReadIndex");
+            self.trace_primary_refusal(&request, "term or role changed before ReadIndex", None);
             request.reject(AttemptError::Reroute);
             return Ok(());
         }
@@ -132,7 +137,7 @@ impl<B: ConsensusBackend> Engine<B> {
             } else {
                 "no current-term commit"
             };
-            self.trace_primary_refusal(&request, reason);
+            self.trace_primary_refusal(&request, reason, Some(current_term_committed));
             request.reject(AttemptError::Terminal(PrimaryError::Unavailable));
             return Ok(());
         }
@@ -169,7 +174,7 @@ impl<B: ConsensusBackend> Engine<B> {
             let read_index = index.ok_or(DriverError::Bound("missing ReadIndex"))?;
             let term = e.core.raft.term;
             if e.core.raft.state != StateRole::Leader || request.term != term {
-                e.trace_primary_refusal(&request, "term or role changed after ReadIndex");
+                e.trace_primary_refusal(&request, "term or role changed after ReadIndex", None);
                 request.reject(AttemptError::Reroute);
                 return Ok(());
             }
@@ -234,7 +239,7 @@ impl<B: ConsensusBackend> Engine<B> {
         // Only this winner can append. After this point an interrupted
         // durability/completion path is ambiguous to its original borrower.
         if !request.begin_mutation() {
-            self.trace_primary_refusal(&request, "expired or canceled before append");
+            self.trace_primary_refusal(&request, "expired or canceled before append", None);
             return Ok(());
         }
         let before = self.core.raft.raft_log.last_index();
@@ -253,7 +258,7 @@ impl<B: ConsensusBackend> Engine<B> {
         match self.core.propose(Vec::new(), encoded.clone()) {
             Ok(()) => {}
             Err(raft::Error::ProposalDropped) => {
-                self.trace_primary_refusal(&request, "Raft dropped proposal before append");
+                self.trace_primary_refusal(&request, "Raft dropped proposal before append", None);
                 request.reject(AttemptError::Terminal(PrimaryError::Unavailable));
                 return Ok(());
             }

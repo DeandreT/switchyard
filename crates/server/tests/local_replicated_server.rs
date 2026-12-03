@@ -70,15 +70,6 @@ struct Process {
 }
 
 impl Process {
-    fn start(
-        root: &Path,
-        voter: usize,
-        endpoints: &[SocketAddr; 12],
-        voters: &[Json],
-    ) -> Result<Self> {
-        Self::start_with(root, voter, endpoints, voters, |_| {})
-    }
-
     fn start_with(
         root: &Path,
         voter: usize,
