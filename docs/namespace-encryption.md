@@ -34,6 +34,17 @@ fixture budgets are 4 KiB per key, 4 MiB per clear value (plus 73 envelope bytes
 64 inventory rows. These are logical fixture budgets, not filesystem or
 allocator limits.
 
+Fjall fixture create, read-only recovery and writer-epoch activation can take
+local injected wrapping operations. The owner requests the exact authorized
+version with the canonical namespace, profile, store ID, and data-key ID as
+associated data. The provider authenticates the 48-byte wrapped data key;
+the owner receives only the data key, never the wrapping key. Unavailable
+versions and integrity failures refuse without creating a writer, changing
+inventory or records, or falling back to another version or plaintext. The
+local ephemeral-key entry points use the same encoding and can reopen
+compatible images in either direction. This seam does not change the
+separate rotating profile or connect to an external provider.
+
 ## Non-Serving Protected Index Fixture
 
 The `protected-index-fixture` domain feature uses fixture profile `0x53594502`

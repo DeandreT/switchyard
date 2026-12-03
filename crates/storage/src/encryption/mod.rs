@@ -5,6 +5,7 @@
 //! No raw writer, plaintext snapshot or peer/server integration is exposed.
 
 mod codec;
+mod provider;
 mod rotation;
 
 use std::{collections::BTreeMap, path::Path};
@@ -13,9 +14,12 @@ use thiserror::Error;
 
 use crate::durable::PROTECTED_FIXTURE_KEY_PREFIX;
 use crate::{FjallStore, Key, MemoryStore, Mutation, StateStore, StorageError, Value, WriteBatch};
-use codec::{DataKey, Epoch, KeyRef, MAX_KEY, MAX_VALUE, OVERHEAD, open_value};
+use codec::{
+    DataKey, Epoch, KeyRef, MAX_KEY, MAX_VALUE, OVERHEAD, new_epoch, open_value, unwrap_key,
+};
 
 pub use codec::WrappingKey;
+pub use provider::{WrappedDataKey, WrappingContext, WrappingFailure, WrappingOperations};
 pub use rotation::{FixtureKeyProvider, ProtectedImage, RewritePage};
 
 // Reserved for this non-serving fixture only, not a production profile number.
@@ -51,6 +55,15 @@ pub enum Error {
     Retired,
     #[error("fixture wrapping-key version is active or still referenced")]
     VersionInUse,
+}
+
+impl From<WrappingFailure> for Error {
+    fn from(failure: WrappingFailure) -> Self {
+        match failure {
+            WrappingFailure::Unavailable => Self::KeyUnavailable,
+            WrappingFailure::Integrity => Self::Corrupt,
+        }
+    }
 }
 
 pub struct Scope {
@@ -170,20 +183,34 @@ pub struct FixtureStore {
 
 impl FixtureStore {
     pub fn memory(scope: Scope, key: &WrappingKey) -> Result<Self, Error> {
-        Self::create(Backend::Memory(MemoryStore::default()), scope, key)
+        let mut store = Self::without_writer(Backend::Memory(MemoryStore::default()), scope);
+        store.start_epoch(key)?;
+        Ok(store)
     }
 
     pub fn create_fjall(path: &Path, scope: Scope, key: &WrappingKey) -> Result<Self, Error> {
-        let native = FjallStore::create_envelope_fixture(path, scope.profile)?;
-        native.require_empty_fixture()?;
-        Self::create(Backend::Fjall(native), scope, key)
+        Self::create_fjall_with_provider(path, scope, key.version(), key)
     }
 
-    fn create(backend: Backend, scope: Scope, key: &WrappingKey) -> Result<Self, Error> {
-        if !backend.scan(b"", b"", 1)?.is_empty() {
-            return Err(Error::NotFresh);
-        }
-        let mut store = Self {
+    /// Create the existing non-rotating fixture profile. Wrap the first data
+    /// key before opening the native directory, so provider refusal publishes
+    /// neither a marker nor an inventory or record.
+    pub fn create_fjall_with_provider(
+        path: &Path,
+        scope: Scope,
+        version: u64,
+        provider: &dyn WrappingOperations,
+    ) -> Result<Self, Error> {
+        let (epoch, wrapped) = new_epoch(provider, &scope, version, |_| false)?;
+        let native = FjallStore::create_envelope_fixture(path, scope.profile)?;
+        native.require_empty_fixture()?;
+        let mut store = Self::without_writer(Backend::Fjall(native), scope);
+        store.publish_writer(epoch, wrapped)?;
+        Ok(store)
+    }
+
+    fn without_writer(backend: Backend, scope: Scope) -> Self {
+        Self {
             backend,
             scope,
             historical: BTreeMap::new(),
@@ -193,9 +220,7 @@ impl FixtureStore {
             rotation: None,
             #[cfg(test)]
             write_fault: 0,
-        };
-        store.start_epoch(key)?;
-        Ok(store)
+        }
     }
 
     /// Fully authenticates the bounded physical image before returning even
@@ -207,31 +232,47 @@ impl FixtureStore {
         key: Option<&WrappingKey>,
         resolve: impl Fn(&[u8]) -> Result<Record<'a>, Error>,
     ) -> Result<Self, Error> {
+        match key {
+            Some(key) => {
+                Self::recover_fjall_with_provider(path, scope, key.version(), key, resolve)
+            }
+            None => Self::recover_fjall_inner(path, scope, None, resolve),
+        }
+    }
+
+    /// Verify the exact independently authorized version and authenticate
+    /// every inventory entry and row. The result has no write epoch.
+    pub fn recover_fjall_with_provider<'a>(
+        path: &Path,
+        scope: Scope,
+        version: u64,
+        provider: &dyn WrappingOperations,
+        resolve: impl Fn(&[u8]) -> Result<Record<'a>, Error>,
+    ) -> Result<Self, Error> {
+        Self::recover_fjall_inner(path, scope, Some((version, provider)), resolve)
+    }
+
+    fn recover_fjall_inner<'a>(
+        path: &Path,
+        scope: Scope,
+        authorization: Option<(u64, &dyn WrappingOperations)>,
+        resolve: impl Fn(&[u8]) -> Result<Record<'a>, Error>,
+    ) -> Result<Self, Error> {
         let native = FjallStore::recover_envelope_fixture(path, scope.profile)?;
         let inventory = native.fixture_inventory()?;
         if inventory.is_empty() || inventory.len() > MAX_EPOCHS {
             return Err(Error::Corrupt);
         }
-        let key = key.ok_or(Error::KeyUnavailable)?;
-        let mut historical = BTreeMap::new();
+        let (version, provider) = authorization.ok_or(Error::KeyUnavailable)?;
+        let mut store = Self::without_writer(Backend::Fjall(native), scope);
         for (address, wrapped) in inventory {
             let reference = address
                 .strip_prefix(PROTECTED_FIXTURE_KEY_PREFIX)
                 .ok_or(Error::Corrupt)?;
             let reference = KeyRef::decode(reference)?;
-            historical.insert(reference, key.unwrap(&scope, reference, &wrapped)?);
+            let key = unwrap_key(provider, &store.scope, version, reference, &wrapped)?;
+            store.historical.insert(reference, key);
         }
-        let mut store = Self {
-            backend: Backend::Fjall(native),
-            scope,
-            historical,
-            writer: None,
-            sizes: BTreeMap::new(),
-            retired: false,
-            rotation: None,
-            #[cfg(test)]
-            write_fault: 0,
-        };
         let mut start = Vec::new();
         let mut total = 0;
         loop {
@@ -258,6 +299,17 @@ impl FixtureStore {
     /// wrapping key must open the original inventory; version rotation is not
     /// supported by this fixture. No epoch is reused, including after an error.
     pub fn start_epoch(&mut self, key: &WrappingKey) -> Result<(), Error> {
+        self.start_epoch_with_provider(key.version(), key)
+    }
+
+    /// After the caller validates its logical frontiers, publish one fresh
+    /// writer epoch using the exact existing profile/version. Provider refusal
+    /// leaves the recovered owner read-only and eligible for a later retry.
+    pub fn start_epoch_with_provider(
+        &mut self,
+        version: u64,
+        provider: &dyn WrappingOperations,
+    ) -> Result<(), Error> {
         self.check_usable()?;
         if self.writer.is_some() || self.rotation.is_some() {
             return Err(Error::Address);
@@ -273,17 +325,28 @@ impl FixtureStore {
                         .strip_prefix(PROTECTED_FIXTURE_KEY_PREFIX)
                         .ok_or(Error::Corrupt)?,
                 )?;
-                key.unwrap(&self.scope, reference, wrapped)?;
+                let verified = unwrap_key(provider, &self.scope, version, reference, wrapped)?;
+                if !self
+                    .historical
+                    .get(&reference)
+                    .is_some_and(|known| known.same_key(&verified))
+                {
+                    return Err(Error::Corrupt);
+                }
             }
         }
-        let (epoch, wrapped) = key.new_epoch(&self.scope, |reference| {
+        let (epoch, wrapped) = new_epoch(provider, &self.scope, version, |reference| {
             self.historical.contains_key(&reference)
         })?;
+        self.publish_writer(epoch, wrapped)
+    }
+
+    fn publish_writer(&mut self, epoch: Epoch, wrapped: WrappedDataKey) -> Result<(), Error> {
         if let Backend::Fjall(native) = &self.backend {
             let mut address = PROTECTED_FIXTURE_KEY_PREFIX.to_vec();
             address.extend_from_slice(&epoch.reference.encode());
             self.retired = true;
-            native.persist_fixture_key(address, wrapped)?;
+            native.persist_fixture_key(address, wrapped.to_vec())?;
             self.retired = false;
         }
         self.writer = Some(epoch);
