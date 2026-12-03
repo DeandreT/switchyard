@@ -1,6 +1,7 @@
 //! Library-only authenticated native entity handlers. No listener is started here.
 
 mod conversion;
+mod native_rules;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -131,7 +132,8 @@ impl<B: EntityBackend, C: BackendErrorClassifier<B::Error>> EntityRpc<B, C> {
         wire::entity_service_server::EntityServiceServer::new(self)
     }
 
-    fn authorize(&self, metadata: &MetadataMap) -> Result<(), Status> {
+    /// Check namespace-root Manage before admitting body decoding on a transport.
+    pub fn authorize(&self, metadata: &MetadataMap) -> Result<(), Status> {
         #[cfg(feature = "workload-tls")]
         if self
             .connection
