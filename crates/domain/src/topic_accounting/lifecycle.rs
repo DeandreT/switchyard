@@ -1,4 +1,4 @@
-//! Standalone owner for a single non-finite topic and its physical copies.
+//! Standalone owner for a single topic and its physical copies.
 
 mod account;
 mod recovery;
@@ -35,6 +35,11 @@ pub enum TopicLedgerError {
     NotEmpty,
     #[error("the selected topic ledger has no usage row")]
     MissingUsage,
+    #[error("topic would retain {required_bytes} bytes, exceeding its {limit_bytes}-byte limit")]
+    QuotaExceeded {
+        limit_bytes: u64,
+        required_bytes: u64,
+    },
     #[error("the command is outside the selected topic ledger")]
     UnsupportedCommand,
     #[error("the topic ledger stopped after an ambiguous write")]
@@ -113,12 +118,26 @@ impl StateStore for PlannerStore {
 pub struct TopicLedger {
     store: PlannerStore,
     owner: TopicOwner,
+    limit: Option<NonZeroU64>,
     usable: bool,
 }
 
 impl TopicLedger {
     pub fn memory(namespace: NamespaceName, topic: EntityPath) -> Result<Self, TopicLedgerError> {
-        Self::new(Backend::Memory(MemoryStore::default()), namespace, topic)
+        Self::memory_with_limit(namespace, topic, None)
+    }
+
+    pub fn memory_with_limit(
+        namespace: NamespaceName,
+        topic: EntityPath,
+        limit: Option<NonZeroU64>,
+    ) -> Result<Self, TopicLedgerError> {
+        let owner = TopicOwner::new(namespace, topic, NonZeroU64::MIN)?;
+        Ok(Self::with_backend(
+            Backend::Memory(MemoryStore::default()),
+            owner,
+            limit,
+        ))
     }
 
     pub fn create_fjall(
@@ -126,10 +145,19 @@ impl TopicLedger {
         namespace: NamespaceName,
         topic: EntityPath,
     ) -> Result<Self, TopicLedgerError> {
+        Self::create_fjall_with_limit(directory, namespace, topic, None)
+    }
+
+    pub fn create_fjall_with_limit(
+        directory: impl AsRef<Path>,
+        namespace: NamespaceName,
+        topic: EntityPath,
+        limit: Option<NonZeroU64>,
+    ) -> Result<Self, TopicLedgerError> {
         let owner = TopicOwner::new(namespace, topic, NonZeroU64::MIN)?;
         let store =
             TopicChargeFjallStore::create_writer(directory)?.ok_or(TopicLedgerError::NotEmpty)?;
-        Ok(Self::with_backend(Backend::FreshFjall(store), owner))
+        Ok(Self::with_backend(Backend::FreshFjall(store), owner, limit))
     }
 
     /// Resume the exact owner from a complete, verified format-5 image.
@@ -141,27 +169,25 @@ impl TopicLedger {
         topic: EntityPath,
     ) -> Result<Self, TopicLedgerError> {
         let owner = TopicOwner::new(namespace, topic, NonZeroU64::MIN)?;
-        let (writer, owner) = recovery::reopen_fjall(directory.as_ref(), owner)?;
-        Ok(Self::with_backend(Backend::ResumedFjall(writer), owner))
-    }
-
-    fn new(
-        backend: Backend,
-        namespace: NamespaceName,
-        topic: EntityPath,
-    ) -> Result<Self, TopicLedgerError> {
+        let (writer, profile) = recovery::reopen_fjall(directory.as_ref(), owner)?;
         Ok(Self::with_backend(
-            backend,
-            TopicOwner::new(namespace, topic, NonZeroU64::MIN)?,
+            Backend::ResumedFjall(writer),
+            profile.owner,
+            profile.limit,
         ))
     }
 
-    fn with_backend(backend: Backend, owner: TopicOwner) -> Self {
+    fn with_backend(backend: Backend, owner: TopicOwner, limit: Option<NonZeroU64>) -> Self {
         Self {
             store: PlannerStore(Arc::new(backend)),
             owner,
+            limit,
             usable: true,
         }
+    }
+
+    pub fn max_size_bytes(&self) -> Option<NonZeroU64> {
+        self.limit
     }
 
     pub fn usage(&self) -> Result<TopicUsage, TopicLedgerError> {
@@ -170,7 +196,11 @@ impl TopicLedger {
             .store
             .get(&self.owner.usage_key())?
             .ok_or(TopicLedgerError::MissingUsage)?;
-        Ok(TopicUsage::decode(&self.owner, &raw)?)
+        let (usage, limit) = TopicUsage::decode_profile(&self.owner, &raw)?;
+        if limit != self.limit {
+            return Err(TopicAccountingError::CorruptRecord.into());
+        }
+        Ok(usage)
     }
 
     /// Logical inspection only; no raw or ordinary writer can be extracted.
@@ -290,6 +320,7 @@ impl TopicLedger {
             current,
             initial,
             retiring,
+            self.limit,
             &mut batch,
         )?;
         if matches!(
@@ -311,7 +342,10 @@ impl TopicLedger {
                 .generation
                 .checked_add(1)
                 .ok_or(TopicAccountingError::Arithmetic)?;
-            batch.push_put(owner.usage_key(), updated.encode(&owner));
+            batch.push_put(
+                owner.usage_key(),
+                updated.encode_profile(&owner, self.limit),
+            );
             Some(owner)
         } else {
             None

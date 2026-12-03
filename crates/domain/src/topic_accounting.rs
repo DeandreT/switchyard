@@ -22,6 +22,7 @@ pub(crate) const CHARGE_TAG: u8 = 0x16;
 const USAGE_MAGIC: &[u8; 4] = b"SYTU";
 const CHARGE_MAGIC: &[u8; 4] = b"SYTC";
 const VERSION: u16 = 1;
+const FINITE_USAGE_VERSION: u16 = 2;
 const HEADER_BYTES: usize = 6;
 const DIGEST_BYTES: usize = 32;
 const DIGEST_SCOPE: &[u8] = b"switchyard topic ledger v1\0";
@@ -210,15 +211,50 @@ impl TopicUsage {
     pub fn encode(self, owner: &TopicOwner) -> Vec<u8> {
         encode(
             USAGE_MAGIC,
+            VERSION,
             &owner.usage_key(),
             [owner.generation.get(), self.bytes, self.charges],
         )
     }
 
     pub fn decode(owner: &TopicOwner, bytes: &[u8]) -> Result<Self, TopicAccountingError> {
-        let [generation, bytes, charges] = decode(USAGE_MAGIC, &owner.usage_key(), bytes)?;
+        let [generation, bytes, charges] = decode(USAGE_MAGIC, VERSION, &owner.usage_key(), bytes)?;
         check_generation(owner, generation)?;
         Self::new(bytes, charges)
+    }
+
+    fn encode_profile(self, owner: &TopicOwner, limit: Option<NonZeroU64>) -> Vec<u8> {
+        match limit {
+            None => self.encode(owner),
+            Some(limit) => encode(
+                USAGE_MAGIC,
+                FINITE_USAGE_VERSION,
+                &owner.usage_key(),
+                [
+                    owner.generation.get(),
+                    self.bytes,
+                    self.charges,
+                    limit.get(),
+                ],
+            ),
+        }
+    }
+
+    fn decode_profile(
+        owner: &TopicOwner,
+        input: &[u8],
+    ) -> Result<(Self, Option<NonZeroU64>), TopicAccountingError> {
+        if input.get(4..6) != Some(&FINITE_USAGE_VERSION.to_be_bytes()) {
+            return Ok((Self::decode(owner, input)?, None));
+        }
+        let [generation, bytes, charges, limit] =
+            decode(USAGE_MAGIC, FINITE_USAGE_VERSION, &owner.usage_key(), input)?;
+        check_generation(owner, generation)?;
+        let limit = NonZeroU64::new(limit).ok_or(TopicAccountingError::CorruptRecord)?;
+        if bytes > limit.get() {
+            return Err(TopicAccountingError::CorruptRecord);
+        }
+        Ok((Self::new(bytes, charges)?, Some(limit)))
     }
 }
 
@@ -254,6 +290,7 @@ impl TopicCharge {
         self.check_location(id)?;
         Ok(encode(
             CHARGE_MAGIC,
+            VERSION,
             &owner.charge_key(id),
             [
                 owner.generation.get(),
@@ -270,7 +307,7 @@ impl TopicCharge {
         input: &[u8],
     ) -> Result<Self, TopicAccountingError> {
         let [generation, child_generation, bytes] =
-            decode(CHARGE_MAGIC, &owner.charge_key(id), input)?;
+            decode(CHARGE_MAGIC, VERSION, &owner.charge_key(id), input)?;
         check_generation(owner, generation)?;
         let bytes = NonZeroU64::new(bytes).ok_or(TopicAccountingError::CorruptRecord)?;
         let charge = Self::new(bytes, NonZeroU64::new(child_generation));
@@ -297,10 +334,10 @@ fn check_generation(owner: &TopicOwner, stored: u64) -> Result<(), TopicAccounti
     Ok(())
 }
 
-fn encode(magic: &[u8; 4], key: &[u8], fields: [u64; 3]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(HEADER_BYTES + 24 + DIGEST_BYTES);
+fn encode<const N: usize>(magic: &[u8; 4], version: u16, key: &[u8], fields: [u64; N]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(HEADER_BYTES + 8 * N + DIGEST_BYTES);
     bytes.extend_from_slice(magic);
-    bytes.extend_from_slice(&VERSION.to_be_bytes());
+    bytes.extend_from_slice(&version.to_be_bytes());
     for field in fields {
         bytes.extend_from_slice(&field.to_be_bytes());
     }
@@ -308,14 +345,19 @@ fn encode(magic: &[u8; 4], key: &[u8], fields: [u64; 3]) -> Vec<u8> {
     bytes
 }
 
-fn decode(magic: &[u8; 4], key: &[u8], bytes: &[u8]) -> Result<[u64; 3], TopicAccountingError> {
+fn decode<const N: usize>(
+    magic: &[u8; 4],
+    version: u16,
+    key: &[u8],
+    bytes: &[u8],
+) -> Result<[u64; N], TopicAccountingError> {
     let (data, digest) = bytes
         .split_last_chunk::<DIGEST_BYTES>()
         .ok_or(TopicAccountingError::CorruptRecord)?;
-    if data.len() != HEADER_BYTES + 24 || data.get(..4) != Some(magic) {
+    if data.len() != HEADER_BYTES + 8 * N || data.get(..4) != Some(magic) {
         return Err(TopicAccountingError::CorruptRecord);
     }
-    if data[4..6] != VERSION.to_be_bytes() {
+    if data[4..6] != version.to_be_bytes() {
         return Err(TopicAccountingError::UnsupportedVersion);
     }
     if digest != &checksum(key, data) {
