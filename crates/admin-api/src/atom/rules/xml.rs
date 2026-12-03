@@ -1,8 +1,6 @@
 //! Closed Atom entry/feed projection of existing domain rule representations.
-use domain::{
-    CorrelationFilter, DEFAULT_RULE_NAME, MAX_CORRELATION_VALUE_BYTES, RuleDefinition, RuleFilter,
-};
-use message_content::{Limits, Value, decode_value};
+use domain::{CorrelationFilter, DEFAULT_RULE_NAME, RuleDefinition, RuleFilter};
+use message_content::Value;
 use quick_xml::{
     Writer,
     events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event},
@@ -53,7 +51,11 @@ fn entry(w: &mut Output, rule: &RuleDefinition) -> Result<()> {
     start(
         w,
         "RuleDescription",
-        &[("xmlns", CONNECT), ("xmlns:i", XSI)],
+        &[
+            ("xmlns", CONNECT),
+            ("xmlns:i", XSI),
+            ("xml:space", "preserve"),
+        ],
     )?;
     match &rule.filter {
         RuleFilter::True => typed_sql(w, "Filter", "TrueFilter", "1=1")?,
@@ -101,16 +103,7 @@ fn correlation(w: &mut Output, filter: &CorrelationFilter) -> Result<()> {
     }
     start(w, "Properties", &[])?;
     for (name, encoded) in &filter.application_properties {
-        let value = decode_value(
-            encoded.as_bytes(),
-            Limits {
-                max_bytes: MAX_CORRELATION_VALUE_BYTES,
-                max_depth: 1,
-                max_nodes: 1,
-                max_work: MAX_CORRELATION_VALUE_BYTES + 16,
-            },
-        )
-        .map_err(|_| Refusal::Internal)?;
+        let value = encoded.decode_scalar().ok_or(Refusal::Internal)?;
         let (kind, value) = match value {
             Value::String(v) => ("x:string", v.text),
             Value::Int(v) => ("x:int", v.to_string()),

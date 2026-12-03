@@ -52,7 +52,9 @@ internal static class RuleReadControls
                 Enumerable.Range(1, 99).Select(index => FormattableString.Invariant($"r{index:000}")))
             && first.Skip(2).All(rule => rule.Filter is FalseRuleFilter && rule.Action is null),
             "rule list did not preserve the stored canonical order and filters");
-        Require(first[1].Filter is CorrelationRuleFilter correlation && correlation.Subject == "route<&>"
+        var correlation = (CorrelationRuleFilter)first[1].Filter;
+        Require(correlation.Subject == "route<&>" && correlation.MessageId == " \t"
+            && correlation.ApplicationProperties[" "] is string space && space == " \t"
             && correlation.ApplicationProperties["int"] is int i && i == 7
             && correlation.ApplicationProperties["long"] is long l && l == 7,
             "correlation XML did not preserve the stored scalar types");
@@ -72,6 +74,8 @@ internal static class RuleReadControls
             page_sizes = pages.Select(page => page.Values.Count).ToArray(),
             continuations = pages.Select(page => page.ContinuationToken).ToArray(),
             names = pages.SelectMany(page => page.Values).Select(rule => rule.Name).ToArray(),
+            correlation_message_id = correlation.MessageId,
+            correlation_space_value = correlation.ApplicationProperties[" "],
         }));
     }
 

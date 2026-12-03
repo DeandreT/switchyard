@@ -344,13 +344,17 @@ impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
             .admin_subscription(namespace, topic, subscription)
             .map_err(|_| Refusal::Internal)?
             .ok_or(Refusal::NotFound)?;
+        let mut rules = machine
+            .admin_rule_catalog(namespace, &member.path)
+            .map_err(|_| Refusal::Internal)?
+            .into_iter();
         match query {
-            RuleQuery::Get(name) => machine
-                .rule(namespace, &member.path, &name)
-                .map(|rule| rule.into_iter().collect()),
-            RuleQuery::List { skip, limit } => machine.rules(namespace, &member.path, skip, limit),
+            RuleQuery::Get(name) => Ok(rules.find(|rule| rule.name == name).into_iter().collect()),
+            RuleQuery::List { skip, limit } if (1..=domain::MAX_RULE_PAGE).contains(&limit) => {
+                Ok(rules.skip(skip as usize).take(limit as usize).collect())
+            }
+            RuleQuery::List { .. } => Err(Refusal::Invalid),
         }
-        .map_err(|_| Refusal::Internal)
     }
 
     fn admin_get(

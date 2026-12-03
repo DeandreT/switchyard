@@ -23,18 +23,27 @@ pub(super) type CheckedRule = (
 );
 
 impl<S: StateStore> StateMachine<S> {
-    /// Reads a named rule from the same checked catalog as enumeration.
-    pub fn rule(
+    /// Reads a checked subscription rule catalog for administration. Proves
+    /// scalar encoding before selecting any page; representability on a
+    /// specific wire protocol is the adapter's decision.
+    pub fn admin_rule_catalog(
         &self,
         namespace: &NamespaceName,
         subscription: &EntityPath,
-        name: &RuleName,
-    ) -> Result<Option<RuleDefinition>, BrokerError> {
+    ) -> Result<Vec<RuleDefinition>, BrokerError> {
         self.ensure_subscription(namespace, subscription)?;
-        Ok(self
-            .all_rules(namespace, subscription)?
-            .into_iter()
-            .find(|rule| rule.name == *name))
+        let rules = self.all_rules(namespace, subscription)?;
+        for rule in &rules {
+            if let RuleFilter::Correlation(filter) = &rule.filter
+                && filter
+                    .application_properties
+                    .values()
+                    .any(|value| value.decode_scalar().is_none())
+            {
+                return Err(BrokerError::EntityMetadataCorrupt);
+            }
+        }
+        Ok(rules)
     }
 
     /// Lists durable rules in canonical-name order.

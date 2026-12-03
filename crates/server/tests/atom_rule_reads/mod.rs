@@ -89,9 +89,11 @@ async fn seed(broker: &BrokerHandle, count: u32) {
                 |value| CorrelationValue::new(serde_amqp::to_vec(&value).unwrap()).unwrap();
             RuleFilter::Correlation(CorrelationFilter {
                 subject: Some("route<&>".into()),
+                message_id: Some(" \t".into()),
                 application_properties: [
                     ("int".into(), scalar(amqp::Value::Int(7))),
                     ("long".into(), scalar(amqp::Value::Long(7))),
+                    (" ".into(), scalar(amqp::Value::String(" \t".into()))),
                 ]
                 .into(),
                 ..CorrelationFilter::default()
@@ -204,8 +206,8 @@ async fn real_https_rule_reads_scope_errors_and_paging_do_not_mutate_fjall() {
         );
 
         assert_eq!(store.snapshot().unwrap(), before);
-        // Corrupt the selected catalog only after proving the wire did not
-        // change its image. A read must fail rather than return a partial page.
+        // Keep the outer rule valid and change a scalar outside the first
+        // page. Only malformed scalars should poison that earlier page.
         let ns = NamespaceName::new("tenant").unwrap();
         let subscription = EntityPath::new("orders")
             .unwrap()
@@ -214,8 +216,36 @@ async fn real_https_rule_reads_scope_errors_and_paging_do_not_mutate_fjall() {
         let key =
             keys::subscription_rule(&ns, &subscription, &RuleName::new("Z-Selected").unwrap());
         let value = store.get(&key).unwrap().unwrap();
+        let mut changed = domain::codec::rule::decode(&value).unwrap();
+        let with_scalar = |bytes| {
+            RuleFilter::Correlation(CorrelationFilter {
+                application_properties: [("value".into(), CorrelationValue::new(bytes).unwrap())]
+                    .into(),
+                ..CorrelationFilter::default()
+            })
+        };
+        changed.filter = with_scalar(serde_amqp::to_vec(&amqp::Value::Uint(7)).unwrap());
         store
-            .apply(WriteBatch::default().put(key.clone(), vec![255]))
+            .apply(
+                WriteBatch::default()
+                    .put(key.clone(), domain::codec::rule::encode(&changed).unwrap()),
+            )
+            .unwrap();
+        assert_eq!(
+            names(exchange(&client, port, "GET", &page, "member", "", "").await),
+            ["$Default", "r001"]
+        );
+        let reply = exchange(&client, port, "GET", &second, "member", "", "").await;
+        assert!(
+            reply.starts_with("HTTP/1.1 501 ") && reply.contains("<Error><Code>501</Code>"),
+            "{reply}"
+        );
+        changed.filter = with_scalar(vec![255]);
+        store
+            .apply(
+                WriteBatch::default()
+                    .put(key.clone(), domain::codec::rule::encode(&changed).unwrap()),
+            )
             .unwrap();
         let corrupt = store.snapshot().unwrap();
         let reply = exchange(&client, port, "GET", &page, "member", "", "").await;
