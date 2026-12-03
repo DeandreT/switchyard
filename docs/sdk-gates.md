@@ -85,6 +85,32 @@ external evidence storage with sufficient space: the runner sets `TMPDIR` below
 it, so isolated project/bin/obj, NuGet caches and CLI homes also stay there.
 Isolated SDK commands set `DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=false`.
 
+## Standalone Transactions
+
+The separate `--profile transactions` runs four ignored `amqp_dotnet_transactions`
+TCP cells. It uses the same two pins and retained SDK process checks as the
+data-plane matrix. Selectors are `declared_current_memory_tcp_transactions`,
+`declared_current_fjall_tcp_transactions`, `previous_memory_tcp_transactions`,
+and `previous_fjall_tcp_transactions`. It requires the fixture's explicitly
+installed loopback coordinator and the SDK's normal CBS authorization. TLS
+uses the TCP fixture's certificate-validation callback.
+
+```sh
+python3 crates/conformance/run-sdk-matrix.py --profile transactions --output /path/to/new-evidence
+```
+
+Each cell exercises same-queue commit of singular sends and peek-lock
+completion, checking both operations are provisional from a separate SDK
+connection. Scope-disposal rollback requires the pinned SDK's correlated
+discharge acknowledgment. Cross-queue operations and AMQP batch envelopes
+must return the expected broker refusal through the client. The native
+inspection checks original AMQP envelopes and the exact remaining messages
+before the broker is joined; Fjall also compares logical records after
+reopening. Both pins passed this profile on Memory and Fjall with the
+loopback TLS TCP listener. This covers the SDK workflow after the first
+ordinary peek-lock receive establishes its CBS grant. It does not exercise
+WSS, distributed transactions, or transaction API calls on topics or sessions.
+
 ## Bounded Diagnosis
 
 `SWITCHYARD_SDK_DIAGNOSTICS=1` records wall/elapsed timestamps, SDK events including

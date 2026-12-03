@@ -17,27 +17,37 @@ CELLS = {
     for backend in ("memory", "fjall")
     for transport in ("tcp", "wss")
 }
+TRANSACTION_CELLS = {
+    f"{pin}_{backend}_tcp_transactions": "amqp_dotnet_transactions"
+    for pin in ("declared_current", "previous")
+    for backend in ("memory", "fjall")
+}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cell", action="append", choices=CELLS, help="repeat to select; default all eight")
+    parser.add_argument("--profile", choices=("data", "transactions"), default="data")
+    parser.add_argument("--cell", action="append", choices=CELLS | TRANSACTION_CELLS,
+                        help="repeat to select; default all cells in the selected profile")
     parser.add_argument("--output", type=Path, required=True, help="new external evidence directory (also holds scratch)")
     parser.add_argument("--jobs", type=int, choices=(1, 2), default=2)
     parser.add_argument("--cargo-wrapper", type=Path, help="optional Bash build-lease launcher, taking Cargo arguments")
     args = parser.parse_args()
+    cells = TRANSACTION_CELLS if args.profile == "transactions" else CELLS
+    selected = set(args.cell or cells)
+    if selected - cells.keys():
+        parser.error("selected cell does not belong to the selected profile")
     if any(name in os.environ for name in ("SWITCHYARD_SDK_TEST_TIMER_LAG_MS", "SWITCHYARD_SDK_DIAG_DELAY_RECEIVE")):
         parser.error("deliberate delay probes cannot be recorded as matrix qualification; run their exact Cargo control separately")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     scratch = output / "tmp"
     scratch.mkdir()
-    selected = set(args.cell or CELLS)
     env = os.environ.copy()
     env.update(TMPDIR=str(scratch), DOTNET_ADD_GLOBAL_TOOLS_TO_PATH="false", DOTNET_PROCESSOR_COUNT="2")
     repository = Path(__file__).resolve().parents[2]
     rows = []
-    for cell, target in CELLS.items():
+    for cell, target in cells.items():
         if cell not in selected:
             rows.append(dict(cell=cell, outcome="unselected (ignored)"))
             continue

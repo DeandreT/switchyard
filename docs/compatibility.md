@@ -521,8 +521,9 @@ peek-locked deliveries. Await staging before discharging. A
 commit acknowledges the single serialized broker write; abort, expiry and
 control-link or connection closure discard undischarged work. Locks whose
 transaction did not commit remain subject to ordinary lock expiry.
-The server executable leaves this opt-in off. Pinned .NET SDK qualification
-is tracked separately in [#423](https://github.com/DeandreT/switchyard/issues/423).
+The server executable leaves this opt-in off. The [pinned .NET TCP gates](sdk-gates.md#standalone-transactions)
+exercise same-queue singular sends and peek-lock completion, scope rollback,
+and refusal of cross-queue sends and batch envelopes.
 
 ### Topic Integrity
 
