@@ -205,6 +205,9 @@ fn identity(entry: &AdminCatalogEntry) -> String {
         AdminCatalogEntry::Queue(value) => format!("q:{}", value.path),
         AdminCatalogEntry::Topic(value) => format!("t:{}", value.path),
         AdminCatalogEntry::Subscription(value) => format!("s:{}", value.path),
+        AdminCatalogEntry::FiniteTopic { .. } => {
+            panic!("ordinary catalog reads cannot project a selected finite topic")
+        }
     }
 }
 
