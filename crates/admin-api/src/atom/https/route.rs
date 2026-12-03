@@ -158,7 +158,10 @@ pub(super) fn profile(uri: &Uri, address: &Address, method: &Method) -> Result<P
     {
         return Ok(Profile::DefinitionDelete);
     }
-    if method == Method::PUT && matches!(address, Address::Entity(_)) && values.len() == 1 {
+    if method == Method::PUT
+        && matches!(address, Address::Entity(_) | Address::Subscription { .. })
+        && values.len() == 1
+    {
         return Ok(Profile::DefinitionWrite);
     }
     if collection || values.get("enrich").map(String::as_str) != Some("False") {

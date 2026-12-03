@@ -1,6 +1,6 @@
 # Ordinary subscription definition Get
 
-The opt-in Atom HTTPS listener installs one read-only adapter. A request must be
+The opt-in Atom HTTPS listener delegates subscription reads to a read-only adapter. A request must be
 HTTP/1.1 GET to `/topic/Subscriptions/name`, with `api-version=2021-05` or
 `api-version=2024-05` and explicit `enrich=False`. Each request requires offline
 JWT Manage covering the canonical subscription; namespace and parent-topic grants
@@ -30,10 +30,11 @@ than pretending to detect raw headers removed by Hyper. One request per TLS
 connection prevents a pipelined second request from dispatching. An empty request's
 Content-Type is not a document parser or another profile selector.
 
-All other requests delegate to the closed contract: queue/topic definition Get
-remains 501, collections and missing/True enrich runtime selectors remain 400,
-and writes remain 400. Rules/namespace routes stay unsupported with their existing
-scope checks. Unknown/duplicate query keys, unsupported versions and invalid
+This adapter handles only GET. The installed definition dispatcher separately
+supports the selected [subscription writes](atom-subscription-definitions.md).
+Collections and missing/True enrich runtime selectors remain 400.
+Rules/namespace routes stay unsupported with their existing scope checks.
+Unknown/duplicate query keys, unsupported versions and invalid
 canonical paths do not fall back to another profile. Keyword entity/subscription
 names `rules` and `subscriptions` retain their domain/structural meanings.
 
@@ -48,7 +49,7 @@ use `http://schemas.microsoft.com/netservices/2010/10/servicebus/connect`:
 | Child | Value and selected representability |
 | --- | --- |
 | LockDuration | Actual lock milliseconds as an exact XSD duration, 5,000..300,000 ms. |
-| RequiresSession | False, justified by the ordinary subscription/backing invariant, not coercion of session-aware state. |
+| RequiresSession | Actual stored creation mode: true for session-required subscriptions and false otherwise. |
 | DefaultMessageTimeToLive | Actual finite milliseconds, 1,000..922337203685477 ms; None uses explicit `P10675199DT2H48M5.4775807S`, the pinned client's unlimited TimeSpan.MaxValue sentinel. |
 | DeadLetteringOnMessageExpiration | Actual stored true/false, not a default substituted for false. |
 | DeadLetteringOnFilterEvaluationExceptions | Actual membership/profile true/false. |

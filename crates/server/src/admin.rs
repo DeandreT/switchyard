@@ -6,11 +6,13 @@ mod subscription_delete;
 use admin_api::{
     EntityBackend, EntityService, EntityTarget, ServiceError,
     atom::queue::{QueueBackend, QueueWrite},
+    atom::subscription::{SubscriptionBackend, SubscriptionWrite},
     atom::topic::{TopicBackend, TopicWrite},
 };
 use domain::{
     AdminCatalogCursor, AdminCatalogEntry, AdminCatalogKind, AdminCatalogPage, CommandKind,
-    CommandOutcome, EntityPath, NamespaceName, QueueConfig, TopicConfig,
+    CommandOutcome, EntityPath, NamespaceName, QueueConfig, SubscriptionConfig, SubscriptionName,
+    TopicConfig,
 };
 
 use crate::{BrokerHandle, SubmitError};
@@ -70,5 +72,18 @@ impl TopicBackend for BrokerHandle {
         write: TopicWrite,
     ) -> Result<TopicConfig, AdminError> {
         self.atom_topic_write(namespace, path, write).await
+    }
+}
+
+impl SubscriptionBackend for BrokerHandle {
+    async fn write_subscription(
+        &self,
+        namespace: NamespaceName,
+        topic: EntityPath,
+        name: SubscriptionName,
+        write: SubscriptionWrite,
+    ) -> Result<SubscriptionConfig, AdminError> {
+        self.atom_subscription_write(namespace, topic, name, write)
+            .await
     }
 }

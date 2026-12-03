@@ -57,6 +57,10 @@ impl<B: TopicBackend, C: BackendErrorClassifier<B::Error> + Clone> TopicDefiniti
         }
     }
 
+    pub(super) fn failure(&self, error: ServiceError<B::Error>) -> Refusal {
+        self.queue.failure(error)
+    }
+
     async fn put(&self, request: &AuthorizedRequest, path: &EntityPath) -> Result<Reply, Refusal> {
         let doc = parse_definition(request.body()).map_err(|_| Refusal::Invalid)?;
         let description = description(&doc).map_err(|_| Refusal::Invalid)?;

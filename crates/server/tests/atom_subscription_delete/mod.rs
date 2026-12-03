@@ -14,16 +14,17 @@ fn namespace() -> NamespaceName {
     NamespaceName::new("tenant").unwrap()
 }
 
-fn owner(store: impl StateStore, clock: impl Clock) -> Broker {
+pub(super) fn owner(store: impl StateStore, clock: impl Clock) -> Broker {
     Broker::spawn_with_admin_retirement(
         LocalProposer::new(StateMachine::new(store), clock),
         namespace(),
     )
 }
 
-async fn fixture(broker: Broker, backend: impl SubscriptionDeleteBackend) -> Fixture {
+pub(super) async fn fixture(broker: Broker, backend: impl SubscriptionDeleteBackend) -> Fixture {
     let ns = namespace();
-    let definitions = TopicDefinitions::new(ns.clone(), broker.handle(), classify_admin_error);
+    let definitions =
+        SubscriptionDefinitions::new(ns.clone(), broker.handle(), classify_admin_error);
     let queues = QueueDelete::new(ns.clone(), definitions, broker.handle());
     let handler = SubscriptionDelete::new(ns, queues, backend);
     let mut policy = admin_tls::policy();

@@ -12,6 +12,7 @@ local-primary-replies = ["message-content/local-primary-replies"]
 protected-index-fixture = ["dep:ring", "storage/namespace-envelope-fixture"]
 
 [dependencies]
+fjall.workspace = true
 message-content.workspace = true
 postcard.workspace = true
 regex-automata.workspace = true

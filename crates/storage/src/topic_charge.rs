@@ -4,19 +4,24 @@ use std::{ops::Deref, path::Path};
 
 use crate::{FjallStore, Key, StateStore, StorageError, StoreSnapshot, Value, WriteBatch};
 
-/// Owns a fresh-only format-5 directory. This boundary does not expose a
+/// Read access to a format-5 directory. This boundary does not expose a
 /// `StateStore`, ordinary writer, recovery adapter, or raw Fjall handle.
 #[derive(Debug)]
 pub struct TopicChargeFjallStore {
     inner: FjallStore,
 }
 
-/// The restricted write capability for one initially empty format-5 store.
-/// A populated directory cannot recover this capability through inspection.
+/// Restricted write custody for an initially empty format-5 store.
 ///
 /// ```compile_fail
 /// let mut store = storage::TopicChargeFjallStore::open("topic-data").unwrap();
 /// store.apply_accounting_batch(storage::WriteBatch::default()).unwrap();
+/// ```
+///
+/// ```compile_fail
+/// let _ = storage::TopicChargeFjallWriter::recover("topic-data", |_| {
+///     Ok::<_, storage::StorageError>(())
+/// });
 /// ```
 #[derive(Debug)]
 pub struct TopicChargeFjallWriter(TopicChargeFjallStore);
@@ -25,7 +30,19 @@ impl TopicChargeFjallStore {
     /// Opens for inspection only. Absent directories get an empty format
     /// marker; existing directories are never upgraded or made writable.
     pub fn open(directory: impl AsRef<Path>) -> Result<Self, StorageError> {
-        let inner = FjallStore::open_topic_charge(directory.as_ref())?;
+        Self::inspect(FjallStore::open_topic_charge(directory.as_ref())?)
+    }
+
+    /// Read-only inspection of an already-held native handle, without giving
+    /// the view any way to extract that handle or acquire write custody.
+    pub fn inspect_owned_native(
+        database: fjall::Database,
+        directory: &Path,
+    ) -> Result<Self, StorageError> {
+        Self::inspect(FjallStore::from_topic_charge_native(database, directory)?)
+    }
+
+    fn inspect(inner: FjallStore) -> Result<Self, StorageError> {
         for tag in 0xF0..=0xF3 {
             if !inner.scan_keys(&[tag], 1)?.is_empty() {
                 return Err(StorageError::CorruptMetadata {
@@ -58,6 +75,10 @@ impl TopicChargeFjallStore {
         self.inner.get(key)
     }
 
+    pub fn scan_keys(&self, prefix: &[u8], limit: usize) -> Result<Vec<Key>, StorageError> {
+        self.inner.scan_keys(prefix, limit)
+    }
+
     pub fn scan_from(
         &self,
         prefix: &[u8],
@@ -80,18 +101,24 @@ impl TopicChargeFjallWriter {
     /// Commits the explicit owner's fully validated domain and ledger batch.
     /// The caller owns validation of both, and retires on an ambiguous write.
     pub fn apply_accounting_batch(&mut self, batch: WriteBatch) -> Result<(), StorageError> {
+        Self::check_accounting_batch(&batch)?;
+        self.0.inner.apply(batch)
+    }
+
+    /// Checks the allowed physical tag range for a standalone accounting batch.
+    pub fn check_accounting_batch(batch: &WriteBatch) -> Result<(), StorageError> {
         for mutation in batch.mutations() {
             let key = match mutation {
                 crate::Mutation::Put { key, .. } | crate::Mutation::Delete { key } => key,
             };
-            if matches!(key.first(), Some(0x00..=0x11 | 0x15..=0x16)) {
+            if matches!(key.first(), Some(0x00..=0x11 | 0x14..=0x16)) {
                 continue;
             }
             return Err(StorageError::CorruptMetadata {
                 detail: "record is outside the topic accounting writer format".into(),
             });
         }
-        self.0.inner.apply(batch)
+        Ok(())
     }
 }
 

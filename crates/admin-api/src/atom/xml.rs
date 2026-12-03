@@ -58,8 +58,14 @@ pub(super) fn description<'a, 'input>(
 }
 
 pub(super) fn fields<'a>(description: Node<'a, '_>) -> Result<BTreeMap<&'a str, &'a str>, Error> {
+    scalar_fields(description.children())
+}
+
+pub(super) fn scalar_fields<'a, 'input: 'a>(
+    nodes: impl Iterator<Item = Node<'a, 'input>>,
+) -> Result<BTreeMap<&'a str, &'a str>, Error> {
     let mut fields = BTreeMap::new();
-    for field in description.children().filter(|node| !blank(*node)) {
+    for field in nodes.filter(|node| !blank(*node)) {
         if !field.is_element()
             || field.tag_name().namespace() != Some(CONNECT)
             || field.attributes().len() != 0
@@ -99,7 +105,7 @@ fn only_child<'a, 'input>(
     Ok(child)
 }
 
-fn blank(node: Node<'_, '_>) -> bool {
+pub(super) fn blank(node: Node<'_, '_>) -> bool {
     node.is_text() && node.text().is_some_and(|text| text.trim().is_empty())
 }
 
