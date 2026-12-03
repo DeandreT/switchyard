@@ -440,9 +440,9 @@ impl FixtureStore {
     pub fn release_protected_image(
         &mut self,
         image: ProtectedImage,
-    ) -> Result<(), (Error, ProtectedImage)> {
+    ) -> Result<(), Box<(Error, ProtectedImage)>> {
         self.release_image_pin(image.id)
-            .map_err(|error| (error, image))
+            .map_err(|error| Box::new((error, image)))
     }
 
     fn release_image_pin(&mut self, id: ImageId) -> Result<(), Error> {

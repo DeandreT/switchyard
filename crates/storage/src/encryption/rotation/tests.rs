@@ -126,7 +126,7 @@ fn interrupted_rotation_restore_and_retirement_preserve_order_and_key_epochs() {
         restored.retire_fixture_version(1),
         Err(Error::VersionInUse)
     ));
-    let (error, image) = restored.release_protected_image(image).unwrap_err();
+    let (error, image) = *restored.release_protected_image(image).unwrap_err();
     assert!(matches!(error, Error::Address));
     restored.activate_rotation(&keys).unwrap();
     restored
