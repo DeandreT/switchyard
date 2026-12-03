@@ -290,6 +290,17 @@ async fn opted_in_tls_lifecycle_checks_scope_and_persists_the_update_and_hide() 
             .code(),
         Code::PermissionDenied,
     );
+    let foreign_generation = wire::GetEntityGenerationRequest {
+        namespace: "other".into(),
+        ..generation.clone()
+    };
+    assert_eq!(
+        rpc.get_entity_generation(request(foreign_generation, &token))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied,
+    );
     let current = rpc
         .get_entity_generation(request(generation.clone(), &token))
         .await?
@@ -300,6 +311,7 @@ async fn opted_in_tls_lifecycle_checks_scope_and_persists_the_update_and_hide() 
     );
     let delete = wire::DeleteEntityRequest {
         namespace: "tenant".into(),
+        path: String::new(),
         kind: EntityKind::Subscription.into(),
         subscription_topic: Some("events".into()),
         subscription_name: Some("workers".into()),
