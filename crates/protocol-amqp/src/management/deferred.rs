@@ -14,7 +14,7 @@ use crate::{Broker, BrokerRejection};
 
 use super::{
     ASSOCIATED_LINK_NAME_PROPERTY, ConnectionManagement, ManagementResponse,
-    RequestResponseDeliveryRegistration, SESSION_ID, map_body, map_value, requested_session,
+    RequestResponseDeliveryRegistration, map_body, map_value, optional_session,
     session_lookup_response, string_map_value, string_property,
 };
 
@@ -56,17 +56,9 @@ pub(super) async fn receive_by_sequence_number<B: Broker>(
             "receiver-settle-mode must be uint 0 or 1",
         );
     };
-    let session = match optional_session(
-        message,
-        message_id.clone(),
-        tracking_id.clone(),
-        entity,
-        management,
-    )
-    .await
-    {
+    let session = match optional_session(message, entity, management).await {
         Ok(session) => session,
-        Err(response) => return response,
+        Err(error) => return session_lookup_response(message_id, tracking_id, error),
     };
 
     // Without a reply link its limit is unknown. Receive-and-delete would
@@ -437,16 +429,8 @@ pub(super) async fn update_disposition<B: Broker>(
             "exactly one lock token is required",
         );
     }
-    if let Err(response) = optional_session(
-        message,
-        message_id.clone(),
-        tracking_id.clone(),
-        entity,
-        management,
-    )
-    .await
-    {
-        return response;
+    if let Err(error) = optional_session(message, entity, management).await {
+        return session_lookup_response(message_id, tracking_id, error);
     }
 
     let link_name = message
@@ -515,22 +499,6 @@ pub(super) async fn update_disposition<B: Broker>(
             ManagementResponse::from_rejection(message_id, tracking_id, &rejection)
         }
     }
-}
-
-async fn optional_session(
-    message: &Message,
-    message_id: MessageId,
-    tracking_id: Option<String>,
-    entity: &EntityPath,
-    management: &ConnectionManagement,
-) -> Result<Option<super::SessionRegistration>, ManagementResponse> {
-    if map_value(&message.body, SESSION_ID).is_none() {
-        return Ok(None);
-    }
-    requested_session(message, entity, management)
-        .await
-        .map(Some)
-        .map_err(|error| session_lookup_response(message_id, tracking_id, error))
 }
 
 fn sequence_numbers(body: &Body) -> Option<Vec<SequenceNumber>> {

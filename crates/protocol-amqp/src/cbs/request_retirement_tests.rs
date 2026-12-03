@@ -116,7 +116,7 @@ async fn outer_request_panic_before_token_poll_stores_nothing_and_starts_no_ackn
         wire.request_message(&request(&token, 42), settled).await;
         wire.barrier().await;
         let fault = PumpFault::new(PumpPoint::RequestPrepared);
-        let mut serving = Box::pin(
+        let mut serving = std::pin::pin!(
             PUMP_FAULT.scope(
                 Arc::clone(&fault),
                 AssertUnwindSafe(serve_cbs_requests(receiver, Arc::clone(&authorization)))
@@ -161,7 +161,7 @@ async fn outer_request_panic_drains_begun_token_store_without_acknowledgement_or
         wire.request_message(&request(&token, 42), settled).await;
         wire.barrier().await;
         let fault = PumpFault::new(PumpPoint::RequestToken);
-        let mut serving = Box::pin(
+        let mut serving = std::pin::pin!(
             PUMP_FAULT.scope(
                 Arc::clone(&fault),
                 AssertUnwindSafe(serve_cbs_requests(receiver, Arc::clone(&authorization)))
@@ -217,7 +217,7 @@ async fn outer_request_panic_retains_cached_response_and_retires_routing_without
         wire.request_message(&request(&token, 42), settled).await;
         wire.barrier().await;
         let fault = PumpFault::new(PumpPoint::RequestResponse);
-        let mut serving = Box::pin(
+        let mut serving = std::pin::pin!(
             PUMP_FAULT.scope(
                 Arc::clone(&fault),
                 AssertUnwindSafe(serve_cbs_requests(receiver, Arc::clone(&authorization)))
@@ -266,7 +266,7 @@ async fn outer_request_panic_retains_cached_response_and_retires_routing_without
         wire.request_message(&request(&token, 42), false).await;
         wire.barrier().await;
         let fault = PumpFault::new(PumpPoint::RequestRouting);
-        let mut serving = Box::pin(
+        let mut serving = std::pin::pin!(
             PUMP_FAULT.scope(
                 Arc::clone(&fault),
                 AssertUnwindSafe(serve_cbs_requests(receiver, Arc::clone(&authorization)))
@@ -337,10 +337,10 @@ async fn request_owner_keeps_original_token_and_cached_packet_across_cancelled_f
         ),
         control.clone(),
     ));
-    pending_once(Box::pin(custody.token.as_mut().unwrap().observe()).as_mut()).await;
+    pending_once(std::pin::pin!(custody.token.as_mut().unwrap().observe())).await;
     assert!(control.started());
     for _ in 0..2 {
-        pending_once(Box::pin(custody.finish()).as_mut()).await;
+        pending_once(std::pin::pin!(custody.finish())).await;
         assert!(custody.token.is_some() && custody.token_packet.is_none());
         assert!(control.started() && control.is_retired());
         assert!(held.is_empty());
@@ -440,10 +440,10 @@ async fn panicked_original_is_terminal_and_keeps_metadata_without_a_fabricated_r
         },
         control,
     ));
-    pending_once(Box::pin(custody.token.as_mut().unwrap().observe()).as_mut()).await;
-    pending_once(Box::pin(custody.native.as_mut().unwrap().observe()).as_mut()).await;
+    pending_once(std::pin::pin!(custody.token.as_mut().unwrap().observe())).await;
+    pending_once(std::pin::pin!(custody.native.as_mut().unwrap().observe())).await;
     for _ in 0..2 {
-        pending_once(Box::pin(custody.finish()).as_mut()).await;
+        pending_once(std::pin::pin!(custody.finish())).await;
         assert!(custody.token.is_none() && custody.native.is_some());
         let packet = custody.token_packet.as_ref().unwrap();
         assert!(packet.started && packet.retired && packet.panicked && packet.result.is_none());
@@ -520,11 +520,11 @@ async fn actual_validated_token_store_and_raw_result_survive_cancelled_borrowed_
         TokenValidation::new(&authorization, &token, AUDIENCE, control.clone()),
         control.clone(),
     );
-    pending_once(Box::pin(original.observe()).as_mut()).await;
+    pending_once(std::pin::pin!(original.observe())).await;
     assert!(control.started() && !control.is_retired());
     assert!(held.is_empty());
     for _ in 0..2 {
-        pending_once(Box::pin(original.finish()).as_mut()).await;
+        pending_once(std::pin::pin!(original.finish())).await;
         assert!(control.started() && control.is_retired());
     }
     assert!(original.take_packet().is_none());
@@ -657,7 +657,7 @@ async fn actual_request_detach_drains_validated_token_store_without_a_new_acknow
     let held = authorization.grant_write_lock().await;
     wire.request_message(&request(&token, 42), false).await;
     wire.barrier().await;
-    let mut serving = Box::pin(serve_cbs_requests(receiver, Arc::clone(&authorization)));
+    let mut serving = std::pin::pin!(serve_cbs_requests(receiver, Arc::clone(&authorization)));
     pending_once(serving.as_mut()).await;
     assert!(held.is_empty());
     wire.detach().await;
@@ -711,7 +711,7 @@ async fn actual_full_seventeenth_route_and_missing_route_retire_without_relookup
         let token = signed_token("sender", "orders", expiry());
         wire.request_message(&request(&token, 42), false).await;
         wire.barrier().await;
-        let mut serving = Box::pin(serve_cbs_requests(receiver, Arc::clone(&authorization)));
+        let mut serving = std::pin::pin!(serve_cbs_requests(receiver, Arc::clone(&authorization)));
         pending_once(serving.as_mut()).await;
         let Performative::Disposition(accepted) = wire.control(1).await else {
             panic!("original diagnostic request acceptance")
@@ -772,7 +772,7 @@ async fn actual_selected_old_route_failure_never_retries_response_on_replacement
     let token = signed_token("sender", "orders", expiry());
     wire.request_message(&request(&token, 42), false).await;
     wire.barrier().await;
-    let mut serving = Box::pin(serve_cbs_requests(receiver, Arc::clone(&authorization)));
+    let mut serving = std::pin::pin!(serve_cbs_requests(receiver, Arc::clone(&authorization)));
     pending_once(serving.as_mut()).await;
     assert!(matches!(
         wire.control(1).await,
@@ -810,7 +810,7 @@ async fn healthy_pre_settled_token_request_preserves_correlated_reply_without_na
     let token = signed_token("listener", "orders", expiry());
     wire.request_message(&request(&token, 42), true).await;
     wire.barrier().await;
-    let mut serving = Box::pin(serve_cbs_requests(receiver, Arc::clone(&authorization)));
+    let mut serving = std::pin::pin!(serve_cbs_requests(receiver, Arc::clone(&authorization)));
     pending_once(serving.as_mut()).await;
     assert_response(
         timeout(WAIT, responses.recv()).await.unwrap().unwrap(),

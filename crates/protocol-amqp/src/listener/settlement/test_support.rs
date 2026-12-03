@@ -1405,7 +1405,7 @@ mod native_fixture_controls {
 
         // notify_waiters retained no permit: the sticky entered state must be
         // sufficient when the observer starts only after the writer's poll.
-        let mut reached = Box::pin(gate.reached());
+        let mut reached = std::pin::pin!(gate.reached());
         assert!(reached.as_mut().poll(&mut cx).is_ready());
     }
 
@@ -1416,7 +1416,7 @@ mod native_fixture_controls {
         let observer_wakes = Arc::new(WakeCount::default());
         let observer_waker = Waker::from(Arc::clone(&observer_wakes));
         let mut observer_cx = Context::from_waker(&observer_waker);
-        let mut reached = Box::pin(gate.reached());
+        let mut reached = std::pin::pin!(gate.reached());
         assert!(reached.as_mut().poll(&mut observer_cx).is_pending());
         assert_eq!(observer_wakes.0.load(Ordering::SeqCst), 0);
 

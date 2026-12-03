@@ -91,7 +91,7 @@ async fn injected_attachment_cleanup_poison_is_cached_before_actual_native_and_r
                     }),
                     polls: Arc::clone(&polls),
                 });
-                pending_once(Box::pin(custody.handoff.observe()).as_mut()).await;
+                pending_once(std::pin::pin!(custody.handoff.observe())).await;
                 assert_eq!(polls.load(Ordering::SeqCst), 1);
                 writes.hold();
                 let mut refusal = Box::pin(custody.start_refusal_for_test(
@@ -113,9 +113,11 @@ async fn injected_attachment_cleanup_poison_is_cached_before_actual_native_and_r
                 let held = management.session_write_lock().await;
                 let before = actor.store().snapshot().unwrap();
                 trigger.notify_one();
-                pending_once(
-                    Box::pin(custody.finish(&broker, &actor.namespace, &management)).as_mut(),
-                )
+                pending_once(std::pin::pin!(custody.finish(
+                    &broker,
+                    &actor.namespace,
+                    &management
+                )))
                 .await;
                 assert_cleanup_payload(&custody, &payload);
                 let packet = custody.packet.as_ref().unwrap();
@@ -127,12 +129,14 @@ async fn injected_attachment_cleanup_poison_is_cached_before_actual_native_and_r
                     timeout(WAIT, notice.observer()).await.unwrap();
                     notice.request();
                 } else {
-                    pending_once(Box::pin(notice.observer()).as_mut()).await;
+                    pending_once(std::pin::pin!(notice.observer())).await;
                 }
                 for _ in 0..2 {
-                    pending_once(
-                        Box::pin(custody.finish(&broker, &actor.namespace, &management)).as_mut(),
-                    )
+                    pending_once(std::pin::pin!(custody.finish(
+                        &broker,
+                        &actor.namespace,
+                        &management
+                    )))
                     .await;
                     assert_cleanup_payload(&custody, &payload);
                     assert_eq!(
@@ -158,15 +162,19 @@ async fn injected_attachment_cleanup_poison_is_cached_before_actual_native_and_r
                     &session_id(),
                 ));
                 drop(held);
-                pending_once(
-                    Box::pin(custody.finish(&broker, &actor.namespace, &management)).as_mut(),
-                )
+                pending_once(std::pin::pin!(custody.finish(
+                    &broker,
+                    &actor.namespace,
+                    &management
+                )))
                 .await;
                 actor.gate.reached(false).await;
                 for _ in 0..2 {
-                    pending_once(
-                        Box::pin(custody.finish(&broker, &actor.namespace, &management)).as_mut(),
-                    )
+                    pending_once(std::pin::pin!(custody.finish(
+                        &broker,
+                        &actor.namespace,
+                        &management
+                    )))
                     .await;
                     assert_cleanup_payload(&custody, &payload);
                     assert_eq!(release_holds(&actor), vec![accepted.hold()]);
@@ -236,7 +244,7 @@ async fn actual_attachment_native_cleanup_error_notifies_before_held_registry_an
             assert!(!notice.is_requested());
             wire.connection.stop();
             timeout(WAIT, wire.connection.shutdown()).await.unwrap().unwrap();
-            pending_once(Box::pin(custody.finish(&broker, &actor.namespace, &management)).as_mut()).await;
+            pending_once(std::pin::pin!(custody.finish(&broker, &actor.namespace, &management))).await;
             timeout(WAIT, notice.observer()).await.unwrap();
             assert!(matches!(custody.packet.as_ref().unwrap().step, Some(HandoffStep::Native(Err(EngineError::Stopped)))));
             let packet = custody.packet.as_ref().unwrap();
@@ -245,7 +253,7 @@ async fn actual_attachment_native_cleanup_error_notifies_before_held_registry_an
             assert!(matches!(custody.grant.as_ref(), Some(Ok(CommandOutcome::SessionAccepted(Some(actual)))) if actual.hold() == accepted.hold()));
             assert!(custody.cleanup_payload_for_test().is_none());
             for _ in 0..2 {
-                pending_once(Box::pin(custody.finish(&broker, &actor.namespace, &management)).as_mut()).await;
+                pending_once(std::pin::pin!(custody.finish(&broker, &actor.namespace, &management))).await;
                 assert!(writes.held.load(Ordering::SeqCst));
                 assert_eq!(held.get(LINK), Some(&registration));
                 assert!(release_holds(&actor).is_empty());
@@ -254,7 +262,7 @@ async fn actual_attachment_native_cleanup_error_notifies_before_held_registry_an
             }
             actor.gate.arm_put(domain::keys::session(&actor.namespace, &actor.entity, &session_id()));
             drop(held);
-            pending_once(Box::pin(custody.finish(&broker, &actor.namespace, &management)).as_mut()).await;
+            pending_once(std::pin::pin!(custody.finish(&broker, &actor.namespace, &management))).await;
             actor.gate.reached(false).await;
             actor.gate.release_all();
             timeout(WAIT, custody.finish(&broker, &actor.namespace, &management)).await.unwrap();
@@ -316,9 +324,11 @@ async fn injected_attachment_unregister_poison_keeps_ready_hold_and_replacement_
                     &session_id(),
                 ));
                 let before = actor.store().snapshot().unwrap();
-                pending_once(
-                    Box::pin(custody.finish(&broker, &actor.namespace, &management)).as_mut(),
-                )
+                pending_once(std::pin::pin!(custody.finish(
+                    &broker,
+                    &actor.namespace,
+                    &management
+                )))
                 .await;
                 if after {
                     assert!(!notice.is_requested());
@@ -330,18 +340,22 @@ async fn injected_attachment_unregister_poison_keeps_ready_hold_and_replacement_
                     assert_cleanup_payload(&custody, &payload);
                 }
                 drop(held);
-                pending_once(
-                    Box::pin(custody.finish(&broker, &actor.namespace, &management)).as_mut(),
-                )
+                pending_once(std::pin::pin!(custody.finish(
+                    &broker,
+                    &actor.namespace,
+                    &management
+                )))
                 .await;
                 actor.gate.reached(false).await;
                 timeout(WAIT, notice.observer()).await.unwrap();
                 assert_cleanup_payload(&custody, &payload);
                 let terminal_polls = polls.load(Ordering::SeqCst);
                 for _ in 0..2 {
-                    pending_once(
-                        Box::pin(custody.finish(&broker, &actor.namespace, &management)).as_mut(),
-                    )
+                    pending_once(std::pin::pin!(custody.finish(
+                        &broker,
+                        &actor.namespace,
+                        &management
+                    )))
                     .await;
                     assert_cleanup_payload(&custody, &payload);
                     assert_eq!(polls.load(Ordering::SeqCst), terminal_polls);
@@ -366,9 +380,11 @@ async fn injected_attachment_unregister_poison_keeps_ready_hold_and_replacement_
                 }
                 actor.gate.release(false);
                 actor.gate.reached(true).await;
-                pending_once(
-                    Box::pin(custody.finish(&broker, &actor.namespace, &management)).as_mut(),
-                )
+                pending_once(std::pin::pin!(custody.finish(
+                    &broker,
+                    &actor.namespace,
+                    &management
+                )))
                 .await;
                 assert_cleanup_payload(&custody, &payload);
                 actor.gate.release(true);
@@ -577,7 +593,7 @@ async fn captured_attachment_release_rejections_do_not_notify_or_destroy_replace
                 }
                 assert!(custody.cleanup_payload_for_test().is_none());
                 assert!(!notice.is_requested());
-                pending_once(Box::pin(notice.observer()).as_mut()).await;
+                pending_once(std::pin::pin!(notice.observer())).await;
                 management.unregister_session(&old_registration).await;
                 assert_eq!(management.registered_session_owner(LINK).await, Some(registration));
                 assert_eq!(actor.store().snapshot().unwrap(), before);
@@ -707,7 +723,7 @@ async fn attachment_native_and_primary_priority_survive_cleanup_poison_and_repor
             assert!(matches!(timeout(WAIT, observed.as_mut()).await.unwrap(), Ok(Ok(()))));
             assert_eq!(diagnostics.load(Ordering::SeqCst), 1, "caught report callback was actually reached");
             assert!(!notice.is_requested());
-            pending_once(Box::pin(notice.observer()).as_mut()).await;
+            pending_once(std::pin::pin!(notice.observer())).await;
             drop(observed);
             drop(original);
             let independent = wire.begin(2).await;
@@ -818,7 +834,7 @@ async fn qualified_cached_attachment_native_error_is_not_new_cleanup_notice() {
                         timeout(WAIT, notice.observer()).await.unwrap();
                         notice.request();
                     } else {
-                        pending_once(Box::pin(notice.observer()).as_mut()).await;
+                        pending_once(std::pin::pin!(notice.observer())).await;
                     }
                     for _ in 0..2 {
                         timeout(WAIT, custody.finish(&broker, &actor.namespace, &management))
@@ -884,7 +900,7 @@ async fn qualified_cached_attachment_native_error_is_not_new_cleanup_notice() {
                 assert!(custody.cleanup_payload_for_test().is_none());
                 assert_eq!(polls.load(Ordering::SeqCst), 1);
                 assert!(!notice.is_requested());
-                pending_once(Box::pin(notice.observer()).as_mut()).await;
+                pending_once(std::pin::pin!(notice.observer())).await;
                 assert!(Arc::ptr_eq(
                     original_panic.downcast_ref::<Arc<str>>().unwrap(),
                     &payload,

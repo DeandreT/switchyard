@@ -357,7 +357,10 @@ async fn actual_request_cleanup_fault(durable: bool) {
         wire.detach().await;
         // Cancel observers of the same whole pump, not its retained original.
         for _ in 0..2 {
-            pending_once(Box::pin(tokio::task::unconstrained(original.as_mut())).as_mut()).await;
+            pending_once(std::pin::pin!(tokio::task::unconstrained(
+                original.as_mut()
+            )))
+            .await;
             assert!(!notice.is_requested());
         }
         if !after {
@@ -493,13 +496,9 @@ async fn qualified_actual_request_poison_stops_begun_ack_or_reject_without_relea
             assert!(native_control.started());
             assert!(!notice.is_requested());
             for _ in 0..2 {
-                pending_once(
-                    Box::pin(tokio::task::unconstrained(custody.finish_with_retirement(
-                        receiver.on_detach_owned(),
-                        Some(&notice),
-                    )))
-                    .as_mut(),
-                )
+                pending_once(std::pin::pin!(tokio::task::unconstrained(
+                    custody.finish_with_retirement(receiver.on_detach_owned(), Some(&notice),)
+                )))
                 .await;
                 assert!(custody.request_packet.is_none() && custody.native_packet.is_none());
                 assert!(!notice.is_requested());
