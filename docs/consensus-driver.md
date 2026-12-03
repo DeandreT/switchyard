@@ -9,7 +9,8 @@ consistent reads, or enable production startup.
 
 The separate [committed application mode](consensus-application.md) reuses this
 private event owner through an explicit `ApplicationOwner`; the ordinary driver
-contract described here remains F2-only with actual applied zero.
+contract described here remains F2-only with actual applied zero. The
+[primary API](consensus-primary.md) builds on committed application mode.
 
 ## Construction And Authority
 

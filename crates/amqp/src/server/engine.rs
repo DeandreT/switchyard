@@ -11,8 +11,8 @@ use incoming::receive_transfer;
 pub(super) use sending_credit::SendingCredit;
 
 pub(super) use link_flow::acknowledge_drain;
-pub(super) use link_flow::{LinkDrain, apply_flow};
-use link_flow::{complete_zero_credit_drain, publish_credit, release_credit, reserve_credit};
+pub(super) use link_flow::{LinkDrain, apply_flow, discard_pending_echoes};
+use link_flow::{finish_sending_flow, release_credit, reserve_credit};
 pub(super) use session_flow::OutgoingWindow;
 
 pub(super) enum Command {
@@ -316,7 +316,12 @@ pub(super) async fn run_connection<W>(
                     }
                     frame = frames.recv() => {
                         let Some(frame) = frame else { break };
-                        let Ok(frame) = frame else { break };
+                        let Ok(mut frame) = frame else { break };
+                        if closing_reply.is_some()
+                            && let Frame::Amqp { performative: Some(Performative::Flow(flow)), .. } = &mut frame
+                        {
+                            flow.echo = false;
+                        }
                         match handle_frame(
                             frame,
                             &mut writer,
@@ -548,6 +553,7 @@ pub(in crate::server) async fn apply_session_flow<W: AsyncWrite + Unpin>(
         return Ok(());
     };
     session.outgoing.update(&flow)?;
+    let session_echo = flow.handle.is_none() && flow.echo;
     apply_flow(channel, flow, writer, sessions, remote_max_frame_size).await?;
     // Link hints cached before AcceptLink are replayed by apply_flow alone;
     // replaying their older session acknowledgement would rewind peer state.
@@ -559,6 +565,9 @@ pub(in crate::server) async fn apply_session_flow<W: AsyncWrite + Unpin>(
     handles.sort_unstable();
     for handle in handles {
         flush_sends(channel, handle, session, writer, remote_max_frame_size).await?;
+    }
+    if session_echo {
+        link_flow::write_echo(writer, channel, incoming::session_flow(session)).await?;
     }
     Ok(())
 }
@@ -944,6 +953,7 @@ async fn handle_command<W: AsyncWrite + Unpin>(
         Command::Close { error, reply } => {
             write_amqp(writer, 0, Performative::Close(Close { error }), Vec::new()).await?;
             writer.flush().await?;
+            discard_pending_echoes(sessions);
             return Ok(CommandAction::Closing(reply));
         }
     }
@@ -966,14 +976,11 @@ pub(super) async fn flush_sends<W: AsyncWrite + Unpin>(
                 .queued
                 .front()
                 .is_some_and(|queued| queued.reservation.is_some());
-            if !front_is_reserved && !link.progress.can_reserve(link.credit_reservations.len()) {
-                publish_credit(link);
-                complete_zero_credit_drain(channel, handle, session, writer).await?;
-                return Ok(());
-            }
-            if link.queued.is_empty() || !session.outgoing.has_capacity() {
-                publish_credit(link);
-                return Ok(());
+            if (!front_is_reserved && !link.progress.can_reserve(link.credit_reservations.len()))
+                || link.queued.is_empty()
+                || !session.outgoing.has_capacity()
+            {
+                break;
             }
             let queued = link
                 .queued
@@ -1033,8 +1040,7 @@ pub(super) async fn flush_sends<W: AsyncWrite + Unpin>(
             }));
         }
         if !session.outgoing.has_capacity() {
-            publish_credit(link);
-            return Ok(());
+            break;
         }
         let sending = link
             .transmitting
@@ -1104,6 +1110,7 @@ pub(super) async fn flush_sends<W: AsyncWrite + Unpin>(
             }
         }
     }
+    finish_sending_flow(channel, handle, session, writer).await
 }
 
 /// Ends a sending link whose next delivery exceeds the peer's limit, the same

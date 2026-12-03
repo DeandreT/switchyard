@@ -822,7 +822,8 @@ async fn drive_client<W: AsyncWrite + Unpin>(
                         }
                         Ok(false)
                     }
-                    Performative::Flow(flow) => {
+                    Performative::Flow(mut flow) => {
+                        flow.echo &= closing.is_none();
                         engine::apply_session_flow(
                             channel,
                             flow,
@@ -1182,6 +1183,7 @@ async fn drive_client<W: AsyncWrite + Unpin>(
                         result
                     }
                     ClientCommand::Close { reply } => {
+                        engine::discard_pending_echoes(&mut sessions);
                         closing = Some(reply);
                         write_amqp(
                             &mut writer,
