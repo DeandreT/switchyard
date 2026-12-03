@@ -275,8 +275,12 @@ fn restore_patch(patch: Items<Entry>) -> Vec<OverlayProperty> {
 
 impl Proposal {
     pub(super) fn capture(value: &DurableProposal) -> Result<Self, Error> {
+        Self::capture_kind(value, &value.command.kind)
+    }
+
+    pub(super) fn capture_kind(value: &DurableProposal, kind: &CommandKind) -> Result<Self, Error> {
         let mut budget = CopyBudget(0);
-        let kind = match &value.command.kind {
+        let kind = match kind {
             CommandKind::SendContent { content } => Kind::Send(budget.content(content)?),
             CommandKind::SendContentBatch { messages } => Kind::SendBatch(Items(
                 messages

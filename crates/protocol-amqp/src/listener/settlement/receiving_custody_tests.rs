@@ -387,7 +387,7 @@ impl Broker for ReleaseGateBroker {
         kind: CommandKind,
     ) -> Result<CommandOutcome, BrokerRejection> {
         let release = matches!(kind, CommandKind::ReleaseSession { .. });
-        let complete = matches!(kind, CommandKind::Complete { .. });
+        let complete = is_complete(&kind);
         let result = self.actual.submit_bound(binding, kind).await;
         if complete && self.panic_complete {
             panic!("secondary-worker-panic");
@@ -710,9 +710,7 @@ async fn cancelled_outer_cleanup_adopts_the_same_ready_native_packet_and_origina
                     .lock()
                     .unwrap()
                     .iter()
-                    .filter(|entry| {
-                        !entry.returned && matches!(entry.kind, CommandKind::Complete { .. })
-                    })
+                    .filter(|entry| !entry.returned && is_complete(&entry.kind))
                     .cloned()
                     .collect();
                 assert_eq!(submissions.len(), 1);
@@ -783,9 +781,13 @@ async fn actual_primary_panic_wins_secondary_worker_panic_and_stale_session_rele
             actor.gate.release_all();
             timeout(WAIT, async {
                 loop {
-                    if actor.log.lock().unwrap().iter().any(|entry| {
-                        entry.returned && matches!(entry.kind, CommandKind::Complete { .. })
-                    }) {
+                    if actor
+                        .log
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|entry| entry.returned && is_complete(&entry.kind))
+                    {
                         break;
                     }
                     tokio::task::yield_now().await;

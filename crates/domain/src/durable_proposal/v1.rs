@@ -421,6 +421,10 @@ impl CopyBudget {
 
 impl Proposal {
     pub(super) fn capture(value: &DurableProposal) -> Result<Self, Error> {
+        Self::capture_kind(value, &value.command.kind)
+    }
+
+    pub(super) fn capture_kind(value: &DurableProposal, kind: &CommandKind) -> Result<Self, Error> {
         let mut budget = CopyBudget(0);
         let authority = match value.binding.as_ref() {
             None => Authority::Unbound,
@@ -445,7 +449,7 @@ impl Proposal {
                 namespace: budget.string(value.command.namespace.as_str())?,
                 entity: budget.string(value.command.entity.as_str())?,
                 issued_at: value.command.issued_at.as_millis(),
-                kind: Kind::capture(&value.command.kind, &mut budget)?,
+                kind: Kind::capture(kind, &mut budget)?,
             },
         })
     }
@@ -667,7 +671,8 @@ impl Kind {
             | CommandKind::DeadLetterWithPatch { .. }
             | CommandKind::CreateRuleWithAction { .. }
             | CommandKind::BeginEntityRetirement
-            | CommandKind::ContinueEntityRetirement { .. } => {
+            | CommandKind::ContinueEntityRetirement { .. }
+            | CommandKind::SessionDelivery(_) => {
                 return Err(Error::UnsupportedCommandVersion(1));
             }
         })
