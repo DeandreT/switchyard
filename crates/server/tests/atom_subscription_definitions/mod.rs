@@ -189,7 +189,8 @@ fn assert_filtered_rule(
         .unwrap();
     assert_eq!(rules.len(), 1);
     let rule = &rules[0];
-    assert_eq!(rule.name.display_name(), "$Default");
+    assert_eq!(rule.name, default);
+    assert_eq!(rule.name.display_name(), domain::DEFAULT_RULE_NAME);
     assert_eq!(
         rule.filter,
         RuleFilter::Sql(SqlRuleFilter::new(WEST_FILTER))

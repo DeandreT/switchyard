@@ -1,7 +1,4 @@
-use domain::{
-    DEFAULT_RULE_NAME, QueueTimeToLiveUpdate, SqlRuleFilter, SubscriptionConfig,
-    SubscriptionConfigUpdate,
-};
+use domain::{QueueTimeToLiveUpdate, SqlRuleFilter, SubscriptionConfig, SubscriptionConfigUpdate};
 use roxmltree::Node;
 
 use super::SubscriptionWrite;
@@ -97,7 +94,7 @@ fn initial_filter(rule: Node<'_, '_>) -> Result<Option<SqlRuleFilter>, Error> {
         || !name.has_tag_name((CONNECT, "Name"))
         || name.attributes().len() != 0
         || !name.children().all(|node| node.is_text())
-        || name.text() != Some(DEFAULT_RULE_NAME)
+        || name.text() != Some("$Default")
     {
         return Err(Error::Invalid);
     }
