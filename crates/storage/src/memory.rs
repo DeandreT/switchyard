@@ -77,4 +77,17 @@ impl StateStore for MemoryStore {
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect())
     }
+
+    fn scan_keys(&self, prefix: &[u8], limit: usize) -> Result<Vec<Key>, StorageError> {
+        let entries = self
+            .entries
+            .read()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        Ok(entries
+            .range(prefix.to_vec()..)
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .take(limit)
+            .map(|(key, _)| key.clone())
+            .collect())
+    }
 }

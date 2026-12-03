@@ -1,0 +1,385 @@
+//! A generation-scoped cleanup job over exact, already hidden keyspaces.
+
+use serde::{Deserialize, Serialize};
+use storage::{StateStore, WriteBatch};
+
+use crate::{
+    BrokerError, Command, CommandOutcome, EntityBinding, EntityPath, MAX_TOPIC_SUBSCRIPTIONS,
+    NamespaceName, QueueCounters, SubscriptionName, codec, identifier::SUBSCRIPTION_PATH_SEGMENT,
+    keys,
+};
+
+use super::{
+    AdminCatalogError, StateMachine,
+    incarnations::{Kind, Record, owner_kind_matches},
+};
+
+/// Maximum opaque runtime and rule keys deleted by one continuation.
+pub const MAX_RETIREMENT_KEYS: u32 = 64;
+// Larger than the longest canonical runtime key: namespace, internal path,
+// deadline and a 128-scalar UTF-8 duplicate identifier.
+const MAX_CLEANUP_KEY_BYTES: usize = 1024;
+const MAX_JOB_BYTES: usize = 2048;
+
+/// Tag 14, V1. Only a topic job owns children, in membership key order.
+#[derive(Deserialize, Serialize)]
+struct Job {
+    generation: u64,
+    children: Vec<Child>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Child {
+    name: SubscriptionName,
+    generation: u64,
+}
+
+impl<S: StateStore> StateMachine<S> {
+    /// Recovers the generation of an exact in-progress job, without Clock.
+    /// The state machine's usual external writer exclusion applies.
+    pub fn retirement_generation(
+        &self,
+        namespace: &NamespaceName,
+        owner: &EntityPath,
+    ) -> Result<Option<u64>, BrokerError> {
+        Ok(self
+            .retirement_job(namespace, owner)?
+            .map(|(job, _)| job.generation))
+    }
+
+    pub(super) fn begin_retirement(
+        &self,
+        command: &Command,
+        binding: &EntityBinding,
+        batch: &mut WriteBatch,
+    ) -> Result<CommandOutcome, BrokerError> {
+        let namespace = &command.namespace;
+        let owner = &command.entity;
+        let kind = binding.kind().into();
+        let generation = binding.generation();
+        let mut children = Vec::new();
+        let source = self.counter_exists(namespace, owner)?;
+        match kind {
+            Kind::Queue => {
+                self.admin_queue(namespace, owner)
+                    .map_err(catalog_error)?
+                    .ok_or(BrokerError::EntityMetadataCorrupt)?;
+            }
+            Kind::Subscription => {
+                let (topic, name) = parent_and_name(owner)?;
+                self.admin_subscription(namespace, &topic, &name)
+                    .map_err(catalog_error)?
+                    .ok_or(BrokerError::EntityMetadataCorrupt)?;
+                batch.push_delete(keys::topic_subscription(namespace, &topic, &name));
+            }
+            Kind::Topic => {
+                self.admin_topic(namespace, owner)
+                    .map_err(catalog_error)?
+                    .ok_or(BrokerError::EntityMetadataCorrupt)?;
+                if let Some(key) = self
+                    .store
+                    .scan_keys(&keys::child_retirement_prefix(namespace, owner), 1)?
+                    .into_iter()
+                    .next()
+                {
+                    let (child_namespace, entity) = keys::retirement_key_parts(&key)
+                        .ok_or(BrokerError::EntityMetadataCorrupt)?;
+                    if &child_namespace != namespace
+                        || !owner_kind_matches(&entity, Kind::Subscription)
+                    {
+                        return Err(BrokerError::EntityMetadataCorrupt);
+                    }
+                    return Ok(CommandOutcome::EntityRetirementWaitingForSubscription { entity });
+                }
+                let members = self.store.scan_keys(
+                    &keys::topic_subscription_prefix(namespace, owner),
+                    MAX_TOPIC_SUBSCRIPTIONS + 1,
+                )?;
+                if members.len() > MAX_TOPIC_SUBSCRIPTIONS {
+                    return Err(BrokerError::TopicTopologyCorrupt);
+                }
+                for key in members {
+                    let (member_namespace, topic, name) = keys::catalog_subscription_parts(&key)
+                        .ok_or(BrokerError::TopicTopologyCorrupt)?;
+                    if &member_namespace != namespace || &topic != owner {
+                        return Err(BrokerError::TopicTopologyCorrupt);
+                    }
+                    self.admin_subscription(namespace, owner, &name)
+                        .map_err(catalog_error)?
+                        .ok_or(BrokerError::TopicTopologyCorrupt)?;
+                    let child = owner.subscription(&name)?;
+                    let head = self
+                        .owner_head(namespace, &child)?
+                        .ok_or(BrokerError::EntityMetadataCorrupt)?;
+                    self.hide_owner(
+                        namespace,
+                        &child,
+                        Kind::Subscription,
+                        head.generation,
+                        source,
+                        batch,
+                    )?;
+                    batch.push_delete(key);
+                    children.push(Child {
+                        name,
+                        generation: head.generation,
+                    });
+                }
+            }
+        }
+        let source = if kind == Kind::Subscription {
+            let (topic, _) = parent_and_name(owner)?;
+            self.counter_exists(namespace, &topic)?
+        } else {
+            source
+        };
+        self.hide_owner(namespace, owner, kind, generation, source, batch)?;
+        let raw = codec::encode(&Job {
+            generation,
+            children,
+        })?;
+        if raw.len() > MAX_JOB_BYTES {
+            return Err(BrokerError::EntityMetadataCorrupt);
+        }
+        batch.push_put(keys::entity_retirement(namespace, owner), raw);
+        Ok(CommandOutcome::EntityRetirementStarted { generation })
+    }
+
+    fn hide_owner(
+        &self,
+        namespace: &NamespaceName,
+        owner: &EntityPath,
+        kind: Kind,
+        generation: u64,
+        source_counter: bool,
+        batch: &mut WriteBatch,
+    ) -> Result<(), BrokerError> {
+        if self
+            .store
+            .get(&keys::entity_retirement(namespace, owner))?
+            .is_some()
+        {
+            return Err(BrokerError::EntityMetadataCorrupt);
+        }
+        self.check_frontiers(namespace, owner, source_counter)?;
+        if kind == Kind::Topic {
+            batch.push_delete(keys::topic_config(namespace, owner));
+        } else {
+            let shadow = owner.dead_letter_queue()?;
+            self.check_frontiers(namespace, &shadow, source_counter)?;
+            batch.push_delete(keys::queue_config(namespace, owner));
+            batch.push_delete(keys::queue_config(namespace, &shadow));
+        }
+        batch.push_put(
+            keys::entity_metadata(namespace, owner),
+            codec::encode(&Record {
+                generation,
+                kind,
+                retired: true,
+            })?,
+        );
+        Ok(())
+    }
+
+    pub(super) fn continue_retirement(
+        &self,
+        command: &Command,
+        generation: u64,
+        batch: &mut WriteBatch,
+    ) -> Result<CommandOutcome, BrokerError> {
+        let namespace = &command.namespace;
+        let owner = &command.entity;
+        let (job, kind) = self
+            .retirement_job(namespace, owner)?
+            .ok_or(BrokerError::StaleEntityBinding)?;
+        if generation != job.generation {
+            return Err(BrokerError::StaleEntityBinding);
+        }
+        let mut deleted = 0;
+        self.purge_owner(namespace, owner, kind, batch, &mut deleted)?;
+        for child in job.children {
+            if deleted == MAX_RETIREMENT_KEYS {
+                break;
+            }
+            let path = owner.subscription(&child.name)?;
+            let head = self.hidden_head(namespace, &path, child.generation)?;
+            if head.kind != Kind::Subscription
+                || self
+                    .store
+                    .get(&keys::entity_retirement(namespace, &path))?
+                    .is_some()
+            {
+                return Err(BrokerError::EntityMetadataCorrupt);
+            }
+            self.purge_owner(namespace, &path, Kind::Subscription, batch, &mut deleted)?;
+        }
+        let complete = deleted < MAX_RETIREMENT_KEYS;
+        if complete {
+            batch.push_delete(keys::entity_retirement(namespace, owner));
+        }
+        Ok(CommandOutcome::EntityRetirementProgress { deleted, complete })
+    }
+
+    fn retirement_job(
+        &self,
+        namespace: &NamespaceName,
+        owner: &EntityPath,
+    ) -> Result<Option<(Job, Kind)>, BrokerError> {
+        let Some(raw) = self.store.get(&keys::entity_retirement(namespace, owner))? else {
+            return Ok(None);
+        };
+        if raw.len() > MAX_JOB_BYTES {
+            return Err(BrokerError::EntityMetadataCorrupt);
+        }
+        let job: Job = codec::decode(&raw).map_err(|_| BrokerError::EntityMetadataCorrupt)?;
+        let head = self.hidden_head(namespace, owner, job.generation)?;
+        if job.children.len() > MAX_TOPIC_SUBSCRIPTIONS
+            || (head.kind != Kind::Topic && !job.children.is_empty())
+            || job.children.iter().any(|child| child.generation == 0)
+            || job
+                .children
+                .windows(2)
+                .any(|pair| pair[0].name >= pair[1].name)
+            || codec::encode(&job)? != raw
+        {
+            return Err(BrokerError::EntityMetadataCorrupt);
+        }
+        Ok(Some((job, head.kind)))
+    }
+
+    fn hidden_head(
+        &self,
+        namespace: &NamespaceName,
+        owner: &EntityPath,
+        generation: u64,
+    ) -> Result<Record, BrokerError> {
+        let head = self
+            .owner_head(namespace, owner)?
+            .ok_or(BrokerError::EntityMetadataCorrupt)?;
+        if !head.retired || head.generation != generation || !owner_kind_matches(owner, head.kind) {
+            return Err(BrokerError::EntityMetadataCorrupt);
+        }
+        self.admin_absent(namespace, owner).map_err(catalog_error)?;
+        if head.kind == Kind::Subscription {
+            let (topic, name) = parent_and_name(owner)?;
+            if self
+                .store
+                .get(&keys::topic_subscription(namespace, &topic, &name))?
+                .is_some()
+            {
+                return Err(BrokerError::EntityMetadataCorrupt);
+            }
+        }
+        Ok(head)
+    }
+
+    fn purge_owner(
+        &self,
+        namespace: &NamespaceName,
+        owner: &EntityPath,
+        kind: Kind,
+        batch: &mut WriteBatch,
+        deleted: &mut u32,
+    ) -> Result<(), BrokerError> {
+        for prefix in cleanup_prefixes(namespace, owner, kind)? {
+            let budget = MAX_RETIREMENT_KEYS - *deleted;
+            if budget == 0 {
+                break;
+            }
+            for key in self.store.scan_keys(&prefix, budget as usize)? {
+                if key.len() > MAX_CLEANUP_KEY_BYTES {
+                    return Err(BrokerError::MalformedIndexKey);
+                }
+                batch.push_delete(key);
+                *deleted += 1;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn require_retirement_empty(
+        &self,
+        namespace: &NamespaceName,
+        owner: &EntityPath,
+        previous_kind: Kind,
+    ) -> Result<(), BrokerError> {
+        self.admin_absent(namespace, owner).map_err(catalog_error)?;
+        for prefix in cleanup_prefixes(namespace, owner, previous_kind)? {
+            if !self.store.scan_keys(&prefix, 1)?.is_empty() {
+                return Err(BrokerError::EntityMetadataCorrupt);
+            }
+        }
+        self.counter_exists(namespace, owner)?;
+        self.counter_exists(namespace, &owner.dead_letter_queue()?)?;
+        Ok(())
+    }
+
+    fn check_frontiers(
+        &self,
+        namespace: &NamespaceName,
+        entity: &EntityPath,
+        source: bool,
+    ) -> Result<(), BrokerError> {
+        let local = self.counter_exists(namespace, entity)?;
+        for prefix in keys::retirement_runtime(namespace, entity) {
+            if keys::missing_retirement_frontier(&prefix, source, local)
+                && !self.store.scan_keys(&prefix, 1)?.is_empty()
+            {
+                return Err(BrokerError::EntityMetadataCorrupt);
+            }
+        }
+        Ok(())
+    }
+
+    fn counter_exists(
+        &self,
+        namespace: &NamespaceName,
+        entity: &EntityPath,
+    ) -> Result<bool, BrokerError> {
+        let Some(raw) = self.store.get(&keys::queue_counters(namespace, entity))? else {
+            return Ok(false);
+        };
+        let counters: QueueCounters =
+            codec::decode(&raw).map_err(|_| BrokerError::EntityMetadataCorrupt)?;
+        if counters.next_sequence == 0
+            || counters.next_lock_token == 0
+            || codec::encode(&counters)? != raw
+        {
+            return Err(BrokerError::EntityMetadataCorrupt);
+        }
+        Ok(true)
+    }
+}
+
+fn cleanup_prefixes(
+    namespace: &NamespaceName,
+    owner: &EntityPath,
+    kind: Kind,
+) -> Result<Vec<Vec<u8>>, BrokerError> {
+    let mut prefixes: Vec<_> = keys::retirement_runtime(namespace, owner).collect();
+    if kind != Kind::Topic {
+        prefixes.extend(keys::retirement_runtime(
+            namespace,
+            &owner.dead_letter_queue()?,
+        ));
+    }
+    if kind == Kind::Subscription {
+        prefixes.push(keys::subscription_rule_prefix(namespace, owner));
+    }
+    Ok(prefixes)
+}
+
+fn parent_and_name(path: &EntityPath) -> Result<(EntityPath, SubscriptionName), BrokerError> {
+    let (parent, name) = path
+        .as_str()
+        .split_once(SUBSCRIPTION_PATH_SEGMENT)
+        .ok_or(BrokerError::EntityMetadataCorrupt)?;
+    Ok((EntityPath::new(parent)?, SubscriptionName::new(name)?))
+}
+
+fn catalog_error(error: AdminCatalogError) -> BrokerError {
+    match error {
+        AdminCatalogError::Storage(error) => error.into(),
+        _ => BrokerError::EntityMetadataCorrupt,
+    }
+}

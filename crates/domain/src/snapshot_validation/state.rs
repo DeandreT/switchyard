@@ -7,8 +7,8 @@ use storage::{Key, Value};
 use thiserror::Error;
 
 use crate::{
-    EntityBindingKind, EntityPath, MessageRecord, NamespaceName, QueueConfig, QueueCounters,
-    SessionRecord, Timestamp, TopicConfig, codec,
+    EntityPath, MessageRecord, NamespaceName, QueueConfig, QueueCounters, SessionRecord, Timestamp,
+    TopicConfig, codec,
     keys::{self, StateKey},
 };
 
@@ -373,19 +373,11 @@ impl<'a> Facts<'a> {
                 0x11 => {
                     let scope =
                         keys::catalog_entity_parts(key).ok_or_else(|| invalid_key(ordinal))?;
-                    let owner = facts
-                        .owners
-                        .get(&scope)
-                        .ok_or_else(|| invalid_key(ordinal))?;
-                    let kind = match &owner.value.profile {
-                        Profile::Topic(_) => EntityBindingKind::Topic,
-                        Profile::Queue(_) if owner.value.subscription => {
-                            EntityBindingKind::Subscription
-                        }
-                        Profile::Queue(_) => EntityBindingKind::Queue,
-                    };
-                    let generation = crate::machine::decode_catalog_owner(raw, kind)
+                    let (_, generation, retired) = crate::machine::decode_catalog_head(raw)
                         .map_err(|_| invalid_value(ordinal, "owner head cannot be decoded"))?;
+                    if retired {
+                        continue;
+                    }
                     facts.heads.insert(
                         scope,
                         Located {

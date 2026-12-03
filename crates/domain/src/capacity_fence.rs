@@ -168,7 +168,7 @@ fn check_selected<S: StateStore>(
             for tag in 2..=13 {
                 let mut prefix = vec![DATA_TAG, tag];
                 prefix.extend_from_slice(&keys::queue_config(namespace, endpoint)[1..]);
-                isolated |= !store.scan_prefix(&prefix, 1)?.is_empty();
+                isolated |= !store.scan_keys(&prefix, 1)?.is_empty();
             }
         }
     }
