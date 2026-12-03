@@ -28,6 +28,7 @@ jobs:
         run: |
           rustup toolchain install --no-self-update --no-update
           rustc -vV
+          cargo -vV
           rustc -Zunstable-options --jobs-frontend=2 --print cfg > /dev/null
       - name: Guarded Cargo handoff fixture
         run: |
