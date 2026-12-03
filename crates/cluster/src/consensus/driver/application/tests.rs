@@ -1143,7 +1143,7 @@ fn supported_original_versions_are_projected_without_reencoding_or_format_adopti
 
 #[test]
 fn session_delivery_v13_replays_exactly_through_the_retained_application() {
-    for durable in [false, true] {
+    for (durable, sweep_message) in [(false, false), (false, true), (true, false), (true, true)] {
         let (backend, directory) = fixture(durable);
         let ns = NamespaceName::new("tenant").unwrap();
         let q = EntityPath::new("q").unwrap();
@@ -1175,7 +1175,7 @@ fn session_delivery_v13_replays_exactly_through_the_retained_application() {
                     3,
                     Some(CommandKind::AcceptSession {
                         session_id: Some(id.clone()),
-                        lock_duration_millis: Some(100),
+                        lock_duration_millis: Some(if sweep_message { 2_000 } else { 100 }),
                     }),
                 ),
             ],
@@ -1188,14 +1188,14 @@ fn session_delivery_v13_replays_exactly_through_the_retained_application() {
             .unwrap()
             .lock
             .unwrap();
-        let hold = domain::SessionHold::new(id, grant.token);
+        let hold = domain::SessionHold::new(id.clone(), grant.token);
         store
             .persist(
                 &[entry(
                     4,
                     Some(CommandKind::Receive {
                         mode: domain::ReceiveMode::PeekLock,
-                        lock_duration_millis: Some(1_000),
+                        lock_duration_millis: Some(if sweep_message { 100 } else { 1_000 }),
                         session: Some(hold.clone()),
                     }),
                 )],
@@ -1209,10 +1209,55 @@ fn session_delivery_v13_replays_exactly_through_the_retained_application() {
             .unwrap();
         p.recover(&store).unwrap();
         let sequence = domain::SequenceNumber::new(1);
-        let before = machine.message(&ns, &q, sequence).unwrap().unwrap();
-        let domain::MessageState::Locked { token, .. } = before.state else {
+        let locked = machine.message(&ns, &q, sequence).unwrap().unwrap();
+        let domain::MessageState::Locked {
+            token,
+            locked_until,
+            ..
+        } = locked.state
+        else {
             panic!("retained application acquired a message lock");
         };
+        let (issued_at, expected_refusal) = if sweep_message {
+            let sweep = Entry {
+                data: proposal(CommandKind::ExpireLocks, locked_until.as_millis()).into(),
+                ..entry(5, None)
+            };
+            store
+                .persist(
+                    std::slice::from_ref(&sweep),
+                    Some(&HardState {
+                        term: 1,
+                        vote: 1,
+                        commit: sweep.index,
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+            p.recover(&store).unwrap();
+            assert_eq!(
+                machine.message(&ns, &q, sequence).unwrap().unwrap().state,
+                domain::MessageState::Ready,
+            );
+            let issued_at = locked_until.saturating_add_millis(1);
+            assert!(issued_at < grant.locked_until);
+            (
+                issued_at,
+                domain::BrokerError::MessageNotLocked { sequence },
+            )
+        } else {
+            (
+                grant.locked_until,
+                domain::BrokerError::SessionLockExpired {
+                    session_id: id,
+                    locked_until: grant.locked_until,
+                },
+            )
+        };
+        let before = machine.message(&ns, &q, sequence).unwrap().unwrap();
+        let clock = machine.last_applied_time().unwrap();
+        let previous_index = p.a;
+        let index = previous_index + 1;
         let binding = machine.bind_entity(&ns, &q).unwrap();
         let guarded = domain::SessionDelivery::new(
             hold,
@@ -1226,20 +1271,20 @@ fn session_delivery_v13_replays_exactly_through_the_retained_application() {
             },
         )
         .unwrap();
-        let proposal = DurableProposal::bound(domain::BoundCommand::new(
+        let guarded_proposal = DurableProposal::bound(domain::BoundCommand::new(
             binding,
             Command::new(
                 ns.clone(),
                 q.clone(),
-                grant.locked_until,
+                issued_at,
                 CommandKind::SessionDelivery(guarded),
             ),
         ))
         .unwrap();
-        let original = proposal.encode().unwrap();
+        let original = guarded_proposal.encode().unwrap();
         assert_eq!(&original[..8], b"SWDP\0\0\0\x0d");
         let logged = Entry {
-            index: 5,
+            index,
             term: 1,
             data: original.clone().into(),
             ..Default::default()
@@ -1250,7 +1295,7 @@ fn session_delivery_v13_replays_exactly_through_the_retained_application() {
                 Some(&HardState {
                     term: 1,
                     vote: 1,
-                    commit: 5,
+                    commit: index,
                     ..Default::default()
                 }),
             )
@@ -1269,24 +1314,57 @@ fn session_delivery_v13_replays_exactly_through_the_retained_application() {
             backend
         };
         let hub = Hub::new(backend, limits());
-        let (store, mut p) = recovered(&hub);
-        assert_eq!((p.a, p.r), (4, 4));
-        p.recover(&store).unwrap();
-        assert_eq!((p.a, p.r), (5, 5));
-        assert_eq!(store.read_entries(5, 1).unwrap(), vec![logged]);
-        let key = crate::journal::entry_key(5);
+        let (mut store, mut p) = recovered(&hub);
+        assert_eq!((p.a, p.r), (previous_index, previous_index));
+        let outcome = (0..4)
+            .find_map(|_| {
+                p.turn(&store, 0, false)
+                    .unwrap()
+                    .and_then(|prefix| prefix.test_outcome())
+            })
+            .expect("one committed session delivery advances through application");
+        assert_eq!((p.a, p.r), (index, index));
+        assert_eq!(
+            outcome,
+            domain::IndexedApplyOutcome::Refused(expected_refusal)
+        );
+        assert_eq!(store.read_entries(index, 1).unwrap(), vec![logged]);
+        let key = crate::journal::entry_key(index);
         let raw = hub.get(&key).unwrap().unwrap();
         assert_eq!(
             crate::journal::decode_entry(&key, &raw).unwrap().payload(),
             original
         );
-        p.writer.verify_latest_applied(&proposal).unwrap();
+        p.writer.verify_latest_applied(&guarded_proposal).unwrap();
         let machine = domain::StateMachine::new(hub.readonly());
-        assert_eq!(machine.message(&ns, &q, sequence).unwrap(), Some(before));
         assert_eq!(
-            machine.last_applied_time().unwrap(),
-            Timestamp::from_millis(4)
+            machine.message(&ns, &q, sequence).unwrap().as_ref(),
+            Some(&before)
         );
+        assert_eq!(machine.last_applied_time().unwrap(), clock);
+
+        let next = Entry {
+            data: proposal(CommandKind::ExpireSessionLocks, issued_at.as_millis() + 1).into(),
+            ..entry(index + 1, None)
+        };
+        store
+            .persist(
+                std::slice::from_ref(&next),
+                Some(&HardState {
+                    term: 1,
+                    vote: 1,
+                    commit: next.index,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        p.recover(&store).unwrap();
+        assert_eq!((p.a, p.r), (next.index, next.index));
+        p.writer
+            .verify_latest_applied(&DurableProposal::decode(&next.data).unwrap())
+            .unwrap();
+        assert_eq!(hub.get(&key).unwrap(), Some(raw));
+        assert_eq!(machine.message(&ns, &q, sequence).unwrap(), Some(before));
     }
 }
 
