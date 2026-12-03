@@ -168,14 +168,8 @@ impl<S: StateStore> StateMachine<S> {
         command: &Command,
     ) -> Result<(CommandOutcome, WriteBatch), PreparationFailure> {
         crate::capacity_fence::check_command(&self.store, &command.namespace, &command.entity)?;
-        match command.kind {
-            CommandKind::BeginEntityRetirement => {
-                return Err(BrokerError::InvalidEntityBinding.into());
-            }
-            CommandKind::CreateQueue { .. }
-            | CommandKind::CreateTopic { .. }
-            | CommandKind::ContinueEntityRetirement { .. } => {}
-            _ => self.fence_retired_target(&command.namespace, &command.entity)?,
+        if matches!(command.kind, CommandKind::BeginEntityRetirement) {
+            return Err(BrokerError::InvalidEntityBinding.into());
         }
         self.prepare_unfenced(command)
     }
@@ -886,6 +880,7 @@ impl<S: StateStore> StateMachine<S> {
         let (record, locked_until, _) = self.held_lock(command, sequence, lock_token)?;
         let namespace = &command.namespace;
         let entity = &command.entity;
+        self.fence_retired_target(namespace, entity)?;
 
         batch.push_delete(keys::message(namespace, entity, sequence));
         batch.push_delete(keys::lock(namespace, entity, locked_until, sequence));
@@ -1215,6 +1210,7 @@ impl<S: StateStore> StateMachine<S> {
     ) -> Result<CommandOutcome, BrokerError> {
         let namespace = &command.namespace;
         let entity = &command.entity;
+        self.fence_retired_target(namespace, entity)?;
         let prefix = keys::session_lock_prefix(namespace, entity);
         let locks = self.store.scan_prefix(&prefix, TIMER_SCAN_LIMIT)?;
 
@@ -1284,6 +1280,7 @@ impl<S: StateStore> StateMachine<S> {
                 locked_until: lock.locked_until,
             });
         }
+        self.fence_retired_target(&command.namespace, &command.entity)?;
         Ok(record)
     }
 

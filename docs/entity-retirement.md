@@ -5,7 +5,7 @@ to the exact queue, topic, or subscription. A DLQ binding cannot start the
 job. The first atomic commit marks all selected heads retired and removes
 their configurations and memberships. No normal broker operation can bind
 to or mutate a hidden owner. For a topic, the start includes its live
-subscriptions (at most 32) and their DLQ profiles. If an independent child
+subscriptions (at most 2,000) and their DLQ profiles. If an independent child
 retirement is still running, the topic remains live and names that child so
 the caller can finish it and retry.
 
@@ -35,12 +35,12 @@ entity-name prefix. The owner and its exact DLQ path are separate scopes.
   neighboring paths/namespaces, and journal/consensus records are outside
   the cleanup scope.
 
-Start stages at most 132 mutations including Clock and the job, with no
+Start stages at most 8,004 mutations including Clock and the job, with no
 runtime backlog walk. Continuation stages up to 64 runtime/rule deletions, each
 limited to a 1 KiB key, plus at most the job and Clock. Each page visits at
-most 747 exact runtime/rule prefixes (one topic plus 32 backing/DLQ pairs and
-their rules). Progress comes from the deleted keys: a retry starts in the
-same prefixes and finds only rows still present. Memory and Fjall enumerate
+most eight owners and 184 exact runtime/rule prefixes. A persisted owner
+cursor skips completed owners. Within the current owner, a retry starts in
+the same prefixes and finds only rows still present. Memory and Fjall enumerate
 keys without fetching values. Custom backend adapters that use the trait
 fallback return the same ordered keys and limits, but may read their values.
 
@@ -57,8 +57,9 @@ cannot remove them to reclaim space.
 
 The value formats of existing catalog records and the Fjall layout are
 unchanged. Retirement uses the previously reserved `retired` bit on `11` and
-adds an independent V1 `14` job containing the original generation and a
-bounded ordered child list. Current local writers resume from that job in
+adds an independent V1 `14` job containing the original generation, the
+owner cursor, and a bounded ordered child list (at most 122,024 encoded
+bytes total). Current local writers resume from that job in
 the same directory. Completed tombstones are validated by the offline
 catalog and complete-state readers; those readers refuse images with `14`
 rather than treating partial cleanup as installable state. No migration is

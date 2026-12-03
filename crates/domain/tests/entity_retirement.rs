@@ -7,9 +7,10 @@ use std::sync::{
 
 use domain::{
     BoundCommand, BrokerError, Command, CommandKind, CommandOutcome, Delivery, EntityBinding,
-    EntityPath, MAX_RETIREMENT_KEYS, NamespaceName, QueueConfig, ReceiveMode, RuleFilter, RuleName,
-    SequenceNumber, SessionHold, SessionId, StateMachine, SubscriptionConfig, SubscriptionName,
-    Timestamp, TopicConfig, keys,
+    EntityPath, MAX_RETIREMENT_KEYS, MAX_SUBSCRIPTION_NAME_CHARACTERS, MAX_TOPIC_SUBSCRIPTIONS,
+    NamespaceName, QueueConfig, ReceiveMode, RuleFilter, RuleName, SequenceNumber, SessionHold,
+    SessionId, StateMachine, SubscriptionConfig, SubscriptionName, Timestamp, TopicConfig, codec,
+    keys,
     snapshot_validation::{SnapshotCatalogError, validate_catalog, validate_complete_state},
 };
 use storage::{Key, MemoryStore, StateStore, StorageError, StoreSnapshot, Value, WriteBatch};
@@ -297,6 +298,19 @@ fn durable_queue_pages_hide_state_and_fence_old_sessions_deliveries_and_schedule
         )),
         Err(BrokerError::QueueNotFound),
     );
+    let hidden = machine.store().snapshot().unwrap();
+    for kind in [CommandKind::ExpireMessages, CommandKind::ExpireSessionLocks] {
+        assert_eq!(
+            machine.apply(&Command::new(
+                tenant(),
+                owner.clone(),
+                Timestamp::from_millis(50_000),
+                kind,
+            )),
+            Err(BrokerError::QueueNotFound),
+        );
+    }
+    assert_eq!(machine.store().snapshot().unwrap(), hidden);
     assert_eq!(
         machine.apply(&command(&owner, create.clone())),
         Err(BrokerError::EntityAlreadyExists)
@@ -433,17 +447,13 @@ fn durable_child_retirement_preserves_siblings_and_topic_retirement_cascades_exa
     let child = topic.subscription(&child_name).unwrap();
     let sibling = topic.subscription(&sibling_name).unwrap();
     let near_child = near_topic.subscription(&child_name).unwrap();
-    let session_id = SessionId::new("group").unwrap();
     let config = TopicConfig {
         requires_duplicate_detection: true,
         ..TopicConfig::default()
     };
     let create = |name: &SubscriptionName| CommandKind::CreateSubscription {
         name: name.clone(),
-        config: SubscriptionConfig {
-            requires_session: true,
-            ..SubscriptionConfig::default()
-        },
+        config: SubscriptionConfig::default(),
     };
     for parent in [&topic, &near_topic] {
         run(&machine, parent, CommandKind::CreateTopic { config });
@@ -460,10 +470,11 @@ fn durable_child_retirement_preserves_siblings_and_topic_retirement_cascades_exa
         },
     );
     for (parent, id) in [(&topic, "original"), (&near_topic, "neighbor")] {
-        run(&machine, parent, send(id, Some(&session_id), false));
+        run(&machine, parent, send(id, None, false));
     }
-    let old_hold = accept(&machine, &child, &session_id);
-    dead_letter(&machine, &child, receive(&machine, &child, Some(&old_hold)));
+    let child_shadow = child.dead_letter_queue().unwrap();
+    dead_letter(&machine, &child, receive(&machine, &child, None));
+    let old_dlq = receive(&machine, &child_shadow, None);
     let old_child = bind(&machine, &child);
     let old_topic = bind(&machine, &topic);
     assert_eq!(
@@ -493,7 +504,7 @@ fn durable_child_retirement_preserves_siblings_and_topic_retirement_cascades_exa
         Err(BrokerError::EntityAlreadyExists)
     );
     assert!(matches!(
-        run(&machine, &topic, send("active sibling", Some(&session_id), false)),
+        run(&machine, &topic, send("active sibling", None, false)),
         CommandOutcome::Published { subscriptions, .. } if subscriptions == [sibling.clone()]
     ));
     finish(&machine, &child);
@@ -513,19 +524,10 @@ fn durable_child_retirement_preserves_siblings_and_topic_retirement_cascades_exa
             filter: RuleFilter::False,
         },
     );
-    run(
-        &machine,
-        &topic,
-        send("fresh child", Some(&session_id), false),
-    );
-    let hold = accept(&machine, &child, &session_id);
-    let locked = receive(&machine, &child, Some(&hold));
+    run(&machine, &topic, send("fresh child", None, false));
+    let locked = receive(&machine, &child, None);
     for id in 0..80 {
-        run(
-            &machine,
-            &topic,
-            send(&format!("pending-{id}"), Some(&session_id), true),
-        );
+        run(&machine, &topic, send(&format!("pending-{id}"), None, true));
     }
     assert_eq!(
         begin(&machine, &old_topic).unwrap(),
@@ -561,24 +563,177 @@ fn durable_child_retirement_preserves_siblings_and_topic_retirement_cascades_exa
         machine.subscriptions(&tenant(), &near_topic, 32).unwrap(),
         vec![near_child.clone()]
     );
-    let neighbor_hold = accept(&machine, &near_child, &session_id);
-    assert_eq!(
-        receive(&machine, &near_child, Some(&neighbor_hold)).message_id,
-        "neighbor"
-    );
+    assert_eq!(receive(&machine, &near_child, None).message_id, "neighbor");
     run(&machine, &topic, CommandKind::CreateTopic { config });
     run(&machine, &topic, create(&child_name));
     assert_eq!(bind(&machine, &topic).generation(), 2);
     assert_eq!(bind(&machine, &child).generation(), 3);
     assert_eq!(machine.rules(&tenant(), &child, 0, 32).unwrap().len(), 1);
     let CommandOutcome::Published { sequences, .. } =
-        run(&machine, &topic, send("original", Some(&session_id), false))
+        run(&machine, &topic, send("original", None, false))
     else {
         panic!("expected fresh publication");
     };
     assert_eq!(sequences.len(), 1);
     assert!(sequences[0] > locked.sequence);
-    assert!(accept(&machine, &child, &session_id).token.as_u64() > hold.token.as_u64());
+    let fresh = receive(&machine, &child, None);
+    run(&machine, &topic, send("new dead letter", None, false));
+    dead_letter(&machine, &child, receive(&machine, &child, None));
+    let new_dlq = receive(&machine, &child_shadow, None);
+    let replacement = machine.store().snapshot().unwrap();
+    for (endpoint, old, current) in [(&child, locked, fresh), (&child_shadow, old_dlq, new_dlq)] {
+        let old_token = old.lock.unwrap().token;
+        assert!(current.lock.unwrap().token.as_u64() > old_token.as_u64());
+        assert_eq!(
+            machine.apply(&command(
+                endpoint,
+                CommandKind::Complete {
+                    sequence: current.sequence,
+                    lock_token: old_token,
+                }
+            )),
+            Err(BrokerError::LockTokenMismatch {
+                sequence: current.sequence
+            }),
+        );
+    }
+    assert_eq!(machine.store().snapshot().unwrap(), replacement);
+}
+
+#[test]
+fn topic_retirement_accepts_the_full_catalog_and_refuses_malformed_or_overfull_membership() {
+    let store = MemoryStore::default();
+    let machine = StateMachine::new(store.clone());
+    let namespace = tenant();
+    let topic = path("wide-topic");
+    let seed_name = SubscriptionName::new(format!(
+        "{:0width$}",
+        0,
+        width = MAX_SUBSCRIPTION_NAME_CHARACTERS
+    ))
+    .unwrap();
+    let seed = topic.subscription(&seed_name).unwrap();
+    let default_rule = RuleName::new(domain::DEFAULT_RULE_NAME).unwrap();
+    run(
+        &machine,
+        &topic,
+        CommandKind::CreateTopic {
+            config: TopicConfig::default(),
+        },
+    );
+    run(
+        &machine,
+        &topic,
+        CommandKind::CreateSubscription {
+            name: seed_name.clone(),
+            config: SubscriptionConfig::default(),
+        },
+    );
+
+    // Replicate profiles from one ordinary creation instead of doing a
+    // full membership validation for each of 2,000 fixture creations.
+    let profile = store
+        .get(&keys::queue_config(&namespace, &seed))
+        .unwrap()
+        .unwrap();
+    let shadow = store
+        .get(&keys::queue_config(
+            &namespace,
+            &seed.dead_letter_queue().unwrap(),
+        ))
+        .unwrap()
+        .unwrap();
+    let head = store
+        .get(&keys::entity_metadata(&namespace, &seed))
+        .unwrap()
+        .unwrap();
+    let rule = store
+        .get(&keys::subscription_rule(&namespace, &seed, &default_rule))
+        .unwrap()
+        .unwrap();
+    let member_key = |index| {
+        let name = SubscriptionName::new(format!(
+            "{index:0width$}",
+            width = MAX_SUBSCRIPTION_NAME_CHARACTERS
+        ))
+        .unwrap();
+        (
+            keys::topic_subscription(&namespace, &topic, &name),
+            topic.subscription(&name).unwrap(),
+        )
+    };
+    let mut batch = WriteBatch::default();
+    for index in 1..MAX_TOPIC_SUBSCRIPTIONS {
+        let (key, child) = member_key(index);
+        batch.push_put(key, codec::membership::encode(&child, true).unwrap());
+        batch.push_put(keys::queue_config(&namespace, &child), profile.clone());
+        batch.push_put(
+            keys::queue_config(&namespace, &child.dead_letter_queue().unwrap()),
+            shadow.clone(),
+        );
+        batch.push_put(keys::entity_metadata(&namespace, &child), head.clone());
+        batch.push_put(
+            keys::subscription_rule(&namespace, &child, &default_rule),
+            rule.clone(),
+        );
+    }
+    store.apply(batch).unwrap();
+    let healthy = store.snapshot().unwrap();
+    validate_complete_state(healthy.entries()).unwrap();
+    let binding = bind(&machine, &topic);
+
+    let seed_key = keys::topic_subscription(&namespace, &topic, &seed_name);
+    store
+        .apply(WriteBatch::default().put(seed_key.clone(), vec![0xff]))
+        .unwrap();
+    let invalid = store.snapshot().unwrap();
+    assert_eq!(
+        begin(&machine, &binding),
+        Err(BrokerError::EntityMetadataCorrupt)
+    );
+    assert_eq!(store.snapshot().unwrap(), invalid);
+
+    let (extra_key, extra) = member_key(MAX_TOPIC_SUBSCRIPTIONS);
+    store
+        .apply(
+            WriteBatch::default()
+                .put(seed_key, codec::membership::encode(&seed, true).unwrap())
+                .put(
+                    extra_key.clone(),
+                    codec::membership::encode(&extra, true).unwrap(),
+                ),
+        )
+        .unwrap();
+    let overfull = store.snapshot().unwrap();
+    assert_eq!(
+        begin(&machine, &binding),
+        Err(BrokerError::TopicTopologyCorrupt)
+    );
+    assert_eq!(store.snapshot().unwrap(), overfull);
+    store
+        .apply(WriteBatch::default().delete(extra_key))
+        .unwrap();
+    assert_eq!(store.snapshot().unwrap(), healthy);
+
+    assert_eq!(
+        begin(&machine, &binding).unwrap(),
+        CommandOutcome::EntityRetirementStarted { generation: 1 }
+    );
+    assert_eq!(machine.admin_topic(&namespace, &topic).unwrap(), None);
+    let (_, last) = member_key(MAX_TOPIC_SUBSCRIPTIONS - 1);
+    assert_eq!(machine.queue_config(&namespace, &last).unwrap(), None);
+    assert_eq!(step(&machine, &topic, 1), (7, false));
+    drop(machine);
+    let reopened = StateMachine::new(store.clone());
+    assert_eq!(step(&reopened, &topic, 1), (8, false));
+    for _ in 2..=MAX_TOPIC_SUBSCRIPTIONS {
+        if step(&reopened, &topic, 1).1 {
+            assert_only_tombstones(&reopened, &last);
+            validate_complete_state(store.snapshot().unwrap().entries()).unwrap();
+            return;
+        }
+    }
+    panic!("wide topic cursor failed to finish");
 }
 
 #[derive(Clone, Default)]
@@ -626,6 +781,35 @@ fn failed_hide_and_purge_leave_exact_state_and_capacity_owned_data_is_excluded()
         },
     );
     run(&machine, &owner, send("first", None, false));
+    let head = keys::entity_metadata(&tenant(), &owner);
+    let original_head = machine.store().get(&head).unwrap().unwrap();
+    machine
+        .store()
+        .apply(WriteBatch::default().put(head.clone(), vec![0xff]))
+        .unwrap();
+    let invalid = machine.store().snapshot().unwrap();
+    let regressed = Command::new(
+        tenant(),
+        owner.clone(),
+        Timestamp::from_millis(9),
+        CommandKind::Receive {
+            mode: ReceiveMode::PeekLock,
+            lock_duration_millis: None,
+            session: None,
+        },
+    );
+    assert_eq!(
+        machine.apply(&regressed),
+        Err(BrokerError::ClockRegression {
+            last_applied: Timestamp::from_millis(10),
+            proposed: Timestamp::from_millis(9),
+        })
+    );
+    assert_eq!(machine.store().snapshot().unwrap(), invalid);
+    machine
+        .store()
+        .apply(WriteBatch::default().put(head, original_head))
+        .unwrap();
     let neighbor = path("queue-other");
     run(
         &machine,

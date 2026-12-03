@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 use storage::{StateStore, WriteBatch};
 
 use crate::{
-    BrokerError, Command, CommandOutcome, EntityBinding, EntityPath, MAX_TOPIC_SUBSCRIPTIONS,
-    NamespaceName, QueueCounters, SubscriptionName, codec, identifier::SUBSCRIPTION_PATH_SEGMENT,
-    keys,
+    BrokerError, Command, CommandOutcome, EntityBinding, EntityPath,
+    MAX_SUBSCRIPTION_NAME_CHARACTERS, MAX_TOPIC_SUBSCRIPTIONS, NamespaceName, QueueCounters,
+    SubscriptionName, codec, identifier::SUBSCRIPTION_PATH_SEGMENT, keys,
 };
 
 use super::{
@@ -16,15 +16,20 @@ use super::{
 
 /// Maximum opaque runtime and rule keys deleted by one continuation.
 pub const MAX_RETIREMENT_KEYS: u32 = 64;
+const MAX_OWNERS_PER_PAGE: usize = 8;
 // Larger than the longest canonical runtime key: namespace, internal path,
 // deadline and a 128-scalar UTF-8 duplicate identifier.
 const MAX_CLEANUP_KEY_BYTES: usize = 1024;
-const MAX_JOB_BYTES: usize = 2048;
+// V1 byte, root generation, cursor and child count; then a one-byte ASCII
+// name length and up to ten generation bytes per child.
+const MAX_JOB_BYTES: usize =
+    24 + (1 + MAX_SUBSCRIPTION_NAME_CHARACTERS + 10) * MAX_TOPIC_SUBSCRIPTIONS;
 
 /// Tag 14, V1. Only a topic job owns children, in membership key order.
 #[derive(Deserialize, Serialize)]
 struct Job {
     generation: u64,
+    next_owner: u32,
     children: Vec<Child>,
 }
 
@@ -136,6 +141,7 @@ impl<S: StateStore> StateMachine<S> {
         self.hide_owner(namespace, owner, kind, generation, source, batch)?;
         let raw = codec::encode(&Job {
             generation,
+            next_owner: 0,
             children,
         })?;
         if raw.len() > MAX_JOB_BYTES {
@@ -189,33 +195,45 @@ impl<S: StateStore> StateMachine<S> {
     ) -> Result<CommandOutcome, BrokerError> {
         let namespace = &command.namespace;
         let owner = &command.entity;
-        let (job, kind) = self
+        let (mut job, kind) = self
             .retirement_job(namespace, owner)?
             .ok_or(BrokerError::StaleEntityBinding)?;
         if generation != job.generation {
             return Err(BrokerError::StaleEntityBinding);
         }
         let mut deleted = 0;
-        self.purge_owner(namespace, owner, kind, batch, &mut deleted)?;
-        for child in job.children {
+        let previous = job.next_owner;
+        let owner_count = job.children.len() + 1;
+        for index in (previous as usize..owner_count).take(MAX_OWNERS_PER_PAGE) {
+            if index == 0 {
+                self.purge_owner(namespace, owner, kind, batch, &mut deleted)?;
+            } else {
+                let child = &job.children[index - 1];
+                let path = owner.subscription(&child.name)?;
+                let head = self.hidden_head(namespace, &path, child.generation)?;
+                if head.kind != Kind::Subscription
+                    || self
+                        .store
+                        .get(&keys::entity_retirement(namespace, &path))?
+                        .is_some()
+                {
+                    return Err(BrokerError::EntityMetadataCorrupt);
+                }
+                self.purge_owner(namespace, &path, Kind::Subscription, batch, &mut deleted)?;
+            }
             if deleted == MAX_RETIREMENT_KEYS {
                 break;
             }
-            let path = owner.subscription(&child.name)?;
-            let head = self.hidden_head(namespace, &path, child.generation)?;
-            if head.kind != Kind::Subscription
-                || self
-                    .store
-                    .get(&keys::entity_retirement(namespace, &path))?
-                    .is_some()
-            {
-                return Err(BrokerError::EntityMetadataCorrupt);
-            }
-            self.purge_owner(namespace, &path, Kind::Subscription, batch, &mut deleted)?;
+            job.next_owner += 1;
         }
-        let complete = deleted < MAX_RETIREMENT_KEYS;
+        let complete = job.next_owner as usize == owner_count;
         if complete {
             batch.push_delete(keys::entity_retirement(namespace, owner));
+        } else if job.next_owner != previous {
+            batch.push_put(
+                keys::entity_retirement(namespace, owner),
+                codec::encode(&job)?,
+            );
         }
         Ok(CommandOutcome::EntityRetirementProgress { deleted, complete })
     }
@@ -234,6 +252,7 @@ impl<S: StateStore> StateMachine<S> {
         let job: Job = codec::decode(&raw).map_err(|_| BrokerError::EntityMetadataCorrupt)?;
         let head = self.hidden_head(namespace, owner, job.generation)?;
         if job.children.len() > MAX_TOPIC_SUBSCRIPTIONS
+            || job.next_owner as usize > job.children.len()
             || (head.kind != Kind::Topic && !job.children.is_empty())
             || job.children.iter().any(|child| child.generation == 0)
             || job

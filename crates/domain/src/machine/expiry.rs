@@ -77,6 +77,9 @@ impl<S: StateStore> StateMachine<S> {
         let expiring = self
             .store()
             .scan_prefix(&keys::expiry_prefix(namespace, entity), TIMER_SCAN_LIMIT)?;
+        if !expiring.is_empty() {
+            self.fence_retired_target(namespace, entity)?;
+        }
 
         // Loaded only once a due message proves the entity exists, so a sweep of
         // an empty index keeps its existing outcome.
