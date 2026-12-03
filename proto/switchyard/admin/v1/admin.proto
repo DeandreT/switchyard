@@ -263,6 +263,19 @@ message RuleCorrelation {
   optional string session_id = 6;
   optional string reply_to_session_id = 7;
   optional string content_type = 8;
+  repeated RuleApplicationProperty application_properties = 9;
+}
+
+// The same fields as RuleCorrelation, but bounded at native Create decoding.
+message RuleCreateCorrelation {
+  optional string correlation_id = 1;
+  optional string message_id = 2;
+  optional string to = 3;
+  optional string reply_to = 4;
+  optional string subject = 5;
+  optional string session_id = 6;
+  optional string reply_to_session_id = 7;
+  optional string content_type = 8;
   // At most 1024. Repeated so duplicate names reject instead of overwriting.
   repeated RuleApplicationProperty application_properties = 9;
 }
@@ -276,10 +289,18 @@ message SubscriptionRuleFilter {
   }
 }
 
+message RuleCreateFilter {
+  oneof filter {
+    bool match_all = 1;
+    RuleCreateCorrelation correlation = 2;
+    string sql = 3;
+  }
+}
+
 message CreateRuleRequest {
   RuleScope scope = 1;
   string name = 2;
-  SubscriptionRuleFilter filter = 3;
+  RuleCreateFilter filter = 3;
   optional string sql_action = 4;
 }
 

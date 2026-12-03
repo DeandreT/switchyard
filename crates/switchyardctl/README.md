@@ -92,8 +92,10 @@ namespace, subscription and generation, and do not provide a cross-page
 snapshot. The command follows them within the same timeout/output limits as the
 entity CLI. Use `--single-page` to emit one page and its base64 continuation;
 pass it back with `--continuation` to resume. Rule requests are capped at
-320 KiB, responses at 4 MiB, and a correlation filter at 1,024 application
-properties. Get before retrying an ambiguous rule mutation.
+320 KiB and responses at 4 MiB. Create accepts up to 1,024 correlation
+application properties and a JSON definition file up to 2 MiB. Read
+operations can also return existing rules with more properties. Get before
+retrying an ambiguous rule mutation.
 
 Offline commands require no connection flags:
 

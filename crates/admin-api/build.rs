@@ -7,8 +7,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Keep the response and request schema shared with other languages,
         // but bound Rust decoding of the one repeated rule operand field.
         .extern_path(
-            ".switchyard.admin.v1.RuleCorrelation",
-            "crate::wire::RuleCorrelation",
+            ".switchyard.admin.v1.RuleCreateCorrelation",
+            "crate::wire::RuleCreateCorrelation",
         )
         .compile_protos(&[schema], &[root])?;
     Ok(())

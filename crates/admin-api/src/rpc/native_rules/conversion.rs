@@ -5,7 +5,10 @@ use message_content::{Binary, Text, Value, Width};
 
 use crate::{
     native_rules::{Error, MAX_CORRELATION_PROPERTIES},
-    wire::{self, correlation_operand::Value as Operand, subscription_rule_filter::Filter},
+    wire::{
+        self, correlation_operand::Value as Operand, rule_create_filter::Filter as CreateFilter,
+        subscription_rule_filter::Filter,
+    },
 };
 
 fn operand(value: Operand) -> Option<CorrelationValue> {
@@ -57,15 +60,15 @@ fn project(value: CorrelationValue) -> Result<Operand, Error> {
     })
 }
 
-pub(super) fn filter(filter: Option<wire::SubscriptionRuleFilter>) -> Result<RuleFilter, Error> {
+pub(super) fn filter(filter: Option<wire::RuleCreateFilter>) -> Result<RuleFilter, Error> {
     let filter = filter
         .and_then(|value| value.filter)
         .ok_or(Error::Invalid)?;
     match filter {
-        Filter::MatchAll(true) => Ok(RuleFilter::True),
-        Filter::MatchAll(false) => Ok(RuleFilter::False),
-        Filter::Sql(expression) => Ok(RuleFilter::Sql(SqlRuleFilter::new(expression))),
-        Filter::Correlation(filter) => {
+        CreateFilter::MatchAll(true) => Ok(RuleFilter::True),
+        CreateFilter::MatchAll(false) => Ok(RuleFilter::False),
+        CreateFilter::Sql(expression) => Ok(RuleFilter::Sql(SqlRuleFilter::new(expression))),
+        CreateFilter::Correlation(wire::RuleCreateCorrelation(filter)) => {
             if filter.application_properties.len() > MAX_CORRELATION_PROPERTIES {
                 return Err(Error::Invalid);
             }
@@ -107,9 +110,6 @@ pub(super) fn definition(
         RuleFilter::False => Filter::MatchAll(false),
         RuleFilter::Sql(filter) => Filter::Sql(filter.expression().to_owned()),
         RuleFilter::Correlation(filter) => {
-            if filter.application_properties.len() > MAX_CORRELATION_PROPERTIES {
-                return Err(Error::Unsupported);
-            }
             let application_properties = filter
                 .application_properties
                 .into_iter()

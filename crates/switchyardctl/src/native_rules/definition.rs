@@ -1,5 +1,6 @@
 use admin_api::wire::{
-    self, correlation_operand::Value as WireOperand, subscription_rule_filter::Filter as WireFilter,
+    self, correlation_operand::Value as WireOperand, rule_create_filter::Filter as CreateFilter,
+    subscription_rule_filter::Filter as WireFilter,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -84,31 +85,33 @@ impl From<WireOperand> for Operand {
     }
 }
 
-impl From<Filter> for wire::SubscriptionRuleFilter {
+impl From<Filter> for wire::RuleCreateFilter {
     fn from(filter: Filter) -> Self {
         let filter = match filter {
-            Filter::MatchAll(value) => WireFilter::MatchAll(value),
-            Filter::Sql(value) => WireFilter::Sql(value),
-            Filter::Correlation(value) => WireFilter::Correlation(wire::RuleCorrelation {
-                correlation_id: value.correlation_id,
-                message_id: value.message_id,
-                to: value.to,
-                reply_to: value.reply_to,
-                subject: value.subject,
-                session_id: value.session_id,
-                reply_to_session_id: value.reply_to_session_id,
-                content_type: value.content_type,
-                application_properties: value
-                    .application_properties
-                    .into_iter()
-                    .map(|item| wire::RuleApplicationProperty {
-                        name: item.name,
-                        operand: Some(wire::CorrelationOperand {
-                            value: Some(item.operand.into()),
-                        }),
-                    })
-                    .collect(),
-            }),
+            Filter::MatchAll(value) => CreateFilter::MatchAll(value),
+            Filter::Sql(value) => CreateFilter::Sql(value),
+            Filter::Correlation(value) => {
+                CreateFilter::Correlation(wire::RuleCreateCorrelation(wire::RuleCorrelation {
+                    correlation_id: value.correlation_id,
+                    message_id: value.message_id,
+                    to: value.to,
+                    reply_to: value.reply_to,
+                    subject: value.subject,
+                    session_id: value.session_id,
+                    reply_to_session_id: value.reply_to_session_id,
+                    content_type: value.content_type,
+                    application_properties: value
+                        .application_properties
+                        .into_iter()
+                        .map(|item| wire::RuleApplicationProperty {
+                            name: item.name,
+                            operand: Some(wire::CorrelationOperand {
+                                value: Some(item.operand.into()),
+                            }),
+                        })
+                        .collect(),
+                }))
+            }
         };
         Self {
             filter: Some(filter),

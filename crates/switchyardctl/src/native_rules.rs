@@ -18,6 +18,9 @@ use crate::native::{self, Connection, Output, Paging};
 
 mod definition;
 
+// JSON byte arrays and escaped strings can be larger than their protobuf form.
+const MAX_DEFINITION_JSON_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Debug, Args)]
 pub(crate) struct Commands {
     #[command(subcommand)]
@@ -92,7 +95,7 @@ impl Commands {
                     } => {
                         let bytes = native::read_bounded(
                             &definition_file,
-                            MAX_RULE_REQUEST_BYTES,
+                            MAX_DEFINITION_JSON_BYTES,
                             "rule definition",
                         )?;
                         let definition: definition::Definition = serde_json::from_slice(&bytes)

@@ -7,13 +7,15 @@ use std::{error::Error, num::NonZeroU64, path::Path, process::Output, time::Dura
 
 use admin_api::native_rules::MAX_CORRELATION_PROPERTIES;
 use admin_api::wire::{
-    self, correlation_operand::Value as Operand, subscription_rule_filter::Filter,
+    self, correlation_operand::Value as Operand, rule_create_filter::Filter as CreateFilter,
+    subscription_rule_filter::Filter,
     subscription_rule_service_client::SubscriptionRuleServiceClient,
 };
 use auth::{JwtPolicy, ResourceScope};
 use domain::{
-    CommandKind, EntityBindingKind, EntityPath, NamespaceName, StateMachine, SubscriptionName,
-    TopicConfig, topic_accounting::TopicLedger,
+    CommandKind, CorrelationFilter, CorrelationValue, EntityBindingKind, EntityPath, NamespaceName,
+    RuleFilter, RuleName, StateMachine, SubscriptionName, TopicConfig,
+    topic_accounting::TopicLedger,
 };
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use serde_json::{Value, json};
@@ -162,15 +164,19 @@ fn get(name: &str) -> wire::GetRuleRequest {
     }
 }
 
-fn create(name: &str, filter: Filter) -> wire::CreateRuleRequest {
+fn create(name: &str, filter: CreateFilter) -> wire::CreateRuleRequest {
     wire::CreateRuleRequest {
         scope: scope("Workers"),
         name: name.into(),
-        filter: Some(wire::SubscriptionRuleFilter {
+        filter: Some(wire::RuleCreateFilter {
             filter: Some(filter),
         }),
         sql_action: None,
     }
+}
+
+fn correlation(filter: wire::RuleCorrelation) -> CreateFilter {
+    CreateFilter::Correlation(wire::RuleCreateCorrelation(filter))
 }
 
 fn property(name: &str, operand: Operand) -> wire::RuleApplicationProperty {
@@ -208,7 +214,7 @@ async fn authenticated_cli_and_grpc_round_trip_typed_rules_and_reopen() -> TestR
     let mut client = SubscriptionRuleServiceClient::new(fixture.channel().await?);
     let create_typed = create(
         "Zulu",
-        Filter::Correlation(wire::RuleCorrelation {
+        correlation(wire::RuleCorrelation {
             subject: Some("Order".into()),
             application_properties: vec![
                 property("Attempt", Operand::IntValue(7)),
@@ -223,6 +229,42 @@ async fn authenticated_cli_and_grpc_round_trip_typed_rules_and_reopen() -> TestR
         .await?
         .into_inner()
         .generation;
+    // The domain and AMQP rule writes predate the native Create property cap.
+    // Seed through the same serialize-and-apply rule command as that adapter.
+    let handle = fixture.broker.handle();
+    let target = EntityPath::new("orders")?.subscription(&SubscriptionName::new("other")?)?;
+    let binding = handle.bind_entity(namespace(), target).await?;
+    let property_value = CorrelationValue::new(vec![0x41])?;
+    let legacy_properties = (0..=MAX_CORRELATION_PROPERTIES)
+        .map(|index| (format!("p{index}"), property_value.clone()))
+        .collect();
+    handle
+        .submit_bound(
+            binding,
+            CommandKind::CreateRule {
+                name: RuleName::new("LegacyWide")?,
+                filter: RuleFilter::Correlation(CorrelationFilter {
+                    application_properties: legacy_properties,
+                    ..Default::default()
+                }),
+            },
+        )
+        .await?;
+    let legacy = client
+        .list_rules(fixture.request(list("other", 10, None)))
+        .await?
+        .into_inner();
+    let Some(Filter::Correlation(legacy)) = legacy.rules[1]
+        .filter
+        .as_ref()
+        .and_then(|filter| filter.filter.as_ref())
+    else {
+        panic!("preexisting rule was not projected");
+    };
+    assert_eq!(
+        legacy.application_properties.len(),
+        MAX_CORRELATION_PROPERTIES + 1
+    );
     let typed = client
         .get_rule(fixture.request(get("zULU")))
         .await?
@@ -402,12 +444,12 @@ async fn refusals_and_stale_generation_leave_the_store_unchanged() -> TestResult
     fixture.cli(&["topic", "create", "orders"]).await?;
     fixture.create_subscription("workers").await?;
     let mut client = SubscriptionRuleServiceClient::new(fixture.channel().await?);
-    let valid = create("Visible", Filter::MatchAll(false));
+    let valid = create("Visible", CreateFilter::MatchAll(false));
     client.create_rule(fixture.request(valid.clone())).await?;
     let before = store.snapshot()?;
     let excessive = create(
         "TooMany",
-        Filter::Correlation(wire::RuleCorrelation {
+        correlation(wire::RuleCorrelation {
             application_properties: (0..=MAX_CORRELATION_PROPERTIES)
                 .map(|index| property(&format!("p{index}"), Operand::BoolValue(true)))
                 .collect(),
@@ -468,19 +510,19 @@ async fn refusals_and_stale_generation_leave_the_store_unchanged() -> TestResult
         Code::AlreadyExists
     );
     for filter in [
-        Filter::Sql("SET x = 4".into()),
-        Filter::Correlation(wire::RuleCorrelation {
+        CreateFilter::Sql("SET x = 4".into()),
+        correlation(wire::RuleCorrelation {
             session_id: Some("unsupported".into()),
             ..Default::default()
         }),
-        Filter::Correlation(wire::RuleCorrelation {
+        correlation(wire::RuleCorrelation {
             application_properties: vec![
                 property("X", Operand::BoolValue(true)),
                 property("x", Operand::IntValue(1)),
             ],
             ..Default::default()
         }),
-        Filter::Correlation(wire::RuleCorrelation {
+        correlation(wire::RuleCorrelation {
             application_properties: vec![property("X", Operand::AmqpScalar(vec![0x45]))],
             ..Default::default()
         }),
@@ -494,7 +536,7 @@ async fn refusals_and_stale_generation_leave_the_store_unchanged() -> TestResult
             Code::InvalidArgument
         );
     }
-    let mut invalid_action = create("Invalid", Filter::MatchAll(true));
+    let mut invalid_action = create("Invalid", CreateFilter::MatchAll(true));
     invalid_action.sql_action = Some("SET sys.Subject = 'unsupported'".into());
     assert_eq!(
         client
@@ -587,7 +629,7 @@ async fn refusals_and_stale_generation_leave_the_store_unchanged() -> TestResult
         scope.expected_generation = Some(page.generation);
         scope
     });
-    let mut stale = create("Refused", Filter::MatchAll(true));
+    let mut stale = create("Refused", CreateFilter::MatchAll(true));
     stale.scope = old_scope.clone();
     assert_eq!(
         client
@@ -630,10 +672,29 @@ async fn rule_pages_continue_at_the_reply_byte_bound() -> TestResult {
     fixture.cli(&["topic", "create", "orders"]).await?;
     fixture.create_subscription("workers").await?;
     let mut client = SubscriptionRuleServiceClient::new(fixture.channel().await?);
-    for index in 0..18 {
+    let definition = fixture.files.path().join("wide-definition.json");
+    let binary = vec![255_u8; 100 * 1024];
+    std::fs::write(
+        &definition,
+        serde_json::to_vec(&json!({"filter":{"correlation":{"application_properties":[
+            {"name":"value","operand":{"binary":binary}}
+        ]}}}))?,
+    )?;
+    fixture
+        .cli(&[
+            "rule",
+            "create",
+            "orders",
+            "workers",
+            "Rule-00",
+            "--definition-file",
+            definition.to_str().unwrap(),
+        ])
+        .await?;
+    for index in 1..18 {
         let body = create(
             &format!("Rule-{index:02}"),
-            Filter::Correlation(wire::RuleCorrelation {
+            correlation(wire::RuleCorrelation {
                 application_properties: vec![property(
                     "value",
                     Operand::BinaryValue(vec![77; 250 * 1024]),
@@ -693,7 +754,7 @@ async fn finite_owner_refuses_native_rule_calls() -> TestResult {
     let mut client = SubscriptionRuleServiceClient::new(fixture.channel().await?);
     assert_eq!(
         client
-            .create_rule(fixture.request(create("Refused", Filter::MatchAll(true))))
+            .create_rule(fixture.request(create("Refused", CreateFilter::MatchAll(true))))
             .await
             .unwrap_err()
             .code(),

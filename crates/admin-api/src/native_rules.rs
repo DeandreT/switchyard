@@ -8,7 +8,7 @@ use domain::{
 };
 
 mod correlation;
-pub use correlation::RuleCorrelation;
+pub use correlation::RuleCreateCorrelation;
 
 /// Wire bounds, separate from the domain's filter, action, and rule-count limits.
 pub const MAX_RULE_REQUEST_BYTES: usize = 320 * 1024;
