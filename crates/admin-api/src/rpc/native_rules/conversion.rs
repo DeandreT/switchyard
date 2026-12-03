@@ -4,7 +4,7 @@ use domain::{CorrelationFilter, CorrelationValue, RuleDefinition, RuleFilter, Sq
 use message_content::{Binary, Text, Value, Width};
 
 use crate::{
-    native_rules::Error,
+    native_rules::{Error, MAX_CORRELATION_PROPERTIES},
     wire::{self, correlation_operand::Value as Operand, subscription_rule_filter::Filter},
 };
 
@@ -66,6 +66,9 @@ pub(super) fn filter(filter: Option<wire::SubscriptionRuleFilter>) -> Result<Rul
         Filter::MatchAll(false) => Ok(RuleFilter::False),
         Filter::Sql(expression) => Ok(RuleFilter::Sql(SqlRuleFilter::new(expression))),
         Filter::Correlation(filter) => {
+            if filter.application_properties.len() > MAX_CORRELATION_PROPERTIES {
+                return Err(Error::Invalid);
+            }
             let mut application_properties = BTreeMap::new();
             for property in filter.application_properties {
                 let value = property
@@ -104,6 +107,9 @@ pub(super) fn definition(
         RuleFilter::False => Filter::MatchAll(false),
         RuleFilter::Sql(filter) => Filter::Sql(filter.expression().to_owned()),
         RuleFilter::Correlation(filter) => {
+            if filter.application_properties.len() > MAX_CORRELATION_PROPERTIES {
+                return Err(Error::Unsupported);
+            }
             let application_properties = filter
                 .application_properties
                 .into_iter()

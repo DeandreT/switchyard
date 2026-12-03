@@ -7,8 +7,13 @@ use domain::{
     SubscriptionName,
 };
 
-/// Bound applies to the complete protobuf message, not just the domain payload.
-pub const MAX_RULE_RPC_BYTES: usize = 4 * 1024 * 1024;
+mod correlation;
+pub use correlation::RuleCorrelation;
+
+/// Wire bounds, separate from the domain's filter, action, and rule-count limits.
+pub const MAX_RULE_REQUEST_BYTES: usize = 320 * 1024;
+pub const MAX_RULE_REPLY_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_CORRELATION_PROPERTIES: usize = 1_024;
 
 #[derive(Clone, Debug)]
 pub struct Scope {

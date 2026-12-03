@@ -5,6 +5,7 @@ mod jwt_fixture;
 
 use std::{error::Error, num::NonZeroU64, path::Path, process::Output, time::Duration};
 
+use admin_api::native_rules::MAX_CORRELATION_PROPERTIES;
 use admin_api::wire::{
     self, correlation_operand::Value as Operand, subscription_rule_filter::Filter,
     subscription_rule_service_client::SubscriptionRuleServiceClient,
@@ -307,6 +308,34 @@ async fn authenticated_cli_and_grpc_round_trip_typed_rules_and_reopen() -> TestR
         cli_page["rules"][2]["filter"]["correlation"]["application_properties"][0]["operand"],
         json!({"int": 7})
     );
+    let cli_first = fixture
+        .cli(&[
+            "rule",
+            "list",
+            "orders",
+            "workers",
+            "--page-size",
+            "1",
+            "--single-page",
+        ])
+        .await?;
+    assert_eq!(cli_first["rules"][0]["name"], "$default");
+    let cli_second = fixture
+        .cli(&[
+            "rule",
+            "list",
+            "orders",
+            "workers",
+            "--page-size",
+            "1",
+            "--single-page",
+            "--continuation",
+            cli_first["continuation"]
+                .as_str()
+                .expect("base64 continuation"),
+        ])
+        .await?;
+    assert_eq!(cli_second["rules"][0]["name"], "Alpha");
     fixture.finish().await?;
 
     let fixture = open(directory.path()).await?;
@@ -376,6 +405,31 @@ async fn refusals_and_stale_generation_leave_the_store_unchanged() -> TestResult
     let valid = create("Visible", Filter::MatchAll(false));
     client.create_rule(fixture.request(valid.clone())).await?;
     let before = store.snapshot()?;
+    let excessive = create(
+        "TooMany",
+        Filter::Correlation(wire::RuleCorrelation {
+            application_properties: (0..=MAX_CORRELATION_PROPERTIES)
+                .map(|index| property(&format!("p{index}"), Operand::BoolValue(true)))
+                .collect(),
+            ..Default::default()
+        }),
+    );
+    // An unauthenticated request with an otherwise undecodable body must
+    // report the credential failure, not reach the protobuf decoder.
+    assert_eq!(
+        client
+            .create_rule(Request::new(excessive.clone()))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unauthenticated
+    );
+    assert!(
+        client
+            .create_rule(fixture.request(excessive))
+            .await
+            .is_err()
+    );
     assert_eq!(
         client
             .create_rule(Request::new(valid.clone()))
@@ -562,6 +616,59 @@ async fn refusals_and_stale_generation_leave_the_store_unchanged() -> TestResult
             .into_inner()
             .generation,
         page.generation
+    );
+    fixture.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rule_pages_continue_at_the_reply_byte_bound() -> TestResult {
+    let broker = Broker::spawn(LocalProposer::new(
+        StateMachine::new(MemoryStore::default()),
+        SystemClock,
+    ));
+    let fixture = Fixture::start(broker).await?;
+    fixture.cli(&["topic", "create", "orders"]).await?;
+    fixture.create_subscription("workers").await?;
+    let mut client = SubscriptionRuleServiceClient::new(fixture.channel().await?);
+    for index in 0..18 {
+        let body = create(
+            &format!("Rule-{index:02}"),
+            Filter::Correlation(wire::RuleCorrelation {
+                application_properties: vec![property(
+                    "value",
+                    Operand::BinaryValue(vec![77; 250 * 1024]),
+                )],
+                ..Default::default()
+            }),
+        );
+        client.create_rule(fixture.request(body)).await?;
+    }
+    let first = client
+        .list_rules(fixture.request(list("workers", 100, None)))
+        .await?
+        .into_inner();
+    assert!(!first.rules.is_empty());
+    assert!(first.rules.len() < 19);
+    let second = client
+        .list_rules(fixture.request(list(
+            "workers",
+            100,
+            Some(first.continuation.expect("byte-bounded page continuation")),
+        )))
+        .await?
+        .into_inner();
+    assert!(second.continuation.is_none());
+    let names = first
+        .rules
+        .into_iter()
+        .chain(second.rules)
+        .map(|rule| rule.name)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        std::iter::once("$default".to_owned())
+            .chain((0..18).map(|index| format!("Rule-{index:02}")))
+            .collect::<Vec<_>>()
     );
     fixture.finish().await
 }

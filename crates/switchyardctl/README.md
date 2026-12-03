@@ -90,8 +90,10 @@ timestamp. Create/Delete report the bound subscription generation. Supply
 List uses bounded pages in canonical rule name order; cursor bytes bind to the
 namespace, subscription and generation, and do not provide a cross-page
 snapshot. The command follows them within the same timeout/output limits as the
-entity CLI, with a 4 MiB rule response limit. Get before retrying an ambiguous
-rule mutation.
+entity CLI. Use `--single-page` to emit one page and its base64 continuation;
+pass it back with `--continuation` to resume. Rule requests are capped at
+320 KiB, responses at 4 MiB, and a correlation filter at 1,024 application
+properties. Get before retrying an ambiguous rule mutation.
 
 Offline commands require no connection flags:
 

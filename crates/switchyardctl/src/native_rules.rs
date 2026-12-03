@@ -1,7 +1,7 @@
 use std::{collections::HashSet, path::PathBuf};
 
 use admin_api::{
-    native_rules::MAX_RULE_RPC_BYTES,
+    native_rules::{MAX_RULE_REPLY_BYTES, MAX_RULE_REQUEST_BYTES},
     wire::{self, subscription_rule_service_client::SubscriptionRuleServiceClient},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -64,6 +64,9 @@ enum Command {
         scope: Scope,
         #[command(flatten)]
         paging: Paging,
+        /// Return one page and its base64 continuation instead of the whole list.
+        #[arg(long)]
+        single_page: bool,
     },
     Delete {
         #[command(flatten)]
@@ -79,8 +82,8 @@ impl Commands {
             "command deadline exceeded; a submitted rule change may have completed",
             |channel, namespace, auth, mut output| async move {
                 let mut client = SubscriptionRuleServiceClient::new(channel)
-                    .max_decoding_message_size(MAX_RULE_RPC_BYTES)
-                    .max_encoding_message_size(MAX_RULE_RPC_BYTES);
+                    .max_decoding_message_size(MAX_RULE_REPLY_BYTES)
+                    .max_encoding_message_size(MAX_RULE_REQUEST_BYTES);
                 match self.command {
                     Command::Create {
                         scope,
@@ -89,7 +92,7 @@ impl Commands {
                     } => {
                         let bytes = native::read_bounded(
                             &definition_file,
-                            MAX_RULE_RPC_BYTES,
+                            MAX_RULE_REQUEST_BYTES,
                             "rule definition",
                         )?;
                         let definition: definition::Definition = serde_json::from_slice(&bytes)
@@ -119,12 +122,17 @@ impl Commands {
                             .into_inner();
                         append_json(&mut output, &definition::json(rule)?)?;
                     }
-                    Command::List { scope, paging } => {
+                    Command::List {
+                        scope,
+                        paging,
+                        single_page,
+                    } => {
                         list(
                             &mut client,
                             &auth,
                             scope.wire(namespace),
                             paging,
+                            single_page,
                             &mut output,
                         )
                         .await?;
@@ -158,6 +166,7 @@ async fn list(
     auth: &MetadataValue<Ascii>,
     mut scope: wire::RuleScope,
     paging: Paging,
+    single_page: bool,
     output: &mut Output,
 ) -> Result<(), String> {
     let mut cursor = match paging.continuation {
@@ -220,6 +229,16 @@ async fn list(
         native::check_cursor(bytes)?;
         if !seen.insert(Sha256::digest(bytes)) {
             return Err("continuation cycle detected; no complete result emitted".into());
+        }
+        if single_page {
+            let continuation = STANDARD.encode(bytes);
+            return output.append(
+                format!(
+                    "],\"generation\":{},\"continuation\":\"{continuation}\"}}",
+                    page.generation
+                )
+                .as_bytes(),
+            );
         }
         if page_index + 1 == paging.max_pages {
             return Err("page budget exhausted; no complete result emitted".into());

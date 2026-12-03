@@ -5,7 +5,7 @@ use tonic::{Request, Response, Status};
 use super::{BackendErrorClassifier, EntityRpc, denied};
 use crate::{
     EntityBackend,
-    native_rules::{Backend, Error, MAX_RULE_RPC_BYTES, Operation, Reply, Scope},
+    native_rules::{Backend, Error, MAX_RULE_REPLY_BYTES, Operation, Reply, Scope},
     wire,
 };
 
@@ -217,7 +217,7 @@ where
             let wire_rule = conversion::definition(rule, reply.generation).map_err(status)?;
             // At most six bytes for the repeated field tag and length prefix.
             let size = 6 + wire_rule.encoded_len();
-            if page.rules.len() == limit || bytes + size > MAX_RULE_RPC_BYTES - MAX_CURSOR - 8 {
+            if page.rules.len() == limit || bytes + size > MAX_RULE_REPLY_BYTES - MAX_CURSOR - 8 {
                 let last: RuleName = last.ok_or_else(|| status(Error::Limit))?;
                 let mut cursor = target.cursor_prefix(reply.generation);
                 cursor.extend_from_slice(last.as_str().as_bytes());

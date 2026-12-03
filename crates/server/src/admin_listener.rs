@@ -188,6 +188,7 @@ impl Drop for AdmissionDecisionAck<'_> {
 pub struct AdminRetirement {
     admission: Arc<Mutex<Admission>>,
     signal: watch::Sender<bool>,
+    rule_calls: Arc<Semaphore>,
     #[cfg(all(test, feature = "workload-tls"))]
     admission_trace: Arc<AdmissionTrace>,
 }
@@ -459,6 +460,7 @@ impl AdminListenerService {
                 admitted_count: std::sync::atomic::AtomicUsize::new(0),
             })),
             signal,
+            rule_calls: Arc::new(Semaphore::new(subscription_rules::MAX_IN_FLIGHT)),
             #[cfg(all(test, feature = "workload-tls"))]
             admission_trace: Arc::new(AdmissionTrace::new()),
         };

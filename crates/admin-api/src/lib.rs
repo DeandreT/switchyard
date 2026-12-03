@@ -13,6 +13,7 @@ pub mod workload;
 
 /// Generated v1 protobuf clients, servers and messages, separate from the typed API.
 pub mod wire {
+    pub use crate::native_rules::RuleCorrelation;
     tonic::include_proto!("switchyard.admin.v1");
 }
 

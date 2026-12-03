@@ -263,7 +263,7 @@ message RuleCorrelation {
   optional string session_id = 6;
   optional string reply_to_session_id = 7;
   optional string content_type = 8;
-  // Repeated so duplicate property names can be rejected rather than overwritten.
+  // At most 1024. Repeated so duplicate names reject instead of overwriting.
   repeated RuleApplicationProperty application_properties = 9;
 }
 
