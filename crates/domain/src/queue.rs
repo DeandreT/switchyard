@@ -25,11 +25,9 @@ pub const MAX_QUEUE_CAPACITY_BYTES: u64 = 5 * 1024 * QUEUE_CAPACITY_GRANULARITY_
 /// backing queue is [`QueueCapacity::NonFinite`]. Only an ordinary queue
 /// without sessions or duplicate detection may be finite, and the mode itself
 /// (finite or not) is fixed at creation; a finite size may change later.
-/// A finite size is recorded profile state only: admission does not yet charge
-/// or refuse retained bytes against it, and finite queues have no usage ledger.
-/// Introducing that ledger (#27) must either rebuild usage for finite queues
-/// created before it or explicitly fence them, and must define what an
-/// `UpdateQueue` that shrinks the size below the retained bytes does.
+/// Historical finite profiles record size as metadata only. The explicit V11
+/// capacity writer uses an isolated ledger and refuses a shrink below live
+/// retained bytes plus reserved growth. It does not adopt historical profiles.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueueCapacity {
@@ -166,8 +164,8 @@ impl Default for QueueConfig {
 impl QueueConfig {
     /// The shadow never expires messages, so its expiry policy is normalized
     /// to the legacy value. Its capacity is non-finite: a finite parent's size
-    /// bounds the pair, never the shadow alone. The shadow profile therefore
-    /// keeps its legacy bytes.
+    /// bounds the pair, never the shadow alone. The shadow's inner profile
+    /// therefore keeps its legacy bytes even inside the V4 owner fence.
     pub(crate) fn dead_letter_shadow(self) -> Self {
         Self {
             max_delivery_count: u32::MAX,

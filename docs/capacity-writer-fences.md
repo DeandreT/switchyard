@@ -1,12 +1,11 @@
 # Inert capacity writer and recovery fences
 
-Finite ordinary queue operation is not activated. Historical queue V3 profiles
+Finite ordinary queue operation is confined to the explicit standalone
+[capacity facades](capacity-lifecycle-conservation.md). Historical queue V3 profiles
 and proposal V7 keep their exact metadata-only meaning and bytes. They do not
 acquire usage, reservations or enforcement on open, replay or upgrade. No runtime
 command emits the new framing, and there is no migration or raw-writer-safe
-administration API. The explicit nondefault
-[lifecycle conservation test facades](capacity-lifecycle-conservation.md) do not
-change these normal entry points or activate admission.
+administration API.
 
 ## Selected formats
 
