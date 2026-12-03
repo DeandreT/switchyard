@@ -36,10 +36,9 @@ fn page(ledger: &mut TopicLedger, binding: &EntityBinding, time: u64) -> Result<
 fn reopen(ledger: TopicLedger, directory: Option<&tempfile::TempDir>) -> Result<TopicLedger> {
     let before = ledger.snapshot()?;
     let Some(directory) = directory else {
-        assert_eq!(
-            recovery::validate(before.clone(), ledger.owner.clone())?,
-            ledger.owner
-        );
+        let profile = recovery::validate(before.clone(), ledger.owner.clone())?;
+        assert_eq!(profile.owner, ledger.owner);
+        assert_eq!(profile.limit, ledger.max_size_bytes());
         assert_eq!(ledger.snapshot()?, before);
         return Ok(ledger);
     };

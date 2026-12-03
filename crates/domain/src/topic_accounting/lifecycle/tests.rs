@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+mod finite;
 mod retirement;
 
 use super::*;
@@ -799,6 +800,7 @@ fn activation_stages_the_physical_rows_and_ledger_in_one_batch() -> Result {
         ledger.usage()?,
         false,
         false,
+        None,
         &mut batch,
     )?;
     assert_eq!(ledger.snapshot()?, before);
