@@ -22,6 +22,7 @@ use tokio::{
     time::timeout,
 };
 
+mod provider;
 mod session;
 mod settlement;
 
@@ -114,7 +115,7 @@ impl Fixture {
             &self.identity,
             &self.entity,
             self.identity.voters()[i].id,
-            self.store(i, index),
+            self.store(i, index).into(),
             &options(),
             ApplicationLimits::default(),
             true,

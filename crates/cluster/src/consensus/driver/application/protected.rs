@@ -12,7 +12,7 @@ use domain::{
 };
 use raft::eraftpb::Entry;
 use sha2::{Digest, Sha256};
-use storage::encryption::{FixtureStore, WrappingKey};
+use storage::encryption::{FixtureStore, WrappingKey, WrappingOperations};
 use tokio::net::TcpListener;
 
 use super::{
@@ -35,6 +35,26 @@ pub struct VoterStore<'a> {
     pub path: &'a Path,
     pub wrapping: &'a WrappingKey,
     pub index: Arc<IndexSecret>,
+}
+
+/// One exclusive directory, its authorized wrapping version and operations,
+/// and its separate index secret. The group never receives a wrapping key.
+pub struct ProviderVoterStore<'a> {
+    pub path: &'a Path,
+    pub wrapping_version: u64,
+    pub wrapping: &'a (dyn WrappingOperations + Sync),
+    pub index: Arc<IndexSecret>,
+}
+
+impl<'a> From<VoterStore<'a>> for ProviderVoterStore<'a> {
+    fn from(store: VoterStore<'a>) -> Self {
+        Self {
+            path: store.path,
+            wrapping_version: store.wrapping.version(),
+            wrapping: store.wrapping,
+            index: store.index,
+        }
+    }
 }
 
 /// No primary, raw driver, or unprotected reopen capability escapes.
@@ -66,6 +86,19 @@ pub async fn bind_group(
     identity: ConsensusIdentity,
     entity: EntityPath,
     stores: [VoterStore<'_>; 3],
+    keys: GroupKeys,
+    fresh: bool,
+) -> Result<[(ProtectedRaftPeer, ApplicationHandle); 3], DriverError> {
+    bind_group_with_provider(identity, entity, stores.map(Into::into), keys, fresh).await
+}
+
+/// Like [`bind_group`], with externally owned local wrapping operations.
+/// On reopen, all three inventories and logical images must pass read-only
+/// validation and peer admission before any new writer epoch or replay.
+pub async fn bind_group_with_provider(
+    identity: ConsensusIdentity,
+    entity: EntityPath,
+    stores: [ProviderVoterStore<'_>; 3],
     keys: GroupKeys,
     fresh: bool,
 ) -> Result<[(ProtectedRaftPeer, ApplicationHandle); 3], DriverError> {
@@ -111,13 +144,14 @@ pub async fn bind_group(
             validated,
             physical,
             wrapping,
+            wrapping_version,
             claim,
         } = opened;
         if !fresh {
             physical
                 .lock()
                 .map_err(|_| storage::StorageError::LockPoisoned)?
-                .start_epoch(wrapping)
+                .start_epoch_with_provider(wrapping_version, wrapping)
                 .map_err(FixtureError::from)
                 .map_err(ApplicationError::from)?;
         }
@@ -176,7 +210,8 @@ fn options() -> DriverOptions {
 struct Prepared<'a> {
     validated: Validated,
     physical: Arc<Mutex<FixtureStore>>,
-    wrapping: &'a WrappingKey,
+    wrapping: &'a (dyn WrappingOperations + Sync),
+    wrapping_version: u64,
     claim: Claim,
 }
 
@@ -185,7 +220,7 @@ impl<'a> Prepared<'a> {
         identity: &ConsensusIdentity,
         entity: &EntityPath,
         local: u64,
-        input: VoterStore<'a>,
+        input: ProviderVoterStore<'a>,
         options: &DriverOptions,
         limits: ApplicationLimits,
         fresh: bool,
@@ -197,11 +232,20 @@ impl<'a> Prepared<'a> {
             .scope(scope_id(&group, local))
             .map_err(FixtureError::from)?;
         let physical = if fresh {
-            FixtureStore::create_fjall(input.path, scope, input.wrapping)
+            FixtureStore::create_fjall_with_provider(
+                input.path,
+                scope,
+                input.wrapping_version,
+                input.wrapping,
+            )
         } else {
-            FixtureStore::recover_fjall(input.path, scope, Some(input.wrapping), |key| {
-                authority.address(key)
-            })
+            FixtureStore::recover_fjall_with_provider(
+                input.path,
+                scope,
+                input.wrapping_version,
+                input.wrapping,
+                |key| authority.address(key),
+            )
         }
         .map_err(FixtureError::from)?;
         let physical = Arc::new(Mutex::new(physical));
@@ -223,6 +267,7 @@ impl<'a> Prepared<'a> {
             validated,
             physical,
             wrapping: input.wrapping,
+            wrapping_version: input.wrapping_version,
             claim,
         })
     }

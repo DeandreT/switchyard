@@ -160,6 +160,12 @@ It has bounded, uncompacted retention. Reopening the group
 recovers the on-disk images and authenticates the voter set again before
 starting new writer epochs.
 
+The same retained group also accepts version-bound wrapping operations per
+voter. On reopen it validates each existing inventory and retained image
+read-only before authenticating the full group. A missing required wrapping
+version during that pass leaves all voters without a fresh writer or recovery
+projection. Existing concrete-key callers still open the same profile.
+
 The fixture authenticates loopback frames without encrypting them. It uses
 injected ephemeral pairwise keys and has no serving adapter or production
 startup path.
