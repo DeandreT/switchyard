@@ -24,6 +24,8 @@ use tokio_rustls::TlsConnector;
 
 #[allow(dead_code)]
 mod admin_tls;
+#[path = "atom_queue_delete/mod.rs"]
+mod queue_delete;
 
 const IO_LIMIT: Duration = Duration::from_secs(15);
 const BODY: &str = concat!(
@@ -46,6 +48,16 @@ struct Fixture {
 
 impl Fixture {
     async fn open<S: StateStore>(store: S) -> Self {
+        let namespace = NamespaceName::new("tenant").unwrap();
+        let broker = Broker::spawn(LocalProposer::new(
+            StateMachine::new(store),
+            ManualClock::at(1),
+        ));
+        let handler = QueueDefinitions::new(namespace, broker.handle(), classify_admin_error);
+        Self::with_handler(broker, handler).await
+    }
+
+    async fn with_handler(broker: Broker, handler: impl admin_api::atom::https::Handler) -> Self {
         let CertifiedKey { cert, key_pair } =
             generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
         let namespace = NamespaceName::new("tenant").unwrap();
@@ -59,11 +71,6 @@ impl Fixture {
         .unwrap();
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = socket.local_addr().unwrap().port();
-        let broker = Broker::spawn(LocalProposer::new(
-            StateMachine::new(store),
-            ManualClock::at(1),
-        ));
-        let handler = QueueDefinitions::new(namespace, broker.handle(), classify_admin_error);
         let listener = HttpsListener::with_handler(socket, cfg, Arc::new(handler));
         Self {
             listener,
@@ -71,6 +78,18 @@ impl Fixture {
             port,
             cert,
         }
+    }
+
+    fn client(&self) -> TlsConnector {
+        let mut roots = RootCertStore::empty();
+        roots.add(self.cert.der().clone()).unwrap();
+        TlsConnector::from(Arc::new(
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        ))
     }
 
     async fn finish(mut self) {
@@ -110,15 +129,7 @@ async fn ordinary_queue<P: StoreProvider>(provider: P) {
     let store = provider.open().unwrap();
     let before = store.snapshot().unwrap();
     let mut fixture = Fixture::open(store.clone()).await;
-    let mut roots = RootCertStore::empty();
-    roots.add(fixture.cert.der().clone()).unwrap();
-    let client = TlsConnector::from(Arc::new(
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    ));
+    let client = fixture.client();
     let port = fixture.port;
     let namespace = NamespaceName::new("tenant").unwrap();
     let path = EntityPath::new("orders").unwrap();
@@ -329,11 +340,27 @@ async fn real_https_queue_definitions_on_memory_and_reopened_fjall() {
 #[tokio::test]
 #[ignore = "requires the two approved .NET pin builds and custody arguments"]
 async fn pinned_clients_create_get_and_update_on_real_loopback_https() {
+    let provider = DurableProvider::temporary().unwrap().preserving_failures();
+    let fixture = Fixture::open(provider.open().unwrap()).await;
+    run_pinned_clients(fixture, "queue-definitions").await;
+    let machine = StateMachine::new(provider.open().unwrap());
+    for selector in ["declared-current", "previous"] {
+        let queue = machine
+            .admin_queue(
+                &NamespaceName::new("tenant").unwrap(),
+                &EntityPath::new(format!("sdk-queue-{selector}")).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(queue.config.max_delivery_count, 17);
+        assert_eq!(queue.config.default_time_to_live_millis, None);
+    }
+}
+
+async fn run_pinned_clients(mut fixture: Fixture, mode: &'static str) {
     let raw = std::env::var("SWITCHYARD_ATOM_QUEUE_SDK_ARGS").unwrap();
     let args: Vec<Vec<String>> = serde_json::from_str(&raw).unwrap();
     assert_eq!(args.len(), 2);
-    let provider = DurableProvider::temporary().unwrap().preserving_failures();
-    let mut fixture = Fixture::open(provider.open().unwrap()).await;
     let retirement = fixture.listener.retirement_handle();
     let port = fixture.port;
     let pin = format!("{:x}", Sha256::digest(fixture.cert.der()));
@@ -347,9 +374,10 @@ async fn pinned_clients_create_get_and_update_on_real_loopback_https() {
             let mut command = Command::new("dotnet");
             command
                 .args(&entry)
-                .arg("queue-definitions")
+                .arg(mode)
                 .stdin(Stdio::null())
                 .kill_on_drop(true)
+                .env("DOTNET_ADD_GLOBAL_TOOLS_TO_PATH", "false")
                 .env("SWITCHYARD_SDK_NONCE", nonce)
                 .env(
                     "SWITCHYARD_ATOM_QUEUE_ENDPOINT",
@@ -375,16 +403,4 @@ async fn pinned_clients_create_get_and_update_on_real_loopback_https() {
     };
     tokio::join!(fixture.listener.serve(), clients);
     fixture.finish().await;
-    let machine = StateMachine::new(provider.open().unwrap());
-    for selector in ["declared-current", "previous"] {
-        let queue = machine
-            .admin_queue(
-                &NamespaceName::new("tenant").unwrap(),
-                &EntityPath::new(format!("sdk-queue-{selector}")).unwrap(),
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(queue.config.max_delivery_count, 17);
-        assert_eq!(queue.config.default_time_to_live_millis, None);
-    }
 }

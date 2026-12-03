@@ -2,10 +2,10 @@ using System.Text.Json;
 
 return await SdkCustody.RunAsync(args, async arguments =>
 {
-    if (arguments.Length != 5 && !(arguments.Length == 6 && arguments[5] is "subscription-get" or "queue-definitions"))
+    if (arguments.Length != 5 && !(arguments.Length == 6 && arguments[5] is "subscription-get" or "queue-definitions" or "queue-delete"))
     {
         Console.Error.WriteLine(
-            "usage: <declared-current|previous> <absolute-fixture-root> <absolute-approved-assets.json> <expected-entry-sha256> <expected-approval-sha256> [subscription-get|queue-definitions]");
+            "usage: <declared-current|previous> <absolute-fixture-root> <absolute-approved-assets.json> <expected-entry-sha256> <expected-approval-sha256> [subscription-get|queue-definitions|queue-delete]");
         return 2;
     }
 
@@ -15,9 +15,9 @@ return await SdkCustody.RunAsync(args, async arguments =>
     {
         await SubscriptionGetControls.RunAsync(inputs);
     }
-    else if (mode == "queue-definitions")
+    else if (mode is "queue-definitions" or "queue-delete")
     {
-        await QueueDefinitionControls.RunAsync(inputs);
+        await QueueDefinitionControls.RunAsync(inputs, delete: mode == "queue-delete");
     }
     else
     {
@@ -29,11 +29,11 @@ return await SdkCustody.RunAsync(args, async arguments =>
         schema = 1,
         nonce = Environment.GetEnvironmentVariable("SWITCHYARD_SDK_NONCE"),
         selector = inputs.Selector,
-        transport = mode == "queue-definitions" ? "pinned-loopback-https" : "in-memory-no-network",
+        transport = mode is "queue-definitions" or "queue-delete" ? "pinned-loopback-https" : "in-memory-no-network",
         response_evidence = mode switch
         {
             "subscription-get" => "rust-test-https-captures-in-memory-sdk-controls",
-            "queue-definitions" => "live-task-owned-atom-https-owner",
+            "queue-definitions" or "queue-delete" => "live-task-owned-atom-https-owner",
             _ => "synthetic-fixtures",
         },
         fixture_inputs = inputs.Fingerprints,

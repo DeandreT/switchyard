@@ -9,7 +9,7 @@ using static FixtureInputs;
 
 internal static class QueueDefinitionControls
 {
-    internal static async Task RunAsync(FixtureInputs inputs)
+    internal static async Task RunAsync(FixtureInputs inputs, bool delete)
     {
         var endpoint = new Uri(Required("SWITCHYARD_ATOM_QUEUE_ENDPOINT"), UriKind.Absolute);
         Require(endpoint.Scheme == "https" && endpoint.Host == "127.0.0.1" && !endpoint.IsDefaultPort
@@ -29,7 +29,7 @@ internal static class QueueDefinitionControls
                 request.RequestUri is not null && endpoint.IsBaseOf(request.RequestUri)
                 && cert is not null && CryptographicOperations.FixedTimeEquals(SHA256.HashData(cert.RawData), pin),
         });
-        var transport = new LoopbackTransport(endpoint, new HttpClientTransport(client));
+        var transport = new LoopbackTransport(endpoint, queue, delete ? 9 : 6, new HttpClientTransport(client));
         var admin = new ServiceBusAdministrationClient("fixture.invalid", new Token(token),
             new ServiceBusAdministrationClientOptions { Transport = transport, Retry = { MaxRetries = 0 } });
 
@@ -68,7 +68,7 @@ internal static class QueueDefinitionControls
             throw new InvalidOperationException("runtime data was fabricated");
         }
         catch (ArgumentException) { }
-        Require(transport.Requests.SequenceEqual(new[]
+        var expected = new List<string>
         {
             $"PUT start api-version={inputs.ApiVersion}",
             $"GET read api-version={inputs.ApiVersion}&enrich=False",
@@ -76,11 +76,33 @@ internal static class QueueDefinitionControls
             $"GET read api-version={inputs.ApiVersion}&enrich=False",
             $"PUT start api-version={inputs.ApiVersion}",
             $"GET read api-version={inputs.ApiVersion}&enrich=True",
-        }), "pinned request method/profile/condition drift");
+        };
+        if (delete)
+        {
+            using var hidden = await admin.DeleteQueueAsync(queue, deadline.Token);
+            Require(hidden.Status == 200 && (hidden.ContentStream is null || hidden.ContentStream.ReadByte() == -1),
+                "Delete did not acknowledge the hide with an empty 200");
+            try
+            {
+                await admin.GetQueueAsync(queue, deadline.Token);
+                throw new InvalidOperationException("the hidden queue was still visible");
+            }
+            catch (ServiceBusException error) when (error.Reason == ServiceBusFailureReason.MessagingEntityNotFound) { }
+            try
+            {
+                await admin.DeleteQueueAsync(queue, deadline.Token);
+                throw new InvalidOperationException("Delete reported a second hide");
+            }
+            catch (ServiceBusException error) when (error.Reason == ServiceBusFailureReason.MessagingEntityNotFound) { }
+            expected.Add($"DELETE empty api-version={inputs.ApiVersion}");
+            expected.Add($"GET read api-version={inputs.ApiVersion}&enrich=False");
+            expected.Add($"DELETE empty api-version={inputs.ApiVersion}");
+        }
+        Require(transport.Requests.SequenceEqual(expected), "pinned request method/profile/condition drift");
         Console.WriteLine("SWITCHYARD_ATOM_QUEUE_OBSERVATION " + JsonSerializer.Serialize(new
         {
             schema = 1, nonce = Environment.GetEnvironmentVariable("SWITCHYARD_SDK_NONCE"),
-            selector = inputs.Selector, requests = transport.Requests, profile = final.Value.Name,
+            selector = inputs.Selector, requests = transport.Requests, profile = final.Value.Name, delete,
         }));
     }
 
@@ -99,7 +121,7 @@ internal static class QueueDefinitionControls
             => ValueTask.FromResult(GetToken(request, cancellation));
     }
 
-    private sealed class LoopbackTransport(Uri endpoint, HttpClientTransport wire) : HttpPipelineTransport
+    private sealed class LoopbackTransport(Uri endpoint, string queue, int maxRequests, HttpClientTransport wire) : HttpPipelineTransport
     {
         internal List<string> Requests { get; } = [];
         public override Request CreateRequest() => wire.CreateRequest();
@@ -118,11 +140,21 @@ internal static class QueueDefinitionControls
         {
             var original = message.Request.Uri.ToUri();
             Require(original.Scheme == "https" && original.Host == "fixture.invalid" && original.IsDefaultPort
-                && original.AbsolutePath.StartsWith("/sdk-queue-", StringComparison.Ordinal)
-                && Requests.Count < 6, "unexpected route or retry");
-            string condition = message.Request.Headers.TryGetValue("If-Match", out string? match)
-                ? match == "*" ? "replace" : "unexpected"
-                : message.Request.Method == RequestMethod.Put ? "start" : "read";
+                && original.AbsolutePath == "/" + queue
+                && Requests.Count < maxRequests, "unexpected route or retry");
+            string condition;
+            if (message.Request.Method == RequestMethod.Delete)
+            {
+                Require(message.Request.Content is null && !message.Request.Headers.TryGetValue("If-Match", out _),
+                    "unexpected Delete body or condition");
+                condition = "empty";
+            }
+            else
+            {
+                condition = message.Request.Headers.TryGetValue("If-Match", out string? match)
+                    ? match == "*" ? "replace" : "unexpected"
+                    : message.Request.Method == RequestMethod.Put ? "start" : "read";
+            }
             Requests.Add($"{message.Request.Method} {condition} {original.Query.TrimStart('?')}");
             message.Request.Uri.Reset(new Uri(endpoint, original.PathAndQuery));
         }
