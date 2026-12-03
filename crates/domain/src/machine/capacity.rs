@@ -599,8 +599,8 @@ pub(crate) fn prepare<S: StateStore>(
     }
     memory.apply(seed)?;
     let machine = StateMachine {
-        store: memory,
         capacity: Some(context.clone()),
+        ..StateMachine::new(memory)
     };
     let prepared = machine.prepare_unfenced(command);
     let (outcome, logical) = match prepared {

@@ -5,11 +5,11 @@ using static FixtureInputs;
 
 internal static class QueueDefinitionControls
 {
-    internal static async Task RunAsync(FixtureInputs inputs)
+    internal static async Task RunAsync(FixtureInputs inputs, bool delete)
     {
         string queue = $"sdk-queue-{inputs.Selector}";
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        using var loopback = new DefinitionLoopback(6, "/" + queue);
+        using var loopback = new DefinitionLoopback(delete ? 9 : 6, "/" + queue);
         var admin = loopback.Admin;
 
         var options = new CreateQueueOptions(queue)
@@ -47,7 +47,7 @@ internal static class QueueDefinitionControls
             throw new InvalidOperationException("runtime data was fabricated");
         }
         catch (ArgumentException) { }
-        Require(loopback.Requests.SequenceEqual(new[]
+        var expected = new List<string>
         {
             $"PUT start api-version={inputs.ApiVersion}",
             $"GET read api-version={inputs.ApiVersion}&enrich=False",
@@ -55,12 +55,33 @@ internal static class QueueDefinitionControls
             $"GET read api-version={inputs.ApiVersion}&enrich=False",
             $"PUT start api-version={inputs.ApiVersion}",
             $"GET read api-version={inputs.ApiVersion}&enrich=True",
-        }), "pinned request method/profile/condition drift");
+        };
+        if (delete)
+        {
+            using var hidden = await admin.DeleteQueueAsync(queue, deadline.Token);
+            Require(hidden.Status == 200 && (hidden.ContentStream is null || hidden.ContentStream.ReadByte() == -1),
+                "Delete did not acknowledge the hide with an empty 200");
+            try
+            {
+                await admin.GetQueueAsync(queue, deadline.Token);
+                throw new InvalidOperationException("the hidden queue was still visible");
+            }
+            catch (ServiceBusException error) when (error.Reason == ServiceBusFailureReason.MessagingEntityNotFound) { }
+            try
+            {
+                await admin.DeleteQueueAsync(queue, deadline.Token);
+                throw new InvalidOperationException("Delete reported a second hide");
+            }
+            catch (ServiceBusException error) when (error.Reason == ServiceBusFailureReason.MessagingEntityNotFound) { }
+            expected.Add($"DELETE empty api-version={inputs.ApiVersion}");
+            expected.Add($"GET read api-version={inputs.ApiVersion}&enrich=False");
+            expected.Add($"DELETE empty api-version={inputs.ApiVersion}");
+        }
+        Require(loopback.Requests.SequenceEqual(expected), "pinned request method/profile/condition drift");
         Console.WriteLine("SWITCHYARD_ATOM_QUEUE_OBSERVATION " + JsonSerializer.Serialize(new
         {
             schema = 1, nonce = Environment.GetEnvironmentVariable("SWITCHYARD_SDK_NONCE"),
-            selector = inputs.Selector, requests = loopback.Requests, profile = final.Value.Name,
+            selector = inputs.Selector, requests = loopback.Requests, profile = final.Value.Name, delete,
         }));
     }
-
 }

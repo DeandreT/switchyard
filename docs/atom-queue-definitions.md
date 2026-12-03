@@ -26,7 +26,7 @@ sentinels; they do not configure finite capacity, rules, partitioning, forwardin
 or other Azure features. Replies report the actual supported profile fields and
 omit unavailable capacity and runtime fields. Unrepresentable profiles are
 refused rather than rounded. Ambiguous collections, runtime requests, and
-Delete remain refused.
+Delete on the definitions-only listener remain refused.
 
 Queue writes are available through the installed local broker owner. Update
 validates and reads that exact queue, prepares the reply profile and applies
@@ -43,3 +43,24 @@ path followed by the five normal custody arguments described in the
 [pinned harness](../crates/conformance/atom-fixtures/dotnet/README.md). The
 fixture provides a fresh loopback endpoint, test credential, and leaf digest
 to the child; it uses neither machine trust nor an external service.
+
+## Queue Delete
+
+A local embedding can install the `QueueDelete` wrapper around the existing
+definition handler and supply a broker started with
+`Broker::spawn_with_admin_retirement` for the same namespace. The standard
+binary's definitions-only listener and replicated owners remain closed to
+Delete. The wrapper accepts a bodyless `DELETE /{queue}?api-version=2024-05`
+or `2021-05` after management authorization for the exact queue. Conditions,
+runtime queries, and derived entity paths are refused.
+
+An empty HTTP 200 confirms the serialized owner has hidden that incarnation.
+Its persisted [cleanup job](entity-retirement.md) can still be pending. A
+missing queue, topic at the path, or binding made stale by retirement or
+recreation returns 404. The adapter does not retry by name. A broker without
+retirement custody returns 501 before resolving the path.
+
+The opt-in `queue_delete::pinned_clients_delete_on_real_loopback_https`
+test uses the same approved client arguments and a task-owned Fjall store.
+Each pin checks the bodyless Delete request, the empty 200, and the SDK's
+`MessagingEntityNotFound` result for subsequent Get and Delete.

@@ -24,6 +24,8 @@ use tokio_rustls::TlsConnector;
 
 #[allow(dead_code)]
 mod admin_tls;
+#[path = "atom_queue_delete/mod.rs"]
+mod queue_delete;
 
 const IO_LIMIT: Duration = Duration::from_secs(15);
 const BODY: &str = concat!(
@@ -46,6 +48,16 @@ struct Fixture {
 
 impl Fixture {
     async fn open<S: StateStore>(store: S) -> Self {
+        let namespace = NamespaceName::new("tenant").unwrap();
+        let broker = Broker::spawn(LocalProposer::new(
+            StateMachine::new(store),
+            ManualClock::at(1),
+        ));
+        let handler = TopicDefinitions::new(namespace, broker.handle(), classify_admin_error);
+        Self::with_handler(broker, handler).await
+    }
+
+    async fn with_handler(broker: Broker, handler: impl admin_api::atom::https::Handler) -> Self {
         let CertifiedKey { cert, key_pair } =
             generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
         let namespace = NamespaceName::new("tenant").unwrap();
@@ -59,11 +71,6 @@ impl Fixture {
         .unwrap();
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = socket.local_addr().unwrap().port();
-        let broker = Broker::spawn(LocalProposer::new(
-            StateMachine::new(store),
-            ManualClock::at(1),
-        ));
-        let handler = TopicDefinitions::new(namespace, broker.handle(), classify_admin_error);
         let listener = HttpsListener::with_handler(socket, cfg, Arc::new(handler));
         Self {
             listener,
@@ -73,15 +80,7 @@ impl Fixture {
         }
     }
 
-    async fn finish(mut self) {
-        tokio::time::timeout(IO_LIMIT, self.listener.finish())
-            .await
-            .unwrap();
-        assert!(self.listener.take_failure().is_none());
-        drop(self.broker);
-    }
-
-    fn connector(&self) -> TlsConnector {
+    fn client(&self) -> TlsConnector {
         let mut roots = RootCertStore::empty();
         roots.add(self.cert.der().clone()).unwrap();
         TlsConnector::from(Arc::new(
@@ -91,6 +90,14 @@ impl Fixture {
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         ))
+    }
+
+    async fn finish(mut self) {
+        tokio::time::timeout(IO_LIMIT, self.listener.finish())
+            .await
+            .unwrap();
+        assert!(self.listener.take_failure().is_none());
+        drop(self.broker);
     }
 }
 
@@ -122,7 +129,7 @@ async fn ordinary_queue<P: StoreProvider>(provider: P) {
     let store = provider.open().unwrap();
     let before = store.snapshot().unwrap();
     let mut fixture = Fixture::open(store.clone()).await;
-    let client = fixture.connector();
+    let client = fixture.client();
     let port = fixture.port;
     let namespace = NamespaceName::new("tenant").unwrap();
     let path = EntityPath::new("orders").unwrap();
@@ -334,12 +341,9 @@ async fn real_https_queue_definitions_on_memory_and_reopened_fjall() {
 #[ignore = "requires the two approved .NET pin builds and custody arguments"]
 async fn pinned_clients_create_get_and_update_on_real_loopback_https() {
     let provider = DurableProvider::temporary().unwrap().preserving_failures();
-    let machine = pinned_clients(
-        &provider,
-        "SWITCHYARD_ATOM_QUEUE_SDK_ARGS",
-        "queue-definitions",
-    )
-    .await;
+    let fixture = Fixture::open(provider.open().unwrap()).await;
+    run_pinned_clients(fixture, "queue-definitions").await;
+    let machine = StateMachine::new(provider.open().unwrap());
     for selector in ["declared-current", "previous"] {
         let queue = machine
             .admin_queue(
@@ -353,15 +357,15 @@ async fn pinned_clients_create_get_and_update_on_real_loopback_https() {
     }
 }
 
-async fn pinned_clients(
-    provider: &DurableProvider,
-    args_variable: &str,
-    mode: &str,
-) -> StateMachine<impl StateStore> {
+async fn run_pinned_clients(mut fixture: Fixture, mode: &'static str) {
+    let args_variable = if mode == "topic-definitions" {
+        "SWITCHYARD_ATOM_TOPIC_SDK_ARGS"
+    } else {
+        "SWITCHYARD_ATOM_QUEUE_SDK_ARGS"
+    };
     let raw = std::env::var(args_variable).unwrap();
     let args: Vec<Vec<String>> = serde_json::from_str(&raw).unwrap();
     assert_eq!(args.len(), 2);
-    let mut fixture = Fixture::open(provider.open().unwrap()).await;
     let retirement = fixture.listener.retirement_handle();
     let port = fixture.port;
     let pin = format!("{:x}", Sha256::digest(fixture.cert.der()));
@@ -369,25 +373,6 @@ async fn pinned_clients(
         for (entry, selector) in args.into_iter().zip(["declared-current", "previous"]) {
             assert_eq!(entry.len(), 6);
             assert!(std::path::Path::new(&entry[0]).is_absolute() && entry[1] == selector);
-            if mode == "topic-definitions" {
-                let ns = NamespaceName::new("tenant").unwrap();
-                let path = EntityPath::new(format!("sdk-propagation-{selector}")).unwrap();
-                let broker = fixture.broker.handle();
-                broker
-                    .submit(
-                        ns.clone(),
-                        path.clone(),
-                        CommandKind::CreateTopic {
-                            config: TopicConfig {
-                                max_message_bytes: 256 * 1024,
-                                ..TopicConfig::default()
-                            },
-                        },
-                    )
-                    .await
-                    .unwrap();
-                create_children(&broker, &ns, &path).await;
-            }
             let random =
                 ring::rand::generate::<[u8; 32]>(&ring::rand::SystemRandom::new()).unwrap();
             let nonce: String = random.expose().iter().map(|b| format!("{b:02x}")).collect();
@@ -397,6 +382,7 @@ async fn pinned_clients(
                 .arg(mode)
                 .stdin(Stdio::null())
                 .kill_on_drop(true)
+                .env("DOTNET_ADD_GLOBAL_TOOLS_TO_PATH", "false")
                 .env("SWITCHYARD_SDK_NONCE", nonce)
                 .env(
                     "SWITCHYARD_ATOM_QUEUE_ENDPOINT",
@@ -422,7 +408,6 @@ async fn pinned_clients(
     };
     tokio::join!(fixture.listener.serve(), clients);
     fixture.finish().await;
-    StateMachine::new(provider.open().unwrap())
 }
 
 const TOPIC_BODY: &str = concat!(
@@ -492,7 +477,7 @@ fn assert_children(
 async fn ordinary_topic<P: StoreProvider>(provider: P) {
     let store = provider.open().unwrap();
     let mut fixture = Fixture::open(store.clone()).await;
-    let client = fixture.connector();
+    let client = fixture.client();
     let port = fixture.port;
     let ns = NamespaceName::new("tenant").unwrap();
     let path = EntityPath::new("events").unwrap();
@@ -619,13 +604,28 @@ async fn real_https_topic_definitions_propagate_child_size_on_memory_and_reopene
 #[ignore = "requires the two approved .NET pin builds and custody arguments"]
 async fn pinned_topic_clients_propagate_child_size_on_real_loopback_https() {
     let provider = DurableProvider::temporary().unwrap().preserving_failures();
-    let machine = pinned_clients(
-        &provider,
-        "SWITCHYARD_ATOM_TOPIC_SDK_ARGS",
-        "topic-definitions",
-    )
-    .await;
+    let fixture = Fixture::open(provider.open().unwrap()).await;
+    let broker = fixture.broker.handle();
     let namespace = NamespaceName::new("tenant").unwrap();
+    for selector in ["declared-current", "previous"] {
+        let path = EntityPath::new(format!("sdk-propagation-{selector}")).unwrap();
+        broker
+            .submit(
+                namespace.clone(),
+                path.clone(),
+                CommandKind::CreateTopic {
+                    config: TopicConfig {
+                        max_message_bytes: 256 * 1024,
+                        ..TopicConfig::default()
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        create_children(&broker, &namespace, &path).await;
+    }
+    run_pinned_clients(fixture, "topic-definitions").await;
+    let machine = StateMachine::new(provider.open().unwrap());
     for selector in ["declared-current", "previous"] {
         let path = EntityPath::new(format!("sdk-topic-{selector}")).unwrap();
         let config = machine

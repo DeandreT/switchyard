@@ -1,19 +1,29 @@
 //! Storage custody for the isolated topic-accounting format.
 
-use std::path::Path;
+use std::{ops::Deref, path::Path};
 
-use crate::{FjallStore, StateStore, StorageError, StoreSnapshot};
+use crate::{FjallStore, Key, StateStore, StorageError, StoreSnapshot, Value, WriteBatch};
 
 /// Owns a fresh-only format-5 directory. This boundary does not expose a
-/// `StateStore`, ordinary writer, recovery adapter, or mutable raw handle.
+/// `StateStore`, ordinary writer, recovery adapter, or raw Fjall handle.
 #[derive(Debug)]
 pub struct TopicChargeFjallStore {
     inner: FjallStore,
 }
 
+/// The restricted write capability for one initially empty format-5 store.
+/// A populated directory cannot recover this capability through inspection.
+///
+/// ```compile_fail
+/// let mut store = storage::TopicChargeFjallStore::open("topic-data").unwrap();
+/// store.apply_accounting_batch(storage::WriteBatch::default()).unwrap();
+/// ```
+#[derive(Debug)]
+pub struct TopicChargeFjallWriter(TopicChargeFjallStore);
+
 impl TopicChargeFjallStore {
-    /// Creates in an absent or empty directory. Reopen requires the exact
-    /// format marker and the expected inventory; never upgrades another store.
+    /// Opens for inspection only. Absent directories get an empty format
+    /// marker; existing directories are never upgraded or made writable.
     pub fn open(directory: impl AsRef<Path>) -> Result<Self, StorageError> {
         let inner = FjallStore::open_topic_charge(directory.as_ref())?;
         for tag in 0xF0..=0xF3 {
@@ -26,10 +36,62 @@ impl TopicChargeFjallStore {
         Ok(Self { inner })
     }
 
+    /// Acquires the write capability for an empty format-5 directory. The
+    /// directory lock remains held through the one key-only emptiness probe.
+    pub fn create_writer(
+        directory: impl AsRef<Path>,
+    ) -> Result<Option<TopicChargeFjallWriter>, StorageError> {
+        let store = Self::open(directory)?;
+        if !store.inner.scan_keys(&[], 1)?.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(TopicChargeFjallWriter(store)))
+    }
+
     /// Captures the logical rows for inspection, without ordinary snapshot
     /// provenance. The dedicated domain owner must validate their meaning.
     pub fn snapshot(&self) -> Result<StoreSnapshot, StorageError> {
         self.inner.snapshot()
+    }
+
+    pub fn get(&self, key: &[u8]) -> Result<Option<Value>, StorageError> {
+        self.inner.get(key)
+    }
+
+    pub fn scan_from(
+        &self,
+        prefix: &[u8],
+        start: &[u8],
+        limit: usize,
+    ) -> Result<Vec<(Key, Value)>, StorageError> {
+        self.inner.scan_from(prefix, start, limit)
+    }
+}
+
+impl Deref for TopicChargeFjallWriter {
+    type Target = TopicChargeFjallStore;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl TopicChargeFjallWriter {
+    /// Commits the explicit owner's fully validated domain and ledger batch.
+    /// The caller owns validation of both, and retires on an ambiguous write.
+    pub fn apply_accounting_batch(&mut self, batch: WriteBatch) -> Result<(), StorageError> {
+        for mutation in batch.mutations() {
+            let key = match mutation {
+                crate::Mutation::Put { key, .. } | crate::Mutation::Delete { key } => key,
+            };
+            if matches!(key.first(), Some(0x00..=0x11 | 0x15..=0x16)) {
+                continue;
+            }
+            return Err(StorageError::CorruptMetadata {
+                detail: "record is outside the topic accounting writer format".into(),
+            });
+        }
+        self.0.inner.apply(batch)
     }
 }
 
@@ -37,9 +99,46 @@ impl TopicChargeFjallStore {
 mod tests {
     use super::*;
     use crate::{
-        ACTIVE_STORE_FORMAT, CONSENSUS_STORE_FORMAT, ConsensusFjallStore,
-        TOPIC_CHARGE_STORE_FORMAT, WriteBatch,
+        ACTIVE_STORE_FORMAT, CONSENSUS_STORE_FORMAT, ConsensusFjallStore, TOPIC_CHARGE_STORE_FORMAT,
     };
+
+    #[test]
+    fn populated_format_five_reopens_only_for_inspection() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut writer = TopicChargeFjallStore::create_writer(directory.path())
+            .unwrap()
+            .expect("empty store is writable");
+        let primary = vec![0x03, 0];
+        let charge = vec![0x16, 0];
+        writer
+            .apply_accounting_batch(
+                WriteBatch::default()
+                    .put(primary.clone(), vec![1])
+                    .put(charge, vec![2]),
+            )
+            .unwrap();
+        let before = writer.snapshot().unwrap();
+        assert!(
+            writer
+                .apply_accounting_batch(
+                    WriteBatch::default()
+                        .delete(primary.clone())
+                        .put(vec![0xF1], vec![3]),
+                )
+                .is_err()
+        );
+        assert_eq!(writer.snapshot().unwrap(), before);
+        drop(writer);
+
+        assert!(
+            TopicChargeFjallStore::create_writer(directory.path())
+                .unwrap()
+                .is_none()
+        );
+        let inspector = TopicChargeFjallStore::open(directory.path()).unwrap();
+        assert_eq!(inspector.get(&primary).unwrap(), Some(vec![1]));
+        assert_eq!(inspector.snapshot().unwrap(), before);
+    }
 
     #[test]
     fn format_five_reopens_without_adoption_by_ordinary_or_consensus_paths() {

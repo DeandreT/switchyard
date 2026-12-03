@@ -60,6 +60,14 @@ impl Authority {
         self.secret.confirmation(&self.namespace, &self.entity)
     }
 
+    pub fn peer_index_epoch(&self, group: &[u8; 32]) -> [u8; 32] {
+        self.secret
+            .mac(3, &self.namespace, &self.entity, group)
+            .as_ref()
+            .try_into()
+            .expect("HMAC-SHA-256 has a fixed 32-byte tag")
+    }
+
     pub fn verify_epoch(&self, store: &FixtureStore) -> Result<(), Error> {
         if store.read(Record::Owner, CHECK)?.as_deref() != Some(self.confirmation().as_slice()) {
             return Err(Error::Corrupt);

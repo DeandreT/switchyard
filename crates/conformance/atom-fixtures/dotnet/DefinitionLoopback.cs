@@ -73,9 +73,19 @@ internal sealed class DefinitionLoopback : IDisposable
             Require(original.Scheme == "https" && original.Host == "fixture.invalid" && original.IsDefaultPort
                 && paths.Contains(original.AbsolutePath, StringComparer.OrdinalIgnoreCase)
                 && requests.Count < requestLimit, "unexpected route or retry");
-            string condition = message.Request.Headers.TryGetValue("If-Match", out string? match)
-                ? match == "*" ? "replace" : "unexpected"
-                : message.Request.Method == RequestMethod.Put ? "start" : "read";
+            string condition;
+            if (message.Request.Method == RequestMethod.Delete)
+            {
+                Require(message.Request.Content is null && !message.Request.Headers.TryGetValue("If-Match", out _),
+                    "unexpected Delete body or condition");
+                condition = "empty";
+            }
+            else
+            {
+                condition = message.Request.Headers.TryGetValue("If-Match", out string? match)
+                    ? match == "*" ? "replace" : "unexpected"
+                    : message.Request.Method == RequestMethod.Put ? "start" : "read";
+            }
             requests.Add($"{message.Request.Method} {condition} {original.Query.TrimStart('?')}");
             requestedPaths.Add(original.AbsolutePath.ToLowerInvariant());
             message.Request.Uri.Reset(new Uri(endpoint, original.PathAndQuery));

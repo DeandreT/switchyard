@@ -104,6 +104,23 @@ An interrupted projection can resume from F2 or F0; domain effects, Clock and
 F1 still commit in one batch. The owner rejects unsupported profiles, scope,
 keys, anchors and inconsistent frontiers. No transport or server uses it.
 
+## Non-Serving Protected Peer Admission
+
+The `protected-peer-fixture` cluster feature models authenticated connections
+with independent ephemeral pairwise HMAC keys. The three independently opened
+application owners must occupy their configured voter positions. Each direction
+authenticates the fixed group/voter identities, protected store marker,
+group-scoped index epoch commitment, and both fresh challenges. A partial or
+incompatible round cannot exchange originals. Index secret bytes never enter a
+transcript.
+
+The admitted fixture retains exclusive borrows of all three owners. An original
+and its independent F2 context are authenticated for one direction and round;
+the destination requires its exact next ordinal before local persistence.
+This is in-process evidence for the compatibility gate, not authenticated
+production transport, quorum, or automatic reconfiguration. Ordinary TCP
+peers do not negotiate this fixture protocol.
+
 ## Threat Model
 
 The protected profile protects retained bytes from a reader or modifier of the
