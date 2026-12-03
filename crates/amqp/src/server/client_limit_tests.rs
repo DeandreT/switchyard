@@ -279,7 +279,7 @@ fn incoming_transfer(handle: u32, id: u32) -> Performative {
 
 #[tokio::test(flavor = "current_thread")]
 async fn automatic_refusal_answers_are_consumed_once_and_fence_crossed_traffic_and_reuse() {
-    for cause in ["echo", "drain", "message", "resource"] {
+    for cause in ["drain", "message", "resource"] {
         let mut f = Fixture::new().await;
         let mut healthy = f.attach("healthy", Some(Some(4096)), 4096).await;
         let maximum = if cause == "message" {
@@ -311,14 +311,13 @@ async fn automatic_refusal_answers_are_consumed_once_and_fence_crossed_traffic_a
                 partials.push(receiver);
             }
         }
-        if cause == "echo" || cause == "drain" {
+        if cause == "drain" {
             write_amqp(
                 &mut f.peer,
                 channel,
                 Performative::Flow(Flow {
                     handle: Some(handle),
-                    echo: cause == "echo",
-                    drain: cause == "drain",
+                    drain: true,
                     incoming_window: SESSION_WINDOW,
                     ..Flow::default()
                 }),
@@ -485,7 +484,7 @@ async fn automatic_refusal_completes_the_original_pending_attach_before_its_late
         channel,
         Performative::Flow(Flow {
             handle: Some(handle),
-            echo: true,
+            drain: true,
             incoming_window: SESSION_WINDOW,
             ..Flow::default()
         }),
@@ -950,7 +949,7 @@ async fn idle_tcp_peer_cannot_keep_original_reader_alive_after_the_detach_ledger
                 channel,
                 Performative::Flow(Flow {
                     handle: Some(receiver.handle),
-                    echo: true,
+                    drain: true,
                     incoming_window: SESSION_WINDOW,
                     ..Flow::default()
                 }),
@@ -1010,7 +1009,7 @@ async fn idle_tcp_peer_cannot_keep_original_reader_alive_after_the_detach_ledger
                 channel,
                 Performative::Flow(Flow {
                     handle: Some(last.handle),
-                    echo: true,
+                    drain: true,
                     incoming_window: SESSION_WINDOW,
                     ..Flow::default()
                 }),

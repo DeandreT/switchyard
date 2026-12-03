@@ -310,8 +310,16 @@ fn performative_to_value(performative: &Performative) -> io::Result<Value> {
                 optional_u32(flow.delivery_count),
                 optional_u32(flow.link_credit),
                 optional_u32(flow.available),
-                Value::Bool(flow.drain),
-                Value::Bool(flow.echo),
+                if flow.drain {
+                    Value::Bool(true)
+                } else {
+                    Value::Null
+                },
+                if flow.echo {
+                    Value::Bool(true)
+                } else {
+                    Value::Null
+                },
                 fields_to_value(&flow.properties),
             ]),
         ),

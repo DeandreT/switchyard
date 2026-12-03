@@ -12,7 +12,7 @@ use std::{
 };
 
 use amqp::{
-    Attach, Begin, Binary, Close, ConnectionShutdownError, EngineError, Frame, LinkEndpoint,
+    Attach, Begin, Binary, Close, ConnectionShutdownError, EngineError, Flow, Frame, LinkEndpoint,
     Message, Open, Performative, ProtocolHeader, ReceiverSettleMode, Role, Sender,
     SenderSettleMode, ServerConnection, Source, read_frame, read_protocol_header, write_frame,
     write_protocol_header,
@@ -369,6 +369,65 @@ async fn stop_cancels_the_whole_driver_operation_when_close_write_is_blocked() {
         timeout(WAIT, sender.on_drain())
             .await
             .expect("drain waiter cleanup"),
+        Err(EngineError::RemoteDetached)
+    ));
+}
+
+#[tokio::test]
+async fn echoes_flush_without_later_traffic_and_stop_joins_a_blocked_reply() {
+    let (mut connection, mut peer, probe) = opened().await;
+    let sender = timeout(WAIT, attached_sender(&mut connection, &mut peer))
+        .await
+        .expect("native link handshake");
+    probe.buffer_writes.store(true, Ordering::SeqCst);
+    for (handle, drain) in [(None, false), (Some(1), false), (Some(1), true)] {
+        let request = frame(
+            1,
+            Performative::Flow(Flow {
+                handle,
+                delivery_count: handle.map(|_| 0),
+                link_credit: handle.map(|_| 0),
+                drain,
+                echo: true,
+                ..Flow::default()
+            }),
+        );
+        write_frame(&mut peer, &request).await.unwrap();
+        let Frame::Amqp {
+            channel: 1,
+            performative: Some(Performative::Flow(reply)),
+            ..
+        } = timeout(WAIT, read_frame(&mut peer))
+            .await
+            .expect("echo must be flushed")
+            .unwrap()
+        else {
+            panic!("expected a Flow response");
+        };
+        assert_eq!(reply.handle, handle);
+        assert_eq!(reply.drain, drain);
+        assert!(!reply.echo);
+    }
+    probe.block_flush.store(true, Ordering::SeqCst);
+    write_frame(
+        &mut peer,
+        &frame(
+            1,
+            Performative::Flow(Flow {
+                echo: true,
+                ..Flow::default()
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    probe
+        .wait(|| probe.flush_pending.load(Ordering::SeqCst))
+        .await;
+    connection.stop();
+    joined(&mut connection, &probe).await;
+    assert!(matches!(
+        sender.on_credit().await,
         Err(EngineError::RemoteDetached)
     ));
 }

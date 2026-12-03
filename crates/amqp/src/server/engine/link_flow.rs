@@ -6,6 +6,8 @@ pub(in crate::server) struct LinkDrain {
     pub(super) current: Option<PendingDrain>,
     pub(in crate::server) incarnation: u64,
     pub(super) next_generation: u64,
+    // One owed state snapshot per live link, even if requests arrive in a burst.
+    echo_pending: bool,
 }
 
 impl LinkDrain {
@@ -23,6 +25,7 @@ impl LinkDrain {
             current: None,
             incarnation,
             next_generation: 0,
+            echo_pending: false,
         }
     }
 }
@@ -31,6 +34,20 @@ impl LinkDrain {
 pub(super) struct PendingDrain {
     pub(super) request: DrainRequest,
     pub(super) target: DrainTarget,
+}
+
+/// A local Close ends our ability to answer even previously requested echoes.
+pub(in crate::server) fn discard_pending_echoes(sessions: &mut HashMap<u16, SessionState>) {
+    for session in sessions.values_mut() {
+        for pending in session.pending_flows.values_mut() {
+            pending.echo = false;
+        }
+        for link in session.links.values_mut() {
+            if let LinkState::Sending(link) = link {
+                link.drain.echo_pending = false;
+            }
+        }
+    }
 }
 
 pub(super) fn reserve_credit(
@@ -109,12 +126,11 @@ pub(super) async fn release_credit<W: AsyncWrite + Unpin>(
         return Ok(());
     }
     link.credit_reservations.remove(&reservation.reservation_id);
-    publish_credit(link);
     let session = sessions
         .get_mut(&reservation.channel)
         .expect("the releasing session still exists");
     let result =
-        complete_zero_credit_drain(reservation.channel, reservation.handle, session, writer).await;
+        finish_sending_flow(reservation.channel, reservation.handle, session, writer).await;
     if let Some(reply) = reply {
         let _ = reply.send(
             result
@@ -193,14 +209,14 @@ pub(in crate::server) async fn apply_flow<W: AsyncWrite + Unpin>(
         trace!(channel, handle, "ignoring flow for an unknown session");
         return Ok(());
     };
+    let echo_session_state = flow.echo.then(|| incoming::session_flow(session));
     let link = match session.links.get_mut(&handle) {
         Some(LinkState::Detaching(_)) => return Ok(()),
         Some(LinkState::Sending(link)) => link,
-        Some(LinkState::Receiving(_)) => {
-            if flow.drain || flow.echo {
+        Some(LinkState::Receiving(link)) => {
+            if flow.drain {
                 // Returning unused receiver credit needs a separate drain
-                // handshake. Never treat a sender's count as received data or
-                // acknowledge quiescence while transfers may still be in flight.
+                // handshake. Never treat a sender's count as received data.
                 incoming::retire_receiver(
                     channel,
                     handle,
@@ -209,6 +225,9 @@ pub(in crate::server) async fn apply_flow<W: AsyncWrite + Unpin>(
                     writer,
                 )
                 .await?;
+            } else if let Some(session_state) = echo_session_state {
+                let reply = link.credit.flow(handle, session_state);
+                write_echo(writer, channel, reply).await?;
             }
             return Ok(());
         }
@@ -286,6 +305,7 @@ pub(in crate::server) async fn apply_flow<W: AsyncWrite + Unpin>(
         let _ = link.drain.notifications.send(None);
         trace!(channel, handle, "remote cancelled link drain");
     }
+    link.drain.echo_pending |= flow.echo;
     flush_sends(channel, handle, session, writer, remote_max_frame_size).await
 }
 
@@ -293,7 +313,7 @@ pub(super) fn has_unreserved_credit(link: &SendingLink) -> bool {
     link.queued.is_empty() && link.progress.can_reserve(link.credit_reservations.len())
 }
 
-pub(super) fn publish_credit(link: &SendingLink) {
+fn publish_credit(link: &SendingLink) {
     let ready = has_unreserved_credit(link);
     link.credit.send_if_modified(|current| {
         let changed = *current != ready;
@@ -302,25 +322,53 @@ pub(super) fn publish_credit(link: &SendingLink) {
     });
 }
 
-pub(super) async fn complete_zero_credit_drain<W: AsyncWrite + Unpin>(
+pub(super) async fn finish_sending_flow<W: AsyncWrite + Unpin>(
     channel: u16,
     handle: u32,
     session: &mut SessionState,
     writer: &mut W,
 ) -> Result<(), EngineError> {
+    let session_flow = incoming::session_flow(session);
     let Some(LinkState::Sending(link)) = session.links.get_mut(&handle) else {
         return Ok(());
     };
-    let Some(pending) = link.drain.current else {
-        return Ok(());
-    };
-    if !link.credit_reservations.is_empty()
-        || link.transmitting.is_some()
-        || link.progress.unused(pending.target) != 0
-    {
+    publish_credit(link);
+    let credit = link.progress.available();
+    if credit == 0 {
+        // A revoked reservation can still send; a started delivery can still
+        // write continuations. Neither may follow a zero-credit state reply.
+        if !link.credit_reservations.is_empty() || link.transmitting.is_some() {
+            return Ok(());
+        }
+        if link.drain.current.is_some() {
+            // The terminal drain frame already carries the requested state.
+            return write_drain(channel, handle, session, writer).await;
+        }
+    }
+    if !link.drain.echo_pending {
         return Ok(());
     }
-    write_drain(channel, handle, session, writer).await
+    let reply = Flow {
+        handle: Some(handle),
+        delivery_count: Some(link.progress.count()),
+        link_credit: Some(credit),
+        drain: link.drain.current.is_some(),
+        ..session_flow
+    };
+    write_echo(writer, channel, reply).await?;
+    link.drain.echo_pending = false;
+    Ok(())
+}
+
+pub(super) async fn write_echo<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    channel: u16,
+    state: Flow,
+) -> Result<(), EngineError> {
+    write_amqp(writer, channel, Performative::Flow(state), Vec::new()).await?;
+    // The peer may wait for the echo before sending another frame.
+    writer.flush().await?;
+    Ok(())
 }
 
 async fn write_drain<W: AsyncWrite + Unpin>(
@@ -358,7 +406,11 @@ async fn write_drain<W: AsyncWrite + Unpin>(
         // A full uint takes at most three observable RFC-1982 increments.
         link.progress = step.progress;
         if step.remaining == 0 {
+            if link.drain.echo_pending {
+                writer.flush().await?;
+            }
             link.drain.current = None;
+            link.drain.echo_pending = false;
             let _ = link.drain.notifications.send(None);
             publish_credit(link);
             trace!(
