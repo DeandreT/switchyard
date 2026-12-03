@@ -4,6 +4,7 @@
 extern crate self as admin_api;
 
 pub mod atom;
+pub mod native_rules;
 pub mod rpc;
 mod service;
 pub mod transport;
@@ -12,6 +13,7 @@ pub mod workload;
 
 /// Generated v1 protobuf clients, servers and messages, separate from the typed API.
 pub mod wire {
+    pub use crate::native_rules::RuleCreateCorrelation;
     tonic::include_proto!("switchyard.admin.v1");
 }
 

@@ -1,10 +1,10 @@
 # switchyardctl
 
-Native administration uses the generated `switchyard.admin.v1` EntityService
-client over certificate- and hostname-verified HTTPS/h2. It supports Create,
-Get and List for queues, topics and explicit subscriptions. Update and Delete
-require the server's opt-in `--admin-entity-lifecycle` setting. No token signing,
-AMQP CBS activation, Atom or other native services are provided.
+Native administration uses the generated `switchyard.admin.v1` clients over
+certificate- and hostname-verified HTTPS/h2. It supports Create, Get and List
+for queues, topics and explicit subscriptions and provides the native rule
+service below. Entity Update and Delete require `--admin-entity-lifecycle`.
+The CLI does not sign tokens or activate AMQP CBS or Atom.
 
 Supply an HTTPS **origin**, logical namespace, PEM trust-anchor file and a
 regular token file containing one namespace-root Manage JWT. The endpoint host,
@@ -78,6 +78,45 @@ stdout. A failed or timed-out mutation can still have committed. Check the
 current state before retrying, especially if another operator can recreate a name.
 Errors preserve the server's status classification without echoing peer
 messages, metadata, token contents or transport Debug output.
+
+## Subscription rules
+
+Use the same connection flags with `rule create TOPIC SUBSCRIPTION NAME
+--definition-file PATH`, `rule get TOPIC SUBSCRIPTION NAME`,
+`rule list TOPIC SUBSCRIPTION`, or `rule delete TOPIC SUBSCRIPTION NAME`.
+The rule service requires namespace-root Manage and the ordinary local owner.
+It offers no rule Update method.
+
+The definition file contains exactly one filter and an optional `sql_action`.
+For example:
+
+```json
+{
+  "filter": {"sql": "Region = 'west'"},
+  "sql_action": "SET user.flag = TRUE"
+}
+```
+
+Use `{"filter":{"match_all":false}}` for match-none. Correlation definitions
+use `filter.correlation` with the desired system fields (for example `subject`)
+and `application_properties`, such as `[{"name":"attempt","operand":{"int":7}}]`.
+Operand tags `int` and `long` are different types. The other tags are `uint`,
+`ulong`, `bool`, `string`, `binary` (an array of bytes), and `amqp_scalar`
+(bytes of a single canonical non-null AMQP scalar). The domain rejects
+unsupported combinations.
+
+Rule Get and List preserve stored spelling, SQL source, action and creation
+timestamp. Create/Delete report the bound subscription generation. Supply
+`--expected-generation` to compare against a previously observed generation.
+List uses bounded pages in canonical rule name order; cursor bytes bind to the
+namespace, subscription and generation, and do not provide a cross-page
+snapshot. The command follows them within the same timeout/output limits as the
+entity CLI. Use `--single-page` to emit one page and its base64 continuation;
+pass it back with `--continuation` to resume. Rule requests are capped at
+320 KiB and responses at 4 MiB. Create accepts up to 1,024 correlation
+application properties and a JSON definition file up to 2 MiB. Read
+operations can also return existing rules with more properties. Get before
+retrying an ambiguous rule mutation.
 
 Offline commands require no connection flags:
 
