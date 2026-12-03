@@ -50,6 +50,8 @@ pub enum IndexedApplyError {
     Corrupt { detail: &'static str },
     #[error("populated unindexed domain state cannot be adopted")]
     PopulatedStore,
+    #[error("this indexed recovery path does not support topic accounting records")]
+    UnsupportedTopicAccounting,
     #[error("an applied index must be nonzero")]
     ZeroIndex,
     #[error("applied index {requested} is not the next index {expected}")]
@@ -91,6 +93,14 @@ impl<S: StateStore> IndexedWriter<S> {
     }
 
     fn open_core(store: S, policy: OpenPolicy) -> Result<Self, IndexedApplyError> {
+        for tag in [
+            crate::topic_accounting::USAGE_TAG,
+            crate::topic_accounting::CHARGE_TAG,
+        ] {
+            if !store.scan_keys(&[tag], 1)?.is_empty() {
+                return Err(IndexedApplyError::UnsupportedTopicAccounting);
+            }
+        }
         let entries = store.scan_prefix(&[0xF1], 3)?;
         if entries.len() > 2 {
             return Err(corrupt("unexpected ownership rows"));

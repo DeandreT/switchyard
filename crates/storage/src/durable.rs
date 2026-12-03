@@ -32,6 +32,8 @@ pub const STORE_FORMAT_V3: u32 = 3;
 pub const ACTIVE_STORE_FORMAT: u32 = STORE_FORMAT_V3;
 /// Fresh-only consensus backend profile. Not a domain value/queue format.
 pub const CONSENSUS_STORE_FORMAT: u32 = 4;
+/// Isolated topic-accounting store; not accepted by ordinary or consensus open.
+pub const TOPIC_CHARGE_STORE_FORMAT: u32 = 5;
 
 const RECORDS_KEYSPACE: &str = "records";
 const META_KEYSPACE: &str = "meta";
@@ -63,7 +65,7 @@ impl FjallStore {
         let database = Database::builder(&directory)
             .open()
             .map_err(|error| StorageError::backend("open the store directory", &error))?;
-        if expected == CONSENSUS_STORE_FORMAT && !database.list_keyspace_names().is_empty() {
+        if expected != ACTIVE_STORE_FORMAT && !database.list_keyspace_names().is_empty() {
             require_known_inventory(&database)?;
         }
         let meta = database
@@ -107,7 +109,7 @@ impl FjallStore {
             }
         }
 
-        if expected == CONSENSUS_STORE_FORMAT {
+        if expected != ACTIVE_STORE_FORMAT {
             inspect_native(&database, &meta, &records, |recorded| {
                 require_format(recorded, expected)?;
                 Ok(false)
@@ -124,26 +126,36 @@ impl FjallStore {
     /// Only the non-Clone consensus wrapper can call this. Existing databases
     /// are recovered without creating keyspaces or changing logical metadata.
     pub(crate) fn open_consensus(directory: &Path) -> Result<Self, StorageError> {
+        Self::open_isolated(directory, CONSENSUS_STORE_FORMAT)
+    }
+
+    pub(crate) fn open_topic_charge(directory: &Path) -> Result<Self, StorageError> {
+        Self::open_isolated(directory, TOPIC_CHARGE_STORE_FORMAT)
+    }
+
+    fn open_isolated(directory: &Path, expected: u32) -> Result<Self, StorageError> {
         let nonempty = match std::fs::read_dir(directory) {
             Ok(mut entries) => entries
                 .next()
                 .transpose()
-                .map_err(|error| StorageError::backend("inspect the consensus directory", &error))?
+                .map_err(|error| {
+                    StorageError::backend("inspect the isolated store directory", &error)
+                })?
                 .is_some(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => {
                 return Err(StorageError::backend(
-                    "inspect the consensus directory",
+                    "inspect the isolated store directory",
                     &error,
                 ));
             }
         };
         if !nonempty {
-            return Self::open_profile(directory, CONSENSUS_STORE_FORMAT);
+            return Self::open_profile(directory, expected);
         }
         let (database, meta, records) = recover_existing(directory)?;
         inspect_native(&database, &meta, &records, |recorded| {
-            require_format(recorded, CONSENSUS_STORE_FORMAT)?;
+            require_format(recorded, expected)?;
             Ok(false)
         })?;
         Ok(Self {
