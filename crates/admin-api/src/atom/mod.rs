@@ -2,6 +2,7 @@
 pub mod https;
 pub mod queue;
 pub mod queue_delete;
+pub mod subscription;
 pub mod subscription_get;
 pub mod topic;
 mod xml;

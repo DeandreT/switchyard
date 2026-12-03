@@ -7,7 +7,7 @@ use std::{
 };
 
 use domain::{
-    DurableProposal, EntityPath, NamespaceName,
+    CommandKind, DurableProposal, DurableProposalAuthority, EntityPath, NamespaceName,
     index_encoding::{FixtureError, IndexSecret, LocalApplicationIndex},
 };
 use raft::eraftpb::Entry;
@@ -23,7 +23,7 @@ use super::{
 };
 use crate::{
     consensus::{ConsensusIdentity, RetainedLogLimits},
-    protected_application::supported_original,
+    protected_application::{canonical_queue_original, supports_queue_create_or_send},
     protected_peer::Claim,
     transport::{TransportError, TransportReport, protected::admit_group},
 };
@@ -241,11 +241,23 @@ pub(super) fn checked_original(
     entity: &EntityPath,
     data: &[u8],
 ) -> Result<DurableProposal, ApplicationError> {
-    let original = supported_original(data).map_err(|_| ApplicationError::InvalidProposal)?;
-    if &original.command().namespace != namespace || &original.command().entity != entity {
+    let original = canonical_queue_original(data).map_err(|_| ApplicationError::InvalidProposal)?;
+    let command = original.command();
+    if &command.namespace != namespace || &command.entity != entity {
         return Err(ApplicationError::InvalidProposal);
     }
-    Ok(original)
+    let named_hold = matches!(
+        command.kind,
+        CommandKind::AcceptSession {
+            session_id: Some(_),
+            ..
+        } | CommandKind::ReleaseSession { .. }
+    ) && matches!(original.authority(), DurableProposalAuthority::Bound(_));
+    if supports_queue_create_or_send(&command.kind) || named_hold {
+        Ok(original)
+    } else {
+        Err(ApplicationError::InvalidProposal)
+    }
 }
 
 pub(super) fn check_entries(

@@ -136,8 +136,10 @@ normal Raft quorum behavior.
 The existing Ready path persists exact F2 entries and independent contexts.
 Committed application originals project to F0; domain effects, Clock and
 F1 still commit atomically through the indexed writer. This fixture admits
-ordinary queue creation and unscheduled raw-body sends on one queue
-generation. It has bounded, uncompacted retention. Reopening the group
+ordinary queue creation, unscheduled raw-body sends, and named session
+acquire and release on one queue generation. Session commands need an
+original bound to the live queue; release also checks the original hold.
+It has bounded, uncompacted retention. Reopening the group
 recovers the on-disk images and authenticates the voter set again before
 starting new writer epochs.
 

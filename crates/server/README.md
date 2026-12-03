@@ -148,12 +148,12 @@ not enable AMQP JWT or native h2, nor bypass the existing production guards.
 All configured sockets bind before any serving family starts.
 
 The server installs [ordinary queue](../../docs/atom-queue-definitions.md) and
-[topic](../../docs/atom-topic-definitions.md) definition Get/Create/Update, and
-[ordinary subscription definition Get](../../docs/atom-subscription-get.md)
+[topic](../../docs/atom-topic-definitions.md) and
+[subscription](../../docs/atom-subscription-definitions.md) definition Get/Create/Update
 over the existing namespace-bound typed owner service. GET requires explicit
 `enrich=False` and API version `2021-05` or `2024-05`. Definition PUT takes the
-API version alone in the query and a bounded `QueueDescription` or
-`TopicDescription` body. Ambiguous collections, runtime data, Delete, and rule or
+API version alone in the query and a bounded `QueueDescription`,
+`TopicDescription`, or `SubscriptionDescription` body. Ambiguous collections, runtime data, Delete, and rule or
 namespace endpoints remain refused.
 
 Each request independently requires exactly one Bearer credential, validated

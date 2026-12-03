@@ -22,6 +22,8 @@ use tokio::{
     time::timeout,
 };
 
+mod session;
+
 const WAIT: Duration = Duration::from_secs(30);
 const MESSAGE_ID: &str = "protected-message-id";
 const SESSION: &str = "protected-session-id";
@@ -142,15 +144,19 @@ impl Fixture {
         index.local_physical_rows().unwrap()
     }
 
-    fn proposal(&self, time: u64, kind: CommandKind) -> Vec<u8> {
-        DurableProposal::unbound(Command::new(
+    fn command(&self, time: u64, kind: CommandKind) -> Command {
+        Command::new(
             self.identity.namespace().clone(),
             self.entity.clone(),
             Timestamp::from_millis(time),
             kind,
-        ))
-        .encode()
-        .unwrap()
+        )
+    }
+
+    fn proposal(&self, time: u64, kind: CommandKind) -> Vec<u8> {
+        DurableProposal::unbound(self.command(time, kind))
+            .encode()
+            .unwrap()
     }
 
     fn create(&self) -> Vec<u8> {

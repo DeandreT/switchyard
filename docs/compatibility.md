@@ -842,7 +842,7 @@ namespace/server; no quotas, fair multi-tenancy or production durability.
 | Scope | Missing |
 | --- | --- |
 | Semantics | SQL actions/parameters/functions beyond the kernel, administrable TTL expiry policy, DLQ forwarding/resubmit, same-group transactions. |
-| Administration | Atom/XML beyond ordinary [queue](atom-queue-definitions.md) and [topic](atom-topic-definitions.md) definition Get/Create/Update and ordinary subscription definition Get, including collections/runtime, Delete and rules; native Update/Delete and other native services. |
+| Administration | Atom/XML beyond ordinary [queue](atom-queue-definitions.md), [topic](atom-topic-definitions.md), and [subscription](atom-subscription-definitions.md) definition Get/Create/Update and the opt-in queue Delete fixture; collections/runtime and rules remain unsupported. Native Update/Delete and other native services are unavailable. |
 | Security | Network OIDC, mTLS, policy/full RBAC, namespace KMS/encryption, tamper-evident audit. |
 | Production | Raft/placement, quotas/fairness, encrypted backup/restore, readiness/observability, release/performance evidence. |
 
