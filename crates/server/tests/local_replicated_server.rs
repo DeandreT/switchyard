@@ -3,6 +3,9 @@
 
 mod admin_tls;
 
+#[path = "local_replicated_server/session_renewal.rs"]
+mod session_renewal;
+
 use std::{
     error::Error,
     fs::{self, File},
@@ -111,8 +114,6 @@ impl Process {
                 &SHUTDOWN_SECONDS.to_string(),
                 "--admission-timeout-secs",
                 "30",
-                "--sweep-interval-millis",
-                sweep,
             ])
             .arg("--admin-tls-certificate")
             .arg(root.join("cert.pem"))
@@ -139,6 +140,12 @@ impl Process {
                 .env("SWITCHYARD_TRACE_RECEIVE_ENTITY", "orders");
         }
         configure(&mut command);
+        if !command
+            .get_args()
+            .any(|arg| arg == "--sweep-interval-millis")
+        {
+            command.args(["--sweep-interval-millis", sweep]);
+        }
         let child = command.spawn()?;
         Ok(Self {
             child,
