@@ -1,10 +1,15 @@
 use domain::{CONTENT_LIMITS, MessageContent, MessageRecordFormat};
 use message_content::{
     AnnotationKey, Binary, Body, Content, Field, Header, MessageId, Properties, Symbol, Text,
-    Value, Width, encode_content,
+    Value, Width, decode_content, encode_content,
 };
 
 use super::*;
+
+const UUID: [u8; 16] = [
+    0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+];
+const BODY: &[u8] = b"original body";
 
 fn text(value: &str) -> Text {
     Text {
@@ -22,7 +27,7 @@ fn original() -> Content {
             ..Default::default()
         }),
         properties: Some(Properties {
-            message_id: Field::Value(MessageId::ULong(42)),
+            message_id: Field::Value(MessageId::Uuid(UUID)),
             user_id: Field::Null,
             to: Field::Value(text("opaque-to-property")),
             subject: Field::Value(text("preserve me")),
@@ -30,7 +35,7 @@ fn original() -> Content {
         }),
         application_properties: Some(vec![(text("origin"), Value::String(text("kept")))]),
         body: Body::Data(vec![Binary {
-            bytes: b"original body".to_vec(),
+            bytes: BODY.to_vec(),
             width: Width::One,
         }]),
         ..Default::default()
@@ -39,6 +44,27 @@ fn original() -> Content {
 
 fn encoded(content: &Content) -> Vec<u8> {
     encode_content(content, CONTENT_LIMITS).unwrap()
+}
+
+fn symbolic_body_encoding() -> Vec<u8> {
+    // The ordinary encoder emits numeric section descriptors. This valid
+    // symbolic spelling will differ if ingress reconstructs the original.
+    let canonical = encoded(&original());
+    let mut numeric_tail = vec![0x00, 0x53, 0x75, 0xa0, u8::try_from(BODY.len()).unwrap()];
+    numeric_tail.extend_from_slice(BODY);
+    let mut result = canonical
+        .strip_suffix(numeric_tail.as_slice())
+        .unwrap()
+        .to_vec();
+    let descriptor = b"amqp:data:binary";
+    result.extend_from_slice(&[0x00, 0xa3, u8::try_from(descriptor.len()).unwrap()]);
+    result.extend_from_slice(descriptor);
+    result.extend_from_slice(&numeric_tail[3..]);
+    let decoded = decode_content(&result, CONTENT_LIMITS).unwrap();
+    assert_eq!(decoded, original());
+    assert_eq!(encoded(&decoded), canonical);
+    assert_ne!(result, canonical);
+    result
 }
 
 fn amqp(bytes: &[u8]) -> Op {
@@ -52,7 +78,7 @@ fn retained_original<P: StoreProvider>(provider: P) {
     queue.transact(2, vec![send("initial", 1)]).unwrap();
     let token = queue.receive(3, 1);
 
-    let original = encoded(&original());
+    let original = symbolic_body_encoding();
     let expected = MessageContent::AmqpTextIds(original.clone())
         .derive()
         .unwrap();
@@ -90,9 +116,17 @@ fn retained_original<P: StoreProvider>(provider: P) {
         .unwrap();
     assert_eq!(message.format, MessageRecordFormat::V3);
     assert_eq!(message.message_id, expected.message_id);
+    assert_eq!(
+        message.message_id,
+        "Uuid([0, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187, 204, 221, 238, 255])"
+    );
     assert_eq!(message.expires_at, Some(time(10_004)));
     let envelope = message.envelope.unwrap();
     assert_eq!(envelope.as_bytes(), original);
+    assert_eq!(
+        envelope.filter_properties().message_id.as_deref(),
+        Some("00112233-4455-6677-8899-aabbccddeeff")
+    );
     assert_eq!(
         envelope.filter_properties(),
         expected.envelope.unwrap().filter_properties()
