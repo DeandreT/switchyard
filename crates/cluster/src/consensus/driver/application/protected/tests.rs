@@ -34,6 +34,30 @@ const MESSAGE_ID: &str = "protected-message-id";
 const SESSION: &str = "protected-session-id";
 const BODY: &[u8] = b"fixture protected message body";
 
+#[derive(Debug, Eq, PartialEq)]
+struct Image {
+    metadata: Vec<(Key, Value)>,
+    records: Vec<(Key, Value)>,
+}
+
+fn image(path: &Path) -> Image {
+    let db = fjall::Database::builder(path).open().unwrap();
+    let rows = |name| {
+        db.keyspace(name, fjall::KeyspaceCreateOptions::default)
+            .unwrap()
+            .iter()
+            .map(|guard| {
+                let (key, value) = guard.into_inner().unwrap();
+                (key.to_vec(), value.to_vec())
+            })
+            .collect()
+    };
+    Image {
+        metadata: rows("meta"),
+        records: rows("records"),
+    }
+}
+
 struct Fixture {
     _root: tempfile::TempDir,
     paths: [PathBuf; 3],
@@ -463,16 +487,37 @@ async fn protected_raft_rejects_a_persisted_incompatible_index_epoch_before_writ
     for (i, index) in indexes.iter().enumerate() {
         fixture.seed(i, index.clone());
     }
-    let before: [_; 3] = array::from_fn(|i| fixture.sealed_rows(i, indexes[i].clone()));
-    assert!(matches!(
-        fixture
-            .group(false, indexes.clone(), fixture.keys.clone())
-            .await,
-        Err(DriverError::Transport(TransportError::ProtectedPeer))
-    ));
+    let before = fixture.paths.each_ref().map(|path| image(path));
+    let endpoints = fixture
+        .identity
+        .voters()
+        .each_ref()
+        .map(|voter| voter.endpoint);
+    // Release any unexpectedly admitted owners before inspecting their stores.
+    let outcome = fixture
+        .group(false, indexes, fixture.keys.clone())
+        .await
+        .map(drop);
+    eprintln!("protected epoch admission at {endpoints:?} returned {outcome:?}");
+    let after = fixture.paths.each_ref().map(|path| image(path));
+    let unchanged: [_; 3] = array::from_fn(|i| {
+        (
+            before[i].records == after[i].records,
+            before[i].metadata == after[i].metadata,
+        )
+    });
     assert_eq!(
-        before,
-        array::from_fn(|i| fixture.sealed_rows(i, indexes[i].clone()))
+        unchanged,
+        [(true, true); 3],
+        "per-voter unchanged (ciphertext, writer metadata) at {endpoints:?}, outcome {outcome:?}",
+    );
+    assert!(
+        matches!(
+            outcome,
+            Err(DriverError::Transport(TransportError::ProtectedPeer))
+        ),
+        "expected ProtectedPeer refusal at {endpoints:?}, got {outcome:?}; \
+         per-voter unchanged (ciphertext, writer metadata): {unchanged:?}",
     );
 }
 
