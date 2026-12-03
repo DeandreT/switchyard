@@ -11,6 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::types::*;
 
 mod message;
+pub mod transaction;
 
 pub use message::{decode_message, decode_stored_message, encode_message};
 
