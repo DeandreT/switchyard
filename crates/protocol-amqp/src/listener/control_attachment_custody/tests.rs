@@ -370,7 +370,7 @@ async fn management_binding_quorum_miss_refuses_link_and_a_new_offer_can_bind() 
     };
     assert_eq!(
         detach.error.unwrap().condition,
-        amqp::ErrorCondition::Custom(Symbol::from(crate::RESOURCE_LOCKED))
+        amqp::ErrorCondition::Amqp(amqp::AmqpError::ResourceLocked)
     );
     assert!(!environment.notice.is_requested());
 
