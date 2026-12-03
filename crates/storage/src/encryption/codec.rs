@@ -280,7 +280,7 @@ fn wrap_aad(scope: &Scope, reference: KeyRef) -> Vec<u8> {
 
 fn base_aad(domain: &[u8], scope: &Scope) -> Vec<u8> {
     let mut aad = domain.to_vec();
-    aad.extend_from_slice(&super::PROFILE.to_be_bytes());
+    aad.extend_from_slice(&scope.profile.to_be_bytes());
     field(&mut aad, scope.namespace.as_bytes());
     aad.extend_from_slice(&scope.store_id);
     aad

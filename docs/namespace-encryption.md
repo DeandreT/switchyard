@@ -34,6 +34,33 @@ fixture budgets are 4 KiB per key, 4 MiB per clear value (plus 73 envelope bytes
 64 inventory rows. These are logical fixture budgets, not filesystem or
 allocator limits.
 
+## Non-Serving Protected Index Fixture
+
+The `protected-index-fixture` domain feature uses fixture profile `0x53594502`
+for one independently selected fresh queue generation. The normal domain
+duplicate and session handlers run over a private view; callers cannot use it
+as a serving `StateStore` or a legacy snapshot source. Its indexed apply retains
+the original proposal identity. It does not attach to F0/F2 or adopt either
+plaintext or envelope-only directories. It verifies the independently supplied
+index secret against an authenticated epoch record before a writable reopen.
+
+The HMAC-SHA-256 input is `switchyard/fixture/index/v1` and a NUL, followed by
+the big-endian u64 index version, purpose byte, and length-prefixed canonical
+namespace, entity and exact ID. Length prefixes are big-endian u32. Purpose
+1 is duplicate history and 2 is sessions. The exact ID is inside the
+authenticated value (big-endian u16 length, ID bytes, then original value).
+Duplicate and session deadline keys sort by big-endian deadline then token;
+ready keys group by fixed-width token and sort by sequence within each group.
+Next-available acquisition walks groups in token order, preserving the
+existing bounded skip over a held group's backlog. It does not expose the
+plaintext profile's raw-ID ordering between groups.
+
+Key-only scans only enumerate candidates. The private view authenticates the
+chosen row, checks exact ID and token, and checks the matching message, session
+or duplicate companion before the existing handler uses it. A stale duplicate
+expiry can be removed without removing the authenticated newer lookup. All
+normal profile-3 key bytes, lookups and recovery remain unchanged.
+
 ## Threat Model
 
 The protected profile protects retained bytes from a reader or modifier of the

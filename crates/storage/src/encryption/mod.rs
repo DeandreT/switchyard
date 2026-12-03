@@ -18,6 +18,7 @@ pub use codec::WrappingKey;
 
 // Reserved for this non-serving fixture only, not a production profile number.
 pub const PROFILE: u32 = 0x5359_4501;
+const INDEXED_PROFILE: u32 = 0x5359_4502;
 pub(super) const MAX_EPOCHS: usize = 64;
 const MAX_ROWS: usize = 4096;
 const MAX_PHYSICAL_BYTES: usize = 32 * 1024 * 1024;
@@ -50,6 +51,7 @@ pub enum Error {
 pub struct Scope {
     namespace: String,
     store_id: [u8; 32],
+    profile: u32,
 }
 
 impl Scope {
@@ -66,7 +68,14 @@ impl Scope {
         Ok(Self {
             namespace,
             store_id,
+            profile: PROFILE,
         })
+    }
+
+    /// A separate, incompatible fixture profile for tokenized indexes.
+    pub fn with_protected_indexes(mut self) -> Self {
+        self.profile = INDEXED_PROFILE;
+        self
     }
 }
 
@@ -127,6 +136,13 @@ impl Backend {
             Self::Fjall(store) => store.apply(batch),
         }
     }
+
+    fn scan_keys(&self, prefix: &[u8], limit: usize) -> Result<Vec<Key>, StorageError> {
+        match self {
+            Self::Memory(store) => store.scan_keys(prefix, limit),
+            Self::Fjall(store) => store.scan_keys(prefix, limit),
+        }
+    }
 }
 
 pub struct FixtureStore {
@@ -145,7 +161,7 @@ impl FixtureStore {
 
     pub fn create_fjall(path: &Path, scope: Scope, key: &WrappingKey) -> Result<Self, Error> {
         Self::create(
-            Backend::Fjall(FjallStore::create_envelope_fixture(path)?),
+            Backend::Fjall(FjallStore::create_envelope_fixture(path, scope.profile)?),
             scope,
             key,
         )
@@ -176,7 +192,7 @@ impl FixtureStore {
         key: Option<&WrappingKey>,
         resolve: impl Fn(&[u8]) -> Result<Record<'a>, Error>,
     ) -> Result<Self, Error> {
-        let native = FjallStore::recover_envelope_fixture(path)?;
+        let native = FjallStore::recover_envelope_fixture(path, scope.profile)?;
         let inventory = native.fixture_inventory()?;
         if inventory.is_empty() || inventory.len() > MAX_EPOCHS {
             return Err(Error::Corrupt);
@@ -307,6 +323,16 @@ impl FixtureStore {
     pub fn ciphertext(&self, key: &[u8]) -> Result<Option<Value>, Error> {
         self.check_usable()?;
         self.backend.read(key).map_err(Error::from)
+    }
+
+    /// Candidate enumeration only. Results are untrusted until authenticated
+    /// through a subsequent scoped read under this exclusive owner.
+    pub fn scan_keys(&self, prefix: &[u8], limit: usize) -> Result<Vec<Key>, Error> {
+        self.check_usable()?;
+        if limit > MAX_ROWS {
+            return Err(Error::Limit);
+        }
+        self.backend.scan_keys(prefix, limit).map_err(Error::from)
     }
 
     pub fn apply<'a>(

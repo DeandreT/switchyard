@@ -8,11 +8,13 @@ repository.workspace = true
 
 [features]
 capacity-conservation-test-support = []
+protected-index-fixture = ["dep:ring", "storage/namespace-envelope-fixture"]
 
 [dependencies]
 message-content.workspace = true
 postcard.workspace = true
 regex-automata.workspace = true
+ring = { workspace = true, optional = true }
 serde.workspace = true
 sha2.workspace = true
 sqlparser.workspace = true
@@ -20,4 +22,7 @@ storage.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+ring.workspace = true
+storage = { workspace = true, features = ["namespace-envelope-fixture"] }
+tempfile.workspace = true
 testkit.workspace = true

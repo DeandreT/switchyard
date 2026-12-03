@@ -24,6 +24,8 @@ mod durable_proposal;
 mod entity_binding;
 mod error;
 mod identifier;
+#[cfg(any(test, feature = "protected-index-fixture"))]
+pub mod index_encoding;
 mod indexed;
 mod machine;
 mod message;
