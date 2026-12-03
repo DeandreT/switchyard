@@ -178,7 +178,8 @@ impl Broker for CompleteFaultBroker {
         binding: domain::EntityBinding,
         kind: CommandKind,
     ) -> Result<CommandOutcome, BrokerRejection> {
-        if matches!(kind, CommandKind::Complete { sequence, .. } if sequence == self.first) {
+        if matches!(delivery_operation(&kind), CommandKind::Complete { sequence, .. } if *sequence == self.first)
+        {
             self.reached.notify_one();
             self.release.notified().await;
             std::panic::panic_any(Arc::clone(&self.payload));
@@ -191,7 +192,8 @@ impl Broker for CompleteFaultBroker {
         entity: EntityPath,
         kind: CommandKind,
     ) -> Result<CommandOutcome, BrokerRejection> {
-        if matches!(kind, CommandKind::Complete { sequence, .. } if sequence == self.first) {
+        if matches!(delivery_operation(&kind), CommandKind::Complete { sequence, .. } if *sequence == self.first)
+        {
             self.reached.notify_one();
             self.release.notified().await;
             std::panic::panic_any(Arc::clone(&self.payload));
