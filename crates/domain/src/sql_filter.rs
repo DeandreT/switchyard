@@ -155,6 +155,10 @@ pub enum SqlCompileLimit {
     LikePatternBytes,
 }
 
+// The reply decoder resolves a name to a compiler-owned static descriptor;
+// it does not borrow that descriptor from the input frame.
+type SqlFeatureName = &'static str;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 #[cfg_attr(
     feature = "local-primary-replies",
@@ -169,7 +173,7 @@ pub enum SqlCompileError {
             feature = "local-primary-replies",
             serde(deserialize_with = "crate::local_primary_reply::sql_feature")
         )]
-        feature: &'static str,
+        feature: SqlFeatureName,
     },
     #[error("SQL LIKE escape must contain exactly one Unicode scalar")]
     InvalidLikeEscape,
