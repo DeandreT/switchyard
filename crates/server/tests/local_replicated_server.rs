@@ -26,7 +26,12 @@ use amqp::{
     ReceiverSettleMode, Role, SenderSettleMode, Source, Symbol, Value, read_frame,
     read_protocol_header, write_frame, write_protocol_header,
 };
-use cluster::{CommittedReplay, Journal};
+use cluster::{
+    CommittedReplay, Journal,
+    consensus::{
+        ConsensusIdentity, ConsensusStore, RetainedLogLimits, Voter, raft::eraftpb::Entry,
+    },
+};
 use domain::{
     CommandKind, DeadLetterReason, DurableProposal, DurableProposalAuthority, EntityPath,
     NamespaceName, ReceiveMode, SequenceNumber, StateMachine,
@@ -35,19 +40,31 @@ use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value as Json, json};
 use server::{Clock, SystemClock};
-use storage::{ConsensusBackend, ConsensusFjallStore, MemoryStore, StateStore, WriteBatch};
+use storage::{
+    ConsensusBackend, ConsensusFjallStore, ConsensusMemoryStore, Key, MemoryStore, StateStore,
+    Value as StoreValue, WriteBatch,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 use tonic::{Code, transport::Channel};
+
+#[path = "local_replicated_server/restart_setup.rs"]
+mod restart_setup;
+use restart_setup::{
+    create_restart_queue, finish_failed_restart_group, replica_fixture, restart_command,
+    start_restart_group,
+};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 const WAIT: Duration = Duration::from_secs(15);
 const SHUTDOWN_SECONDS: u64 = 10;
 const SESSION_LOCK_MILLIS: u64 = 120_000;
 const NAMESPACE: &str = "tenant";
+// The catalog sweep should visit scheduled `orders` before the TTL queue and its shadow.
+const TTL_QUEUE: &str = "ttl-expiry";
 
 struct Process {
     child: Child,
@@ -58,15 +75,6 @@ struct Process {
 }
 
 impl Process {
-    fn start(
-        root: &Path,
-        voter: usize,
-        endpoints: &[SocketAddr; 12],
-        voters: &[Json],
-    ) -> Result<Self> {
-        Self::start_with(root, voter, endpoints, voters, |_| {})
-    }
-
     fn start_with(
         root: &Path,
         voter: usize,
@@ -74,18 +82,76 @@ impl Process {
         voters: &[Json],
         configure: impl FnOnce(&mut Command),
     ) -> Result<Self> {
-        let store = root.join(format!("store-{voter}"));
-        let log = root.join(format!("voter-{voter}.log"));
+        Self::spawn(root, voter, voter, endpoints, Some(voters), 0, configure)
+    }
+
+    fn reopen(
+        root: &Path,
+        voter: usize,
+        endpoints: &[SocketAddr; 12],
+        generation: u32,
+    ) -> Result<Self> {
+        Self::reopen_from(root, voter, voter, endpoints, generation)
+    }
+
+    fn reopen_from(
+        root: &Path,
+        voter: usize,
+        store_voter: usize,
+        endpoints: &[SocketAddr; 12],
+        generation: u32,
+    ) -> Result<Self> {
+        Self::spawn(
+            root,
+            voter,
+            store_voter,
+            endpoints,
+            None,
+            generation,
+            |command| {
+                restart_command(command);
+                if generation == 2 && voter == store_voter {
+                    command
+                        .env(
+                            "RUST_LOG",
+                            "info,switchyard_local_restart=debug,switchyard::local_replication=debug,switchyard_receipt=debug",
+                        )
+                        .env("SWITCHYARD_TRACE_RECEIVE_LINK", "after-restart")
+                        .env("SWITCHYARD_TRACE_RECEIVE_ENTITY", "orders");
+                }
+            },
+        )
+    }
+
+    fn spawn(
+        root: &Path,
+        voter: usize,
+        store_voter: usize,
+        endpoints: &[SocketAddr; 12],
+        voters: Option<&[Json]>,
+        generation: u32,
+        configure: impl FnOnce(&mut Command),
+    ) -> Result<Self> {
+        let store = root.join(format!("store-{store_voter}"));
+        let log = if voters.is_some() {
+            root.join(format!("voter-{voter}.log"))
+        } else {
+            root.join(format!(
+                "voter-{voter}-reopen-{generation}-store-{store_voter}.log"
+            ))
+        };
         let placement = root.join(format!("placement-{voter}.json"));
-        fs::write(
-            &placement,
-            serde_json::to_vec(&json!({
-                "cluster": "server-fixture",
-                "group": "orders",
-                "local": voter,
-                "voters": voters,
-            }))?,
-        )?;
+        if let Some(voters) = voters {
+            fs::write(
+                &placement,
+                serde_json::to_vec(&json!({
+                    "cluster": "server-fixture",
+                    "group": "orders",
+                    "local": voter,
+                    "voters": voters,
+                }))?,
+            )?;
+        }
         let amqp = endpoints[4 * (voter - 1) + 2];
         let admin = endpoints[4 * (voter - 1) + 3];
         let file = File::create(&log)?;
@@ -134,6 +200,9 @@ impl Process {
             .env_remove("SWITCHYARD_TEST_PARTITION_PIPE")
             .stdout(file.try_clone()?)
             .stderr(file);
+        if voters.is_none() {
+            command.arg("--local-replication-reopen");
+        }
         if std::env::var_os("SWITCHYARD_TRACE_RECEIVE_WITNESS").is_some() {
             command
                 .env(
@@ -274,51 +343,13 @@ fn reserve_placement() -> ([SocketAddr; 12], Vec<Json>) {
 #[cfg(debug_assertions)]
 #[tokio::test]
 async fn signal_during_replica_open_keeps_the_original_and_deadline() -> Result {
-    for release in [true, false] {
-        let root = tempfile::tempdir()?;
-        write_admin_identity(root.path())?;
-        let (endpoints, voters) = reserve_placement();
-        let mut process = Process::start_with(root.path(), 1, &endpoints, &voters, |command| {
-            command
-                .stdin(std::process::Stdio::piped())
-                .env("SWITCHYARD_TEST_HOLD_REPLICA_OPEN", "1");
-        })?;
-        let hold = process.child.stdin.take().expect("piped fixture gate");
-        process
-            .wait_log(|line| line.contains("replica store open held for fixture"))
-            .await?;
-        process.signal()?;
-        process
-            .wait_log(|line| line.contains("shutting down during replica startup"))
-            .await?;
-        if release {
-            drop(hold);
-            let (status, log) = process.wait().await?;
-            assert!(status.success(), "{log}");
-            assert!(!log.contains("accepting AMQP connections"), "{log}");
-            let startup = log.find("shutdown stage finished stage=replica-startup");
-            let joined = log.find("local replica and store joined");
-            assert!(startup.is_some() && startup < joined, "{log}");
-            assert!(joined < log.find("shutdown complete"), "{log}");
-            assert!(process.store.join("version").is_file());
-            drop(ConsensusFjallStore::open(&process.store)?);
-        } else {
-            let (status, log) = process.wait().await?;
-            drop(hold);
-            assert_eq!(
-                status.code(),
-                Some(i32::from(server::SHUTDOWN_EXPIRED_EXIT_CODE)),
-                "{log}"
-            );
-            assert!(
-                log.contains("the shutdown budget expired during the replica-startup stage"),
-                "{log}"
-            );
-            assert!(!log.contains("shutdown complete"), "{log}");
-            assert!(!process.store.exists(), "{log}");
-        }
-    }
-    Ok(())
+    restart_setup::released_replica_open().await
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn signal_during_held_replica_open_exits_at_the_original_deadline() -> Result {
+    restart_setup::held_replica_open().await
 }
 
 fn create(path: &str) -> wire::CreateEntityRequest {
@@ -341,8 +372,7 @@ async fn assert_catalog(
     eprintln!("quorum read: voter {voter} ListEntities");
     let listed = admin
         .list_entities(admin_tls::request(admin_tls::list(), token))
-        .await
-        .map_err(|error| format!("voter {voter} ListEntities: {error}"))?
+        .await?
         .into_inner()
         .entities;
     assert_eq!(listed.len(), expected.len());
@@ -356,8 +386,7 @@ async fn assert_catalog(
         assert_eq!(
             &admin
                 .get_entity(admin_tls::request(get, token))
-                .await
-                .map_err(|error| format!("voter {voter} GetEntity {}: {error}", entity.path))?
+                .await?
                 .into_inner(),
             entity
         );
@@ -540,7 +569,7 @@ async fn session_delivery(session: &mut Session) -> Result<Receiver> {
 
 async fn timer_delivery(session: &mut Session, orders: &mut Sender) -> Result {
     eprintln!("timer phase: send TTL message");
-    let mut expiry = Sender::attach(session, "ttl-sender", "expiry").await?;
+    let mut expiry = Sender::attach(session, "ttl-sender", TTL_QUEUE).await?;
     let mut ttl = message("expires", None);
     ttl.header = Some(Header {
         ttl: Some(1500),
@@ -590,23 +619,10 @@ async fn timer_delivery(session: &mut Session, orders: &mut Sender) -> Result {
 /// Read the *closed* format-4 directory. Copy only domain and indexed journal
 /// rows to memory, so validation cannot replay or repair the original store.
 fn persisted(path: &Path) -> Result<(Vec<Vec<u8>>, StateMachine<MemoryStore>)> {
-    let store = ConsensusFjallStore::open(path)?;
     let mut batch = WriteBatch::default();
-    let mut cursor = Vec::new();
-    let mut rows = 0;
-    loop {
-        let page = store.scan_from(b"", &cursor, 64)?;
-        let Some((last, _)) = page.last() else {
-            break;
-        };
-        rows += page.len();
-        assert!(rows <= 4096, "fixture exceeded its inspection bound");
-        cursor = last.clone();
-        cursor.push(0);
-        for (key, value) in page {
-            if matches!(key[0], 0..=0x11 | 0xf0 | 0xf1) {
-                batch.push_put(key, value);
-            }
+    for (key, value) in retained_rows(path)? {
+        if matches!(key[0], 0..=0x11 | 0xf0 | 0xf1) {
+            batch.push_put(key, value);
         }
     }
     let mirror = MemoryStore::default();
@@ -625,6 +641,76 @@ fn persisted(path: &Path) -> Result<(Vec<Vec<u8>>, StateMachine<MemoryStore>)> {
     }
     assert_eq!(originals.len() as u64, applied);
     Ok((originals, StateMachine::new(mirror)))
+}
+
+fn retained_rows(path: &Path) -> Result<Vec<(Key, StoreValue)>> {
+    let store = ConsensusFjallStore::reopen(path)?;
+    let mut cursor = Vec::new();
+    let mut rows = Vec::new();
+    loop {
+        let page = store.scan_from(b"", &cursor, 64)?;
+        let Some((last, _)) = page.last() else {
+            break;
+        };
+        assert!(
+            rows.len() + page.len() <= 4096,
+            "fixture exceeded its inspection bound"
+        );
+        cursor = last.clone();
+        cursor.push(0);
+        rows.extend(page);
+    }
+    Ok(rows)
+}
+
+fn retained_raft(
+    path: &Path,
+    identity: &ConsensusIdentity,
+    local: u64,
+) -> Result<ConsensusStore<ConsensusMemoryStore>> {
+    let mut memory = ConsensusMemoryStore::default();
+    let mut batch = WriteBatch::default();
+    for (key, value) in retained_rows(path)? {
+        if key[0] == 0xf2 {
+            batch.push_put(key, value);
+        }
+    }
+    memory.apply(batch)?;
+    Ok(ConsensusStore::open(
+        memory,
+        identity.clone(),
+        local,
+        RetainedLogLimits::default(),
+    )?)
+}
+
+fn committed_original(
+    store: &ConsensusStore<ConsensusMemoryStore>,
+    term: u64,
+    index: u64,
+) -> Result<Vec<u8>> {
+    assert!(store.hard_state()?.commit >= index);
+    let entry = store
+        .read_entries(index, 1)?
+        .pop()
+        .expect("committed original");
+    assert_eq!((entry.term, entry.index), (term, index));
+    Ok(entry.data.to_vec())
+}
+
+fn committed_prefix(
+    store: &ConsensusStore<ConsensusMemoryStore>,
+    through: u64,
+) -> Result<Vec<Entry>> {
+    assert!(store.hard_state()?.commit >= through);
+    let mut prefix = Vec::new();
+    for start in (1..=through).step_by(64) {
+        let limit = (through - start + 1).min(64) as usize;
+        let page = store.read_entries(start, limit)?;
+        assert_eq!(page.len(), limit);
+        prefix.extend(page);
+    }
+    Ok(prefix)
 }
 
 fn assert_persisted(
@@ -646,7 +732,7 @@ fn assert_persisted(
     let ns = NamespaceName::new(NAMESPACE)?;
     let orders = EntityPath::new("orders")?;
     let sessions = EntityPath::new("sessions")?;
-    let expiry = EntityPath::new("expiry")?;
+    let expiry = EntityPath::new(TTL_QUEUE)?;
     let sequence = SequenceNumber::new(1);
     for (_, machine) in replicas {
         for sequence in 1..=4 {
@@ -757,6 +843,336 @@ async fn follower_serves_real_consumers_and_joins_three_stores() -> Result {
     timeout(Duration::from_secs(75), qualify()).await?
 }
 
+#[tokio::test]
+async fn voter_and_group_restart_keep_the_original_native_message() -> Result {
+    timeout(Duration::from_secs(75), qualify_reopen()).await?
+}
+
+async fn stop_restart_group(nodes: &mut [Process; 3], phase: &str) -> Result {
+    for node in &*nodes {
+        node.signal()?;
+    }
+    for (index, node) in nodes.iter_mut().enumerate() {
+        let (status, log) = node.wait().await?;
+        println!(
+            "voter {} {phase}: {status}; {}",
+            index + 1,
+            assert_shutdown(status, &log)
+        );
+    }
+    Ok(())
+}
+
+async fn mutation_position(process: &mut Process, operation: &str) -> Result<(u64, u64)> {
+    let operation = format!("operation=\"{operation}\"");
+    let line = process
+        .wait_log(|line| {
+            line.contains("local replicated mutation applied") && line.contains(&operation)
+        })
+        .await?;
+    let term = log_field(&line, "term").ok_or("missing mutation term")?;
+    let index = log_field(&line, "raft_index").ok_or("missing mutation index")?;
+    Ok((term, index))
+}
+
+async fn wait_locally_applied(process: &mut Process, index: u64) -> Result {
+    process
+        .wait_log(|line| {
+            line.contains("local replicated apply advanced")
+                && log_field(line, "applied").is_some_and(|applied| applied >= index)
+        })
+        .await?;
+    Ok(())
+}
+
+async fn assert_reopened_catalog(
+    voter: usize,
+    admin: &mut EntityServiceClient<Channel>,
+    token: &str,
+    entity: &wire::Entity,
+) -> Result {
+    // A recovered applied index does not prove that the new leader has
+    // committed in its current term. The caller owns the read phase deadline.
+    loop {
+        match assert_catalog(voter, admin, token, std::slice::from_ref(entity)).await {
+            Err(error)
+                if error
+                    .downcast_ref::<tonic::Status>()
+                    .is_some_and(|status| status.code() == Code::Unavailable) =>
+            {
+                sleep(Duration::from_millis(25)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn qualify_reopen() -> Result {
+    let fixture = replica_fixture("switchyard-replicated-reopen-")?;
+    let root = fixture.path();
+    println!("local replicated restart fixture: {}", root.display());
+    let cert = write_admin_identity(root)?;
+    let token = admin_tls::sign(admin_tls::claims("operator"));
+    let (endpoints, placement) = reserve_placement();
+    let namespace = NamespaceName::new(NAMESPACE)?;
+    let identity = ConsensusIdentity::new(
+        "server-fixture".into(),
+        "orders".into(),
+        namespace.clone(),
+        std::array::from_fn(|i| Voter {
+            id: (i + 1) as u64,
+            endpoint: endpoints[4 * i],
+        }),
+    )?;
+    let (mut nodes, mut admin) =
+        start_restart_group(root, &endpoints, &placement, 3, &cert, &token).await?;
+    let setup_deadline = Instant::now() + WAIT;
+    let entity = create_restart_queue(&mut nodes, 3, &mut admin, &token, setup_deadline).await?;
+    drop(admin);
+    timeout_at(setup_deadline, async {
+        let mut connection = Connection::builder()
+            .container_id("before-restart-sender")
+            .open(&format!("amqp://{}", nodes[2].amqp))
+            .await?;
+        let mut session = Session::begin(&mut connection).await?;
+        let mut sender = Sender::attach(&mut session, "before-restart", "orders").await?;
+        let outcome = sender
+            .send(message("retained-through-restart", None))
+            .await?;
+        assert!(matches!(outcome, Outcome::Accepted(_)));
+        connection.close().await?;
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await??;
+    let (send_term, send_index) = mutation_position(&mut nodes[2], "send").await?;
+    timeout(WAIT, async {
+        let [first, second, _] = &mut nodes;
+        tokio::try_join!(
+            wait_locally_applied(first, send_index),
+            wait_locally_applied(second, send_index),
+        )
+    })
+    .await??;
+    println!("send term={send_term} index={send_index} observed_applied_voters=1,2");
+
+    eprintln!("restart phase: retire and reopen voter 3 on its original store");
+    nodes[2].signal()?;
+    let (status, log) = nodes[2].wait().await?;
+    println!(
+        "voter 3 initial: {status}; {}",
+        assert_shutdown(status, &log)
+    );
+    nodes[2] = Process::reopen(root, 3, &endpoints, 1)?;
+    nodes[2]
+        .wait_log(|line| line.contains("local replica observed primary"))
+        .await?;
+    timeout(WAIT, async {
+        let mut admin = admin_tls::client(nodes[2].admin, &cert, "localhost").await?;
+        assert_reopened_catalog(3, &mut admin, &token, &entity).await
+    })
+    .await??;
+
+    eprintln!("restart phase: retire the full fixed group");
+    stop_restart_group(&mut nodes, "before group restart").await?;
+    let mut before_restart = Vec::new();
+    for (index, node) in nodes.iter().enumerate() {
+        let store = retained_raft(&node.store, &identity, (index + 1) as u64)?;
+        before_restart.push((store.hard_state()?.commit, store));
+    }
+    before_restart.sort_by_key(|(commit, _)| *commit);
+    let (majority_commit, majority) = &before_restart[1];
+    assert!(
+        *majority_commit >= send_index,
+        "accepted send missing from a durable majority"
+    );
+    let prefix = committed_prefix(majority, *majority_commit)?;
+    assert_eq!(
+        committed_prefix(&before_restart[2].1, *majority_commit)?,
+        prefix
+    );
+    let original_send = committed_original(majority, send_term, send_index)?;
+    assert!(matches!(
+        DurableProposal::decode(&original_send)?.command().kind,
+        CommandKind::SendContent { .. }
+    ));
+    println!("retained send term={send_term} index={send_index} majority_commit={majority_commit}");
+
+    eprintln!("restart phase: reopened singleton must still refuse a quorum read");
+    nodes[0] = Process::reopen(root, 1, &endpoints, 2)?;
+    nodes[0]
+        .wait_log(|line| line.contains("accepting AMQP connections"))
+        .await?;
+    timeout(WAIT, async {
+        let mut admin = admin_tls::client(nodes[0].admin, &cert, "localhost").await?;
+        let refused = admin
+            .list_entities(admin_tls::request(admin_tls::list(), &token))
+            .await
+            .expect_err("reopen does not confer a quorum");
+        assert_eq!(refused.code(), Code::Unavailable);
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await??;
+    nodes[1] = Process::reopen(root, 2, &endpoints, 2)?;
+    nodes[1]
+        .wait_log(|line| line.contains("local replica observed primary"))
+        .await?;
+    eprintln!("restart phase: two reopened voters serve quorum reads before voter 3");
+    timeout(WAIT, async {
+        let mut admin = admin_tls::client(nodes[1].admin, &cert, "localhost").await?;
+        assert_reopened_catalog(2, &mut admin, &token, &entity).await
+    })
+    .await??;
+    nodes[2] = Process::reopen(root, 3, &endpoints, 2)?;
+    for (index, node) in nodes.iter_mut().enumerate() {
+        node.wait_log(|line| line.contains("local replica observed primary"))
+            .await?;
+        timeout(WAIT, async {
+            let mut admin = admin_tls::client(node.admin, &cert, "localhost").await?;
+            assert_reopened_catalog(index + 1, &mut admin, &token, &entity).await
+        })
+        .await??;
+    }
+
+    eprintln!("restart phase: settle the accepted pre-restart AMQP message");
+    let result = timeout(WAIT, receive_restarted_message(nodes[2].amqp))
+        .await
+        .unwrap_or_else(|error| Err(error.into()));
+    if let Err(error) = result {
+        eprintln!("restart AMQP original failed: {error:?}; retiring reopened voters");
+        finish_failed_restart_group(&mut nodes).await;
+        return Err(error);
+    }
+    let (complete_term, complete_index) = mutation_position(&mut nodes[2], "complete").await?;
+    timeout(WAIT, async {
+        for node in &mut nodes {
+            wait_locally_applied(node, complete_index).await?;
+        }
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await??;
+    println!("settlement term={complete_term} index={complete_index} applied_voters=3");
+
+    stop_restart_group(&mut nodes, "after group restart").await?;
+    let mut projections = Vec::new();
+    let mut original_complete = None;
+    for (index, node) in nodes.iter().enumerate() {
+        let store = retained_raft(&node.store, &identity, (index + 1) as u64)?;
+        assert_eq!(committed_prefix(&store, *majority_commit)?, prefix);
+        let complete = committed_original(&store, complete_term, complete_index)?;
+        assert!(matches!(
+            DurableProposal::decode(&complete)?.command().kind,
+            CommandKind::Complete { .. }
+        ));
+        if let Some(original) = &original_complete {
+            assert_eq!(&complete, original);
+        } else {
+            original_complete = Some(complete);
+        }
+        projections.push(persisted(&node.store)?);
+    }
+    let orders = EntityPath::new("orders")?;
+    let common = projections.iter().map(|(log, _)| log.len()).min().unwrap();
+    let (expected, _) = &projections[0];
+    let expected = &expected[..common];
+    assert!(expected.contains(&original_send));
+    assert!(expected.contains(&original_complete.expect("committed completion")));
+    for (originals, machine) in &projections {
+        assert_eq!(&originals[..common], expected);
+        assert!(
+            machine
+                .message(&namespace, &orders, SequenceNumber::new(1))?
+                .is_none()
+        );
+    }
+    let mut sent = 0;
+    let mut completed = 0;
+    for bytes in expected {
+        match &DurableProposal::decode(bytes)?.command().kind {
+            CommandKind::SendContent { .. } => sent += 1,
+            CommandKind::Complete { .. } => completed += 1,
+            _ => {}
+        }
+    }
+    assert_eq!((sent, completed), (1, 1));
+    Ok(())
+}
+
+async fn receive_restarted_message(amqp: SocketAddr) -> Result {
+    eprintln!("restart AMQP voter 3: open connection to {amqp}");
+    let mut connection = Connection::builder()
+        .container_id("after-restart-receiver")
+        .open(&format!("amqp://{amqp}"))
+        .await?;
+    eprintln!("restart AMQP voter 3: Begin session");
+    let mut session = Session::begin(&mut connection).await?;
+    eprintln!("restart AMQP voter 3: Attach after-restart to orders");
+    let mut receiver = Receiver::attach(&mut session, "after-restart", "orders").await?;
+    let result: Result = async {
+        eprintln!("restart AMQP voter 3: Attach returned; await original Transfer");
+        let delivery = receiver.recv().await?;
+        eprintln!("restart AMQP voter 3: Transfer received");
+        assert_message(delivery.message(), "retained-through-restart");
+        eprintln!("restart AMQP voter 3: submit Accepted disposition");
+        receiver.accept(&delivery).await?;
+        eprintln!("restart AMQP voter 3: Accepted disposition call returned; close receiver");
+        receiver.close().await?;
+        Ok(())
+    }
+    .await;
+    if result.is_err() {
+        eprintln!(
+            "restart AMQP voter 3: peer Detach error={:?}",
+            receiver.detach_error()
+        );
+    }
+    result?;
+    eprintln!("restart AMQP voter 3: receiver close returned; close connection");
+    connection.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reopen_refuses_another_voters_store_before_logical_writes() -> Result {
+    timeout(Duration::from_secs(75), async {
+        let fixture = replica_fixture("switchyard-replicated-reopen-refusal-")?;
+        let root = fixture.path();
+        println!(
+            "local replicated reopen refusal fixture: {}",
+            root.display()
+        );
+        let cert = write_admin_identity(root)?;
+        let token = admin_tls::sign(admin_tls::claims("operator"));
+        let (endpoints, placement) = reserve_placement();
+        let (mut nodes, mut admin) =
+            start_restart_group(root, &endpoints, &placement, 2, &cert, &token).await?;
+        create_restart_queue(&mut nodes, 2, &mut admin, &token, Instant::now() + WAIT).await?;
+        drop(admin);
+        let (_, created_index) = mutation_position(&mut nodes[1], "create").await?;
+        wait_locally_applied(&mut nodes[1], created_index).await?;
+        stop_restart_group(&mut nodes, "before wrong-voter reopen").await?;
+        let source = &nodes[1].store;
+        let before = retained_rows(source)?;
+        assert!(before.iter().any(|(key, _)| key[0] == 0xf2));
+        assert!(before.iter().any(|(key, _)| key[0] == 0x01));
+        let mut wrong = Process::reopen_from(root, 1, 2, &endpoints, 1)?;
+        assert_eq!(&wrong.store, source);
+        let (status, log) = wrong.wait().await?;
+        assert_eq!(status.code(), Some(1), "{status}:\n{log}");
+        assert!(
+            log.contains("persisted consensus identity differs"),
+            "{log}"
+        );
+        assert!(!log.contains("accepting AMQP connections"), "{log}");
+        assert_eq!(retained_rows(source)?, before);
+        println!(
+            "voter 1 wrong-store reopen exited {status}; voter 2 retained all {} logical rows",
+            before.len()
+        );
+        Ok(())
+    })
+    .await?
+}
+
 async fn qualify() -> Result {
     let root = tempfile::Builder::new()
         .prefix("switchyard-local-server-")
@@ -767,7 +1183,17 @@ async fn qualify() -> Result {
     let cert = write_admin_identity(path)?;
     let token = admin_tls::sign(admin_tls::claims("operator"));
     let (endpoints, voters) = reserve_placement();
-    let mut first = Process::start(path, 1, &endpoints, &voters)?;
+    let start = |voter| {
+        Process::start_with(path, voter, &endpoints, &voters, |command| {
+            command
+                .env("SWITCHYARD_TRACE_SESSION_QUEUE_CREATE", "1")
+                .env(
+                    "RUST_LOG",
+                    "info,server::timer=debug,server::admin_listener=debug,switchyard::local_replication=debug,switchyard_receipt=debug",
+                );
+        })
+    };
+    let mut first = start(1)?;
     first
         .wait_log(|line| line.contains("accepting AMQP connections"))
         .await?;
@@ -777,14 +1203,14 @@ async fn qualify() -> Result {
         .await
         .unwrap_err();
     assert_eq!(before.code(), Code::Unavailable);
-    let mut second = Process::start(path, 2, &endpoints, &voters)?;
+    let mut second = start(2)?;
     let initial = first
         .wait_log(|line| line.contains("local replica observed primary"))
         .await?;
     let leader = usize::try_from(log_field(&initial, "leader").unwrap())?;
     assert!((1..=2).contains(&leader));
     let term = log_field(&initial, "term").unwrap();
-    let mut ingress = Process::start(path, 3, &endpoints, &voters)?;
+    let mut ingress = start(3)?;
     let observed = ingress
         .wait_log(|line| line.contains("local replica observed primary"))
         .await?;
@@ -792,7 +1218,7 @@ async fn qualify() -> Result {
     assert_eq!(log_field(&observed, "term"), Some(term));
     let mut admin = admin_tls::client(ingress.admin, &cert, "localhost").await?;
     let mut catalog = Vec::new();
-    for queue in ["orders", "expiry"] {
+    for queue in ["orders", TTL_QUEUE] {
         catalog.push(
             admin
                 .create_entity(admin_tls::request(create(queue), &token))
@@ -825,12 +1251,23 @@ async fn qualify() -> Result {
                 && log_field(line, "messages_dead_lettered") == Some(1)
         })
         .await?;
-    catalog.push(
-        admin
-            .create_entity(admin_tls::request(create("sessions"), &token))
-            .await?
-            .into_inner(),
+    eprintln!(
+        "follower phase: voter 3 at {} CreateEntity tenant/sessions (once)",
+        ingress.admin
     );
+    let began = Instant::now();
+    let sessions = admin
+        .create_entity(admin_tls::request(create("sessions"), &token))
+        .await;
+    eprintln!(
+        "follower phase: voter 3 CreateEntity tenant/sessions returned {:?} after {:?}",
+        sessions
+            .as_ref()
+            .map(|_| Code::Ok)
+            .unwrap_or_else(|status| status.code()),
+        began.elapsed(),
+    );
+    catalog.push(sessions?.into_inner());
     // Compare the whole catalog after its writes have committed, before
     // parked receiving links add Receive traffic during the same ReadIndex work.
     eprintln!("quorum read phase: compare catalogs from all three listeners");

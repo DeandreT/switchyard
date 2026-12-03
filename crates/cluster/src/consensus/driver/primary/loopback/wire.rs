@@ -25,6 +25,12 @@ pub(super) enum Request {
     Read(ReadQuery),
 }
 
+pub(super) enum ReceiptTrace {
+    None,
+    Receive,
+    SessionQueueCreate,
+}
+
 impl Request {
     pub(super) fn from_work(work: &Work) -> Self {
         match work {
@@ -33,11 +39,14 @@ impl Request {
         }
     }
 
-    pub(super) fn into_work(self, namespace: &NamespaceName) -> Result<(Work, bool), PrimaryError> {
+    pub(super) fn into_work(
+        self,
+        namespace: &NamespaceName,
+    ) -> Result<(Work, ReceiptTrace), PrimaryError> {
         match self {
             Self::Read(query) => {
                 query.validate()?;
-                Ok((Work::Read(query), false))
+                Ok((Work::Read(query), ReceiptTrace::None))
             }
             Self::Mutation(bytes) => {
                 let proposal = DurableProposal::decode(&bytes)?;
@@ -56,7 +65,7 @@ impl Request {
                 }
                 // Do not reconstruct authority or send different bytes to the
                 // actual primary. It stamps the admitted command as usual.
-                let trace = tracing::enabled!(target: "switchyard_receipt", tracing::Level::DEBUG)
+                let receive = tracing::enabled!(target: "switchyard_receipt", tracing::Level::DEBUG)
                     && matches!(proposal.authority(), DurableProposalAuthority::Bound(_))
                     && matches!(
                         proposal.command().kind,
@@ -68,6 +77,18 @@ impl Request {
                     )
                     && std::env::var("SWITCHYARD_TRACE_RECEIVE_ENTITY")
                         .is_ok_and(|entity| entity == proposal.command().entity.as_str());
+                let command = proposal.command();
+                let trace = if receive {
+                    ReceiptTrace::Receive
+                } else if super::super::trace_session_create(
+                    &command.namespace,
+                    &command.entity,
+                    &command.kind,
+                ) {
+                    ReceiptTrace::SessionQueueCreate
+                } else {
+                    ReceiptTrace::None
+                };
                 Ok((Work::Mutate(Arc::from(bytes)), trace))
             }
         }

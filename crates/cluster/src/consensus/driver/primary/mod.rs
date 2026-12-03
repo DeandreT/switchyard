@@ -20,6 +20,7 @@ use domain::{
 };
 use storage::ConsensusBackend;
 use tokio::time::{Instant, timeout_at};
+use tracing::Instrument;
 
 use super::{
     AdmissionError, DriverError, DriverOptions, DriverStatus, Receipt, Role,
@@ -266,7 +267,15 @@ impl PrimaryRouter {
         deadline: Instant,
     ) -> Result<ApplicationResult, PrimaryError> {
         self.check_namespace(namespace)?;
-        self.mutate(Intent::Named(entity, kind), deadline).await
+        let trace = trace_session_create(namespace, &entity, &kind);
+        let mutation = self.mutate(Intent::Named(entity, kind), deadline);
+        if trace {
+            mutation
+                .instrument(tracing::debug_span!(target: "switchyard_receipt", "native_session_queue_create"))
+                .await
+        } else {
+            mutation.await
+        }
     }
 
     pub async fn propose_bound(
@@ -306,6 +315,9 @@ impl PrimaryRouter {
         deadline: Instant,
     ) -> Result<ApplicationResult, PrimaryError> {
         if Instant::now() >= deadline {
+            if !super::receipt_span().is_disabled() {
+                tracing::debug!(target: "switchyard_receipt", "mutation deadline expired before routing");
+            }
             return Err(PrimaryError::Unavailable);
         }
         if matches!(&self.target, Target::Loopback(_)) {
@@ -352,6 +364,18 @@ impl PrimaryRouter {
     }
 }
 
+fn trace_session_create(
+    namespace: &NamespaceName,
+    entity: &EntityPath,
+    kind: &CommandKind,
+) -> bool {
+    matches!(kind, CommandKind::CreateQueue { .. })
+        && namespace.as_str() == "tenant"
+        && entity.as_str() == "sessions"
+        && tracing::enabled!(target: "switchyard_receipt", tracing::Level::DEBUG)
+        && std::env::var_os("SWITCHYARD_TRACE_SESSION_QUEUE_CREATE").is_some()
+}
+
 async fn attempt_local(
     replica: &PrimaryReplica,
     work: Work,
@@ -364,6 +388,9 @@ async fn attempt_local(
             term = status.term, leader = status.leader_id, ?deadline, "local owner dispatch");
     }
     if status.retired {
+        if !receipt_trace.is_disabled() {
+            tracing::debug!(target: "switchyard_receipt", "local replica retired before enqueue");
+        }
         return Err(AttemptError::Reroute);
     }
     match request::attempt(&replica.0, work, status.term, deadline).await? {

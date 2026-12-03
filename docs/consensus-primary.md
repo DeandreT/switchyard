@@ -147,9 +147,16 @@ Use a distinct explicit IPv4 loopback `--listen` on each process. Optional
 native administration uses its existing TLS and authentication configuration
 and a separate loopback address. This profile only exposes native AMQP TCP
 and native administration; peer traffic is confined to the fixed loopback
-placement and is unauthenticated. Production refuses this opt-in. The profile
-does not reopen existing group stores or enable standalone capacity or
-retirement.
+placement and is unauthenticated. Production refuses this opt-in. Standalone
+capacity and retirement are not available in this profile.
+
+Fresh bootstrap is the default. To restart a voter, add
+`--local-replication-reopen` and reuse its original data directory, namespace,
+and placement. This mode does not create a missing store or adopt a foreign
+voter. The owner validates the retained group and recovers committed effects
+before serving. Reopening alone grants no authority: mutations and catalog
+reads still require a quorum. A missing voter or lost majority cannot be
+replaced by reassigning an ID or forcing a new group over the retained files.
 
 Signaling a process retires client admission and fences the timer between
 broker calls. An already-started timer call retains its original result.

@@ -67,6 +67,7 @@ pub(super) struct Configuration {
     identity: ConsensusIdentity,
     forwarding: ForwardPlacement,
     directory: PathBuf,
+    reopen: bool,
 }
 
 impl Configuration {
@@ -77,6 +78,7 @@ impl Configuration {
         namespace: NamespaceName,
         listen: SocketAddr,
         admin: Option<SocketAddr>,
+        reopen: bool,
     ) -> Result<Self, StartupError> {
         if voters != 3 {
             return Err(invalid("requires --voters 3"));
@@ -121,6 +123,7 @@ impl Configuration {
             identity,
             forwarding,
             directory,
+            reopen,
         })
     }
 
@@ -133,6 +136,7 @@ impl Configuration {
             identity,
             forwarding,
             directory,
+            reopen,
         } = self;
         #[cfg(all(
             feature = "local-partition-test-support",
@@ -164,7 +168,7 @@ impl Configuration {
             DriverOptions::default(),
             ApplicationLimits::default(),
             clock,
-            true,
+            !reopen,
             || {
                 #[cfg(debug_assertions)]
                 if std::env::var_os("SWITCHYARD_TEST_HOLD_REPLICA_OPEN").is_some() {
@@ -172,7 +176,13 @@ impl Configuration {
                     info!("replica store open held for fixture");
                     let _ = std::io::stdin().read_exact(&mut [0]);
                 }
-                let open = || ConsensusFjallStore::open(directory);
+                let open = || {
+                    if reopen {
+                        ConsensusFjallStore::reopen(directory)
+                    } else {
+                        ConsensusFjallStore::open(directory)
+                    }
+                };
                 #[cfg(all(
                     feature = "local-partition-test-support",
                     target_os = "linux",
@@ -395,8 +405,10 @@ async fn run_primary(
 // Diagnostic only; requests still wait for quorum through the normal router.
 async fn observe_primary(replica: &PrimaryReplica, local: u64) -> std::convert::Infallible {
     let trace = enabled!(Level::DEBUG);
+    let trace_apply = enabled!(target: "switchyard_local_restart", Level::DEBUG);
     let mut observed = false;
     let mut prior = None;
+    let mut applied = None;
     loop {
         let status = replica.driver_status();
         let epoch = (status.term, status.role, status.leader_id);
@@ -412,6 +424,10 @@ async fn observe_primary(replica: &PrimaryReplica, local: u64) -> std::convert::
             );
             prior = Some(epoch);
         }
+        if trace_apply && applied != Some(status.applied) {
+            debug!(target: "switchyard_local_restart", local, applied = status.applied, "local replicated apply advanced");
+            applied = Some(status.applied);
+        }
         if !observed && status.leader_id != 0 && status.applied != 0 {
             info!(
                 local,
@@ -419,7 +435,7 @@ async fn observe_primary(replica: &PrimaryReplica, local: u64) -> std::convert::
                 leader = status.leader_id,
                 "local replica observed primary"
             );
-            if !trace {
+            if !trace && !trace_apply {
                 break;
             }
             observed = true;
@@ -460,6 +476,7 @@ mod tests {
             identity,
             forwarding,
             directory: directory.clone(),
+            reopen: false,
         };
         drop(raft);
         assert!(config.start(Duration::from_secs(10)).await.is_err());

@@ -148,9 +148,15 @@ pub(super) async fn attempt(
     term: u64,
     deadline: Instant,
 ) -> Result<Answer, AttemptError> {
+    let trace = crate::consensus::driver::receipt_span();
     let credit = handle
         .reserve_original()
-        .map_err(|_| AttemptError::Terminal(PrimaryError::Unavailable))?;
+        .map_err(|_| {
+            if !trace.is_disabled() {
+                tracing::debug!(target: "switchyard_receipt", requested_term = term, "owner ingress could not reserve an original slot");
+            }
+            AttemptError::Terminal(PrimaryError::Unavailable)
+        })?;
     let admission = Arc::new(AtomicU8::new(WAITING));
     let cancel = CancelOnDrop(admission.clone());
     let (reply, receiver) = oneshot::channel();
@@ -162,17 +168,22 @@ pub(super) async fn attempt(
             deadline,
             admission,
             reply,
-            receipt_trace: crate::consensus::driver::receipt_span(),
+            receipt_trace: trace.clone(),
         })
-        .map_err(|error| match error {
-            AdmissionError::Retired => AttemptError::Reroute,
-            _ => AttemptError::Terminal(PrimaryError::Unavailable),
+        .map_err(|error| {
+            if !trace.is_disabled() {
+                tracing::debug!(target: "switchyard_receipt", requested_term = term, %error, "owner ingress rejected enqueue");
+            }
+            match error {
+                AdmissionError::Retired => AttemptError::Reroute,
+                _ => AttemptError::Terminal(PrimaryError::Unavailable),
+            }
         })?;
     match timeout_at(deadline, receiver).await {
         Ok(Ok(result)) => result,
         other => {
             let error = cancel.cancel();
-            if !crate::consensus::driver::receipt_span().is_disabled() {
+            if !trace.is_disabled() {
                 tracing::debug!(target: "switchyard_receipt", deadline_expired = other.is_err(),
                     unknown = error == PrimaryError::Unknown, "admission wait ended without reply");
             }

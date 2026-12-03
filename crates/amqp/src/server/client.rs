@@ -778,6 +778,7 @@ async fn drive_client<W: AsyncWrite + Unpin>(
     let mut closing: Option<oneshot::Sender<Result<(), EngineError>>> = None;
     let mut detach_errors = HashMap::<(u16, u32), DetachErrorSlot>::new();
     let trace_link = std::env::var("SWITCHYARD_TRACE_RECEIVE_LINK").ok();
+    let trace_wire = std::env::var_os("SWITCHYARD_TRACE_RECEIVE_WIRE").is_some();
     let mut traced = None;
 
     loop {
@@ -830,20 +831,27 @@ async fn drive_client<W: AsyncWrite + Unpin>(
                                 eprintln!("receipt client link={} channel={channel} handle={}", attach.name, attach.handle);
                             }
                             if attach.role == Role::Sender {
+                                let delivery_count = attach.initial_delivery_count.unwrap_or(0);
                                 if let Some(LinkState::Receiving(link)) = sessions.get_mut(&channel).and_then(|session| session.links.get_mut(&pending.handle)) {
-                                    link.credit = engine::incoming::ReceivingCredit::new(attach.initial_delivery_count.unwrap_or(0));
+                                    link.credit = engine::incoming::ReceivingCredit::new(delivery_count);
                                 }
                                 write_amqp(
                                     &mut writer,
                                     channel,
                                     Performative::Flow(Flow {
                                         handle: Some(pending.handle),
-                                        delivery_count: Some(attach.initial_delivery_count.unwrap_or(0)),
+                                        delivery_count: Some(delivery_count),
                                         link_credit: Some(LINK_CREDIT),
                                         ..engine::incoming::session_flow(&sessions[&channel])
                                     }),
                                     Vec::new(),
                                 ).await?;
+                                if trace_wire && traced == Some((channel, attach.handle)) {
+                                    eprintln!(
+                                        "receipt client Flow sent channel={channel} handle={} delivery_count={delivery_count} link_credit={LINK_CREDIT}",
+                                        pending.handle
+                                    );
+                                }
                             }
                             let _ = pending.reply.send(Ok((
                                 pending.handle,
@@ -854,6 +862,12 @@ async fn drive_client<W: AsyncWrite + Unpin>(
                         Ok(false)
                     }
                     Performative::Flow(mut flow) => {
+                        if trace_wire && flow.handle.is_some_and(|handle| traced == Some((channel, handle))) {
+                            eprintln!(
+                                "receipt client Flow received channel={channel} handle={:?} delivery_count={:?} link_credit={:?} drain={}",
+                                flow.handle, flow.delivery_count, flow.link_credit, flow.drain
+                            );
+                        }
                         flow.echo &= closing.is_none();
                         engine::apply_session_flow(
                             channel,
@@ -880,6 +894,16 @@ async fn drive_client<W: AsyncWrite + Unpin>(
                     }
                     Performative::Detach(detach) => {
                         let locally_initiated = pending_detaches.remove(&(channel, detach.handle));
+                        if trace_wire && (traced == Some((channel, detach.handle)) || pending_attaches.iter().any(
+                            |((owner, name), pending)| *owner == channel
+                                && pending.handle == detach.handle
+                                && trace_link.as_deref() == Some(name.as_str()),
+                        )) {
+                            eprintln!(
+                                "receipt client Detach received channel={channel} handle={} closed={} local_close={} error={:?}",
+                                detach.handle, detach.closed, locally_initiated.is_some(), detach.error
+                            );
+                        }
                         if traced == Some((channel, detach.handle)) {
                             eprintln!(
                                 "receipt client channel={channel} handle={} origin=Detach local_close={} condition={:?}",

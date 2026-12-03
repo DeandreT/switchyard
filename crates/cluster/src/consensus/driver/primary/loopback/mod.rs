@@ -362,18 +362,27 @@ pub(super) struct ForwardRouter {
 
 impl ForwardRouter {
     pub(super) async fn route(&self, work: Work, deadline: Instant) -> Result<Reply, PrimaryError> {
+        let trace = !crate::consensus::driver::receipt_span().is_disabled();
         let _slot = self
             .slots
             .try_acquire()
-            .map_err(|_| PrimaryError::Unavailable)?;
+            .map_err(|_| {
+                if trace {
+                    debug!(target: "switchyard_receipt", voter = self.replica.0.local(), "no ingress forwarding slot");
+                }
+                PrimaryError::Unavailable
+            })?;
         let now = Instant::now();
         let deadline = deadline.min(now + MAX_BUDGET);
         if deadline <= now {
+            if trace {
+                debug!(target: "switchyard_receipt", voter = self.replica.0.local(), "ingress deadline expired before candidate selection");
+            }
             return Err(PrimaryError::Unavailable);
         }
         let ingress = self.replica.0.local();
         let status = self.replica.driver_status();
-        if !crate::consensus::driver::receipt_span().is_disabled() {
+        if trace {
             debug!(target: "switchyard_receipt", voter = ingress, role = ?status.role,
                 term = status.term, leader = status.leader_id, ?deadline, "ingress routing");
         }
@@ -389,10 +398,18 @@ impl ForwardRouter {
         let bytes = wire::encode(&wire::Request::from_work(&work), wire::REQUEST_BYTES)
             .map_err(|_| PrimaryError::InvalidRead)?;
         for slot in order {
-            if Instant::now() >= deadline {
-                break;
+            let now = Instant::now();
+            if now >= deadline {
+                if trace {
+                    debug!(target: "switchyard_receipt", "ingress deadline expired before next candidate");
+                }
+                return Err(PrimaryError::Unavailable);
             }
             let id = self.placement.identity.voters()[slot].id;
+            if trace {
+                debug!(target: "switchyard_receipt", target = id, local = id == ingress,
+                    remaining = ?(deadline - now), "ingress selected candidate");
+            }
             let outcome = if id == ingress {
                 attempt_local(&self.replica, work.clone(), deadline).await
             } else {
@@ -400,9 +417,21 @@ impl ForwardRouter {
             };
             match outcome {
                 Ok(reply) => return Ok(reply),
-                Err(AttemptError::Reroute) => {}
-                Err(AttemptError::Terminal(error)) => return Err(error),
+                Err(AttemptError::Reroute) => {
+                    if trace {
+                        debug!(target: "switchyard_receipt", target = id, "ingress candidate rerouted");
+                    }
+                }
+                Err(AttemptError::Terminal(error)) => {
+                    if trace {
+                        debug!(target: "switchyard_receipt", target = id, %error, "ingress candidate terminal");
+                    }
+                    return Err(error);
+                }
             }
+        }
+        if trace {
+            debug!(target: "switchyard_receipt", "ingress candidates exhausted");
         }
         Err(PrimaryError::Unavailable)
     }
@@ -452,6 +481,9 @@ impl ForwardRouter {
             .saturating_duration_since(Instant::now())
             .as_nanos() as u64;
         if remaining == 0 {
+            if !receipt.is_disabled() {
+                debug!(target: "switchyard_receipt", target, "ingress deadline expired after READY before handoff");
+            }
             return Err(AttemptError::Terminal(PrimaryError::Unavailable));
         }
         if !receipt.is_disabled() {
@@ -601,13 +633,19 @@ async fn incoming(
     let mut receipt = Span::none();
     let (result, failed) = match wire::Request::into_work(request, namespace) {
         Ok((work, trace)) => {
-            if trace {
-                receipt = tracing::debug_span!(
+            receipt = match trace {
+                wire::ReceiptTrace::None => Span::none(),
+                wire::ReceiptTrace::Receive => tracing::debug_span!(
                     target: "switchyard_receipt", "forwarded_receive",
                     voter = replica.0.local(), ingress = ?stream.peer_addr(),
                     owner = ?stream.local_addr()
-                );
-            }
+                ),
+                wire::ReceiptTrace::SessionQueueCreate => tracing::debug_span!(
+                    target: "switchyard_receipt", "forwarded_session_queue_create",
+                    voter = replica.0.local(), ingress = ?stream.peer_addr(),
+                    owner = ?stream.local_addr()
+                ),
+            };
             let failed = match work {
                 Work::Read(_) => PrimaryError::Unavailable,
                 Work::Mutate(_) => PrimaryError::Unknown,

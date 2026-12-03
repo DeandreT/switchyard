@@ -162,7 +162,25 @@ impl OwnerAdapter for ReplicatedAdapter {
 
 fn applied_outcome(result: ApplicationResult) -> Result<CommandOutcome, ProposeError> {
     match result.outcome {
-        IndexedApplyOutcome::Applied(outcome) => Ok(outcome),
+        IndexedApplyOutcome::Applied(outcome) => {
+            let operation = match &outcome {
+                CommandOutcome::QueueCreated => Some("create"),
+                CommandOutcome::Sent { .. } => Some("send"),
+                CommandOutcome::Completed => Some("complete"),
+                _ => None,
+            };
+            if let Some(operation) = operation {
+                tracing::debug!(
+                    target: "switchyard_local_restart",
+                    operation,
+                    term = result.term,
+                    raft_index = result.raft_index,
+                    application_ordinal = result.application_ordinal,
+                    "local replicated mutation applied"
+                );
+            }
+            Ok(outcome)
+        }
         IndexedApplyOutcome::Refused(error) => Err(error.into()),
         // Even a historical receipt would not prove what the mutation did.
         IndexedApplyOutcome::AlreadyApplied => Err(PrimaryError::Unknown.into()),
