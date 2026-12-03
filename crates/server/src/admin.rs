@@ -3,7 +3,7 @@
 mod queue_delete;
 
 use admin_api::{
-    EntityBackend, EntityService, EntityTarget, ServiceError,
+    EntityBackend, EntityService, EntityTarget, ServiceError, UnsupportedFeature,
     atom::queue::{QueueBackend, QueueWrite},
     atom::subscription::{SubscriptionBackend, SubscriptionWrite},
     atom::topic::{TopicBackend, TopicWrite},
@@ -28,6 +28,11 @@ impl EntityBackend for BrokerHandle {
         entity: EntityPath,
         command: CommandKind,
     ) -> Result<CommandOutcome, AdminError> {
+        if !self.allows_native_admin_create() {
+            return Err(ServiceError::Unsupported(
+                UnsupportedFeature::DefinitionProfile,
+            ));
+        }
         self.submit(namespace, entity, command)
             .await
             .map_err(ServiceError::Backend)

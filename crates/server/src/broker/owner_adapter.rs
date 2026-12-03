@@ -6,6 +6,10 @@ use super::admin_retirement::CleanupScan;
 use super::*;
 
 pub(super) trait OwnerAdapter: Send + 'static {
+    fn allows_native_admin_create(&self) -> bool {
+        true
+    }
+
     fn atom_queue_write(
         &mut self,
         _: &NamespaceName,

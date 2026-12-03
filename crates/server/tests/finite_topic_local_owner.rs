@@ -2,6 +2,9 @@
 
 use std::{error::Error, num::NonZeroU64, time::Duration};
 
+use admin_api::{
+    CreateEntityRequest, EntityAddress, EntityKind, EntityOptions, ServiceError, UnsupportedFeature,
+};
 use amqp::{
     Body, ClientConnection as Connection, ClientReceiver as Receiver, ClientSender as Sender,
     ClientSession as Session, Message, MessageAnnotations, MessageId, Outcome, Properties, Value,
@@ -376,5 +379,91 @@ async fn finite_memory_owner_serializes_competing_bound_proposals() -> Result {
     let child = path.subscription(&SubscriptionName::new("one")?)?;
     assert_eq!(peek(&handle, &namespace, &child)?.len(), 1);
     assert!(!protocol_amqp::Broker::supports_queue_transactions(&handle));
+    Ok(())
+}
+
+#[tokio::test]
+async fn finite_fjall_native_admin_create_refuses_without_persisting_definitions() -> Result {
+    let (namespace, path) = identity()?;
+    let directory = tempfile::tempdir()?;
+    let clock = ManualClock::at(START);
+    let limit = NonZeroU64::new(4_096);
+    let fresh = || {
+        TopicLedger::create_fjall_with_limit(
+            directory.path(),
+            namespace.clone(),
+            path.clone(),
+            limit,
+        )
+    };
+    let resume = || TopicLedger::reopen_fjall(directory.path(), namespace.clone(), path.clone());
+    let inspect = || storage::TopicChargeFjallStore::open(directory.path())?.snapshot();
+
+    let ledger = fresh()?;
+    let empty = ledger.snapshot()?;
+    let broker = Broker::spawn_finite_topic(ledger, clock.clone())?;
+    let service = server::AdminService::new(namespace.clone(), broker.handle());
+    assert!(matches!(
+        service
+            .create(CreateEntityRequest {
+                namespace: namespace.as_str().into(),
+                address: EntityAddress::Entity {
+                    path: path.as_str().into()
+                },
+                kind: EntityKind::Topic,
+                options: EntityOptions::default(),
+            })
+            .await,
+        Err(ServiceError::Unsupported(
+            UnsupportedFeature::DefinitionProfile
+        ))
+    ));
+    drop(broker);
+    assert_eq!(inspect()?, empty);
+
+    // Only the internal broker submission may provision this owner.
+    let broker = Broker::spawn_finite_topic(fresh()?, clock.clone())?;
+    assert_eq!(
+        broker
+            .handle()
+            .submit_blocking(namespace.clone(), path.clone(), create_topic())?,
+        CommandOutcome::TopicCreated,
+    );
+    drop(broker);
+    let ledger = resume()?;
+    let topic_only = ledger.snapshot()?;
+    let broker = Broker::spawn_finite_topic(ledger, clock.clone())?;
+    let service = server::AdminService::new(namespace.clone(), broker.handle());
+    assert!(matches!(
+        service
+            .create(CreateEntityRequest {
+                namespace: namespace.as_str().into(),
+                address: EntityAddress::Subscription {
+                    topic: path.as_str().into(),
+                    name: "one".into()
+                },
+                kind: EntityKind::Subscription,
+                options: EntityOptions::default(),
+            })
+            .await,
+        Err(ServiceError::Unsupported(
+            UnsupportedFeature::DefinitionProfile
+        ))
+    ));
+    drop(broker);
+    assert_eq!(inspect()?, topic_only);
+
+    let broker = Broker::spawn_finite_topic(resume()?, clock)?;
+    let child = path.subscription(&SubscriptionName::new("one")?)?;
+    assert_eq!(
+        broker
+            .handle()
+            .submit_blocking(namespace.clone(), path.clone(), create_child("one")?)?,
+        CommandOutcome::SubscriptionCreated {
+            entity: child.clone()
+        },
+    );
+    drop(broker);
+    assert!(resume()?.bind(&child).is_ok());
     Ok(())
 }

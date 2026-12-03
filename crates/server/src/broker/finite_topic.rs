@@ -88,6 +88,10 @@ impl<C: Clock> FiniteTopic<C> {
 }
 
 impl<C: Clock> OwnerAdapter for FiniteTopic<C> {
+    fn allows_native_admin_create(&self) -> bool {
+        false
+    }
+
     // Public definition APIs cannot represent the selected mode truthfully yet.
     fn admin_get(
         &self,
