@@ -1,6 +1,6 @@
 use admin_api::atom::{
     https::Refusal,
-    rules::{RuleQuery, RuleReadBackend},
+    rules::{RuleMutation, RuleQuery, RuleReadBackend, RuleWriteBackend},
 };
 use domain::{EntityPath, NamespaceName, RuleDefinition, SubscriptionName};
 
@@ -15,6 +15,19 @@ impl RuleReadBackend for BrokerHandle {
         query: RuleQuery,
     ) -> Result<Vec<RuleDefinition>, Refusal> {
         self.atom_rule_read(namespace, topic, subscription, query)
+            .await
+    }
+}
+
+impl RuleWriteBackend for BrokerHandle {
+    async fn mutate_rule(
+        &self,
+        namespace: NamespaceName,
+        topic: EntityPath,
+        subscription: SubscriptionName,
+        mutation: RuleMutation,
+    ) -> Result<Vec<u8>, Refusal> {
+        self.atom_rule_write(namespace, topic, subscription, mutation)
             .await
     }
 }

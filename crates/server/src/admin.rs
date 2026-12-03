@@ -1,7 +1,7 @@
 //! Real owner adapter for the transport-free administration service.
 
 mod queue_delete;
-mod rule_reads;
+mod rules;
 mod subscription_delete;
 mod topic_delete;
 
