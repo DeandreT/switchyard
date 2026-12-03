@@ -40,7 +40,7 @@ impl<H, B> QueueDelete<H, B> {
         }
     }
 
-    fn target<'a>(&self, head: &'a AuthorizedHead) -> Result<&'a EntityPath, Refusal> {
+    pub(super) fn target<'a>(&self, head: &'a AuthorizedHead) -> Result<&'a EntityPath, Refusal> {
         if head.namespace() != &self.namespace {
             return Err(Refusal::Forbidden);
         }
@@ -53,6 +53,28 @@ impl<H, B> QueueDelete<H, B> {
             }
             _ => Err(Refusal::Invalid),
         }
+    }
+}
+
+impl<H, B: QueueDeleteBackend> QueueDelete<H, B> {
+    pub(super) async fn bind(&self, head: &AuthorizedHead) -> Result<EntityBinding, Refusal> {
+        let path = self.target(head)?;
+        let binding = self
+            .backend
+            .bind_queue_delete(self.namespace.clone(), path.clone())
+            .await?;
+        if binding.namespace() != &self.namespace
+            || binding.target() != path
+            || binding.owner() != path
+        {
+            return Err(Refusal::Internal);
+        }
+        Ok(binding)
+    }
+
+    pub(super) async fn hide_queue(&self, binding: EntityBinding) -> Result<Reply, Refusal> {
+        self.backend.hide_queue(binding).await?;
+        Ok(Reply::new(StatusCode::OK, Vec::new()))
     }
 }
 
@@ -71,17 +93,7 @@ impl<H: Handler, B: QueueDeleteBackend> Handler for QueueDelete<H, B> {
             if head.method() != Method::DELETE {
                 return self.definitions.handle(request).await;
             }
-            let path = self.target(head)?;
-            let binding = self
-                .backend
-                .bind_queue_delete(self.namespace.clone(), path.clone())
-                .await?;
-            if binding.namespace() != &self.namespace
-                || binding.target() != path
-                || binding.owner() != path
-            {
-                return Err(Refusal::Internal);
-            }
+            let binding = self.bind(head).await?;
             if binding.kind() != EntityBindingKind::Queue {
                 return Err(Refusal::NotFound);
             }
@@ -94,8 +106,7 @@ impl<H: Handler, B: QueueDeleteBackend> Handler for QueueDelete<H, B> {
                 return Err(Refusal::Forbidden);
             }
             // Never resolve the path again after a stale binding refusal.
-            self.backend.hide_queue(binding).await?;
-            Ok(Reply::new(StatusCode::OK, Vec::new()))
+            self.hide_queue(binding).await
         })
     }
 }

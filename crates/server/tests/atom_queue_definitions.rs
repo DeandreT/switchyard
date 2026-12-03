@@ -28,6 +28,8 @@ mod admin_tls;
 mod queue_delete;
 #[path = "atom_subscription_definitions/mod.rs"]
 mod subscription_definitions;
+#[path = "atom_topic_delete/mod.rs"]
+mod topic_delete;
 
 const IO_LIMIT: Duration = Duration::from_secs(15);
 const BODY: &str = concat!(
@@ -364,6 +366,7 @@ async fn run_pinned_clients(mut fixture: Fixture, mode: &'static str) {
     let args_variable = match mode {
         "topic-definitions" => "SWITCHYARD_ATOM_TOPIC_SDK_ARGS",
         "subscription-definitions" => "SWITCHYARD_ATOM_SUBSCRIPTION_SDK_ARGS",
+        "topic-delete" => "SWITCHYARD_ATOM_TOPIC_DELETE_SDK_ARGS",
         _ => "SWITCHYARD_ATOM_QUEUE_SDK_ARGS",
     };
     let raw = std::env::var(args_variable).unwrap();

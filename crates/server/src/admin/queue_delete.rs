@@ -31,7 +31,7 @@ impl QueueDeleteBackend for BrokerHandle {
     }
 }
 
-fn refusal(error: RetirementError) -> Refusal {
+pub(super) fn refusal(error: RetirementError) -> Refusal {
     match error {
         RetirementError::Unsupported
         | RetirementError::Propose(ProposeError::Broker(BrokerError::CapacityStateUnsupported)) => {
