@@ -183,6 +183,8 @@ async fn a_session_subscription_receives_its_fifo_and_missing_ids_only_reach_its
     for expected in ["first", "second"] {
         let delivery = tokio::time::timeout(WAIT, grouped.recv()).await??;
         assert_eq!(text_of(delivery.message()), expected);
+        // The first-mode client writes the disposition; the domain fixture
+        // separately verifies committed settlement with the original grant.
         grouped.accept(&delivery).await?;
     }
     let mut other = Receiver::builder()
