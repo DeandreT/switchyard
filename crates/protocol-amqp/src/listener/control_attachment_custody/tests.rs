@@ -322,6 +322,79 @@ async fn fixture(role: ControlRole) -> (Wire, Environment, Attach, LinkEndpoint)
     (wire, environment, attach, baseline)
 }
 
+#[derive(Clone)]
+struct QuorumBinding(bool);
+
+impl Broker for QuorumBinding {
+    async fn bind_entity(
+        &self,
+        namespace: NamespaceName,
+        entity: EntityPath,
+    ) -> Result<domain::EntityBinding, BrokerRejection> {
+        if self.0 {
+            Ok(crate::broker::test_binding(namespace, entity))
+        } else {
+            Err(BrokerRejection::QuorumUnavailable)
+        }
+    }
+
+    async fn submit(
+        &self,
+        _: NamespaceName,
+        _: EntityPath,
+        _: CommandKind,
+    ) -> Result<CommandOutcome, BrokerRejection> {
+        panic!("link admission cannot submit a mutation");
+    }
+
+    async fn deliverable(&self, _: &NamespaceName, _: &EntityPath) {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn management_binding_quorum_miss_refuses_link_and_a_new_offer_can_bind() {
+    let role = ControlRole::ManagementRequest;
+    let (mut wire, mut environment, attach, _baseline) = fixture(role).await;
+    let refused = timeout(
+        WAIT,
+        serve_control_attachment(environment.with_broker(&QuorumBinding(false)), attach),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(refused.is_none(), "no leaf may retain the failed binding");
+    acceptance_frames(&mut wire, role).await;
+    let Performative::Detach(detach) = wire.control(ADMISSION_CHANNEL).await else {
+        panic!("expected the transient binding refusal");
+    };
+    assert_eq!(
+        detach.error.unwrap().condition,
+        amqp::ErrorCondition::Custom(Symbol::from(crate::RESOURCE_LOCKED))
+    );
+    assert!(!environment.notice.is_requested());
+
+    peer_detach(&mut wire).await;
+    wire.barrier().await;
+    let attach = offer(
+        &mut wire,
+        &mut environment.session,
+        role.attach(ReceiverSettleMode::First, false),
+    )
+    .await;
+    let admitted = timeout(
+        WAIT,
+        serve_control_attachment(environment.with_broker(&QuorumBinding(true)), attach),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .expect("the new link acquired authority");
+    acceptance_frames(&mut wire, role).await;
+    wire.stop().await;
+    timeout(WAIT, admitted.task).await.unwrap().unwrap();
+}
+
 fn exact_panic<T>(result: std::thread::Result<T>, expected: &Arc<str>) {
     let payload = match result {
         Err(payload) => payload,

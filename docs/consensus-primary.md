@@ -74,9 +74,20 @@ drain. The ordinary executable still uses `LocalProposer`.
 
 Unavailable means pre-admission; an unknown mutation outcome has a distinct
 AMQP internal-error and native RPC Internal description. Neither transparently
-re-submits the request. Unsupported durable commands refuse without a local
-fallback. The standalone retained-capacity and retirement proposal profiles are
-not selected by this adapter.
+re-submits the request. A management request link whose binding misses quorum
+is refused so the client can reattach. A bounded staged receive-and-delete
+stops on an unknown completion and returns an error, with only confirmed
+deliveries if they fit the reply. Unsupported durable commands refuse without
+a local fallback. The standalone retained-capacity and retirement proposal
+profiles are not selected by this adapter.
+
+This is a bounded local profile with no log compaction. Each timer pass adds
+five committed originals per queue or dead-letter shadow it visits, even if
+nothing is due. With the default 4,096-entry log, a single queue and its shadow
+can exhaust the entry limit in roughly 410 one-second passes without any client
+traffic. Other operations and the byte limit can stop an owner sooner. Use short
+fixture runs with disposable stores; longer-lived operation requires compatible
+retention and recovery.
 
 ## Qualification
 

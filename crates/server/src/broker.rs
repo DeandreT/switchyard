@@ -682,6 +682,9 @@ fn protocol_rejection(error: SubmitError) -> protocol_amqp::BrokerRejection {
         SubmitError::Propose(ProposeError::Primary(PrimaryError::Unknown)) => {
             protocol_amqp::BrokerRejection::MutationOutcomeUnknown
         }
+        SubmitError::Propose(ProposeError::Primary(PrimaryError::Unavailable)) => {
+            protocol_amqp::BrokerRejection::QuorumUnavailable
+        }
         SubmitError::Propose(ProposeError::Primary(
             refused @ (PrimaryError::WrongNamespace
             | PrimaryError::InvalidCommand(_)
@@ -718,6 +721,10 @@ mod tests {
             protocol_amqp::BrokerRejection::MutationOutcomeUnknown
         );
         assert_eq!(unknown.condition(), protocol_amqp::INTERNAL_ERROR);
+        assert_eq!(
+            unavailable,
+            protocol_amqp::BrokerRejection::QuorumUnavailable
+        );
         assert_eq!(unavailable.condition(), protocol_amqp::RESOURCE_LOCKED);
     }
 
