@@ -9,8 +9,8 @@ use std::{
 use amqp::{
     Accepted, Attach, Begin, Body, Close, DeliveryState, Detach, Disposition, Flow, Frame, Message,
     Open, Outcome, Performative, Properties, ProtocolHeader, ReceiverSettleMode, Role, SaslCode,
-    SaslInit, SaslPerformative, SenderSettleMode, Source, Symbol, Target, Transfer, Value,
-    encode_message, read_protocol_header, read_transaction_frame,
+    SaslInit, SaslPerformative, SenderSettleMode, Source, Symbol, Target, Transfer, encode_message,
+    read_protocol_header, read_transaction_frame,
     transaction::{
         Control, Coordinator, Declared, LOCAL_TRANSACTIONS, MULTIPLE_SESSION_TRANSACTIONS,
         MULTIPLE_TRANSACTION_SESSIONS, TransactionId, TransactionalState,
