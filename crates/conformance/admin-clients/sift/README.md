@@ -33,6 +33,14 @@ XML declaration. The separate `rule_create_entry_media_type_stores_only_the_supp
 test sends supported XML with the same media type and verifies HTTP 201
 and the exact stored rule. It does not exercise Sift.
 
+Use `rule-list` as the fourth argument to run only the stock Sift Rule List
+check. Sift asks for 100 rules per page without `enrich`. The fixture
+checks a 403 for the sibling subscription, two HTTP 200 pages for the
+authorized subscription, 101 ordered rules with typed filters and a SQL
+action, and an unchanged reopened Fjall catalog. Combined entity reads
+still refuse the stock query because it does not select a definition-only
+profile and Sift would interpret missing runtime values as zeros.
+
 The private outputs include the executable path and SHA-256, build artifact
 inventory, tool exits, nonce-linked client request targets and results, and
 the durable-state witness. A separate Rust TLS control checks the same

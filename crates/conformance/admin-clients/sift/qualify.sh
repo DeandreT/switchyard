@@ -16,6 +16,10 @@ case "$mode" in
         selector=client::switchyard_management_gate::actual_rule_create_media_type
         server_selector=pinned_sift_rule_create_checks_media_then_refuses_unsupported_xml
         ;;
+    rule-list)
+        selector=client::switchyard_management_gate::actual_rule_list
+        server_selector=pinned_sift_rule_list_uses_existing_paged_profile
+        ;;
     *) exit 2 ;;
 esac
 root=$(git rev-parse --show-toplevel)

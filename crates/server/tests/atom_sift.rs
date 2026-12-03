@@ -8,8 +8,8 @@ use admin_api::atom::{
 };
 use auth::{JwtPolicy, ResourceScope};
 use domain::{
-    CommandKind, CommandOutcome, EntityPath, NamespaceName, RuleFilter, RuleName, StateMachine,
-    SubscriptionConfig, SubscriptionName, TopicConfig,
+    CommandKind, CommandOutcome, EntityPath, NamespaceName, RuleFilter, RuleName, SqlRuleAction,
+    SqlRuleFilter, StateMachine, SubscriptionConfig, SubscriptionName, TopicConfig,
 };
 use server::{Broker, BrokerHandle, LocalProposer, ManualClock, classify_admin_error};
 use sha2::{Digest, Sha256};
@@ -25,6 +25,7 @@ mod atom_http;
 const SIFT_SOURCE: &str = "5ee62ada4ac8901d5756c73c551dd42243a07c32";
 const SELECTOR: &str = "client::switchyard_management_gate::actual_management_client";
 const CREATE_SELECTOR: &str = "client::switchyard_management_gate::actual_rule_create_media_type";
+const LIST_SELECTOR: &str = "client::switchyard_management_gate::actual_rule_list";
 const CHILD_LIMIT: Duration = Duration::from_secs(40);
 const GET: &str = "?api-version=2021-05";
 const LIST: &str = "?api-version=2021-05&%24skip=0&%24top=100";
@@ -134,23 +135,64 @@ async fn seed(handle: &BrokerHandle, namespace: &NamespaceName) -> [EntityPath; 
     paths
 }
 
+async fn seed_paged_rules(handle: &BrokerHandle, namespace: &NamespaceName, member: &EntityPath) {
+    for index in (0..98).rev() {
+        let command = CommandKind::CreateRule {
+            name: RuleName::new(format!("r{index:03}")).unwrap(),
+            filter: RuleFilter::False,
+        };
+        assert_eq!(
+            handle
+                .submit(namespace.clone(), member.clone(), command)
+                .await
+                .unwrap(),
+            CommandOutcome::RuleCreated,
+        );
+    }
+    let command = CommandKind::CreateRuleWithAction {
+        name: RuleName::new("z-paged").unwrap(),
+        filter: RuleFilter::Sql(SqlRuleFilter::new("score < 7")),
+        action: SqlRuleAction::new("SET user.tag = 'a&b'"),
+    };
+    assert_eq!(
+        handle
+            .submit(namespace.clone(), member.clone(), command)
+            .await
+            .unwrap(),
+        CommandOutcome::RuleCreated,
+    );
+}
+
+#[derive(Clone, Copy)]
+enum Scenario {
+    Management,
+    RuleCreate,
+    RuleList,
+}
+
 #[tokio::test]
 #[ignore = "requires the exact externally built pinned Sift management test executable"]
 async fn pinned_sift_management_uses_real_https_routes() {
-    exercise_sift(false).await;
+    exercise_sift(Scenario::Management).await;
 }
 
 #[tokio::test]
 #[ignore = "requires the exact externally built pinned Sift management test executable"]
 async fn pinned_sift_rule_create_checks_media_then_refuses_unsupported_xml() {
-    exercise_sift(true).await;
+    exercise_sift(Scenario::RuleCreate).await;
 }
 
-async fn exercise_sift(create_only: bool) {
-    let selector = if create_only {
-        CREATE_SELECTOR
-    } else {
-        SELECTOR
+#[tokio::test]
+#[ignore = "requires the exact externally built pinned Sift management test executable"]
+async fn pinned_sift_rule_list_uses_existing_paged_profile() {
+    exercise_sift(Scenario::RuleList).await;
+}
+
+async fn exercise_sift(scenario: Scenario) {
+    let selector = match scenario {
+        Scenario::Management => SELECTOR,
+        Scenario::RuleCreate => CREATE_SELECTOR,
+        Scenario::RuleList => LIST_SELECTOR,
     };
     let binary = std::path::PathBuf::from(env::var_os("SWITCHYARD_SIFT_BINARY").unwrap());
     assert!(binary.is_absolute());
@@ -191,6 +233,9 @@ async fn exercise_sift(create_only: bool) {
     ));
     let handle = broker.handle();
     let [member, sibling] = seed(&handle, &namespace).await;
+    if matches!(scenario, Scenario::RuleList) {
+        seed_paged_rules(&handle, &namespace, &member).await;
+    }
     let before = db.snapshot().unwrap();
     let mut expected = before.entries().to_vec();
     let selected = keys(&namespace, &member, "selected");
@@ -318,17 +363,29 @@ async fn exercise_sift(create_only: bool) {
     assert_eq!(observation["nonce"], nonce);
     assert_eq!(observation["version"], "0.1.1");
     assert_eq!(observation["stock_loopback"], "constructor-refused");
-    assert_eq!(
-        observation["pinned_create_content_type"],
-        "application/atom+xml;type=entry;charset=utf-8"
-    );
-    assert_eq!(observation["pinned_create_xml_declaration"], true);
-    assert_eq!(observation["pinned_create_empty_rule_action"], true);
-    assert_eq!(observation["create_reached_rule_decoder"], true);
-    let mut expected_requests = if create_only {
-        Vec::new()
-    } else {
-        serde_json::json!([
+    let mut expected_requests = match scenario {
+        Scenario::RuleCreate => Vec::new(),
+        Scenario::RuleList => serde_json::json!([
+            [
+                "GET",
+                format!("/sift-topic/subscriptions/workers-extra/rules{LIST}"),
+                403
+            ],
+            [
+                "GET",
+                format!("/sift-topic/subscriptions/workers/rules{LIST}"),
+                200
+            ],
+            [
+                "GET",
+                format!("/sift-topic/subscriptions/workers/rules{GET}&%24skip=100&%24top=100"),
+                200
+            ],
+        ])
+        .as_array()
+        .unwrap()
+        .clone(),
+        Scenario::Management => serde_json::json!([
             [
                 "DELETE",
                 format!("/sift-topic/subscriptions/workers-extra/rules/selected{GET}"),
@@ -356,26 +413,35 @@ async fn exercise_sift(create_only: bool) {
             [
                 "GET",
                 format!("/sift-topic/subscriptions/workers/rules{LIST}"),
-                400
+                200
             ],
         ])
         .as_array()
         .unwrap()
-        .clone()
+        .clone(),
     };
-    expected_requests.push(serde_json::json!([
-        "PUT",
-        format!("/sift-topic/subscriptions/workers/rules/new-rule{GET}"),
-        400
-    ]));
+    if !matches!(scenario, Scenario::RuleList) {
+        assert_eq!(
+            observation["pinned_create_content_type"],
+            "application/atom+xml;type=entry;charset=utf-8"
+        );
+        assert_eq!(observation["pinned_create_xml_declaration"], true);
+        assert_eq!(observation["pinned_create_empty_rule_action"], true);
+        assert_eq!(observation["create_reached_rule_decoder"], true);
+        expected_requests.push(serde_json::json!([
+            "PUT",
+            format!("/sift-topic/subscriptions/workers/rules/new-rule{GET}"),
+            400
+        ]));
+    }
     assert_eq!(
         observation["requests"],
         serde_json::Value::Array(expected_requests)
     );
-    let durable_effect = if create_only {
-        "unchanged"
-    } else {
+    let durable_effect = if matches!(scenario, Scenario::Management) {
         "exact rule removed"
+    } else {
+        "unchanged"
     };
     assert_eq!(catalog_effect, durable_effect);
     assert!(sibling_present);
