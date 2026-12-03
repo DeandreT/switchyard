@@ -362,10 +362,8 @@ pub enum RuleConfigError {
     #[error("SQL action fanout exceeds its bounded command plan")]
     SqlActionPlanLimit,
     #[error("SQL action cannot be compiled: {0}")]
-    #[cfg_attr(feature = "local-primary-replies", serde(skip))]
     SqlAction(SqlActionCompileError),
     #[error("SQL filter cannot be compiled: {0}")]
-    #[cfg_attr(feature = "local-primary-replies", serde(skip))]
     Sql(SqlCompileError),
     #[error("session-id correlation predicates require session-aware topic fanout")]
     SessionIdNotSupported,

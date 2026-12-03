@@ -44,6 +44,7 @@ use tokio::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_BYTES: usize = 4096;
+const DELIVERY_ORIGINALS: u64 = 7;
 
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(4)
@@ -177,6 +178,18 @@ async fn consumers(router: &PrimaryRouter) -> Result<Value> {
         panic!("the elected owner did not accept a session");
     };
     let hold = accepted.hold();
+    let unstaged = router
+        .propose_bound(
+            binding.clone(),
+            CommandKind::Receive {
+                mode: ReceiveMode::ReceiveAndDelete,
+                lock_duration_millis: None,
+                session: Some(hold.clone()),
+            },
+            deadline(),
+        )
+        .await;
+    assert!(matches!(unstaged, Err(PrimaryError::UnstagedReceiveDelete)));
     let locked = router
         .propose_bound(
             binding.clone(),
@@ -193,6 +206,56 @@ async fn consumers(router: &PrimaryRouter) -> Result<Value> {
         panic!("no forwarded delivery");
     };
     assert_eq!(delivery.body, b"held across processes");
+    let sequence = delivery.sequence;
+    let deferral = SessionDelivery::new(
+        hold.clone(),
+        CommandKind::Defer {
+            sequence,
+            lock_token: delivery.lock.unwrap().token,
+        },
+    )
+    .unwrap();
+    let deferred = router
+        .propose_bound(
+            binding.clone(),
+            CommandKind::SessionDelivery(deferral),
+            deadline(),
+        )
+        .await?;
+    assert_eq!(
+        deferred.outcome,
+        IndexedApplyOutcome::Applied(CommandOutcome::Deferred)
+    );
+    let receive_deferred = |mode| CommandKind::ReceiveDeferred {
+        sequences: vec![sequence],
+        mode,
+        lock_duration_millis: None,
+        session: Some(hold.clone()),
+    };
+    let unstaged = router
+        .propose_bound(
+            binding.clone(),
+            receive_deferred(ReceiveMode::ReceiveAndDelete),
+            deadline(),
+        )
+        .await;
+    assert!(matches!(unstaged, Err(PrimaryError::UnstagedReceiveDelete)));
+    let staged = router
+        .propose_bound(
+            binding.clone(),
+            receive_deferred(ReceiveMode::PeekLock),
+            deadline(),
+        )
+        .await?;
+    let IndexedApplyOutcome::Applied(CommandOutcome::DeferredReceived(deliveries)) = staged.outcome
+    else {
+        panic!("the deferred message was not available after the refused request");
+    };
+    let [delivery] = deliveries.as_slice() else {
+        panic!("expected one retained deferred message");
+    };
+    assert_eq!(delivery.sequence, sequence);
+    assert_eq!(delivery.body, b"held across processes");
     let lock = delivery.lock.unwrap().token;
     let complete = CommandKind::Complete {
         sequence: delivery.sequence,
@@ -207,7 +270,7 @@ async fn consumers(router: &PrimaryRouter) -> Result<Value> {
         .await?;
     assert_eq!(
         finished.application_ordinal,
-        created.application_ordinal + 4
+        created.application_ordinal + DELIVERY_ORIGINALS - 1
     );
     assert_eq!(
         finished.outcome,
@@ -244,11 +307,90 @@ async fn consumers(router: &PrimaryRouter) -> Result<Value> {
     }))
 }
 
+async fn sql_refusals(router: &PrimaryRouter, create: bool) -> Result<Value> {
+    use domain::{
+        BrokerError, RuleConfigError, RuleFilter, RuleName, SqlActionCompileError, SqlCompileError,
+        SqlRuleAction, SqlRuleFilter, SubscriptionName,
+    };
+
+    let ns = namespace();
+    let topic = EntityPath::new("events").unwrap();
+    let sub = SubscriptionName::new("copy").unwrap();
+    let target = topic.subscription(&sub)?;
+    if create {
+        router
+            .propose(
+                &ns,
+                topic.clone(),
+                CommandKind::CreateTopic {
+                    config: Default::default(),
+                },
+                deadline(),
+            )
+            .await?;
+        router
+            .propose(
+                &ns,
+                topic,
+                CommandKind::CreateSubscription {
+                    name: sub,
+                    config: Default::default(),
+                },
+                deadline(),
+            )
+            .await?;
+    }
+    let ReadValue::Binding(binding) = router
+        .read(&ns, ReadQuery::BindEntity(target), deadline())
+        .await?
+        .value
+    else {
+        panic!("missing subscription binding");
+    };
+    let name = RuleName::new("invalid-rule").unwrap();
+    let mut exact = Vec::new();
+    for (kind, error) in [
+        (
+            CommandKind::CreateRule {
+                name: name.clone(),
+                filter: RuleFilter::Sql(SqlRuleFilter::new("bogus(foo)")),
+            },
+            RuleConfigError::Sql(SqlCompileError::Unsupported {
+                feature: "function",
+            }),
+        ),
+        (
+            CommandKind::CreateRuleWithAction {
+                name,
+                filter: RuleFilter::True,
+                action: SqlRuleAction::new("SET sys.Label = 'unsupported'"),
+            },
+            RuleConfigError::SqlAction(SqlActionCompileError::Sql(SqlCompileError::Unsupported {
+                feature: "SQL action property scope",
+            })),
+        ),
+    ] {
+        let result = router
+            .propose_bound(binding.clone(), kind, deadline())
+            .await?;
+        let refusal = BrokerError::RuleConfig(error);
+        assert_eq!(
+            result.outcome,
+            IndexedApplyOutcome::Refused(refusal.clone())
+        );
+        exact.push(refusal.to_string());
+    }
+    Ok(json!(exact))
+}
+
 #[derive(Serialize, Deserialize)]
 enum Control {
     Status,
     Campaign,
     Consumers,
+    SqlRefusals {
+        create: bool,
+    },
     #[cfg(feature = "consensus-driver-testkit")]
     LoseReply,
     #[cfg(feature = "consensus-driver-testkit")]
@@ -284,6 +426,8 @@ async fn child(config: Config, id: u64) -> Result<()> {
     let (mut forwarding, router) = ForwardOwner::bind(placement, replica.clone()).await?;
     #[cfg(feature = "consensus-driver-testkit")]
     let lose_next_reply = forwarding.mutation_reply_loss();
+    #[cfg(feature = "consensus-driver-testkit")]
+    let forwards = forwarding.mutation_forward_count();
     let mut input = tokio::io::stdin();
     emit(id, json!("ready")).await?;
 
@@ -312,8 +456,10 @@ async fn child(config: Config, id: u64) -> Result<()> {
                     assert_eq!(replica.driver_status().leader_id, 1);
                     consumers(&router).await?
                 }
+                Control::SqlRefusals { create } => sql_refusals(&router, create).await?,
                 #[cfg(feature = "consensus-driver-testkit")]
                 Control::ObserveUnknown => {
+                    let before = forwards();
                     let result = router
                         .propose(
                             &namespace(),
@@ -330,7 +476,7 @@ async fn child(config: Config, id: u64) -> Result<()> {
                         )
                         .await;
                     assert!(matches!(result, Err(PrimaryError::Unknown)));
-                    json!("unknown")
+                    json!({"outcome": "unknown", "forwards": forwards() - before})
                 }
                 Control::Stop => break Ok::<_, Box<dyn std::error::Error + Send + Sync>>(()),
                 #[cfg(feature = "consensus-driver-testkit")]
@@ -508,28 +654,65 @@ async fn follower_forwards_v13_and_consistent_read_across_three_processes() -> R
     assert_eq!(leader.command(Control::Status).await?["samples"], 0);
 
     let completed = ingress.command(Control::Consumers).await?;
-    assert_eq!(completed["ordinal"], 5);
+    assert_eq!(completed["ordinal"], DELIVERY_ORIGINALS);
     assert_eq!(completed["sequence"], 1);
     for process in [&mut leader, &mut ingress, &mut other] {
-        let status = process.until(|status| status["ordinal"] == 5).await?;
+        let status = process
+            .until(|status| status["ordinal"] == DELIVERY_ORIGINALS)
+            .await?;
         assert_eq!(status["applied"], completed["raft"]);
-        assert_eq!(status["samples"], if process.id == 1 { 5 } else { 0 });
+        assert_eq!(
+            status["samples"],
+            if process.id == 1 {
+                DELIVERY_ORIGINALS
+            } else {
+                0
+            }
+        );
     }
     #[cfg(feature = "consensus-driver-testkit")]
     {
         assert_eq!(leader.command(Control::LoseReply).await?, "armed");
-        assert_eq!(ingress.command(Control::ObserveUnknown).await?, "unknown");
+        assert_eq!(
+            ingress.command(Control::ObserveUnknown).await?,
+            json!({"outcome": "unknown", "forwards": 1}),
+        );
         for process in [&mut leader, &mut ingress, &mut other] {
             let status = process
                 .until(|status| {
                     status["ordinal"]
                         .as_u64()
-                        .is_some_and(|ordinal| ordinal >= 6)
+                        .is_some_and(|ordinal| ordinal > DELIVERY_ORIGINALS)
                 })
                 .await?;
-            assert_eq!(status["ordinal"], 6);
-            assert_eq!(status["samples"], if process.id == 1 { 6 } else { 0 });
+            assert_eq!(status["ordinal"], DELIVERY_ORIGINALS + 1);
+            assert_eq!(
+                status["samples"],
+                if process.id == 1 {
+                    DELIVERY_ORIGINALS + 1
+                } else {
+                    0
+                }
+            );
         }
+    }
+    let local_errors = leader
+        .command(Control::SqlRefusals { create: true })
+        .await?;
+    let forwarded_errors = ingress
+        .command(Control::SqlRefusals { create: false })
+        .await?;
+    assert_eq!(local_errors, forwarded_errors);
+    // Two local catalog originals and four deterministic indexed refusals.
+    let expected = DELIVERY_ORIGINALS + 6 + u64::from(cfg!(feature = "consensus-driver-testkit"));
+    for process in [&mut leader, &mut ingress, &mut other] {
+        let status = process
+            .until(|status| status["ordinal"] == expected)
+            .await?;
+        assert_eq!(
+            status["samples"],
+            if process.id == 1 { expected } else { 0 }
+        );
     }
     let leader_report = leader.stop().await?;
     assert!(leader_report["joined"].as_u64().unwrap() >= 9);
@@ -537,11 +720,10 @@ async fn follower_forwards_v13_and_consistent_read_across_three_processes() -> R
     other.stop().await?;
 
     let retained = originals(config.store(1))?;
-    let expected = 5 + usize::from(cfg!(feature = "consensus-driver-testkit"));
-    assert_eq!(retained.len(), expected);
+    assert_eq!(retained.len() as u64, expected);
     assert_eq!(retained, originals(config.store(2))?);
     assert_eq!(retained, originals(config.store(3))?);
-    let bytes = &retained[4];
+    let bytes = &retained[DELIVERY_ORIGINALS as usize - 1];
     assert_eq!(&bytes[4..8], &13u32.to_be_bytes());
     let proposal = DurableProposal::decode(bytes)?;
     assert_eq!(proposal.command().issued_at, Timestamp::from_millis(1_000));
@@ -572,7 +754,7 @@ async fn follower_forwards_v13_and_consistent_read_across_three_processes() -> R
     );
     #[cfg(feature = "consensus-driver-testkit")]
     {
-        let original = DurableProposal::decode(&retained[5])?;
+        let original = DurableProposal::decode(&retained[DELIVERY_ORIGINALS as usize])?;
         assert!(matches!(
             &original.command().kind,
             CommandKind::Send { message_id, .. } if message_id == "lost-reply"

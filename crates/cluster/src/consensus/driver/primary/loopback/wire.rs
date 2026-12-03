@@ -44,6 +44,7 @@ impl Request {
                 if &proposal.command().namespace != namespace {
                     return Err(PrimaryError::WrongNamespace);
                 }
+                super::check_command(&proposal.command().kind)?;
                 if proposal.command().issued_at != Timestamp::UNIX_EPOCH
                     || matches!(
                         proposal.command().kind,
@@ -320,6 +321,40 @@ mod tests {
                 Request::Mutation(unsupported).into_work(&namespace),
                 Err(PrimaryError::InvalidCommand(domain::DurableProposalError::UnsupportedVersion(v)))
                     if v == version,
+            ));
+        }
+    }
+
+    #[test]
+    fn received_frames_refuse_unstaged_destructive_commands_before_owner_dispatch() {
+        use domain::ReceiveMode;
+
+        let namespace = NamespaceName::new("tenant").unwrap();
+        let target = EntityPath::new("orders").unwrap();
+        for kind in [
+            CommandKind::Receive {
+                mode: ReceiveMode::ReceiveAndDelete,
+                lock_duration_millis: None,
+                session: None,
+            },
+            CommandKind::ReceiveDeferred {
+                sequences: vec![SequenceNumber::new(1)],
+                mode: ReceiveMode::ReceiveAndDelete,
+                lock_duration_millis: None,
+                session: None,
+            },
+        ] {
+            let bytes = DurableProposal::unbound(Command::new(
+                namespace.clone(),
+                target.clone(),
+                Timestamp::UNIX_EPOCH,
+                kind,
+            ))
+            .encode()
+            .unwrap();
+            assert!(matches!(
+                Request::Mutation(bytes).into_work(&namespace),
+                Err(PrimaryError::UnstagedReceiveDelete),
             ));
         }
     }

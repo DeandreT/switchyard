@@ -1,6 +1,46 @@
 //! Ephemeral same-build reply fields for the opt-in loopback primary router.
 //! Never a store, proposal, or general authority format.
 
+pub(super) fn sql_feature<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<&'static str, D::Error> {
+    use serde::Deserialize;
+
+    // Compiler-owned descriptors only. Never retain a peer's text or leak
+    // an allocation to satisfy the typed static descriptor.
+    const FEATURES: &[&str] = &[
+        "binary operator",
+        "LIKE ANY",
+        "function scope",
+        "function",
+        "function modifiers",
+        "function operand",
+        "expression",
+        "scalar operand",
+        "static property key",
+        "unary arithmetic",
+        "integer literal range",
+        "numeric literal",
+        "nonfinite numeric literal",
+        "literal",
+        "property name",
+        "property scope",
+        "property operand",
+        "system property",
+        "SQL action property scope",
+        "SQL action property name",
+        "SQL action expression",
+        "SQL action literal",
+        "SQL action integer range",
+    ];
+    let feature = <&str>::deserialize(deserializer)?;
+    FEATURES
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == feature)
+        .ok_or_else(|| serde::de::Error::custom("unknown SQL compiler descriptor"))
+}
+
 pub(super) mod envelope {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 

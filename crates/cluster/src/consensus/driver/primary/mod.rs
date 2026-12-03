@@ -49,6 +49,10 @@ pub enum PrimaryError {
     },
     #[error("invalid durable command: {0}")]
     InvalidCommand(#[from] domain::DurableProposalError),
+    #[error(
+        "the loopback profile requires a staged peek-lock and completion for receive-and-delete"
+    )]
+    UnstagedReceiveDelete,
     #[error("consistent read exceeds its supported bounds")]
     InvalidRead,
     #[error(transparent)]
@@ -303,6 +307,9 @@ impl PrimaryRouter {
     ) -> Result<ApplicationResult, PrimaryError> {
         if Instant::now() >= deadline {
             return Err(PrimaryError::Unavailable);
+        }
+        if matches!(&self.target, Target::Loopback(_)) {
+            loopback::check_command(intent.kind())?;
         }
         let work = Work::Mutate(intent.encode(self.placement.namespace())?);
         match self.route(work, deadline).await? {

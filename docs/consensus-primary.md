@@ -112,6 +112,15 @@ its replica. The loopback fingerprint checks shape and placement; it does not
 authenticate peers. The exchange is for isolated same-build fixtures: no
 mixing versions, production activation, external listener or proxy.
 
+The loopback profile refuses direct receive-and-delete, both ordinary and
+by sequence, before admission. A delivery or batch can exceed the reply
+bound, so deleting it before that reply is measured would lose the payload
+even on a healthy connection. Use the existing bounded peek-lock, measure,
+and complete path where the listener has a peer size limit. A server consumer
+that would submit direct delete (for example without a peer size limit) needs
+that staged path before this profile can claim its receive-and-delete mode.
+Ordinary standalone and process-local routing retain their existing behavior.
+
 ## Qualification
 
 `cargo test --locked -p cluster --test consensus_primary --features consensus-driver-testkit`
@@ -127,5 +136,7 @@ real owners and stores in one process. The explicit loopback executable path,
 and actual three-process server consumer/shutdown qualification are separate.
 `cargo test --locked -p cluster --test consensus_forwarding_process --features consensus-driver-testkit`
 exercises typed follower requests across three independent processes and
-stores, including a V13 completion and consistent read, the original stamped
-bytes in all three journals, and a deliberately lost reply after apply.
+stores, including refusal of direct delete without consuming the message,
+typed SQL refusals, a staged V13 completion and consistent read. It compares
+the original stamped bytes in all three journals, and counts one forwarding
+attempt for a deliberately lost reply after apply.

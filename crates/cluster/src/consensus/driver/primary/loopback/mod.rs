@@ -5,6 +5,7 @@ mod wire;
 
 use std::{collections::BTreeSet, io, net::SocketAddr, sync::Arc, time::Duration};
 
+use domain::{CommandKind, ReceiveMode};
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -107,6 +108,22 @@ fn loopback(address: &SocketAddr) -> bool {
     matches!(address, SocketAddr::V4(address) if address.ip().is_loopback())
 }
 
+pub(super) fn check_command(kind: &CommandKind) -> Result<(), PrimaryError> {
+    match kind {
+        // A delivery response can exceed the bounded reply frame. Direct
+        // deletion would then lose the messages even on a healthy connection.
+        CommandKind::Receive {
+            mode: ReceiveMode::ReceiveAndDelete,
+            ..
+        }
+        | CommandKind::ReceiveDeferred {
+            mode: ReceiveMode::ReceiveAndDelete,
+            ..
+        } => Err(PrimaryError::UnstagedReceiveDelete),
+        _ => Ok(()),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ForwardReport {
     pub joined: usize,
@@ -126,6 +143,8 @@ pub struct ForwardOwner {
     report: ForwardReport,
     #[cfg(feature = "consensus-driver-testkit")]
     lose_mutation_reply: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(feature = "consensus-driver-testkit")]
+    mutation_forwards: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ForwardOwner {
@@ -142,12 +161,16 @@ impl ForwardOwner {
             .ok_or(ForwardError::Placement)?;
         let listener = TcpListener::bind(placement.addresses[slot]).await?;
         let outbound = Arc::new(Semaphore::new(MAX_EXCHANGES));
+        #[cfg(feature = "consensus-driver-testkit")]
+        let mutation_forwards = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let router = PrimaryRouter {
             placement: placement.identity.clone(),
             target: Target::Loopback(ForwardRouter {
                 placement: placement.clone(),
                 replica: replica.clone(),
                 slots: outbound.clone(),
+                #[cfg(feature = "consensus-driver-testkit")]
+                mutation_forwards: mutation_forwards.clone(),
             }),
         };
         Ok((
@@ -160,6 +183,8 @@ impl ForwardOwner {
                 report: ForwardReport::default(),
                 #[cfg(feature = "consensus-driver-testkit")]
                 lose_mutation_reply: Arc::default(),
+                #[cfg(feature = "consensus-driver-testkit")]
+                mutation_forwards,
             },
             router,
         ))
@@ -171,6 +196,13 @@ impl ForwardOwner {
     pub fn mutation_reply_loss(&self) -> impl Fn() + use<> {
         let flag = self.lose_mutation_reply.clone();
         move || flag.store(true, std::sync::atomic::Ordering::Release)
+    }
+
+    /// Fixture witness: actual outbound mutation handoffs, not applied entries.
+    #[cfg(feature = "consensus-driver-testkit")]
+    pub fn mutation_forward_count(&self) -> impl Fn() -> usize + use<> {
+        let count = self.mutation_forwards.clone();
+        move || count.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub async fn serve(&mut self) -> io::Result<()> {
@@ -226,6 +258,8 @@ pub(super) struct ForwardRouter {
     placement: ForwardPlacement,
     replica: PrimaryReplica,
     slots: Arc<Semaphore>,
+    #[cfg(feature = "consensus-driver-testkit")]
+    mutation_forwards: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ForwardRouter {
@@ -309,6 +343,11 @@ impl ForwardRouter {
             })
         };
         let response: wire::Response = timeout_at(deadline, async {
+            #[cfg(feature = "consensus-driver-testkit")]
+            if matches!(work, Work::Mutate(_)) {
+                self.mutation_forwards
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
             stream.write_u64(remaining).await?;
             wire::send(&mut stream, bytes).await?;
             wire::receive(&mut stream, wire::REPLY_BYTES).await
