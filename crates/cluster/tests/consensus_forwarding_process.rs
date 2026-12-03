@@ -190,6 +190,7 @@ async fn consumers(router: &PrimaryRouter) -> Result<Value> {
         )
         .await;
     assert!(matches!(unstaged, Err(PrimaryError::UnstagedReceiveDelete)));
+    eprintln!("follower ingress: lock-taking receive");
     let locked = router
         .propose_bound(
             binding.clone(),
@@ -200,7 +201,8 @@ async fn consumers(router: &PrimaryRouter) -> Result<Value> {
             },
             deadline(),
         )
-        .await?;
+        .await
+        .map_err(|error| format!("lock-taking receive: {error}"))?;
     let IndexedApplyOutcome::Applied(CommandOutcome::Received(Some(delivery))) = locked.outcome
     else {
         panic!("no forwarded delivery");
@@ -216,13 +218,15 @@ async fn consumers(router: &PrimaryRouter) -> Result<Value> {
         },
     )
     .unwrap();
+    eprintln!("follower ingress: V13 deferral");
     let deferred = router
         .propose_bound(
             binding.clone(),
             CommandKind::SessionDelivery(deferral),
             deadline(),
         )
-        .await?;
+        .await
+        .map_err(|error| format!("V13 deferral: {error}"))?;
     assert_eq!(
         deferred.outcome,
         IndexedApplyOutcome::Applied(CommandOutcome::Deferred)
@@ -241,13 +245,15 @@ async fn consumers(router: &PrimaryRouter) -> Result<Value> {
         )
         .await;
     assert!(matches!(unstaged, Err(PrimaryError::UnstagedReceiveDelete)));
+    eprintln!("follower ingress: peek-lock by deferred sequence");
     let staged = router
         .propose_bound(
             binding.clone(),
             receive_deferred(ReceiveMode::PeekLock),
             deadline(),
         )
-        .await?;
+        .await
+        .map_err(|error| format!("peek-lock by deferred sequence: {error}"))?;
     let IndexedApplyOutcome::Applied(CommandOutcome::DeferredReceived(deliveries)) = staged.outcome
     else {
         panic!("the deferred message was not available after the refused request");
@@ -262,13 +268,15 @@ async fn consumers(router: &PrimaryRouter) -> Result<Value> {
         sequence: delivery.sequence,
         lock_token: lock,
     };
+    eprintln!("follower ingress: V13 completion");
     let finished = router
         .propose_bound(
             binding.clone(),
             CommandKind::SessionDelivery(SessionDelivery::new(hold.clone(), complete).unwrap()),
             deadline(),
         )
-        .await?;
+        .await
+        .map_err(|error| format!("V13 completion: {error}"))?;
     assert_eq!(
         finished.application_ordinal,
         created.application_ordinal + DELIVERY_ORIGINALS - 1
@@ -277,9 +285,11 @@ async fn consumers(router: &PrimaryRouter) -> Result<Value> {
         finished.outcome,
         IndexedApplyOutcome::Applied(CommandOutcome::Completed)
     );
+    eprintln!("follower ingress: consistent read after completion");
     let read = router
         .read(&ns, ReadQuery::LastAppliedTime, deadline())
-        .await?;
+        .await
+        .map_err(|error| format!("consistent applied time after completion: {error}"))?;
     assert_eq!(read.term, finished.term);
     assert!(read.applied_index >= read.read_index && read.read_index >= finished.raft_index);
     // The primary's distinct clock, never the ingress voter's clock.
@@ -371,10 +381,11 @@ async fn sql_refusals(router: &PrimaryRouter, create: bool) -> Result<Value> {
             })),
         ),
     ] {
+        let refusal = BrokerError::RuleConfig(error);
         let result = router
             .propose_bound(binding.clone(), kind, deadline())
-            .await?;
-        let refusal = BrokerError::RuleConfig(error);
+            .await
+            .map_err(|error| format!("SQL refusal witness ({refusal}): {error}"))?;
         assert_eq!(
             result.outcome,
             IndexedApplyOutcome::Refused(refusal.clone())
@@ -674,10 +685,9 @@ async fn follower_forwards_v13_and_consistent_read_across_three_processes() -> R
     #[cfg(feature = "consensus-driver-testkit")]
     {
         assert_eq!(leader.command(Control::LoseReply).await?, "armed");
-        assert_eq!(
-            ingress.command(Control::ObserveUnknown).await?,
-            json!({"outcome": "unknown", "forwards": 1}),
-        );
+        let lost = ingress.command(Control::ObserveUnknown).await?;
+        assert_eq!(lost, json!({"outcome": "unknown", "forwards": 1}));
+        println!("voter 2 lost-reply observation: {lost}");
         for process in [&mut leader, &mut ingress, &mut other] {
             let status = process
                 .until(|status| {
@@ -704,6 +714,7 @@ async fn follower_forwards_v13_and_consistent_read_across_three_processes() -> R
         .command(Control::SqlRefusals { create: false })
         .await?;
     assert_eq!(local_errors, forwarded_errors);
+    println!("voter 1 and voter 2 observed the same typed SQL refusals: {forwarded_errors}");
     // Two local catalog originals and four deterministic indexed refusals.
     let expected = DELIVERY_ORIGINALS + 6 + u64::from(cfg!(feature = "consensus-driver-testkit"));
     for process in [&mut leader, &mut ingress, &mut other] {
