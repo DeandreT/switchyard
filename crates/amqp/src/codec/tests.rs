@@ -54,6 +54,29 @@ fn transport_performatives_round_trip() {
 }
 
 #[test]
+fn session_flow_omits_link_fields_even_when_requesting_an_echo() {
+    for echo in [false, true] {
+        let flow = Performative::Flow(Flow {
+            next_incoming_id: Some(7),
+            incoming_window: 8,
+            next_outgoing_id: 9,
+            outgoing_window: 10,
+            echo,
+            ..Flow::default()
+        });
+        let (_, list) = take_described(performative_to_value(&flow).unwrap()).unwrap();
+        let fields = take_list(list).unwrap();
+        if echo {
+            assert!(fields[4..9].iter().all(|field| *field == Value::Null));
+            assert_eq!(fields[9], Value::Bool(true));
+        } else {
+            assert_eq!(fields.len(), 4);
+        }
+        round_trip(flow);
+    }
+}
+
+#[test]
 fn sasl_performatives_round_trip() {
     let frame = Frame::Sasl(SaslPerformative::Mechanisms(SaslMechanisms {
         mechanisms: vec![Symbol::from("ANONYMOUS"), Symbol::from("PLAIN")],

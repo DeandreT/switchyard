@@ -101,7 +101,7 @@ PRs in dependency order ([workflow](../CONTRIBUTING.md)). Ready is not evidence.
 | Admin | Authenticated TLS/h2 Create/Get/List, native CLI and Atom ordinary subscription definition Get are delivered. Other Atom CRUD/rule and collection/runtime profiles remain separate. |
 | Allocators | [#228](https://github.com/DeandreT/switchyard/issues/228), #238 ([PR258](https://github.com/DeandreT/switchyard/pull/258)), #239 ([PR264](https://github.com/DeandreT/switchyard/pull/264)) and #240 ([PR263](https://github.com/DeandreT/switchyard/pull/263)) and #232's allocation/graph composition verified. |
 | SDK/security | Offline JWT activation and declared current/previous Memory/Fjall data-plane gates are delivered. Workload identity has independent server AMQP/native/Atom opt-ins with restart-only activation. OIDC remains library-only; identity administration and production certification remain pending. |
-| Native Flow | Outgoing/incoming session conservation and receiver refill are delivered; sending-count wrap #368 and general Flow echo #77 remain pending. |
+| Native Flow | Session windows, receiver refill, wrapping sending-link credit and [established-session/link echo](compatibility.md#native-flow-echo) are supported. Sender-reported drain completion on native receiving links remains unsupported. |
 
 Shared: #243 keys.rs (released by #229); machine.rs overlaps #240. #244 serializes broker
 ownership. Allocator error/condition/indexed edits serialize; #239 also

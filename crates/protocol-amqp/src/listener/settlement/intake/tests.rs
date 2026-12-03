@@ -111,6 +111,80 @@ async fn native_drained(wire: &mut Wire, count: u32) {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn zero_credit_echo_waits_for_the_admitted_receive_without_fetching_or_settling() {
+    for mode in [ReceiverSettleMode::First, ReceiverSettleMode::Second] {
+        let actor = Actor::new(false, false);
+        let first = actor.key(actor.send("admitted", None));
+        let second = actor.key(actor.send("still-ready", None));
+        let ready = actor.store().get(&second).unwrap().unwrap();
+        actor.gate.arm_put(first.clone());
+        let mut wire = Wire::new_with_credit(mode, 1).await;
+        let pump = tokio::spawn(serve_receiving_client(
+            wire.sender.take().unwrap(),
+            actor.namespace.clone(),
+            actor.entity.clone(),
+            actor.broker.as_ref().unwrap().clone(),
+            ReceiveMode::PeekLock,
+            None,
+            ReceivingLinkProtocol {
+                authority: actor.authority(),
+                authorization: None,
+                management: ConnectionManagement::new(),
+                session_registration: None,
+            },
+        ));
+
+        actor.gate.reached(false).await;
+        write_frame(
+            &mut wire.peer,
+            &frame(Performative::Flow(Flow {
+                handle: Some(HANDLE),
+                delivery_count: Some(0),
+                link_credit: Some(0),
+                echo: true,
+                incoming_window: 2048,
+                outgoing_window: 2048,
+                ..Flow::default()
+            })),
+        )
+        .await
+        .unwrap();
+        // The engine saw the echo while the broker still held the first Receive.
+        let _before_release = wire.session_barrier(2).await;
+        actor.gate.release_all();
+        let Performative::Transfer(transfer) = performative(&mut wire.peer).await else {
+            panic!("the admitted delivery must precede the echo");
+        };
+        let Performative::Flow(reply) = performative(&mut wire.peer).await else {
+            panic!("expected the zero-credit echo after the delivery");
+        };
+        assert_eq!(reply.handle, Some(HANDLE));
+        assert_eq!(reply.delivery_count, Some(1));
+        assert_eq!(reply.link_credit, Some(0));
+        assert!(!reply.echo && !reply.drain);
+        let _after_echo = wire.session_barrier(3).await;
+        assert_eq!(actor.receive_count(), 1);
+        assert_eq!(actor.complete_count(), 0);
+
+        let id = transfer.delivery_id.unwrap();
+        actor.gate.arm(first.clone());
+        wire.accepted(id).await;
+        actor.gate.reached(false).await;
+        actor.gate.release_all();
+        if wire.mode == ReceiverSettleMode::Second {
+            wire.confirmed(id).await;
+        }
+        wire.detach().await;
+        timeout(WAIT, pump).await.unwrap().unwrap().unwrap();
+        assert_eq!(actor.receive_count(), 1);
+        assert_eq!(actor.complete_count(), 1);
+        assert!(actor.store().get(&first).unwrap().is_none());
+        assert_eq!(actor.store().get(&second).unwrap(), Some(ready));
+        wire.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn retired_unpolled_receive_never_enters_submit_and_returns_original_credit_once() {
     tokio::spawn(async move {
         for durable in [false, true] {

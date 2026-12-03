@@ -257,8 +257,7 @@ A full-uint unused drain publishes at most three standard Flow steps, each
 advancing at most 2,147,483,647 counts and committed only after its write succeeds.
 Intermediate states report remaining credit; the final zero-credit state completes
 drain. Control-only progress allocates no Transfer, session delivery ID, delivery
-tag, outcome or retention permit. General Flow echo and source-quiescence support
-remain separate work in [#77](https://github.com/DeandreT/switchyard/issues/77).
+tag, outcome or retention permit.
 The feature test client uses the same sending-credit helper; its public API does
 not expose an application source-empty drain acknowledgement.
 
@@ -280,12 +279,9 @@ Delivery clones cannot refill credit. Retired queues never refund a replacement
 link, and a dropped consumer receives no further link grants. The feature test
 client uses the same bounded receive path and peer-count initialization.
 
-Ordinary sender Flow observations do not advance received delivery progress or
-return credit; already in-flight transfers remain charged normally. Receiving-role
-Flow echo and sender drain-completion requests are explicitly refused by detaching
-that link with `amqp:not-implemented`, without acknowledging unseen transfers or
-claiming quiescence. General Flow echo/drain work remains in
-[#77](https://github.com/DeandreT/switchyard/issues/77).
+Sender Flow observations do not advance the native receiver's delivery count or
+return credit. A sender reporting `drain=true` still detaches that receiving link
+with `amqp:not-implemented`, even if it also requests an echo.
 
 Locally initiated Detach, including automatic receive refusals, retires the
 endpoint but keeps its handle reserved until the peer answers. Crossed Attach,
@@ -306,6 +302,24 @@ deliveries with one SDK sender and retries disabled, checks the selected runtime
 assets and original child custody, then verifies ordered native stored bodies and
 an empty queue after joining the original listener/timer. Its fixture-only TLS
 trust bypass is not production certificate validation.
+
+### Native Flow echo
+
+On an established session, `Flow` with `echo=true` requests the endpoint's
+current state. The reply uses the same channel, reports the local session
+windows and next transfer IDs, and clears `echo`. A session-only reply omits
+all link fields. A link reply includes its handle, delivery count and credit:
+the sender applies the peer's credit and drain update first; the receiver reports
+its own remaining grant. A Flow with `echo=false` requests no extra reply.
+
+On a sending link, a zero-credit reply means no more Transfers can follow on
+that link until new credit arrives. An earlier reservation must first be
+released or used, and a fragmented delivery must finish its final Transfer.
+This does not require a disposition: unsettled deliveries keep their original
+identities and can settle later in either receiver settlement mode. The echo
+itself never fetches or settles a message. Sequential requests each get a
+reply; overlapping requests on the same link can share one pending reply, and
+a zero-credit drain completion can answer the echo in the same frame.
 
 ### Other differences
 
@@ -738,9 +752,7 @@ actual outgoing frame progress rather than delivery counts. The feature-gated
 test client replenishes received session frames; it is not production incoming
 buffer accounting.
 
-Sustained bidirectional traffic remains uncertified. Receiving-link refill and
-incoming session conservation do not establish general Flow echo/quiescence;
-[#77](https://github.com/DeandreT/switchyard/issues/77) remains separate.
+Sustained bidirectional traffic remains uncertified.
 Timer commands drive expiry/activation, not wall-clock mutation. Small clock
 regressions hold time; large ones refuse/retry without readiness signal. One
 namespace/server; no quotas, fair multi-tenancy or production durability.

@@ -12,6 +12,9 @@ use tokio::{
 mod test_deadline;
 use test_deadline::WAIT;
 
+#[path = "native_incoming_windows/flow_echo.rs"]
+mod flow_echo;
+
 async fn write(
     peer: &mut DuplexStream,
     channel: u16,
@@ -37,11 +40,12 @@ async fn read(peer: &mut DuplexStream) -> (u16, Performative) {
     let Frame::Amqp {
         channel,
         performative: Some(p),
-        ..
+        payload,
     } = timeout(WAIT, read_frame(peer)).await.unwrap().unwrap()
     else {
         panic!("AMQP frame")
     };
+    assert!(payload.is_empty(), "control frame has no payload");
     (channel, p)
 }
 fn attach(handle: u32, role: Role) -> Attach {
@@ -157,6 +161,7 @@ impl Fixture {
         count: u32,
     ) -> LinkEndpoint {
         let receiving = role == Role::Sender;
+        let response_role = role.opposite();
         let mut offer = attach(handle, role);
         offer.initial_delivery_count = receiving.then_some(count);
         write(
@@ -174,9 +179,13 @@ impl Fixture {
             .await
             .unwrap()
             .unwrap();
-        let Performative::Attach(response) = read(&mut self.peer).await.1 else {
-            panic!("Attach response")
+        let (channel, response) = read(&mut self.peer).await;
+        assert_eq!(channel, 1);
+        let Performative::Attach(response) = response else {
+            panic!("Attach response: {response:?}");
         };
+        assert_eq!(response.handle, handle);
+        assert_eq!(response.role, response_role);
         if receiving {
             assert_eq!(
                 response.max_message_size,
@@ -847,7 +856,7 @@ async fn one_link_sustains_6144_deliveries_across_count_wrap_and_consumer_stalls
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn receiving_echo_and_drain_are_explicitly_refused_without_false_progress() {
+async fn receiving_drain_is_explicitly_refused_without_false_progress() {
     for echo in [false, true] {
         let mut f = Fixture::new(0).await;
         let mut old = f.receiver(1, 4096).await;
@@ -864,7 +873,7 @@ async fn receiving_echo_and_drain_are_explicitly_refused_without_false_progress(
             Performative::Flow(Flow {
                 handle: Some(1),
                 delivery_count: Some(1000),
-                drain: !echo,
+                drain: true,
                 echo,
                 incoming_window: 2048,
                 ..Flow::default()
@@ -911,7 +920,12 @@ async fn receiving_echo_and_drain_are_explicitly_refused_without_false_progress(
             vec![],
         )
         .await;
-        assert_eq!(f.barrier().await.next_incoming_id, Some(2));
+        let (marker, preceding) = f.barrier_flows().await;
+        assert_eq!(marker.next_incoming_id, Some(2));
+        assert!(
+            preceding.is_empty(),
+            "echo must not revive the retired link"
+        );
         assert!(old.recv().await.is_err());
         write(
             &mut f.peer,
@@ -1137,7 +1151,7 @@ async fn withholding_detach_answers_hits_a_fixed_connection_retirement_bound() {
             1,
             Performative::Flow(Flow {
                 handle: Some(handle),
-                echo: true,
+                drain: true,
                 incoming_window: 2048,
                 ..Flow::default()
             }),
@@ -1154,7 +1168,7 @@ async fn withholding_detach_answers_hits_a_fixed_connection_retirement_bound() {
         1,
         Performative::Flow(Flow {
             handle: Some(65),
-            echo: true,
+            drain: true,
             incoming_window: 2048,
             ..Flow::default()
         }),

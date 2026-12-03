@@ -1,9 +1,10 @@
 //! Real-wire sending progress; drain bootstraps a fresh zero-count sender.
 use amqp::{
-    Attach, Begin, Binary, CreditReservation, Detach, Flow, Frame, LinkEndpoint, Message, Open,
-    Outcome, PendingDelivery, Performative, ProtocolHeader, ReceiverSettleMode, Role, Sender,
-    SenderSettleMode, ServerConnection, ServerSession, Source, Transfer, read_frame,
-    read_protocol_header, write_frame, write_protocol_header,
+    Accepted, Attach, Begin, Binary, Close, CreditReservation, DeliveryState, Detach, Disposition,
+    Flow, Frame, LinkEndpoint, Message, Open, Outcome, PendingDelivery, Performative,
+    ProtocolHeader, ReceiverSettleMode, Role, Sender, SenderSettleMode, ServerConnection,
+    ServerSession, Source, Transfer, read_frame, read_protocol_header, write_frame,
+    write_protocol_header,
 };
 use std::{
     future::{Future, poll_fn},
@@ -24,7 +25,7 @@ async fn write(peer: &mut DuplexStream, p: Performative) {
         write_frame(
             peer,
             &Frame::Amqp {
-                channel: if matches!(p, Performative::Open(_)) {
+                channel: if matches!(p, Performative::Open(_) | Performative::Close(_)) {
                     0
                 } else {
                     1
@@ -40,12 +41,24 @@ async fn write(peer: &mut DuplexStream, p: Performative) {
 }
 async fn read(peer: &mut DuplexStream) -> Performative {
     let Frame::Amqp {
+        channel,
         performative: Some(p),
-        ..
+        payload,
     } = timeout(WAIT, read_frame(peer)).await.unwrap().unwrap()
     else {
         panic!("performative")
     };
+    assert_eq!(
+        channel,
+        if matches!(p, Performative::Open(_) | Performative::Close(_)) {
+            0
+        } else {
+            1
+        }
+    );
+    if !matches!(p, Performative::Transfer(_)) {
+        assert!(payload.is_empty(), "control frame has no payload");
+    }
     p
 }
 async fn pending<F: Future>(mut f: Pin<&mut F>) {
@@ -70,6 +83,15 @@ async fn attach(
     handle: u32,
     settled: bool,
 ) -> Sender {
+    attach_with_mode(session, peer, handle, settled, ReceiverSettleMode::First).await
+}
+async fn attach_with_mode(
+    session: &mut ServerSession,
+    peer: &mut DuplexStream,
+    handle: u32,
+    settled: bool,
+    mode: ReceiverSettleMode,
+) -> Sender {
     write(
         peer,
         Performative::Attach(Box::new(Attach {
@@ -81,7 +103,7 @@ async fn attach(
             } else {
                 SenderSettleMode::Unsettled
             },
-            rcv_settle_mode: ReceiverSettleMode::First,
+            rcv_settle_mode: mode.clone(),
             source: Some(Source::new("orders")),
             target: None,
             unsettled: None,
@@ -105,6 +127,9 @@ async fn attach(
     let Performative::Attach(a) = read(peer).await else {
         panic!("Attach, not an extra Transfer/Detach")
     };
+    assert_eq!(a.handle, handle);
+    assert_eq!(a.role, Role::Sender);
+    assert_eq!(a.rcv_settle_mode, mode);
     assert_eq!(a.initial_delivery_count, Some(0));
     let LinkEndpoint::Sender(sender) = endpoint else {
         panic!("sender")
@@ -120,6 +145,9 @@ struct Fixture {
 }
 impl Fixture {
     async fn new(settled: bool) -> Self {
+        Self::with_mode(settled, ReceiverSettleMode::First).await
+    }
+    async fn with_mode(settled: bool, mode: ReceiverSettleMode) -> Self {
         let (stream, mut peer) = duplex(64 * 1024);
         let (connection, ()) = timeout(WAIT, async {
             tokio::join!(ServerConnection::accept(stream, "wrap", None), async {
@@ -156,7 +184,7 @@ impl Fixture {
             .unwrap()
             .unwrap();
         assert!(matches!(read(&mut peer).await, Performative::Begin(_)));
-        let sender = attach(&mut session, &mut peer, 1, settled).await;
+        let sender = attach_with_mode(&mut session, &mut peer, 1, settled, mode).await;
         Self {
             connection,
             session,
@@ -212,20 +240,7 @@ impl Fixture {
         assert_eq!(count, u32::MAX);
     }
     async fn transfer(&mut self, id: u32, marker: u8) -> Transfer {
-        let Frame::Amqp {
-            performative: Some(Performative::Transfer(t)),
-            payload,
-            ..
-        } = timeout(WAIT, read_frame(&mut self.peer))
-            .await
-            .unwrap()
-            .unwrap()
-        else {
-            panic!("original Transfer")
-        };
-        assert_eq!(t.delivery_id, Some(id));
-        assert_eq!(t.delivery_tag, Some(Binary::from(vec![marker])));
-        assert!(!payload.is_empty());
+        let t = transfer(&mut self.peer, id, marker).await;
         self.frames += 1;
         t
     }
@@ -246,6 +261,223 @@ impl Fixture {
                 .unwrap()
                 .is_err()
         );
+    }
+}
+
+async fn transfer(peer: &mut DuplexStream, id: u32, marker: u8) -> Transfer {
+    let Frame::Amqp {
+        channel: 1,
+        performative: Some(Performative::Transfer(t)),
+        payload,
+    } = timeout(WAIT, read_frame(peer)).await.unwrap().unwrap()
+    else {
+        panic!("original Transfer")
+    };
+    assert_eq!(t.handle, 1);
+    assert_eq!(t.delivery_id, Some(id));
+    assert_eq!(t.delivery_tag, Some(Binary::from(vec![marker])));
+    assert!(!payload.is_empty());
+    assert!(!t.more);
+    t
+}
+
+async fn expect_echo(peer: &mut DuplexStream, count: u32, credit: u32, sent: u32) {
+    let frame = read(peer).await;
+    let Performative::Flow(flow) = frame else {
+        panic!("link echo response: {frame:?}");
+    };
+    assert_eq!(
+        flow,
+        Flow {
+            next_incoming_id: Some(0),
+            incoming_window: 2048,
+            next_outgoing_id: sent,
+            outgoing_window: 2048,
+            handle: Some(1),
+            delivery_count: Some(count),
+            link_credit: Some(credit),
+            ..Flow::default()
+        }
+    );
+}
+
+async fn settle(peer: &mut DuplexStream, delivery: PendingDelivery, mode: &ReceiverSettleMode) {
+    assert_eq!(delivery.identity().channel(), 1);
+    assert_eq!(delivery.identity().handle(), 1);
+    let id = delivery.identity().delivery_id();
+    let first_mode = mode == &ReceiverSettleMode::First;
+    let state = DeliveryState::Accepted(Accepted);
+    write(
+        peer,
+        Performative::Disposition(Disposition {
+            role: Role::Receiver,
+            first: id,
+            last: None,
+            settled: first_mode,
+            state: Some(state.clone()),
+            batchable: false,
+        }),
+    )
+    .await;
+    let outcome = timeout(WAIT, delivery).await.unwrap().unwrap();
+    assert!(matches!(outcome.outcome(), Outcome::Accepted(_)));
+    assert_eq!(outcome.needs_confirmation(), !first_mode);
+    timeout(WAIT, outcome.confirm(state.clone()))
+        .await
+        .unwrap()
+        .unwrap();
+    if !first_mode {
+        let Performative::Disposition(confirmation) = read(peer).await else {
+            panic!("second-mode confirmation");
+        };
+        assert_eq!(confirmation.role, Role::Sender);
+        assert_eq!(confirmation.first, id);
+        assert!(confirmation.settled);
+        assert_eq!(confirmation.state, Some(state));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn zero_credit_echo_fences_subsequent_transfers_in_both_settlement_modes() {
+    for mode in [ReceiverSettleMode::First, ReceiverSettleMode::Second] {
+        let mut f = Fixture::with_mode(false, mode.clone()).await;
+        f.flow(Some(0), Some(1), false, false, 4096).await;
+        let mut first = timeout(
+            WAIT,
+            f.sender
+                .send_pending(Message::data(vec![11]), Binary::from(vec![11])),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(first.identity().delivery_id(), 0);
+        assert!(!f.transfer(0, 11).await.settled.unwrap_or(false));
+
+        // Credit is applied before echoing. The reported peer count is one
+        // behind the actor, so the live sender has one unit left, not two.
+        f.flow(Some(0), Some(2), false, true, 4096).await;
+        expect_echo(&mut f.peer, 1, 1, 1).await;
+        f.flow(Some(1), Some(0), false, true, 4096).await;
+        expect_echo(&mut f.peer, 1, 0, 1).await;
+
+        let mut second = Box::pin(
+            f.sender
+                .send_pending(Message::data(vec![12]), Binary::from(vec![12])),
+        );
+        pending(second.as_mut()).await;
+        // Positive FIFO marker after the real send was submitted. Neither an
+        // unearned Transfer nor a synthetic Disposition/Flow may precede it.
+        let _barrier = attach(&mut f.session, &mut f.peer, 2, true).await;
+        pending(second.as_mut()).await;
+        pending(Pin::new(&mut first)).await;
+        settle(&mut f.peer, first, &mode).await;
+
+        write(
+            &mut f.peer,
+            Performative::Flow(Flow {
+                handle: Some(1),
+                delivery_count: Some(1),
+                link_credit: Some(1),
+                next_incoming_id: Some(1),
+                incoming_window: 4096,
+                outgoing_window: 2048,
+                ..Flow::default()
+            }),
+        )
+        .await;
+        assert!(!transfer(&mut f.peer, 1, 12).await.settled.unwrap_or(false));
+        let delivery = timeout(WAIT, second.as_mut()).await.unwrap().unwrap();
+        assert_eq!(delivery.identity().delivery_id(), 1);
+        drop(second);
+        settle(&mut f.peer, delivery, &mode).await;
+        f.barrier(3).await; // no extras after the ordinary grant and settlement
+        f.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn held_credit_defers_zero_credit_echo_until_consumed_released_or_dropped() {
+    for action in ["consume", "release", "drop"] {
+        let mut f = Fixture::new(true).await;
+        f.flow(Some(0), Some(1), false, false, 4096).await;
+        let guard = credit(&f.sender).await;
+        for _ in 0..3 {
+            f.flow(Some(0), Some(0), false, true, 4096).await;
+        }
+        // The later Attach requires actor processing on this same channel.
+        // It must appear before the zero-credit reply while the guard is live.
+        f.barrier(2).await;
+        match action {
+            "consume" => {
+                let delivery = timeout(
+                    WAIT,
+                    f.sender.send_pending_with_credit(
+                        guard,
+                        Message::data(vec![17]),
+                        Binary::from(vec![17]),
+                    ),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                f.transfer(0, 17).await; // before echo; a guard can still send
+                accepted(delivery).await;
+            }
+            "release" => timeout(WAIT, guard.release()).await.unwrap().unwrap(),
+            _ => drop(guard),
+        }
+        expect_echo(&mut f.peer, f.frames, 0, f.frames).await;
+        f.barrier(3).await; // the three overlapping requests share one reply
+        f.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn local_close_retires_deferred_echo_and_suppresses_crossed_requests() {
+    let mut f = Fixture::new(true).await;
+    f.flow(Some(0), Some(1), false, false, 4096).await;
+    let guard = credit(&f.sender).await;
+    f.flow(Some(0), Some(0), false, true, 4096).await;
+    f.barrier(2).await;
+
+    let (closed, ()) = timeout(WAIT, async {
+        tokio::join!(f.connection.close(), async {
+            assert!(matches!(read(&mut f.peer).await, Performative::Close(_)));
+            guard.release().await.unwrap();
+            for handle in [Some(1), None] {
+                write(
+                    &mut f.peer,
+                    Performative::Flow(Flow {
+                        handle,
+                        delivery_count: handle.map(|_| 0),
+                        link_credit: handle.map(|_| 0),
+                        echo: true,
+                        ..Flow::default()
+                    }),
+                )
+                .await;
+            }
+            write(&mut f.peer, Performative::Close(Close::default())).await;
+        })
+    })
+    .await
+    .unwrap();
+    closed.unwrap();
+    timeout(WAIT, f.connection.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    // The peer's Close confirms the engine processed the earlier frames. Inspect
+    // all bytes it wrote before joining, including any Close handshake output.
+    loop {
+        match timeout(WAIT, read_frame(&mut f.peer)).await.unwrap() {
+            Ok(Frame::Amqp {
+                performative: Some(Performative::Close(_)),
+                ..
+            }) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            other => panic!("unexpected output after Close: {other:?}"),
+        }
     }
 }
 
@@ -288,10 +520,11 @@ async fn one_wrap_credit_pauses_original_second_send_through_repeated_echo_and_c
     drop(first);
     // Cannot call a whole-fixture mutable method while second borrows sender.
     let _barrier = attach(&mut f.session, &mut f.peer, 2, true).await;
-    for (count, amount, echo) in [
-        (u32::MAX, Some(1), true),
-        (0, None, false),
-        (0, Some(0), false),
+    for (count, amount, marker) in [
+        (u32::MAX, Some(1), Some(3)),
+        (u32::MAX, Some(1), Some(4)),
+        (0, None, None),
+        (0, Some(0), None),
     ] {
         write(
             &mut f.peer,
@@ -299,15 +532,19 @@ async fn one_wrap_credit_pauses_original_second_send_through_repeated_echo_and_c
                 handle: Some(1),
                 delivery_count: Some(count),
                 link_credit: amount,
-                echo,
+                echo: marker.is_some(),
                 next_incoming_id: Some(1),
                 incoming_window: 4096,
                 ..Flow::default()
             }),
         )
         .await;
+        if let Some(handle) = marker {
+            expect_echo(&mut f.peer, 0, 0, 1).await;
+            let _barrier = attach(&mut f.session, &mut f.peer, handle, true).await;
+        }
     }
-    let _barrier = attach(&mut f.session, &mut f.peer, 3, true).await;
+    let _barrier = attach(&mut f.session, &mut f.peer, 5, true).await;
     pending(second.as_mut()).await;
     write(
         &mut f.peer,
@@ -339,7 +576,7 @@ async fn one_wrap_credit_pauses_original_second_send_through_repeated_echo_and_c
     assert_eq!(delivered.identity().delivery_id(), 1);
     accepted(delivered).await;
     drop(second);
-    f.barrier(4).await;
+    f.barrier(6).await;
     f.shutdown().await;
 }
 
@@ -347,6 +584,15 @@ async fn one_wrap_credit_pauses_original_second_send_through_repeated_echo_and_c
 async fn full_uint_drain_uses_three_flows_at_zero_session_capacity_then_accepts_known_half_range() {
     let mut f = Fixture::new(true).await;
     f.flow(Some(0), Some(u32::MAX), true, true, 0).await;
+    let Performative::Flow(reply) = read(&mut f.peer).await else {
+        panic!("echo current state before the application acknowledges drain");
+    };
+    assert_eq!(reply.handle, Some(1));
+    assert_eq!(
+        (reply.delivery_count, reply.link_credit),
+        (Some(0), Some(u32::MAX))
+    );
+    assert!(reply.drain && !reply.echo);
     let request = timeout(WAIT, f.sender.on_drain()).await.unwrap().unwrap();
     timeout(WAIT, f.sender.drained(request))
         .await
@@ -492,7 +738,7 @@ async fn early_omission_is_initial_and_invalid_progress_retires_only_its_link_un
         // Establish peer baseline 1; count-only cannot grant another delivery.
         f.flow(Some(1), None, false, false, 4096).await;
         f.barrier(3).await;
-        f.flow(bad, Some(u32::MAX), false, false, 4096).await;
+        f.flow(bad, Some(u32::MAX), false, true, 4096).await;
         let Performative::Detach(d) = read(&mut f.peer).await else {
             panic!("invalid report closes only this link")
         };
@@ -526,7 +772,7 @@ async fn early_omission_is_initial_and_invalid_progress_retires_only_its_link_un
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn fragmented_unsettled_wrap_keeps_original_identity_and_zero_drain_behind_final_write() {
+async fn fragmented_wrap_keeps_original_identity_and_zero_drain_echo_behind_final_write() {
     let mut f = Fixture::new(false).await;
     f.bootstrap().await;
     f.flow(Some(u32::MAX), Some(1), false, false, 1).await;
@@ -558,6 +804,7 @@ async fn fragmented_unsettled_wrap_keeps_original_identity_and_zero_drain_behind
             delivery_count: Some(0),
             link_credit: Some(0),
             drain: true,
+            echo: true,
             next_incoming_id: Some(1),
             incoming_window: 0,
             ..Flow::default()
@@ -603,6 +850,7 @@ async fn fragmented_unsettled_wrap_keeps_original_identity_and_zero_drain_behind
     let Performative::Flow(drained) = read(&mut f.peer).await else {
         panic!("drain after final Transfer")
     };
+    assert!(drained.drain && !drained.echo);
     assert_eq!(
         (
             drained.delivery_count,
