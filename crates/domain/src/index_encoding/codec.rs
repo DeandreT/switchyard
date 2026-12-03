@@ -53,65 +53,6 @@ impl IndexSecret {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn golden_token_and_order_fields() {
-        let namespace = NamespaceName::new("fixture").unwrap();
-        let entity = EntityPath::new("orders").unwrap();
-        let secret = IndexSecret {
-            version: 1,
-            key: hmac::Key::new(hmac::HMAC_SHA256, &[3; 32]),
-        };
-        let scope = IndexScope {
-            namespace: &namespace,
-            entity: &entity,
-            secret: &secret,
-        };
-        let input = b"Case\0ID";
-        let expected = [
-            0x18, 0x93, 0xed, 0xc1, 0xe0, 0xbc, 0x50, 0xb9, 0xd7, 0xd3, 0xa3, 0xce, 0xc1, 0xff,
-            0x05, 0x5c, 0x20, 0x57, 0xff, 0xf1, 0x94, 0xc9, 0x96, 0xb0, 0x52, 0x1b, 0x74, 0x76,
-            0x4e, 0xba, 0xc3, 0xed,
-        ];
-        let lookup = Family::Duplicate.physical(
-            &scope,
-            b"\x0cfixture\0orders\0",
-            Parts {
-                order: b"",
-                id: input,
-                tail: b"",
-            },
-        );
-        let expiry_prefix = b"\x0dfixture\0orders\0";
-        let time = 10u64.to_be_bytes();
-        let expiry = Family::Expiry.physical(
-            &scope,
-            expiry_prefix,
-            Parts {
-                order: &time,
-                id: input,
-                tail: b"",
-            },
-        );
-        assert_eq!(&lookup[16..], &expected);
-        assert_eq!(&expiry[expiry_prefix.len()..expiry_prefix.len() + 8], &time);
-        assert!(expiry.ends_with(&expected));
-        let other = EntityPath::new("other").unwrap();
-        assert_ne!(secret.mac(1, &namespace, &other, input).as_ref(), &expected);
-        assert_ne!(
-            secret.mac(2, &namespace, &entity, input).as_ref(),
-            &expected
-        );
-        assert_ne!(
-            secret.mac(1, &namespace, &entity, b"case\0ID").as_ref(),
-            &expected
-        );
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Family {
     Session,
@@ -238,5 +179,64 @@ impl Parts<'_> {
         clear.extend_from_slice(self.id);
         clear.extend_from_slice(value);
         clear
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn golden_token_and_order_fields() {
+        let namespace = NamespaceName::new("fixture").unwrap();
+        let entity = EntityPath::new("orders").unwrap();
+        let secret = IndexSecret {
+            version: 1,
+            key: hmac::Key::new(hmac::HMAC_SHA256, &[3; 32]),
+        };
+        let scope = IndexScope {
+            namespace: &namespace,
+            entity: &entity,
+            secret: &secret,
+        };
+        let input = b"Case\0ID";
+        let expected = [
+            0x18, 0x93, 0xed, 0xc1, 0xe0, 0xbc, 0x50, 0xb9, 0xd7, 0xd3, 0xa3, 0xce, 0xc1, 0xff,
+            0x05, 0x5c, 0x20, 0x57, 0xff, 0xf1, 0x94, 0xc9, 0x96, 0xb0, 0x52, 0x1b, 0x74, 0x76,
+            0x4e, 0xba, 0xc3, 0xed,
+        ];
+        let lookup = Family::Duplicate.physical(
+            &scope,
+            b"\x0cfixture\0orders\0",
+            Parts {
+                order: b"",
+                id: input,
+                tail: b"",
+            },
+        );
+        let expiry_prefix = b"\x0dfixture\0orders\0";
+        let time = 10u64.to_be_bytes();
+        let expiry = Family::Expiry.physical(
+            &scope,
+            expiry_prefix,
+            Parts {
+                order: &time,
+                id: input,
+                tail: b"",
+            },
+        );
+        assert_eq!(&lookup[16..], &expected);
+        assert_eq!(&expiry[expiry_prefix.len()..expiry_prefix.len() + 8], &time);
+        assert!(expiry.ends_with(&expected));
+        let other = EntityPath::new("other").unwrap();
+        assert_ne!(secret.mac(1, &namespace, &other, input).as_ref(), &expected);
+        assert_ne!(
+            secret.mac(2, &namespace, &entity, input).as_ref(),
+            &expected
+        );
+        assert_ne!(
+            secret.mac(1, &namespace, &entity, b"case\0ID").as_ref(),
+            &expected
+        );
     }
 }

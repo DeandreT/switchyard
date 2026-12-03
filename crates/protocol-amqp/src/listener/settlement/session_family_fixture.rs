@@ -704,7 +704,7 @@ pub(super) async fn independent_session_usable(
     channel: u16,
 ) {
     assert!(!session.is_ended());
-    let mut ended = Box::pin(session.on_end_owned());
+    let mut ended = std::pin::pin!(session.on_end_owned());
     write_frame(
         &mut wire.peer,
         &family_frame(

@@ -5,6 +5,8 @@
 //! domain crate and are re-exported rather than restated.
 
 #![forbid(unsafe_code)]
+// Receiver custody tests spawn the complete nested listener future.
+#![cfg_attr(test, recursion_limit = "256")]
 
 mod address;
 mod authorization;

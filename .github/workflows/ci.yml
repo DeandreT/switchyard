@@ -24,14 +24,26 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: python3 -m unittest discover -s crates/conformance/tests -v
-      - uses: dtolnay/rust-toolchain@1.97.1
-        with:
-          components: clippy, rustfmt
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install --no-self-update --no-update
+          rustc -vV
+          cargo -vV
+          rustc -Zunstable-options --jobs-frontend=2 --print cfg > /dev/null
+      - name: Guarded Cargo handoff fixture
+        run: |
+          cpus=$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:2])))')
+          # The guard refuses targets under the runner's home, including RUNNER_TEMP.
+          fixture_parent=$(mktemp -d /tmp/switchyard-cargo-handoff.XXXXXXXX)
+          taskset -c "$cpus" python3 -B tools/tests/cargo_handoff_fixture.py "$fixture_parent/run"
+          cat "$fixture_parent/run/01-a-guarded/cargo.stdout"
       - uses: Swatinem/rust-cache@v2
       - name: Install protobuf compiler
         run: sudo apt-get update && sudo apt-get install --yes protobuf-compiler
       - name: Format
         run: cargo fmt --all --check
+      - name: Build
+        run: cargo build --workspace --locked --verbose
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
@@ -45,8 +57,6 @@ jobs:
         run: |
           cargo check --locked -p cluster --features protected-peer-fixture
           cargo test --locked -p domain --features protected-index-fixture --doc local_application_read
-      - name: Build
-        run: cargo build --workspace --locked
       - name: Explicit standalone queue capacity
         run: |
           cargo test -p domain --features capacity-conservation-test-support --locked --test capacity_admission --test capacity_conservation --test capacity_framing

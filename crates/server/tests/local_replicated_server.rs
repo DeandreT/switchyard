@@ -306,7 +306,9 @@ fn reserve_placement() -> ([SocketAddr; 12], Vec<Json>) {
         .each_ref()
         .map(|socket| socket.local_addr().unwrap());
     let voters = endpoints
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .enumerate()
         .map(|(i, addresses)| {
             json!({
