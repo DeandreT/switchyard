@@ -12,8 +12,8 @@ use crate::atom::{
     xml::{ATOM, Bounded, CONNECT, scalar, valid_xml_text, writer, writer_bounded},
 };
 
-const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
-const XSD: &str = "http://www.w3.org/2001/XMLSchema";
+pub(super) const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+pub(super) const XSD: &str = "http://www.w3.org/2001/XMLSchema";
 type Output = Writer<Bounded>;
 type Result<T> = std::result::Result<T, Refusal>;
 
@@ -185,10 +185,12 @@ fn emit(w: &mut Output, event: Event<'_>) -> Result<()> {
 pub(super) fn error(failure: Refusal) -> Result<Reply> {
     let detail = match failure {
         Refusal::NotFound => "subscription or rule not found",
+        Refusal::AlreadyExists => "rule already exists",
+        Refusal::Invalid => "invalid rule request",
         Refusal::Unsupported => "rule profile unsupported",
         Refusal::TooLarge => "rule response exceeds the Atom reply limit",
         Refusal::Retiring => "rule backend unavailable",
-        _ => "rule read failed",
+        _ => "rule operation failed",
     };
     let mut w = writer();
     start(&mut w, "Error", &[])?;

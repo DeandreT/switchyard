@@ -28,7 +28,7 @@ rustls-pemfile.workspace = true
 serde.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
-time = "0.3"
+time = { version = "0.3", features = ["parsing"] }
 tonic.workspace = true
 tonic-prost.workspace = true
 

@@ -1,9 +1,12 @@
-//! Explicitly installed read-only subscription rule administration.
+//! Explicitly installed subscription rule administration.
+mod input;
+mod writes;
 mod xml;
 
 use std::future::Future;
 
 use domain::{EntityPath, NamespaceName, RuleDefinition, RuleName, SubscriptionName};
+pub use writes::{RuleCreate, RuleMutation, RuleWriteBackend, RuleWrites};
 
 use super::https::{
     Address, AuthorizedHead, AuthorizedRequest, BodyMode, Handler, HandlerFuture, Profile, Refusal,
