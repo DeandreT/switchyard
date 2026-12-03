@@ -6,7 +6,7 @@ mod store;
 
 use std::{path::Path, sync::Arc};
 
-use storage::encryption::{Error, FixtureStore, Record, Scope, WrappingKey};
+use storage::encryption::{Error, FixtureStore, Record, WrappingKey};
 use thiserror::Error;
 
 use crate::{
