@@ -14,7 +14,7 @@ use amqp::{
     Source, Symbol, Uuid, Value,
 };
 use domain::{CommandKind, QueueConfig, StateMachine};
-use server::{Broker, LocalProposer, ManualClock};
+use server::{Broker, LocalProposer, ManualClock, TimerWorker};
 use storage::MemoryStore;
 use tokio::net::TcpListener;
 
@@ -25,15 +25,17 @@ use test_deadline::WAIT;
 
 /// A listener on an ephemeral port, with the queue already created.
 struct Node {
-    _broker: Broker,
+    broker: Broker,
+    clock: ManualClock,
     address: String,
 }
 
 impl Node {
     async fn start(queue: &str, config: QueueConfig) -> Result<Self, Box<dyn Error>> {
+        let clock = ManualClock::at(1_000);
         let broker = Broker::spawn(LocalProposer::new(
             StateMachine::new(MemoryStore::default()),
-            ManualClock::at(1_000),
+            clock.clone(),
         ));
         let namespace = domain::NamespaceName::new("tenant")?;
         broker.handle().submit_blocking(
@@ -52,7 +54,8 @@ impl Node {
         });
 
         Ok(Self {
-            _broker: broker,
+            broker,
+            clock,
             address,
         })
     }
@@ -595,7 +598,9 @@ async fn session_management_request(
             .application_properties
             .as_ref()
             .and_then(|properties| properties.get(protocol_amqp::STATUS_CODE_PROPERTY)),
-        Some(&Value::Int(200))
+        Some(&Value::Int(200)),
+        "{operation}: {:?}",
+        response.message().application_properties
     );
     let message = response.message().clone();
     responses.accept(&response).await?;
@@ -629,6 +634,118 @@ async fn a_session_receiver_gets_only_its_session_in_order() -> Result<(), Box<d
         tokio::time::timeout(std::time::Duration::from_millis(300), receiver.recv()).await;
     assert!(starved.is_err(), "another session's message leaked through");
 
+    connection.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renewing_only_the_session_keeps_original_deliveries_settleable()
+-> Result<(), Box<dyn Error>> {
+    let node = Node::start(
+        "orders",
+        QueueConfig {
+            lock_duration_millis: 60_000,
+            ..session_queue_config()
+        },
+    )
+    .await?;
+    let mut connection = node.connect().await?;
+    let mut session = Session::begin(&mut connection).await?;
+    let mut sender = Sender::attach(&mut session, "test-sender", "orders").await?;
+    let link_name = "held-deliveries";
+    let mut receiver = Receiver::builder()
+        .name(link_name)
+        .source(session_source("orders", Some("cart-1")))
+        .attach(&mut session)
+        .await?;
+    let reply_to = "umbrella-renewal-replies";
+    let mut responses = Receiver::builder()
+        .name("umbrella-renewal-response")
+        .source("orders/$management")
+        .target(reply_to)
+        .attach(&mut session)
+        .await?;
+    let mut requests = Sender::attach(
+        &mut session,
+        "umbrella-renewal-request",
+        "orders/$management",
+    )
+    .await?;
+
+    let mut deliveries = Vec::new();
+    for expected in ["first", "second"] {
+        assert!(matches!(
+            sender.send(with_session(expected, "cart-1")).await?,
+            Outcome::Accepted(_)
+        ));
+        let delivery = tokio::time::timeout(WAIT, receiver.recv()).await??;
+        assert_eq!(text_of(delivery.message()), expected);
+        deliveries.push(delivery);
+    }
+    let session_id = (
+        Value::String(protocol_amqp::SESSION_ID.into()),
+        Value::String("cart-1".into()),
+    );
+    node.clock.set(31_000);
+    let renewed = session_management_request(
+        &mut requests,
+        &mut responses,
+        reply_to,
+        "renew-only-session",
+        protocol_amqp::RENEW_SESSION_LOCK_OPERATION,
+        link_name,
+        OrderedMap::from_iter([session_id.clone()]),
+    )
+    .await?;
+    let Body::Value(Value::Map(renew_body)) = renewed.body else {
+        panic!("the renewal response must carry an AMQP value map");
+    };
+    assert!(matches!(
+        renew_body.get(&Value::String(protocol_amqp::EXPIRATION.into())),
+        Some(Value::Timestamp(value)) if value.milliseconds() == 91_000
+    ));
+
+    node.clock.set(66_000);
+    let handle = node.broker.handle();
+    let sweep = TimerWorker::new(&handle).sweep_once()?;
+    assert_eq!((sweep.commands_failed, sweep.sessions_released), (0, 0));
+    for (index, delivery) in deliveries.iter().enumerate() {
+        let token = delivery
+            .message()
+            .delivery_annotations
+            .as_ref()
+            .and_then(|fields| fields.get(&AnnotationKey::from("x-opt-lock-token")))
+            .expect("the original delivery has a lock token");
+        // Await the broker's disposition response for each original token. A
+        // successful client-side write of an AMQP disposition is not proof.
+        session_management_request(
+            &mut requests,
+            &mut responses,
+            reply_to,
+            &format!("complete-original-{index}"),
+            protocol_amqp::UPDATE_DISPOSITION_OPERATION,
+            link_name,
+            OrderedMap::from_iter([
+                session_id.clone(),
+                (
+                    Value::String(protocol_amqp::LOCK_TOKENS.into()),
+                    Value::Array(Array::from(vec![token.clone()])),
+                ),
+                (
+                    Value::String("disposition-status".into()),
+                    Value::String("completed".into()),
+                ),
+            ]),
+        )
+        .await?;
+    }
+    assert_eq!(sweep.locks_returned_to_ready, 0);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), receiver.recv())
+            .await
+            .is_err(),
+        "a held message was delivered a second time"
+    );
     connection.close().await?;
     Ok(())
 }
