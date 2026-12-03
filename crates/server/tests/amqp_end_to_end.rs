@@ -1131,15 +1131,23 @@ async fn a_held_session_is_refused_until_its_link_closes() -> Result<(), Box<dyn
         .attach(&mut session)
         .await?;
 
-    // The second claimant's attach completes, then the link is refused: its
-    // first receive reports the session as held.
+    // The local client exposes the null source and the peer's Detach.
     let mut rival = Receiver::builder()
         .name("rival")
         .source(session_source("orders", Some("cart-1")))
         .attach(&mut session)
         .await?;
-    let refused = tokio::time::timeout(WAIT, rival.recv()).await?;
-    assert!(refused.is_err(), "a held session was granted twice");
+    assert!(rival.source().is_none(), "a refused link has no source");
+    assert!(matches!(
+        tokio::time::timeout(WAIT, rival.recv()).await?,
+        Err(amqp::EngineError::RemoteDetached)
+    ));
+    assert_eq!(
+        rival.detach_error().map(|error| error.condition),
+        Some(ErrorCondition::Custom(Symbol::from(
+            protocol_amqp::SESSION_CANNOT_BE_LOCKED
+        )))
+    );
 
     // Closing the holder releases the session rather than waiting out its lock.
     holder.close().await?;
@@ -1148,6 +1156,7 @@ async fn a_held_session_is_refused_until_its_link_closes() -> Result<(), Box<dyn
         .source(session_source("orders", Some("cart-1")))
         .attach(&mut session)
         .await?;
+    assert_eq!(session_of(next.source()).as_deref(), Some("cart-1"));
     let waiting = tokio::time::timeout(std::time::Duration::from_millis(300), next.recv()).await;
     assert!(
         waiting.is_err(),
