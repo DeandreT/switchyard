@@ -9,9 +9,12 @@ internal static class TopicDeleteControls
     {
         string empty = $"sdk-delete-empty-{inputs.Selector}";
         string waiting = $"sdk-delete-waiting-{inputs.Selector}";
+        string queue = $"sdk-delete-queue-{inputs.Selector}";
         string sibling = $"/{waiting}/subscriptions/second";
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        using var loopback = new DefinitionLoopback(5, "/" + empty, "/" + waiting, sibling);
+        // Run with the pin's ordinary retry policy. The exact request sequence
+        // detects a replay of the conflict rather than disabling retries.
+        using var loopback = new DefinitionLoopback(7, true, "/" + empty, "/" + waiting, sibling, "/" + queue);
         var admin = loopback.Admin;
         var token = deadline.Token;
 
@@ -24,27 +27,46 @@ internal static class TopicDeleteControls
             throw new InvalidOperationException("hidden topic remains visible");
         }
         catch (ServiceBusException error) when (error.Reason == ServiceBusFailureReason.MessagingEntityNotFound) { }
+        int waitingStatus;
+        int beforeWaiting = loopback.Requests.Count;
         try
         {
             await admin.DeleteTopicAsync(waiting, token);
             throw new InvalidOperationException("Delete reported success while a child job was pending");
         }
-        catch (ServiceBusException error) when (error.IsTransient && error.InnerException is RequestFailedException { Status: 409 }) { }
+        catch (ServiceBusException error) when (error.IsTransient && error.InnerException is RequestFailedException { Status: 409 } response)
+        {
+            waitingStatus = response.Status;
+        }
+        int waitingAttempts = loopback.Requests.Count - beforeWaiting;
+        Require(waitingAttempts == 1, "the SDK repeated Delete after the waiting response");
         var parent = await admin.GetTopicAsync(waiting, token);
         var child = await admin.GetSubscriptionAsync(waiting, "second", token);
         Require(parent.Value.Name == waiting && child.Value.SubscriptionName == "second",
             "a waiting response hid the topic or a live sibling");
+        using var queueHidden = await admin.DeleteQueueAsync(queue, token);
+        Require(queueHidden.Status == 200 && (queueHidden.ContentStream is null || queueHidden.ContentStream.ReadByte() == -1),
+            "the same singleton handler did not acknowledge a queue hide");
+        try
+        {
+            await admin.GetQueueAsync(queue, token);
+            throw new InvalidOperationException("hidden queue remains visible");
+        }
+        catch (ServiceBusException error) when (error.Reason == ServiceBusFailureReason.MessagingEntityNotFound) { }
 
         string delete = $"DELETE empty api-version={inputs.ApiVersion}";
         string get = $"GET read api-version={inputs.ApiVersion}&enrich=False";
-        Require(loopback.Requests.SequenceEqual(new[] { delete, get, delete, get, get })
-            && loopback.Paths.SequenceEqual(new[] { "/" + empty, "/" + empty, "/" + waiting, "/" + waiting, sibling }),
+        Require(loopback.Requests.SequenceEqual(new[] { delete, get, delete, get, get, delete, get })
+            && loopback.Paths.SequenceEqual(new[] { "/" + empty, "/" + empty, "/" + waiting, "/" + waiting, sibling, "/" + queue, "/" + queue }),
             "pinned topic Delete request shape drift");
         Console.WriteLine("SWITCHYARD_ATOM_TOPIC_DELETE_OBSERVATION " + JsonSerializer.Serialize(new
         {
             schema = 1, nonce = Environment.GetEnvironmentVariable("SWITCHYARD_SDK_NONCE"),
             selector = inputs.Selector, requests = loopback.Requests, paths = loopback.Paths,
-            hidden_status = 200, waiting_status = 409, topic_and_sibling_visible = true,
+            hidden_status = hidden.Status, waiting_status = waitingStatus,
+            retry_policy = "default", waiting_delete_attempts = waitingAttempts,
+            waiting_exception = "transient ServiceBusException", topic_and_sibling_visible = true,
+            queue_hidden_status = queueHidden.Status,
         }));
     }
 }

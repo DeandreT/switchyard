@@ -82,6 +82,7 @@ struct CleanupControl {
     held: Arc<Mutex<Vec<Key>>>,
     count_prefix: Arc<Mutex<Option<Key>>>,
     committed_pages: Arc<AtomicUsize>,
+    blocked_pages: Arc<AtomicUsize>,
 }
 
 #[derive(Clone)]
@@ -103,19 +104,21 @@ impl<S: StateStore> StateStore for ControlledStore<S> {
             .iter()
             .any(|mutation| matches!(mutation, Mutation::Delete { key } if held.contains(key)))
         {
+            self.control.blocked_pages.fetch_add(1, Ordering::Relaxed);
             return Err(StorageError::Backend {
                 operation: "retire fixture child",
                 detail: "fixture holds this cleanup page".into(),
             });
         }
         let prefix = self.control.count_prefix.lock().unwrap();
-        let cleanup = prefix.as_ref().is_some_and(|prefix| {
-            batch.mutations().iter().any(
-                |mutation| matches!(mutation, Mutation::Delete { key } if key.starts_with(prefix)),
-            )
+        let deletes = prefix.as_ref().map_or(0, |prefix| {
+            batch.mutations().iter().filter(|mutation| {
+                matches!(mutation, Mutation::Delete { key } if key.starts_with(prefix))
+            }).count()
         });
+        assert!(deletes <= domain::MAX_RETIREMENT_KEYS as usize);
         self.store.apply(batch)?;
-        if cleanup {
+        if deletes != 0 {
             self.control.committed_pages.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
@@ -192,7 +195,6 @@ async fn seed_waiting(
         .lock()
         .unwrap()
         .push(first_message(store, &prefix));
-    *control.count_prefix.lock().unwrap() = Some(prefix);
     let child_binding = handle.bind_entity(ns, child).await.unwrap();
     (binding, retire(handle, child_binding).await)
 }
@@ -293,17 +295,19 @@ async fn topic_delete_waits_for_child_then_hides_and_resumes_cleanup_after_reope
             .is_some()
     );
     let remaining = waiting.subscription(&remaining_name).unwrap();
-    *control.held.lock().unwrap() = vec![first_message(
-        &store,
-        &keys::message_prefix(&ns, &remaining),
-    )];
+    let third_name = SubscriptionName::new("third").unwrap();
+    let third = waiting.subscription(&third_name).unwrap();
+    let remaining_prefix = keys::message_prefix(&ns, &remaining);
+    let third_prefix = keys::message_prefix(&ns, &third);
+    *control.held.lock().unwrap() = vec![first_message(&store, &third_prefix)];
     let broker = owner(ControlledStore {
         store: store.clone(),
         control: control.clone(),
     });
     let handle = broker.handle();
     await_cleanup(&handle, pending_child).await;
-    assert!(control.committed_pages.load(Ordering::Relaxed) >= 2);
+    *control.count_prefix.lock().unwrap() = Some(remaining_prefix.clone());
+    control.blocked_pages.store(0, Ordering::Relaxed);
     let mut fixture = listener(broker, handle.clone()).await;
     let client = fixture.client();
     let port = fixture.port;
@@ -332,6 +336,16 @@ async fn topic_delete_waits_for_child_then_hides_and_resumes_cleanup_after_reope
         )
         .await;
         assert!(response.starts_with("HTTP/1.1 404 "), "{response}");
+        // Let the topic owner commit second's bounded pages and then hold
+        // third's cleanup so the following reopen resumes a real frontier.
+        tokio::time::timeout(IO_LIMIT, async {
+            while control.blocked_pages.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(control.committed_pages.load(Ordering::Relaxed) >= 2);
         stop.request();
     };
     tokio::join!(fixture.listener.serve(), calls);
@@ -351,11 +365,13 @@ async fn topic_delete_waits_for_child_then_hides_and_resumes_cleanup_after_reope
     );
     assert!(
         machine
-            .admin_subscription(&ns, &waiting, &SubscriptionName::new("third").unwrap())
+            .admin_subscription(&ns, &waiting, &third_name)
             .unwrap()
             .is_none()
     );
-    let broker = owner(store);
+    assert!(store.scan_keys(&remaining_prefix, 1).unwrap().is_empty());
+    assert!(!store.scan_keys(&third_prefix, 1).unwrap().is_empty());
+    let broker = owner(store.clone());
     tokio::time::timeout(IO_LIMIT, async {
         while !machine.retirement_complete(&waiting_binding).unwrap()
             || !machine.retirement_complete(&empty_binding).unwrap()
@@ -365,6 +381,7 @@ async fn topic_delete_waits_for_child_then_hides_and_resumes_cleanup_after_reope
     })
     .await
     .unwrap();
+    assert!(store.scan_keys(&third_prefix, 1).unwrap().is_empty());
     let fresh = create_topic(&broker.handle(), &waiting).await;
     assert_ne!(fresh.generation(), waiting_binding.generation());
     assert_eq!(machine.bind_entity(&ns, &unrelated).unwrap(), unaffected);
@@ -452,6 +469,20 @@ async fn pinned_clients_distinguish_topic_hide_and_waiting_on_real_loopback_http
         let waiting = EntityPath::new(format!("sdk-delete-waiting-{selector}")).unwrap();
         create_topic(&handle, &empty).await;
         seed_waiting(&handle, &control, &store, &waiting).await;
+        let queue = EntityPath::new(format!("sdk-delete-queue-{selector}")).unwrap();
+        assert_eq!(
+            handle
+                .submit(
+                    namespace(),
+                    queue,
+                    CommandKind::CreateQueue {
+                        config: QueueConfig::default()
+                    }
+                )
+                .await
+                .unwrap(),
+            CommandOutcome::QueueCreated
+        );
     }
     run_pinned_clients(listener(broker, handle).await, "topic-delete").await;
     drop(store);
@@ -459,7 +490,9 @@ async fn pinned_clients_distinguish_topic_hide_and_waiting_on_real_loopback_http
     for selector in ["declared-current", "previous"] {
         let empty = EntityPath::new(format!("sdk-delete-empty-{selector}")).unwrap();
         let waiting = EntityPath::new(format!("sdk-delete-waiting-{selector}")).unwrap();
+        let queue = EntityPath::new(format!("sdk-delete-queue-{selector}")).unwrap();
         assert!(machine.admin_topic(&namespace(), &empty).unwrap().is_none());
+        assert!(machine.admin_queue(&namespace(), &queue).unwrap().is_none());
         assert!(
             machine
                 .admin_topic(&namespace(), &waiting)
