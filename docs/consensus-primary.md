@@ -60,7 +60,7 @@ peers or enable production startup. `LocalProposer` remains the development path
 `PrimaryRouter`. Cloned handles keep their existing queue and notification
 behavior; they hold neither a state machine nor a separate writer. The caller
 retains the original replica/runtime owners and keeps them live through broker
-drain. The ordinary executable still uses `LocalProposer`.
+drain. The executable defaults to `LocalProposer`.
 
 | Consumer | Fixed-group owner operation |
 | --- | --- |
@@ -121,6 +121,47 @@ that would submit direct delete (for example without a peer size limit) needs
 that staged path before this profile can claim its receive-and-delete mode.
 Ordinary standalone and process-local routing retain their existing behavior.
 
+## Private server profile
+
+For a disposable same-host fixture only, start three `switchyard` processes
+with `--mode development --voters 3 --storage fjall`, the same `--namespace`,
+distinct fresh `--data-dir` directories, and `--local-replication <placement.json>`.
+Each placement file contains the same `cluster`, `group`, and `voters`, and a
+different `local` voter ID. Each voter entry has an `id`, a `raft` address and a
+`forward` address:
+
+```json
+{
+  "cluster": "fixture",
+  "group": "orders",
+  "local": 1,
+  "voters": [
+    {"id": 1, "raft": "127.0.0.1:18101", "forward": "127.0.0.1:18201"},
+    {"id": 2, "raft": "127.0.0.1:18102", "forward": "127.0.0.1:18202"},
+    {"id": 3, "raft": "127.0.0.1:18103", "forward": "127.0.0.1:18203"}
+  ]
+}
+```
+
+Use a distinct explicit IPv4 loopback `--listen` on each process. Optional
+native administration uses its existing TLS and authentication configuration
+and a separate loopback address. This profile only exposes native AMQP TCP
+and native administration; peer traffic is confined to the fixed loopback
+placement and is unauthenticated. Production refuses this opt-in. The profile
+does not reopen existing group stores or enable standalone capacity or
+retirement.
+
+Signaling a process retires client admission and fences the timer between
+broker calls. An already-started timer call retains its original result.
+Protocol work drains before the timer and broker join. The forwarding and
+Raft owners stay live through that drain. Forwarding is then retired and joined, followed
+by the replica, its peer transport, and the store. All stages draw from the
+same `--shutdown-timeout-secs` deadline; an expired stage causes the existing
+status-3 exit, without claiming that later stages ran.
+The local forwarding socket is reserved before a fresh store is opened. If a
+signal arrives during that open, it starts the same deadline and the server
+keeps custody of the startup task without admitting protocol traffic.
+
 ## Qualification
 
 `cargo test --locked -p cluster --test consensus_primary --features consensus-driver-testkit`
@@ -132,11 +173,21 @@ availability, pre-receipt and committed timeout ambiguity, and rerouting to an
 elected majority. The baseline placement/binding case also
 runs without the testkit. `cargo test --locked -p server --test replicated_broker`
 exercises cloned handles plus actual administration and timer calls with three
-real owners and stores in one process. The explicit loopback executable path,
-and actual three-process server consumer/shutdown qualification are separate.
+real owners and stores in one process.
 `cargo test --locked -p cluster --test consensus_forwarding_process --features consensus-driver-testkit`
 exercises typed follower requests across three independent processes and
 stores, including refusal of direct delete without consuming the message,
 typed SQL refusals, a staged V13 completion and consistent read. It compares
 the original stamped bytes in all three journals, and counts one forwarding
 attempt for a deliberately lost reply after apply.
+
+`cargo test --locked -p server --test local_replicated_server` starts three
+actual server processes and stores. The third process stays a follower and
+serves native AMQP lock-taking delivery, release and completion, bounded
+staged ordinary receive-and-delete, V13 session delivery and cleanup,
+scheduled send and follower timer work, and native TLS administration.
+It checks quorum Get/List and pre-quorum refusal, ordinary unstaged delete
+refusal, and the applied originals and message state from all three closed
+stores after ordered shutdown. Deferred receive-and-delete with no bounded
+reply link remains unsupported. The test does not qualify V14 topic/session
+consumers, a recovery matrix, or production operation.

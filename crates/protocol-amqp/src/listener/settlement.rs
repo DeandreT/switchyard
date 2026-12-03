@@ -1,6 +1,9 @@
 //! Receiving-link delivery and settlement.
 
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use amqp::{
     AmqpError, DeliveryConfirmation, DeliveryState, DeliveryTag, EngineError, Fields, Outcome,
@@ -13,7 +16,7 @@ use domain::{
 use futures_util::FutureExt;
 use serde_amqp::{Value, primitives::Symbol};
 use tokio::sync::watch;
-use tracing::{debug, warn};
+use tracing::{Instrument, debug, warn};
 
 use crate::{
     Broker, BrokerRejection,
@@ -58,6 +61,7 @@ const EMPTY_QUEUE_FALLBACK: Duration = Duration::from_secs(3);
 /// Bounds broker locks retained by one link even when the peer grants a very
 /// large credit window and delays every disposition.
 const MAX_IN_FLIGHT_DELIVERIES: usize = 32;
+static RECEIVE_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 
 struct SettlementCompletion {
     registration: Option<DeliveryRegistration>,
@@ -211,6 +215,10 @@ pub(super) async fn serve_receiving_entry<B: Broker>(
         }
         mode => mode,
     };
+    let trace_receive = mode == ReceiveMode::PeekLock
+        && session.is_none()
+        && tracing::enabled!(target: "switchyard_receipt", tracing::Level::DEBUG)
+        && std::env::var("SWITCHYARD_TRACE_RECEIVE_LINK").is_ok_and(|name| name == link_name);
     let mut custody = custody.into_borrowed().with_retirement(retirement.as_ref());
 
     // The pump borrows custody: unwinding it cannot drop admitted originals.
@@ -287,18 +295,38 @@ pub(super) async fn serve_receiving_entry<B: Broker>(
         let wakeup = broker.deliverable(&namespace, &entity);
         tokio::pin!(wakeup);
         *intake = Some(ReceiveIntake::new(reservation, async {
-            settlement_context.authority
-                .submit(
-                    &broker,
-                    namespace.clone(),
-                    entity.clone(),
-                    CommandKind::Receive {
-                        mode: staged_mode,
-                        lock_duration_millis: None,
-                        session: session.clone(),
-                    },
-                )
-                .await
+            let submit = settlement_context.authority.submit(
+                &broker,
+                namespace.clone(),
+                entity.clone(),
+                CommandKind::Receive {
+                    mode: staged_mode,
+                    lock_duration_millis: None,
+                    session: session.clone(),
+                },
+            );
+            if !trace_receive {
+                return submit.await;
+            }
+            let attempt = RECEIVE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+            async {
+                debug!(target: "switchyard_receipt", "native Receive submitted");
+                let result = submit.await;
+                let outcome = match &result {
+                    Ok(CommandOutcome::Received(Some(_))) => "delivery granted",
+                    Ok(CommandOutcome::Received(None)) => "empty",
+                    Ok(_) => "unexpected outcome",
+                    Err(BrokerRejection::MutationOutcomeUnknown) => "unknown",
+                    Err(BrokerRejection::QuorumUnavailable) => "unavailable",
+                    Err(_) => "refused",
+                };
+                debug!(target: "switchyard_receipt", outcome, "native Receive returned");
+                result
+            }
+            .instrument(tracing::debug_span!(
+                target: "switchyard_receipt", "native_receive", link = %link_name, attempt
+            ))
+            .await
         }));
         {
             let original = intake.as_mut().expect("one reserved Receive attempt");

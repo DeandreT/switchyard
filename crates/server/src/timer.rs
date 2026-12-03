@@ -136,9 +136,13 @@ impl<'a> TimerWorker<'a> {
     /// to run, while a stopped broker is returned to the caller. Every command
     /// remains independently atomic.
     pub fn sweep_once(&self) -> Result<SweepReport, SubmitError> {
+        self.sweep_until(&Shutdown::default())
+    }
+
+    fn sweep_until(&self, shutdown: &Shutdown) -> Result<SweepReport, SubmitError> {
         let mut report = SweepReport::default();
-        let topic_result = self.sweep_topics(&mut report);
-        let queue_result = self.sweep_queues(&mut report);
+        let topic_result = self.sweep_topics(shutdown, &mut report);
+        let queue_result = self.sweep_queues(shutdown, &mut report);
         let mut stopped = None;
         for (family, result) in [("topic", topic_result), ("queue", queue_result)] {
             if let Err(error) = result {
@@ -158,13 +162,20 @@ impl<'a> TimerWorker<'a> {
         }
     }
 
-    fn sweep_topics(&self, report: &mut SweepReport) -> Result<(), SubmitError> {
+    fn sweep_topics(
+        &self,
+        shutdown: &Shutdown,
+        report: &mut SweepReport,
+    ) -> Result<(), SubmitError> {
         // Hold each cursor for its complete family sweep so concurrent callers
         // cannot fetch the same page and skip the page that follows it.
         let mut catalog = self
             .topic_catalog
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if shutdown.is_signalled() {
+            return Ok(());
+        }
         let mut topics = self
             .broker
             .topics_after_blocking(catalog.after.as_ref(), MAX_TOPICS_PER_SWEEP + 1)?;
@@ -177,7 +188,7 @@ impl<'a> TimerWorker<'a> {
         let previous_work_remaining = std::mem::take(&mut report.work_remaining);
         report.topics_swept = topics.len();
         for (namespace, entity) in topics {
-            match self.activate_scheduled_topic(&namespace, &entity, report) {
+            match self.activate_scheduled_topic(&namespace, &entity, shutdown, report) {
                 Ok(()) => {}
                 Err(SubmitError::Propose(ProposeError::Broker(
                     domain::BrokerError::RetainedCapacityExceeded { .. },
@@ -192,7 +203,8 @@ impl<'a> TimerWorker<'a> {
                 }
             }
             // Independent commands: corrupt due work must not pin history forever.
-            if let Err(error) = self.expire_duplicate_history(&namespace, &entity, report) {
+            if let Err(error) = self.expire_duplicate_history(&namespace, &entity, shutdown, report)
+            {
                 record_entity_failure(report, &error)?;
                 warn!(%namespace, %entity, %error, "topic history expiry failed; continuing sweep");
             }
@@ -203,11 +215,18 @@ impl<'a> TimerWorker<'a> {
         Ok(())
     }
 
-    fn sweep_queues(&self, report: &mut SweepReport) -> Result<(), SubmitError> {
+    fn sweep_queues(
+        &self,
+        shutdown: &Shutdown,
+        report: &mut SweepReport,
+    ) -> Result<(), SubmitError> {
         let mut catalog = self
             .queue_catalog
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if shutdown.is_signalled() {
+            return Ok(());
+        }
         let mut queues = self
             .broker
             .queues_after_blocking(catalog.after.as_ref(), MAX_QUEUES_PER_SWEEP + 1)?;
@@ -223,7 +242,7 @@ impl<'a> TimerWorker<'a> {
         report.queues_swept = queues.len();
 
         for (namespace, entity) in queues {
-            let result = self.sweep_queue(&namespace, &entity, report);
+            let result = self.sweep_queue(&namespace, &entity, shutdown, report);
             if let Err(error) = result {
                 record_entity_failure(report, &error)?;
                 warn!(%namespace, %entity, %error, "queue maintenance failed; continuing sweep");
@@ -239,22 +258,27 @@ impl<'a> TimerWorker<'a> {
         &self,
         namespace: &NamespaceName,
         entity: &EntityPath,
+        shutdown: &Shutdown,
         report: &mut SweepReport,
     ) -> Result<(), SubmitError> {
-        self.activate_scheduled(namespace, entity, report)?;
-        self.expire_duplicate_history(namespace, entity, report)?;
-        self.expire_locks(namespace, entity, report)?;
-        self.expire_messages(namespace, entity, report)?;
-        self.expire_session_locks(namespace, entity, report)
+        self.activate_scheduled(namespace, entity, shutdown, report)?;
+        self.expire_duplicate_history(namespace, entity, shutdown, report)?;
+        self.expire_locks(namespace, entity, shutdown, report)?;
+        self.expire_messages(namespace, entity, shutdown, report)?;
+        self.expire_session_locks(namespace, entity, shutdown, report)
     }
 
     fn activate_scheduled(
         &self,
         namespace: &NamespaceName,
         entity: &EntityPath,
+        shutdown: &Shutdown,
         report: &mut SweepReport,
     ) -> Result<(), SubmitError> {
         for round in 0..MAX_ROUNDS_PER_INDEX {
+            if shutdown.is_signalled() {
+                return Ok(());
+            }
             let outcome = self.broker.submit_blocking(
                 namespace.clone(),
                 entity.clone(),
@@ -279,11 +303,15 @@ impl<'a> TimerWorker<'a> {
         &self,
         namespace: &NamespaceName,
         entity: &EntityPath,
+        shutdown: &Shutdown,
         report: &mut SweepReport,
     ) -> Result<(), SubmitError> {
         // Topic command size is fanout-aware. Retry a bounded number of full
         // commands, then ask the run loop for an immediate follow-up sweep.
         for round in 0..MAX_ROUNDS_PER_INDEX {
+            if shutdown.is_signalled() {
+                return Ok(());
+            }
             let outcome = self.broker.submit_blocking(
                 namespace.clone(),
                 entity.clone(),
@@ -307,9 +335,13 @@ impl<'a> TimerWorker<'a> {
         &self,
         namespace: &NamespaceName,
         entity: &EntityPath,
+        shutdown: &Shutdown,
         report: &mut SweepReport,
     ) -> Result<(), SubmitError> {
         for round in 0..MAX_ROUNDS_PER_INDEX {
+            if shutdown.is_signalled() {
+                return Ok(());
+            }
             let outcome = self.broker.submit_blocking(
                 namespace.clone(),
                 entity.clone(),
@@ -334,9 +366,13 @@ impl<'a> TimerWorker<'a> {
         &self,
         namespace: &NamespaceName,
         entity: &EntityPath,
+        shutdown: &Shutdown,
         report: &mut SweepReport,
     ) -> Result<(), SubmitError> {
         for round in 0..MAX_ROUNDS_PER_INDEX {
+            if shutdown.is_signalled() {
+                return Ok(());
+            }
             let outcome = self.broker.submit_blocking(
                 namespace.clone(),
                 entity.clone(),
@@ -369,9 +405,13 @@ impl<'a> TimerWorker<'a> {
         &self,
         namespace: &NamespaceName,
         entity: &EntityPath,
+        shutdown: &Shutdown,
         report: &mut SweepReport,
     ) -> Result<(), SubmitError> {
         for round in 0..MAX_ROUNDS_PER_INDEX {
+            if shutdown.is_signalled() {
+                return Ok(());
+            }
             let outcome = self.broker.submit_blocking(
                 namespace.clone(),
                 entity.clone(),
@@ -405,9 +445,13 @@ impl<'a> TimerWorker<'a> {
         &self,
         namespace: &NamespaceName,
         entity: &EntityPath,
+        shutdown: &Shutdown,
         report: &mut SweepReport,
     ) -> Result<(), SubmitError> {
         for round in 0..MAX_ROUNDS_PER_INDEX {
+            if shutdown.is_signalled() {
+                return Ok(());
+            }
             let outcome = self.broker.submit_blocking(
                 namespace.clone(),
                 entity.clone(),
@@ -437,7 +481,7 @@ impl<'a> TimerWorker<'a> {
         let mut delay = interval;
         while !shutdown.wait_for(delay) {
             delay = interval;
-            match self.sweep_once() {
+            match self.sweep_until(shutdown) {
                 Ok(report) if report.is_idle() => {
                     debug!(
                         queues = report.queues_swept,
@@ -507,6 +551,8 @@ impl Shutdown {
         }
     }
 
+    /// Observes the fence between synchronous broker calls. A call that
+    /// already passed this check retains its original receipt through shutdown.
     pub fn is_signalled(&self) -> bool {
         self.signalled.lock().map(|state| *state).unwrap_or(true)
     }
@@ -551,7 +597,7 @@ mod tests {
     use storage::{Key, MemoryStore, StateStore, StorageError, StoreSnapshot, Value, WriteBatch};
 
     use super::*;
-    use crate::{Broker, LocalProposer, ManualClock};
+    use crate::{Broker, Clock, LocalProposer, ManualClock};
 
     /// Long enough that waiting it out is unmistakable in the elapsed time, so
     /// these cannot pass by timing out and reading a flag that turned true in
@@ -631,6 +677,69 @@ mod tests {
             "the wait ran for {:?} despite shutdown already being signalled",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn shutdown_finishes_the_current_timer_original_without_submitting_another()
+    -> Result<(), SubmitError> {
+        struct ClockAtStop {
+            samples: Arc<AtomicUsize>,
+            shutdown: Arc<Shutdown>,
+        }
+
+        impl Clock for ClockAtStop {
+            fn now(&self) -> Timestamp {
+                let sample = self.samples.fetch_add(1, Ordering::SeqCst);
+                if sample == 2 {
+                    // Runs after the timer's first command reached the
+                    // existing broker owner, before that original applies.
+                    self.shutdown.signal();
+                    return Timestamp::from_millis(2_000);
+                }
+                Timestamp::from_millis(1_000)
+            }
+        }
+
+        let shutdown = Arc::new(Shutdown::default());
+        let samples = Arc::new(AtomicUsize::new(0));
+        let broker = Broker::spawn(LocalProposer::new(
+            StateMachine::new(MemoryStore::default()),
+            ClockAtStop {
+                samples: samples.clone(),
+                shutdown: shutdown.clone(),
+            },
+        ));
+        let handle = broker.handle();
+        let namespace = NamespaceName::new("tenant").unwrap();
+        let entity = EntityPath::new("orders").unwrap();
+        handle.submit_blocking(
+            namespace.clone(),
+            entity.clone(),
+            CommandKind::CreateQueue {
+                config: QueueConfig::default(),
+            },
+        )?;
+        handle.submit_blocking(
+            namespace,
+            entity,
+            CommandKind::Send {
+                message_id: "scheduled-before-stop".into(),
+                body: Vec::new(),
+                time_to_live_millis: None,
+                session_id: None,
+                scheduled_enqueue_at: Some(Timestamp::from_millis(2_000)),
+                envelope: None,
+            },
+        )?;
+        let report = TimerWorker::new(&handle).sweep_until(&shutdown)?;
+        assert!(shutdown.is_signalled());
+        assert_eq!(
+            report.scheduled_activated, 1,
+            "the started original must apply"
+        );
+        assert_eq!(report.commands_failed, 0);
+        assert_eq!(samples.load(Ordering::SeqCst), 3, "no later timer original");
+        Ok(())
     }
 
     #[test]
