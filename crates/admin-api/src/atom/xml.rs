@@ -19,6 +19,13 @@ pub(super) enum Error {
 }
 
 pub(super) fn parse_definition(bytes: &[u8]) -> Result<Document<'_>, Error> {
+    parse_definition_with_nodes(bytes, 64)
+}
+
+pub(super) fn parse_definition_with_nodes(
+    bytes: &[u8],
+    nodes_limit: u32,
+) -> Result<Document<'_>, Error> {
     if bytes.len() > XML_BYTES {
         return Err(Error::Invalid);
     }
@@ -32,7 +39,7 @@ pub(super) fn parse_definition(bytes: &[u8]) -> Result<Document<'_>, Error> {
         xml,
         ParsingOptions {
             allow_dtd: false,
-            nodes_limit: 64,
+            nodes_limit,
             ..Default::default()
         },
     )
