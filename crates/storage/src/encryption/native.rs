@@ -9,6 +9,13 @@ use crate::{
 };
 
 impl FjallStore {
+    pub(crate) fn require_empty_fixture(&self) -> Result<(), Error> {
+        if !self.fixture_inventory()?.is_empty() || self.records.iter().next().is_some() {
+            return Err(Error::NotFresh);
+        }
+        Ok(())
+    }
+
     pub(crate) fn create_envelope_fixture(path: &Path, profile: u32) -> Result<Self, Error> {
         match fs::read_dir(path) {
             Ok(mut entries) => {

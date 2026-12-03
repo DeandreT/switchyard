@@ -441,13 +441,28 @@ fn mixed_version_restore_keeps_index_epoch_fifo_and_applied_identity() {
     applied(&mut fixture, 3, test.send("second", Some(&id)));
     let physical = physical_keys(&fixture);
     let digest = fixture.writer.latest_applied_digest().unwrap();
+    let ready = keys::entity_session_ready_prefix(&ns(), &queue());
     let image = fixture
         .view
         .with_store(|store| {
             store.rotate_to(&keys, 2)?;
-            let page = store.rewrite_page(b"", |key| fixture.view.authority.address(key))?;
-            assert_eq!(page.rewritten, 4);
-            assert!(page.next.is_some());
+            let rows = store.scan_keys(&ready, 4)?;
+            assert_eq!(rows.len(), 2);
+            let before = store.ciphertext(&rows[0])?.unwrap();
+            assert!(
+                store
+                    .rewrite_page(&ready, |key| fixture.view.authority.address(key))?
+                    .rewritten
+                    >= 2
+            );
+            for key in rows {
+                assert_eq!(&store.ciphertext(&key)?.unwrap()[1..9], &2u64.to_be_bytes());
+            }
+            assert_eq!(&before[1..9], &1u64.to_be_bytes());
+            assert_eq!(
+                &store.ciphertext(&keys::clock())?.unwrap()[1..9],
+                &1u64.to_be_bytes()
+            );
             store.capture_protected_image()
         })
         .unwrap();
@@ -460,20 +475,46 @@ fn mixed_version_restore_keeps_index_epoch_fifo_and_applied_identity() {
             &keys,
             &image,
             |key| foreign.address(key),
-            |store| foreign.verify_epoch(store),
+            |store| foreign.verify_index_image(store),
         ),
         Err(Error::Corrupt)
     ));
     assert!(!target.exists());
 
     let expected = authority();
+    let orphan = fixture
+        .view
+        .with_store(|store| {
+            store.apply(
+                WriteBatch::default().delete(keys::message(
+                    &ns(),
+                    &queue(),
+                    crate::SequenceNumber::new(1),
+                )),
+                |key| fixture.view.authority.address(key),
+            )?;
+            store.capture_protected_image()
+        })
+        .unwrap();
+    assert!(matches!(
+        FixtureStore::restore_rotating_fjall(
+            &target,
+            expected.scope(store_id).unwrap(),
+            &keys,
+            &orphan,
+            |key| expected.address(key),
+            |store| expected.verify_index_image(store),
+        ),
+        Err(Error::Corrupt)
+    ));
+    assert!(!target.exists());
     let store = FixtureStore::restore_rotating_fjall(
         &target,
         expected.scope(store_id).unwrap(),
         &keys,
         &image,
         |key| expected.address(key),
-        |store| expected.verify_epoch(store),
+        |store| expected.verify_index_image(store),
     )
     .unwrap();
     let mut restored = ProtectedIndexFixture::recover_view(expected, store).unwrap();

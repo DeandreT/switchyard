@@ -157,6 +157,8 @@ pub struct FixtureStore {
     sizes: BTreeMap<Key, usize>,
     retired: bool,
     rotation: Option<rotation::Control>,
+    #[cfg(test)]
+    write_fault: u8,
 }
 
 impl FixtureStore {
@@ -184,6 +186,8 @@ impl FixtureStore {
             sizes: BTreeMap::new(),
             retired: false,
             rotation: None,
+            #[cfg(test)]
+            write_fault: 0,
         };
         store.start_epoch(key)?;
         Ok(store)
@@ -220,6 +224,8 @@ impl FixtureStore {
             sizes: BTreeMap::new(),
             retired: false,
             rotation: None,
+            #[cfg(test)]
+            write_fault: 0,
         };
         let mut start = Vec::new();
         let mut total = 0;
@@ -388,7 +394,17 @@ impl FixtureStore {
             return Err(Error::Limit);
         }
         self.retired = true;
+        #[cfg(test)]
+        let fault = std::mem::take(&mut self.write_fault);
+        #[cfg(test)]
+        if fault == 1 {
+            return Err(Error::Retired);
+        }
         self.backend.commit(sealed)?;
+        #[cfg(test)]
+        if fault == 2 {
+            return Err(Error::Retired);
+        }
         self.sizes = sizes;
         self.retired = false;
         Ok(())

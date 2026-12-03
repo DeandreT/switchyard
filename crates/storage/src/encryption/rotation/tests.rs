@@ -48,24 +48,25 @@ fn interrupted_rotation_restore_and_retirement_preserve_order_and_key_epochs() {
         store.retire_fixture_version(1),
         Err(Error::VersionInUse)
     ));
+    store.write_fault = 1;
     assert!(matches!(
-        store.rewrite_page(b"", |key| {
-            if key == [2] {
-                Err(Error::Address)
-            } else {
-                resolve(key)
-            }
-        }),
-        Err(Error::Address)
+        store.rewrite_page(b"", resolve),
+        Err(Error::Retired)
     ));
-    assert_eq!(rows(&store), original);
     drop(store);
 
     let mut store = FixtureStore::recover_rotating_fjall(&source, scope(), &keys, resolve).unwrap();
     assert_eq!(store.active_wrapping_version().unwrap(), 2);
     assert_eq!(rows(&store), original);
     store.activate_rotation(&keys).unwrap();
-    assert_eq!(store.rewrite_page(b"", resolve).unwrap().rewritten, 4);
+    store.write_fault = 2;
+    assert!(matches!(
+        store.rewrite_page(b"", resolve),
+        Err(Error::Retired)
+    ));
+    drop(store);
+
+    let mut store = FixtureStore::recover_rotating_fjall(&source, scope(), &keys, resolve).unwrap();
     let mixed = rows(&store);
     assert_eq!(versions(&store), [2, 2, 2, 2, 1, 1, 1, 1, 1]);
     let image = store.capture_protected_image().unwrap();
@@ -125,6 +126,8 @@ fn interrupted_rotation_restore_and_retirement_preserve_order_and_key_epochs() {
         restored.retire_fixture_version(1),
         Err(Error::VersionInUse)
     ));
+    let (error, image) = restored.release_protected_image(image).unwrap_err();
+    assert!(matches!(error, Error::Address));
     restored.activate_rotation(&keys).unwrap();
     restored
         .apply(WriteBatch::default().put(vec![1], vec![1; 32]), resolve)

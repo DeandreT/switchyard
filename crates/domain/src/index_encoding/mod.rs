@@ -93,7 +93,6 @@ impl ProtectedIndexFixture {
     }
 
     fn recover_view(authority: Authority, storage: FixtureStore) -> Result<Self, FixtureError> {
-        authority.verify_epoch(&storage)?;
         let view = IndexStore::new(authority, storage);
         view.validate_recovery()?;
         let fixture = Self::open(view)?;

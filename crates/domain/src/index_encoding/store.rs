@@ -53,6 +53,15 @@ impl Authority {
         Ok(())
     }
 
+    pub fn verify_index_image(&self, store: &FixtureStore) -> Result<(), Error> {
+        self.verify_epoch(store)?;
+        for physical in store.scan_keys(b"", 4096)? {
+            let (key, value) = self.checked_row(store, &physical)?.ok_or(Error::Corrupt)?;
+            self.validate_companion(store, &key, &value)?;
+        }
+        Ok(())
+    }
+
     pub fn address(&self, key: &[u8]) -> Result<Record<'_>, Error> {
         if key == keys::clock() {
             return Ok(Record::Clock);
@@ -286,16 +295,7 @@ impl IndexStore {
     }
 
     pub fn validate_recovery(&self) -> Result<(), Error> {
-        self.with_store(|store| {
-            for physical in store.scan_keys(b"", 4096)? {
-                let (key, value) = self
-                    .authority
-                    .checked_row(store, &physical)?
-                    .ok_or(Error::Corrupt)?;
-                self.authority.validate_companion(store, &key, &value)?;
-            }
-            Ok(())
-        })
+        self.with_store(|store| self.authority.verify_index_image(store))
     }
 
     pub fn has_domain_rows(&self) -> Result<bool, Error> {

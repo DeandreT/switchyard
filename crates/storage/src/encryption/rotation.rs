@@ -136,6 +136,14 @@ pub struct ProtectedImage {
     tag: hmac::Tag,
 }
 
+impl std::fmt::Debug for ProtectedImage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProtectedImage")
+            .finish_non_exhaustive()
+    }
+}
+
 fn image_claim(
     id: ImageId,
     inventory: &[(Key, Value)],
@@ -224,6 +232,8 @@ impl FixtureStore {
             sizes: BTreeMap::new(),
             retired: false,
             rotation: Some(control),
+            #[cfg(test)]
+            write_fault: 0,
         }
     }
 
@@ -426,14 +436,23 @@ impl FixtureStore {
         })
     }
 
-    pub fn release_protected_image(&mut self, image: ProtectedImage) -> Result<(), Error> {
+    /// A refused release returns the only handle that can clear the pin.
+    pub fn release_protected_image(
+        &mut self,
+        image: ProtectedImage,
+    ) -> Result<(), (Error, ProtectedImage)> {
+        self.release_image_pin(image.id)
+            .map_err(|error| (error, image))
+    }
+
+    fn release_image_pin(&mut self, id: ImageId) -> Result<(), Error> {
         let control = self.control()?;
         let mut updated = Control {
             active: control.active,
             pins: control.pins.clone(),
             key: control.key.clone(),
         };
-        if updated.pins.remove(&image.id).is_none() {
+        if updated.pins.remove(&id).is_none() {
             return Err(Error::Address);
         }
         self.publish_control(WriteBatch::default().put(CONTROL.to_vec(), updated.bytes()))?;
@@ -496,6 +515,7 @@ impl FixtureStore {
         store.backend.commit(records.clone())?;
         verify(&store)?;
         let native = FjallStore::create_envelope_fixture(path, store.scope.profile)?;
+        native.require_empty_fixture()?;
         let mut metadata = WriteBatch::default().put(CONTROL.to_vec(), store.control()?.bytes());
         for (key, wrapped) in &image.inventory {
             metadata.push_put(key.clone(), wrapped.clone());
