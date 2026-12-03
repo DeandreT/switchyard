@@ -3,11 +3,40 @@
 use std::{
     fs,
     io::{self, Write},
+    os::unix::process::ExitStatusExt,
     path::Path,
-    process::Child,
+    process::{Child, ExitStatus},
 };
 
-use super::Process;
+use super::{Process, Result};
+
+pub(super) const REPLICA_JOINED: &str = "local replica and store joined";
+pub(super) const SHUTDOWN_COMPLETE: &str = "shutdown complete";
+
+impl Process {
+    pub(super) async fn wait_for_follower_shutdown(
+        &mut self,
+        mut receipt: impl Write,
+    ) -> Result<(ExitStatus, String)> {
+        let (status, log) = self.wait().await?;
+        let (termination, code) = if let Some(code) = status.code() {
+            ("exit", code)
+        } else if let Some(signal) = status.signal() {
+            ("signal", signal)
+        } else {
+            ("unknown", 0)
+        };
+        // Preserve the observation before the socket check can return early.
+        // Report marker presence, not a validated shutdown or test result.
+        let _ = writeln!(
+            receipt,
+            "follower shutdown observation: case=follower_serves_real_consumers_and_joins_three_stores phase=before-eof voter=3 generation=initial reaped=true termination={termination}:{code} replica_join_marker={} shutdown_complete_marker={}",
+            log.contains(REPLICA_JOINED),
+            log.contains(SHUTDOWN_COMPLETE),
+        );
+        Ok((status, log))
+    }
+}
 
 /// Copy a stopped fixture store without opening it natively. Fjall recovery
 /// performs IO even when the caller only reads logical rows.
@@ -88,7 +117,42 @@ mod tests {
 
     use storage::{ConsensusBackend, ConsensusFjallStore, WriteBatch};
 
-    use super::{super::Result, *};
+    use super::*;
+
+    #[tokio::test]
+    async fn follower_shutdown_observation_survives_later_harness_error() -> Result {
+        let mut receipt = Vec::new();
+        let result: Result = async {
+            let root = tempfile::tempdir()?;
+            let log = root.path().join("ordinary-child.log");
+            fs::write(
+                &log,
+                format!("INFO {REPLICA_JOINED}\nunreported-test-sentinel\n"),
+            )?;
+            let mut process = Process {
+                child: Command::new("/bin/false").spawn()?,
+                log,
+                store: root.path().join("store-3"),
+                amqp: "127.0.0.1:0".parse()?,
+                admin: "127.0.0.1:0".parse()?,
+            };
+            let (status, _) = process.wait_for_follower_shutdown(&mut receipt).await?;
+            assert_eq!(status.code(), Some(1));
+            assert!(!receipt.is_empty());
+            Err("later harness check failed".into())
+        }
+        .await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "later harness check failed"
+        );
+        assert_eq!(
+            String::from_utf8(receipt)?,
+            "follower shutdown observation: case=follower_serves_real_consumers_and_joins_three_stores phase=before-eof voter=3 generation=initial reaped=true termination=exit:1 replica_join_marker=true shutdown_complete_marker=false\n"
+        );
+        Ok(())
+    }
 
     #[test]
     fn stopped_store_inspection_uses_independent_files() -> Result {

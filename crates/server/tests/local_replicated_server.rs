@@ -53,7 +53,7 @@ use tokio::{
 };
 use tonic::{Code, transport::Channel};
 
-use custody::inspection_copy;
+use custody::{REPLICA_JOINED, SHUTDOWN_COMPLETE, inspection_copy};
 #[path = "local_replicated_server/restart_setup.rs"]
 mod restart_setup;
 use restart_setup::{
@@ -285,9 +285,9 @@ fn assert_shutdown(status: ExitStatus, log: &str) -> &str {
         "shutdown stage finished stage=broker",
         "local forwarding owner joined",
         "shutdown stage finished stage=forwarding",
-        "local replica and store joined",
+        REPLICA_JOINED,
         "shutdown stage finished stage=replica",
-        "shutdown complete",
+        SHUTDOWN_COMPLETE,
     ] {
         assert_eq!(log.matches(needle).count(), 1, "{needle}:\n{log}");
         let position = log.find(needle);
@@ -296,11 +296,11 @@ fn assert_shutdown(status: ExitStatus, log: &str) -> &str {
     }
     let completed = log
         .lines()
-        .find(|line| line.contains("shutdown complete"))
+        .find(|line| line.contains(SHUTDOWN_COMPLETE))
         .unwrap();
     assert!(log_field(completed, "elapsed_millis").unwrap() < SHUTDOWN_SECONDS * 1000);
     log.lines()
-        .find(|line| line.contains("local replica and store joined"))
+        .find(|line| line.contains(REPLICA_JOINED))
         .unwrap()
 }
 
@@ -1286,7 +1286,9 @@ async fn qualify() -> Result {
     assert_eq!(&header, b"AMQP\0\x01\0\0");
     eprintln!("shutdown phase: signal follower with the held session and incomplete handshake");
     ingress.signal()?;
-    let (ingress_exit, ingress_log) = ingress.wait().await?;
+    let (ingress_exit, ingress_log) = ingress
+        .wait_for_follower_shutdown(std::io::stderr())
+        .await?;
     let mut last = [0; 1];
     assert_eq!(timeout(WAIT, handshaking.read(&mut last)).await??, 0);
     eprintln!("shutdown phase: signal the other two voters");
