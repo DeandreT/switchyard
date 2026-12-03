@@ -1,7 +1,7 @@
 //! Pure canonical address/profile recognition. No backend or generation reads.
 use super::Refusal;
 use auth::ResourceScope;
-use domain::{EntityPath, SubscriptionName};
+use domain::{EntityPath, MAX_RULE_PAGE, RuleName, SubscriptionName};
 use hyper::{Method, Uri};
 use percent_encoding::percent_decode_str;
 use std::collections::BTreeMap;
@@ -16,6 +16,11 @@ pub enum Address {
         topic: EntityPath,
         name: SubscriptionName,
     },
+    Rule {
+        topic: EntityPath,
+        subscription: SubscriptionName,
+        name: Option<RuleName>,
+    },
     Unsupported,
 }
 
@@ -24,7 +29,12 @@ impl Address {
         let path = match self {
             Self::Namespace | Self::Topics | Self::Unsupported => return Ok(root.clone()),
             Self::Entity(path) | Self::Subscriptions(path) => path.to_string(),
-            Self::Subscription { topic, name } => topic
+            Self::Subscription { topic, name }
+            | Self::Rule {
+                topic,
+                subscription: name,
+                ..
+            } => topic
                 .subscription(name)
                 .map_err(|_| Refusal::Invalid)?
                 .to_string(),
@@ -39,6 +49,8 @@ pub enum Profile {
     TopicDefinitions { skip: u64 },
     DefinitionWrite,
     DefinitionDelete,
+    RuleGet,
+    RuleList { skip: u32, limit: u32 },
     RuntimeUnavailable,
     Unsupported,
 }
@@ -81,8 +93,7 @@ pub(super) fn address(uri: &Uri) -> Result<Address, Refusal> {
     }
     // The well-known segment is reserved only BELOW a nonempty topic path.
     // Leading `subscriptions` and ordinary `rules` segments are valid entity
-    // names; a subscription's name may itself be either word. Extra suffixes
-    // below that subscription (including /Rules[/name]) remain unsupported.
+    // names; a subscription's name may itself be either word.
     if let Some(index) = parts.iter().enumerate().find_map(|(index, part)| {
         (index != 0 && part.eq_ignore_ascii_case("subscriptions")).then_some(index)
     }) {
@@ -94,6 +105,21 @@ pub(super) fn address(uri: &Uri) -> Result<Address, Refusal> {
                 name: SubscriptionName::new(parts[index + 1].clone())
                     .map_err(|_| Refusal::Invalid)?,
             }),
+            count @ (3 | 4) if parts[index + 2].eq_ignore_ascii_case("rules") => {
+                Ok(Address::Rule {
+                    topic,
+                    subscription: SubscriptionName::new(parts[index + 1].clone())
+                        .map_err(|_| Refusal::Invalid)?,
+                    name: if count == 4 {
+                        Some(
+                            RuleName::new(parts[index + 3].clone())
+                                .map_err(|_| Refusal::Invalid)?,
+                        )
+                    } else {
+                        None
+                    },
+                })
+            }
             _ => Ok(Address::Unsupported),
         };
     }
@@ -139,6 +165,31 @@ pub(super) fn profile(uri: &Uri, address: &Address, method: &Method) -> Result<P
     ) {
         return Err(Refusal::Invalid);
     }
+    if let Address::Rule { name, .. } = address {
+        if method != Method::GET || values.get("enrich").map(String::as_str) != Some("False") {
+            return Err(Refusal::Invalid);
+        }
+        return match name {
+            Some(_) if values.len() == 2 => Ok(Profile::RuleGet),
+            // Keep the historical refusal for unpaged rule collections.
+            None if values.len() == 2 => Ok(Profile::Unsupported),
+            None if values.len() == 4 => {
+                let number = |key| {
+                    values
+                        .get(key)
+                        .and_then(|value| crate::atom::xml::number::<u32>(value).ok())
+                        .ok_or(Refusal::Invalid)
+                };
+                let skip = number("$skip")?;
+                let limit = number("$top")?;
+                if !(1..=MAX_RULE_PAGE).contains(&limit) {
+                    return Err(Refusal::Invalid);
+                }
+                Ok(Profile::RuleList { skip, limit })
+            }
+            _ => Err(Refusal::Invalid),
+        };
+    }
     let collection = matches!(
         address,
         Address::Namespace | Address::Topics | Address::Subscriptions(_)
@@ -174,11 +225,7 @@ pub(super) fn profile(uri: &Uri, address: &Address, method: &Method) -> Result<P
         }
         return Err(Refusal::Invalid);
     }
-    if matches!(address, Address::Topics) && skip.is_some() {
-        // Historically the unmarked topic collection was not a paged profile.
-        return Err(Refusal::Invalid);
-    }
-    if matches!(address, Address::Topics | Address::Unsupported) {
+    if matches!(address, Address::Unsupported) {
         return Ok(Profile::Unsupported);
     }
     if method == Method::DELETE

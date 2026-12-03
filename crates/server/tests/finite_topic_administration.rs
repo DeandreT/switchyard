@@ -337,7 +337,9 @@ async fn real_https_finite_mode_and_native_usage_round_trip_without_widening() -
         ));
         let ambiguous = exchange(port, &client, "GET", shared_list, &operator, "", "").await?;
         assert!(
-            ambiguous.starts_with("HTTP/1.1 400 ") && !ambiguous.contains("<feed"),
+            ambiguous.starts_with("HTTP/1.1 400 ")
+                && ambiguous.contains("runtime profile unavailable")
+                && !ambiguous.contains("<feed"),
             "{ambiguous}"
         );
         let unpaged = exchange(
@@ -350,7 +352,10 @@ async fn real_https_finite_mode_and_native_usage_round_trip_without_widening() -
             "",
         )
         .await?;
-        assert!(unpaged.starts_with("HTTP/1.1 501 "), "{unpaged}");
+        assert!(
+            unpaged.starts_with("HTTP/1.1 400 ") && unpaged.contains("runtime profile unavailable"),
+            "{unpaged}"
+        );
         let used = native_usage(handle.clone(), namespace.clone(), &path, Some(LIMIT))
             .await?
             .filter(|used| *used > 0)

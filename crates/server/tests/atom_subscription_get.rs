@@ -585,6 +585,10 @@ async fn definitions<P: StoreProvider>(provider: P, backend: &str) -> TestResult
             "/topic/Subscriptions/normal/Rules?api-version=2024-05&enrich=False",
             501,
         ),
+        (
+            "/topic/Subscriptions/normal/Rules?api-version=2024-05&enrich=False&$skip=0&$top=100",
+            501,
+        ),
         ("/$namespaceinfo?api-version=2024-05&enrich=False", 501),
     ] {
         assert_eq!(node.get("operator", target).await?.status, expected);
