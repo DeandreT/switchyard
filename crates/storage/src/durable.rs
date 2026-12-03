@@ -133,6 +133,10 @@ impl FjallStore {
         Self::open_isolated(directory, TOPIC_CHARGE_STORE_FORMAT)
     }
 
+    pub(crate) fn recover_topic_charge(directory: &Path) -> Result<Self, StorageError> {
+        Self::recover_isolated(directory, TOPIC_CHARGE_STORE_FORMAT)
+    }
+
     fn open_isolated(directory: &Path, expected: u32) -> Result<Self, StorageError> {
         let nonempty = match std::fs::read_dir(directory) {
             Ok(mut entries) => entries
@@ -153,6 +157,10 @@ impl FjallStore {
         if !nonempty {
             return Self::open_profile(directory, expected);
         }
+        Self::recover_isolated(directory, expected)
+    }
+
+    fn recover_isolated(directory: &Path, expected: u32) -> Result<Self, StorageError> {
         let (database, meta, records) = recover_existing(directory)?;
         inspect_native(&database, &meta, &records, |recorded| {
             require_format(recorded, expected)?;

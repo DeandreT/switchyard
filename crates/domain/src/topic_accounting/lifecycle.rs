@@ -1,6 +1,7 @@
 //! Standalone owner for a single non-finite topic and its physical copies.
 
 mod account;
+mod recovery;
 #[cfg(test)]
 mod tests;
 
@@ -15,7 +16,7 @@ use thiserror::Error;
 use crate::{
     BoundCommand, BrokerError, Command, CommandKind, CommandOutcome, EntityBinding,
     EntityBindingKind, EntityPath, NamespaceName, StateMachine, keys,
-    machine::{PreparationFailure, decode_catalog_owner},
+    machine::{PreparationFailure, decode_catalog_head},
 };
 
 use super::{ChargeLocation, TopicAccountingError, TopicOwner, TopicUsage};
@@ -28,6 +29,8 @@ pub enum TopicLedgerError {
     Broker(#[from] BrokerError),
     #[error(transparent)]
     Storage(#[from] StorageError),
+    #[error(transparent)]
+    Image(#[from] crate::snapshot_validation::SnapshotCompleteStateError),
     #[error("topic accounting requires an empty store")]
     NotEmpty,
     #[error("the selected topic ledger has no usage row")]
@@ -53,6 +56,13 @@ impl StateStore for PlannerStore {
         match &*self.0 {
             Backend::Memory(store) => store.get(key),
             Backend::Fjall(store) => store.get(key),
+        }
+    }
+
+    fn scan_keys(&self, prefix: &[u8], limit: usize) -> Result<Vec<Key>, StorageError> {
+        match &*self.0 {
+            Backend::Memory(store) => store.scan_keys(prefix, limit),
+            Backend::Fjall(store) => store.scan_keys(prefix, limit),
         }
     }
 
@@ -84,7 +94,7 @@ impl StateStore for PlannerStore {
 }
 
 /// Explicit accounting writer; no normal Broker or indexed entry point opens
-/// this owner. This increment accepts only an empty image and cannot retire it.
+/// this owner.
 pub struct TopicLedger {
     store: PlannerStore,
     owner: TopicOwner,
@@ -105,6 +115,21 @@ impl TopicLedger {
         let store =
             TopicChargeFjallStore::create_writer(directory)?.ok_or(TopicLedgerError::NotEmpty)?;
         Ok(Self::with_backend(Backend::Fjall(store), owner))
+    }
+
+    /// Resume the exact owner from a complete, verified format-5 image.
+    /// Missing totals, pending jobs with invalid authority, and mismatched
+    /// charges refuse; validation never repairs the image.
+    pub fn reopen_fjall(
+        directory: impl AsRef<Path>,
+        namespace: NamespaceName,
+        topic: EntityPath,
+    ) -> Result<Self, TopicLedgerError> {
+        let owner = TopicOwner::new(namespace, topic, NonZeroU64::MIN)?;
+        let (writer, owner) = TopicChargeFjallWriter::recover(directory, |store| {
+            recovery::validate(store.snapshot()?, owner)
+        })?;
+        Ok(Self::with_backend(Backend::Fjall(writer), owner))
     }
 
     fn new(
@@ -157,6 +182,29 @@ impl TopicLedger {
         self.apply_inner(bound.command(), Some(bound.binding()))
     }
 
+    pub fn retirement_generation(
+        &self,
+        target: &EntityPath,
+    ) -> Result<Option<u64>, TopicLedgerError> {
+        self.ensure_usable()?;
+        self.check_target(&self.owner.namespace, target)?;
+        Ok(StateMachine::new(self.store.clone())
+            .retirement_generation(&self.owner.namespace, target)?)
+    }
+
+    pub fn retirement_complete(&self, binding: &EntityBinding) -> Result<bool, TopicLedgerError> {
+        self.ensure_usable()?;
+        let location = self.check_target(binding.namespace(), binding.target())?;
+        if !StateMachine::new(self.store.clone()).retirement_complete(binding)? {
+            return Ok(false);
+        }
+        account::ensure_no_charges(&self.store, &self.owner, &location, &WriteBatch::default())?;
+        if location == ChargeLocation::Scheduled && self.usage()? != TopicUsage::default() {
+            return Err(TopicAccountingError::CorruptRecord.into());
+        }
+        Ok(true)
+    }
+
     fn ensure_usable(&self) -> Result<(), TopicLedgerError> {
         if !self.usable {
             return Err(TopicLedgerError::Unusable);
@@ -184,22 +232,18 @@ impl TopicLedger {
     ) -> Result<CommandOutcome, TopicLedgerError> {
         self.ensure_usable()?;
         let location = self.check_target(&command.namespace, &command.entity)?;
-        if matches!(
-            command.kind,
-            CommandKind::CreateQueue { .. }
-                | CommandKind::BeginEntityRetirement
-                | CommandKind::ContinueEntityRetirement { .. }
-        ) {
+        if matches!(command.kind, CommandKind::CreateQueue { .. }) {
             return Err(TopicLedgerError::UnsupportedCommand);
         }
+        let retiring = matches!(command.kind, CommandKind::ContinueEntityRetirement { .. });
         let head_key = keys::entity_metadata(&self.owner.namespace, &self.owner.topic);
-        let initial = match self.store.get(&head_key)? {
+        let (initial, retired) = match self.store.get(&head_key)? {
             Some(head) => {
-                let generation = decode_catalog_owner(&head, EntityBindingKind::Topic)?;
-                if generation != self.owner.generation.get() {
+                let (kind, generation, retired) = decode_catalog_head(&head)?;
+                if kind != EntityBindingKind::Topic || generation != self.owner.generation.get() {
                     return Err(TopicAccountingError::WrongGeneration.into());
                 }
-                false
+                (false, retired)
             }
             None => {
                 if location != ChargeLocation::Scheduled
@@ -208,7 +252,7 @@ impl TopicLedger {
                 {
                     return Err(BrokerError::TopicNotFound.into());
                 }
-                true
+                (true, false)
             }
         };
         let current = if initial {
@@ -227,12 +271,46 @@ impl TopicLedger {
         if batch.is_empty() {
             return Ok(outcome);
         }
-        account::stage(&self.store, &self.owner, current, initial, &mut batch)?;
+        let updated = account::stage(
+            &self.store,
+            &self.owner,
+            current,
+            initial,
+            retiring,
+            &mut batch,
+        )?;
+        if matches!(
+            outcome,
+            CommandOutcome::EntityRetirementProgress { complete: true, .. }
+        ) {
+            account::ensure_no_charges(&self.store, &self.owner, &location, &batch)?;
+            if location == ChargeLocation::Scheduled && updated != TopicUsage::default() {
+                return Err(TopicAccountingError::CorruptRecord.into());
+            }
+        }
+        let recreated = if retired && outcome == CommandOutcome::TopicCreated {
+            account::ensure_no_charges(&self.store, &self.owner, &location, &batch)?;
+            if updated != TopicUsage::default() {
+                return Err(TopicAccountingError::CorruptRecord.into());
+            }
+            let mut owner = self.owner.clone();
+            owner.generation = owner
+                .generation
+                .checked_add(1)
+                .ok_or(TopicAccountingError::Arithmetic)?;
+            batch.push_put(owner.usage_key(), updated.encode(&owner));
+            Some(owner)
+        } else {
+            None
+        };
         self.usable = false;
         let backend = Arc::get_mut(&mut self.store.0).ok_or(TopicLedgerError::Unusable)?;
         match backend {
             Backend::Memory(store) => store.apply(batch)?,
             Backend::Fjall(store) => store.apply_accounting_batch(batch)?,
+        }
+        if let Some(owner) = recreated {
+            self.owner = owner;
         }
         self.usable = true;
         Ok(outcome)

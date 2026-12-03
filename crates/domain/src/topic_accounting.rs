@@ -76,11 +76,17 @@ impl TopicOwner {
     }
 
     pub fn charge_key(&self, id: &ChargeId) -> Vec<u8> {
+        let mut key = self.charge_location_prefix(id.location());
+        key.extend_from_slice(&id.sequence.as_u64().to_be_bytes());
+        key
+    }
+
+    fn charge_location_prefix(&self, location: &ChargeLocation) -> Vec<u8> {
         let mut key = self.charge_prefix();
-        match &id.location {
+        match location {
             ChargeLocation::Scheduled => key.push(0),
             ChargeLocation::Subscription(child) | ChargeLocation::DeadLetter(child) => {
-                key.push(if matches!(id.location, ChargeLocation::Subscription(_)) {
+                key.push(if matches!(location, ChargeLocation::Subscription(_)) {
                     1
                 } else {
                     2
@@ -89,7 +95,6 @@ impl TopicOwner {
                 key.push(0);
             }
         }
-        key.extend_from_slice(&id.sequence.as_u64().to_be_bytes());
         key
     }
 

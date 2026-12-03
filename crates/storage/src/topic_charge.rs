@@ -11,8 +11,7 @@ pub struct TopicChargeFjallStore {
     inner: FjallStore,
 }
 
-/// The restricted write capability for one initially empty format-5 store.
-/// A populated directory cannot recover this capability through inspection.
+/// Restricted write custody for a fresh or explicitly validated format-5 store.
 ///
 /// ```compile_fail
 /// let mut store = storage::TopicChargeFjallStore::open("topic-data").unwrap();
@@ -25,7 +24,10 @@ impl TopicChargeFjallStore {
     /// Opens for inspection only. Absent directories get an empty format
     /// marker; existing directories are never upgraded or made writable.
     pub fn open(directory: impl AsRef<Path>) -> Result<Self, StorageError> {
-        let inner = FjallStore::open_topic_charge(directory.as_ref())?;
+        Self::inspect(FjallStore::open_topic_charge(directory.as_ref())?)
+    }
+
+    fn inspect(inner: FjallStore) -> Result<Self, StorageError> {
         for tag in 0xF0..=0xF3 {
             if !inner.scan_keys(&[tag], 1)?.is_empty() {
                 return Err(StorageError::CorruptMetadata {
@@ -58,6 +60,10 @@ impl TopicChargeFjallStore {
         self.inner.get(key)
     }
 
+    pub fn scan_keys(&self, prefix: &[u8], limit: usize) -> Result<Vec<Key>, StorageError> {
+        self.inner.scan_keys(prefix, limit)
+    }
+
     pub fn scan_from(
         &self,
         prefix: &[u8],
@@ -77,6 +83,19 @@ impl Deref for TopicChargeFjallWriter {
 }
 
 impl TopicChargeFjallWriter {
+    /// Recovers an existing image under the exclusive directory lock. The
+    /// domain owner must prove its catalog, records, and charges using this
+    /// inspection-only view before custody can be returned.
+    pub fn recover<O, E: From<StorageError>>(
+        directory: impl AsRef<Path>,
+        validate: impl FnOnce(&TopicChargeFjallStore) -> Result<O, E>,
+    ) -> Result<(Self, O), E> {
+        let store =
+            TopicChargeFjallStore::inspect(FjallStore::recover_topic_charge(directory.as_ref())?)?;
+        let owner = validate(&store)?;
+        Ok((Self(store), owner))
+    }
+
     /// Commits the explicit owner's fully validated domain and ledger batch.
     /// The caller owns validation of both, and retires on an ambiguous write.
     pub fn apply_accounting_batch(&mut self, batch: WriteBatch) -> Result<(), StorageError> {
@@ -84,7 +103,7 @@ impl TopicChargeFjallWriter {
             let key = match mutation {
                 crate::Mutation::Put { key, .. } | crate::Mutation::Delete { key } => key,
             };
-            if matches!(key.first(), Some(0x00..=0x11 | 0x15..=0x16)) {
+            if matches!(key.first(), Some(0x00..=0x11 | 0x14..=0x16)) {
                 continue;
             }
             return Err(StorageError::CorruptMetadata {

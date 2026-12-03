@@ -1,15 +1,19 @@
-use std::{borrow::Cow, collections::BTreeMap, num::NonZeroU64};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
+};
 
 use storage::{Mutation, StateStore, WriteBatch};
 
 use crate::{
     DeliveryOrigin, EntityBindingKind, EntityPath, MessageRecord, MessageState, codec, keys,
-    machine::decode_catalog_owner, retained_accounting::encoded_row_bytes,
+    machine::decode_catalog_head, retained_accounting::encoded_row_bytes,
 };
 
 use super::{TopicLedgerError, TopicOwner, TopicUsage};
 use crate::topic_accounting::{
-    ChargeId, ChargeLocation, TopicAccountingError as Error, TopicCharge,
+    CHARGE_TAG, ChargeId, ChargeLocation, TopicAccountingError as Error, TopicCharge,
 };
 
 type Planned<'a> = BTreeMap<&'a [u8], Option<&'a [u8]>>;
@@ -21,8 +25,9 @@ pub(super) fn stage(
     owner: &TopicOwner,
     usage: TopicUsage,
     initial: bool,
+    retiring: bool,
     batch: &mut WriteBatch,
-) -> Result<(), TopicLedgerError> {
+) -> Result<TopicUsage, TopicLedgerError> {
     let mut effects: BTreeMap<ChargeId, Planned<'_>> = BTreeMap::new();
     for mutation in batch.mutations() {
         let (key, value) = match mutation {
@@ -37,9 +42,12 @@ pub(super) fn stage(
     let mut added = TopicUsage::default();
     let mut ledger = WriteBatch::default();
     for (id, final_rows) in effects {
-        let (endpoint, child_generation) = endpoint(store, owner, &id)?;
+        let (endpoint, child_generation) = endpoint(store, owner, &id, Some(retiring))?;
         let before = footprint(store, owner, &id, &endpoint, &final_rows, false)?;
         let after = footprint(store, owner, &id, &endpoint, &final_rows, true)?;
+        if retiring && after.is_some() {
+            return Err(Error::CorruptRecord.into());
+        }
         let key = owner.charge_key(&id);
         let physical_before = store.get(&key)?;
         let recorded = physical_before
@@ -70,6 +78,74 @@ pub(super) fn stage(
     if initial || updated != usage {
         batch.push_put(owner.usage_key(), updated.encode(owner));
     }
+    Ok(updated)
+}
+
+/// Verify every persisted charge against all of its actual physical records.
+/// Every primary and index is placed in one group before checking either
+/// direction; a duplicate, omitted, foreign or leftover ledger row refuses.
+pub(super) fn validate_image(
+    store: &impl StateStore,
+    owner: &TopicOwner,
+    usage: TopicUsage,
+    rows: &[(storage::Key, storage::Value)],
+) -> Result<(), TopicLedgerError> {
+    let mut groups: BTreeMap<ChargeId, Planned<'_>> = BTreeMap::new();
+    let mut charges = BTreeMap::new();
+    for (key, value) in rows {
+        if key.first() == Some(&CHARGE_TAG) {
+            charges.insert(owner.parse_charge_key(key)?, value);
+        } else if let Some(row) = owner.physical_charge_row(key, value)? {
+            groups.entry(row.id).or_default().insert(key, Some(value));
+        }
+    }
+    let mut actual = TopicUsage::default();
+    for (id, physical) in groups {
+        let (path, generation) = endpoint(store, owner, &id, None)?;
+        let bytes =
+            footprint(store, owner, &id, &path, &physical, true)?.ok_or(Error::CorruptRecord)?;
+        let raw = charges.remove(&id).ok_or(Error::CorruptRecord)?;
+        if TopicCharge::decode(owner, &id, generation, raw)?.bytes() != bytes {
+            return Err(Error::CorruptRecord.into());
+        }
+        actual = add_charge(actual, Some(bytes))?;
+    }
+    if !charges.is_empty() || actual != usage {
+        return Err(Error::CorruptRecord.into());
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_no_charges(
+    store: &impl StateStore,
+    owner: &TopicOwner,
+    location: &ChargeLocation,
+    batch: &WriteBatch,
+) -> Result<(), TopicLedgerError> {
+    let removed: BTreeSet<_> = batch
+        .mutations()
+        .iter()
+        .filter_map(|mutation| match mutation {
+            Mutation::Delete { key } if key.first() == Some(&CHARGE_TAG) => Some(key.as_slice()),
+            _ => None,
+        })
+        .collect();
+    let prefixes = match location {
+        ChargeLocation::Scheduled => vec![owner.charge_prefix()],
+        ChargeLocation::Subscription(child) | ChargeLocation::DeadLetter(child) => vec![
+            owner.charge_location_prefix(&ChargeLocation::Subscription(child.clone())),
+            owner.charge_location_prefix(&ChargeLocation::DeadLetter(child.clone())),
+        ],
+    };
+    for prefix in prefixes {
+        if store
+            .scan_keys(&prefix, removed.len() + 1)?
+            .iter()
+            .any(|key| !removed.contains(key.as_slice()))
+        {
+            return Err(Error::CorruptRecord.into());
+        }
+    }
     Ok(())
 }
 
@@ -82,6 +158,7 @@ fn endpoint(
     store: &impl StateStore,
     owner: &TopicOwner,
     id: &ChargeId,
+    retiring: Option<bool>,
 ) -> Result<(EntityPath, Option<NonZeroU64>), TopicLedgerError> {
     let (child, shadow) = match id.location() {
         ChargeLocation::Scheduled => return Ok((owner.topic.clone(), None)),
@@ -95,7 +172,12 @@ fn endpoint(
     let head = store
         .get(&keys::entity_metadata(&owner.namespace, &backing))?
         .ok_or(Error::CorruptRecord)?;
-    let generation = decode_catalog_owner(&head, EntityBindingKind::Subscription)?;
+    let (kind, generation, retired) = decode_catalog_head(&head)?;
+    if kind != EntityBindingKind::Subscription
+        || retiring.is_some_and(|expected| retired != expected)
+    {
+        return Err(Error::CorruptRecord.into());
+    }
     let generation = NonZeroU64::new(generation).ok_or(Error::CorruptRecord)?;
     let endpoint = if shadow {
         backing
@@ -108,6 +190,24 @@ fn endpoint(
 }
 
 impl TopicOwner {
+    /// Keep each charged primary and its indexes in one bounded cleanup
+    /// page. A scanned index without a selected primary is an orphan.
+    pub(crate) fn retirement_indexes(
+        &self,
+        store: &impl StateStore,
+        key: &[u8],
+    ) -> Result<Vec<Vec<u8>>, TopicLedgerError> {
+        let Some(row) = self.physical_charge_row(key, &[])? else {
+            return Ok(Vec::new());
+        };
+        let Some(keys::StateKey::Message(_, endpoint, _)) = keys::state_parts(key) else {
+            return Err(Error::CorruptRecord.into());
+        };
+        let raw = store.get(key)?.ok_or(Error::CorruptRecord)?;
+        let record = canonical_message(&row.id, &raw)?;
+        Ok(companions(self, &row.id, &endpoint, &record)?)
+    }
+
     /// The planner may derive a correct companion key from the primary even
     /// when it selected a different, corrupt index. Compare the row it used.
     pub(crate) fn validate_selected_index(

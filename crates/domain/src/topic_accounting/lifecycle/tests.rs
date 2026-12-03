@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+mod retirement;
+
 use super::*;
 use crate::{
     CommandKind as C, CommandOutcome as O, DEFAULT_RULE_NAME, LockToken, MAX_TOPIC_SUBSCRIPTIONS,
@@ -105,6 +107,16 @@ fn oracle(ledger: &TopicLedger) -> Result<BTreeMap<(String, u64), u64>> {
     // Enumerate persisted physical key/value lengths independently, without
     // the writer's row classifier, group planner or footprint calculator.
     let snapshot = ledger.snapshot()?;
+    let generation = |path: &EntityPath| -> Result<NonZeroU64> {
+        let key = keys::entity_metadata(&ledger.owner.namespace, path);
+        let entries = snapshot.entries();
+        let index = entries
+            .binary_search_by(|(candidate, _)| candidate.cmp(&key))
+            .unwrap();
+        let (kind, generation, _) = decode_catalog_head(&entries[index].1)?;
+        assert_eq!(kind, EntityBindingKind::Subscription);
+        Ok(NonZeroU64::new(generation).unwrap())
+    };
     let mut raw_groups = BTreeMap::<(String, u64), u64>::new();
     let mut charges = BTreeMap::new();
     for (key, value) in snapshot.entries() {
@@ -120,14 +132,15 @@ fn oracle(ledger: &TopicLedger) -> Result<BTreeMap<(String, u64), u64>> {
                 let id = ledger.owner.parse_charge_key(key)?;
                 let (path, generation) = match id.location() {
                     ChargeLocation::Scheduled => (ledger.owner.topic.clone(), None),
-                    ChargeLocation::Subscription(name) => (
-                        ledger.owner.topic.subscription(name)?,
-                        Some(NonZeroU64::MIN),
-                    ),
-                    ChargeLocation::DeadLetter(name) => (
-                        ledger.owner.topic.subscription(name)?.dead_letter_queue()?,
-                        Some(NonZeroU64::MIN),
-                    ),
+                    ChargeLocation::Subscription(name) => {
+                        let backing = ledger.owner.topic.subscription(name)?;
+                        let generation = generation(&backing)?;
+                        (backing, Some(generation))
+                    }
+                    ChargeLocation::DeadLetter(name) => {
+                        let backing = ledger.owner.topic.subscription(name)?;
+                        (backing.dead_letter_queue()?, Some(generation(&backing)?))
+                    }
                 };
                 let charge = TopicCharge::decode(&ledger.owner, &id, generation, value)?;
                 assert!(
@@ -336,17 +349,15 @@ fn lifecycle(durable: bool) -> Result {
     );
     assert_eq!(oracle(&ledger)?.len(), 1);
     let before = ledger.snapshot()?;
-    let parent_binding = ledger.bind(&parent)?;
     assert!(matches!(
-        ledger.apply_bound(&BoundCommand::new(
-            parent_binding,
-            Command::new(
-                ledger.owner.namespace.clone(),
-                parent.clone(),
-                Timestamp::from_millis(37),
-                C::BeginEntityRetirement,
-            )
-        )),
+        run(
+            &mut ledger,
+            &parent,
+            37,
+            C::CreateQueue {
+                config: crate::QueueConfig::default()
+            }
+        ),
         Err(TopicLedgerError::UnsupportedCommand)
     ));
     assert_eq!(ledger.snapshot()?, before);
@@ -484,18 +495,15 @@ fn seed(ledger: &mut TopicLedger, batch: WriteBatch) -> Result {
     Ok(())
 }
 
-fn full_topology(durable: bool) -> Result {
-    let (mut ledger, _directory) = ledger(durable)?;
-    topic(&mut ledger, false)?;
-    let first = child(&mut ledger, "s0000", SubscriptionConfig::default())?;
+fn seed_topology(ledger: &mut TopicLedger, first: &EntityPath) -> Result {
     let n = ledger.owner.namespace.clone();
     let parent = ledger.owner.topic.clone();
     let value = |key: Vec<u8>| ledger.store.get(&key).unwrap().unwrap();
-    let config = value(keys::queue_config(&n, &first));
+    let config = value(keys::queue_config(&n, first));
     let shadow = value(keys::queue_config(&n, &first.dead_letter_queue()?));
-    let head = value(keys::entity_metadata(&n, &first));
+    let head = value(keys::entity_metadata(&n, first));
     let default = RuleName::new(DEFAULT_RULE_NAME)?;
-    let rule = value(keys::subscription_rule(&n, &first, &default));
+    let rule = value(keys::subscription_rule(&n, first, &default));
     // Clone exact ordinary creation bytes to populate the full supported
     // catalog in one fixture batch. The actual planner validates and fans
     // out through all 2,000 membership, backing, shadow, head and rule rows.
@@ -515,7 +523,15 @@ fn full_topology(durable: bool) -> Result {
         batch.push_put(keys::entity_metadata(&n, &path), head.clone());
         batch.push_put(keys::subscription_rule(&n, &path, &default), rule.clone());
     }
-    seed(&mut ledger, batch)?;
+    seed(ledger, batch)
+}
+
+fn full_topology(durable: bool) -> Result {
+    let (mut ledger, _directory) = ledger(durable)?;
+    topic(&mut ledger, false)?;
+    let first = child(&mut ledger, "s0000", SubscriptionConfig::default())?;
+    seed_topology(&mut ledger, &first)?;
+    let parent = ledger.owner.topic.clone();
     let O::Published { subscriptions, .. } = run(&mut ledger, &parent, 3, raw("all", None, None))?
     else {
         panic!("expected a topic publish")
@@ -784,6 +800,7 @@ fn activation_stages_the_physical_rows_and_ledger_in_one_batch() -> Result {
         &ledger.store,
         &ledger.owner,
         ledger.usage()?,
+        false,
         false,
         &mut batch,
     )?;
