@@ -10,6 +10,10 @@ operate on its live generation through the serialized broker owner.
   `RuleDescription`. The name in XML must identify the same rule as the
   path. A successful insert returns 201 and a rule entry; an existing name
   returns 409. Conditions and replacement are not supported.
+  Named Rule Create also accepts `application/atom+xml;type=entry` with
+  optional UTF-8 charset, including the pinned Sift media declaration.
+  This only selects media admission: XML declarations and `EmptyRuleAction`
+  remain outside the supported Rule Create XML subset.
 - Delete: bodyless `DELETE` at the same address and API versions. An
   empty 200 acknowledges the committed removal. Missing subscriptions and
   rules return 404.

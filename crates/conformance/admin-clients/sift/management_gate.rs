@@ -165,16 +165,26 @@ fn check<T>(
 }
 
 macro_rules! observe {
-    ($mismatches:ident, $operation:literal, $call:expr, $expected:pat) => {{
+    ($mismatches:expr, $operation:literal, $call:expr, $expected:pat) => {{
         let result = $call.await;
         let expected = matches!(result, $expected);
-        check($operation, result, expected, &mut $mismatches);
+        check($operation, result, expected, $mismatches);
     }};
 }
 
 #[tokio::test]
 #[ignore = "requires the task-owned Switchyard HTTPS listener and identity"]
 async fn actual_management_client() {
+    exercise(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the task-owned Switchyard HTTPS listener and identity"]
+async fn actual_rule_create_media_type() {
+    exercise(true).await;
+}
+
+async fn exercise(create_only: bool) {
     let base = Url::parse(&env::var("SWITCHYARD_SIFT_ENDPOINT").unwrap()).unwrap();
     assert_eq!(base.scheme(), "https");
     assert_eq!(base.host_str(), Some("localhost"));
@@ -240,6 +250,72 @@ async fn actual_management_client() {
     };
 
     let mut mismatches = Vec::new();
+    if !create_only {
+        observe_management_routes(&client, &member, &mut mismatches).await;
+    }
+    let new_rule = RuleProperties {
+        topic: TOPIC.into(),
+        subscription: MEMBER.into(),
+        name: "new-rule".into(),
+        filter: RuleFilter::True,
+        action: None,
+    };
+    // Use the pinned serializer only to identify the stock request shape.
+    // The public method below independently constructs and sends the PUT.
+    let pinned_body = crate::write::rule_body(&new_rule);
+    let create = member.create_rule(&new_rule).await;
+    // The rule adapter emits this XML error; earlier route and header
+    // validation use the generic HTTPS response, also with status 400.
+    let reached_rule_decoder = matches!(
+        &create,
+        Err(MgmtError::BadRequest { detail })
+            if detail == "<Error><Code>400</Code><Detail>invalid rule request</Detail></Error>"
+    );
+    check("create-rule", create, reached_rule_decoder, &mut mismatches);
+
+    let trace = trace.0.lock().unwrap();
+    let responses = RESPONSES.with_borrow_mut(|responses| responses.take().unwrap());
+    assert_eq!(trace.len(), responses.len());
+    let targets: Vec<_> = trace
+        .iter()
+        .zip(responses)
+        .map(|((method, url), (response_url, status))| {
+            let url = Url::parse(url).unwrap();
+            assert_eq!(url, response_url);
+            assert_eq!(url.origin(), base.origin());
+            (
+                method,
+                format!("{}?{}", url.path(), url.query().unwrap()),
+                status,
+            )
+        })
+        .collect();
+    println!(
+        "SWITCHYARD_SIFT_OBSERVATION {}",
+        serde_json::json!({
+            "schema": 1,
+            "nonce": nonce,
+            "source": SOURCE,
+            "version": env!("CARGO_PKG_VERSION"),
+            "stock_loopback": "constructor-refused",
+            "requests": targets,
+            "pinned_create_content_type": super::ATOM_CONTENT_TYPE,
+            "pinned_create_xml_declaration": pinned_body.starts_with("<?xml version=\"1.0\" encoding=\"utf-8\"?>"),
+            "pinned_create_empty_rule_action": pinned_body.contains("i:type=\"EmptyRuleAction\""),
+            "create_reached_rule_decoder": reached_rule_decoder,
+        })
+    );
+    assert!(
+        mismatches.is_empty(),
+        "unexpected Sift results: {mismatches:?}"
+    );
+}
+
+async fn observe_management_routes(
+    client: &ManagementClient,
+    member: &ManagementClient,
+    mismatches: &mut Vec<&'static str>,
+) {
     // An unrelated discovery refusal cannot prevent the actual Delete from
     // being attempted. Retain every mismatch and fail the test at the end.
     observe!(
@@ -295,51 +371,5 @@ async fn actual_management_client() {
         "list-rules",
         member.list_rules(TOPIC, MEMBER),
         Err(MgmtError::BadRequest { .. })
-    );
-    let new_rule = RuleProperties {
-        topic: TOPIC.into(),
-        subscription: MEMBER.into(),
-        name: "new-rule".into(),
-        filter: RuleFilter::True,
-        action: None,
-    };
-    observe!(
-        mismatches,
-        "create-rule",
-        member.create_rule(&new_rule),
-        Err(MgmtError::Server { status: 415, .. })
-    );
-    assert!(
-        mismatches.is_empty(),
-        "unexpected Sift results: {mismatches:?}"
-    );
-
-    let trace = trace.0.lock().unwrap();
-    let responses = RESPONSES.with_borrow_mut(|responses| responses.take().unwrap());
-    assert_eq!(trace.len(), responses.len());
-    let targets: Vec<_> = trace
-        .iter()
-        .zip(responses)
-        .map(|((method, url), (response_url, status))| {
-            let url = Url::parse(url).unwrap();
-            assert_eq!(url, response_url);
-            assert_eq!(url.origin(), base.origin());
-            (
-                method,
-                format!("{}?{}", url.path(), url.query().unwrap()),
-                status,
-            )
-        })
-        .collect();
-    println!(
-        "SWITCHYARD_SIFT_OBSERVATION {}",
-        serde_json::json!({
-            "schema": 1,
-            "nonce": nonce,
-            "source": SOURCE,
-            "version": env!("CARGO_PKG_VERSION"),
-            "stock_loopback": "constructor-refused",
-            "requests": targets,
-        })
     );
 }
