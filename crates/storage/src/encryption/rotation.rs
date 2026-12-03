@@ -287,6 +287,15 @@ impl FixtureStore {
         Ok(self.control()?.active)
     }
 
+    /// Check read-only whether this recovered store has room for a writer.
+    pub fn check_rotation_activation(&self) -> Result<(), Error> {
+        self.control()?;
+        if self.writer.is_some() {
+            return Err(Error::Address);
+        }
+        self.require_epoch_capacity()
+    }
+
     fn native(&self) -> Result<&FjallStore, Error> {
         match &self.backend {
             Backend::Fjall(native) => Ok(native),
@@ -325,10 +334,15 @@ impl FixtureStore {
         self.publish_epoch(next, wrapping)
     }
 
-    fn publish_epoch(&mut self, control: Control, wrapping: &WrappingKey) -> Result<(), Error> {
+    fn require_epoch_capacity(&self) -> Result<(), Error> {
         if self.historical.len() + usize::from(self.writer.is_some()) >= MAX_EPOCHS {
             return Err(Error::Limit);
         }
+        Ok(())
+    }
+
+    fn publish_epoch(&mut self, control: Control, wrapping: &WrappingKey) -> Result<(), Error> {
+        self.require_epoch_capacity()?;
         let (epoch, wrapped) = wrapping.new_epoch(&self.scope, |reference| {
             self.historical.contains_key(&reference)
                 || self

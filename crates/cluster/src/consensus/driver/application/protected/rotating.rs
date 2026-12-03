@@ -1,0 +1,137 @@
+//! The separate rotating retained profile uses the same application owner
+//! and listeners. A stopped voter can rewrite ciphertext without a live driver.
+
+use storage::encryption::RewritePage;
+
+use super::*;
+
+/// The authorized active version and local registry for one rotating voter.
+/// A reopen checks this version against the authenticated on-disk control.
+pub struct RotatingVoterStore<'a> {
+    pub path: &'a Path,
+    pub active: u64,
+    pub keys: &'a (dyn FixtureKeyProvider + Sync),
+    pub index: Arc<IndexSecret>,
+}
+
+pub(super) struct KeyRegistry<'a> {
+    pub(super) active: u64,
+    keys: &'a (dyn FixtureKeyProvider + Sync),
+}
+
+impl FixtureKeyProvider for KeyRegistry<'_> {
+    fn key(&self, version: u64) -> Option<&WrappingKey> {
+        self.keys.key(version)
+    }
+}
+
+impl<'a> From<RotatingVoterStore<'a>> for StoreInput<'a> {
+    fn from(input: RotatingVoterStore<'a>) -> Self {
+        Self {
+            path: input.path,
+            index: input.index,
+            wrapping: StoreWrapping::Rotating(KeyRegistry {
+                active: input.active,
+                keys: input.keys,
+            }),
+        }
+    }
+}
+
+/// Open the rotating loopback profile. `fresh` bootstraps empty stores only.
+/// On reopen, retained images and keys validate read-only, then all three
+/// peers authenticate matching index epochs and persisted active wrapping
+/// versions before any activation.
+pub async fn bind_rotating_group(
+    identity: ConsensusIdentity,
+    entity: EntityPath,
+    stores: [RotatingVoterStore<'_>; 3],
+    keys: GroupKeys,
+    fresh: bool,
+) -> Result<[(ProtectedRaftPeer, ApplicationHandle); 3], DriverError> {
+    if fresh && stores.iter().any(|store| store.active != stores[0].active) {
+        return Err(TransportError::ProtectedPeer.into());
+    }
+    bind(
+        identity,
+        entity,
+        stores.map(Into::into),
+        keys,
+        fresh,
+        StoreProfile::Rotating,
+    )
+    .await
+}
+
+/// Maintenance capability for one voter of a fully stopped group. Holds
+/// exclusive ownership of all three Fjall stores until maintenance ends.
+pub struct StoppedRotatingVoter<'a> {
+    storage: Arc<Mutex<FixtureStore>>,
+    authority: LocalApplicationIndex,
+    keys: KeyRegistry<'a>,
+    _other_voters: Vec<Arc<Mutex<FixtureStore>>>,
+}
+
+impl<'a> StoppedRotatingVoter<'a> {
+    pub fn reopen(
+        identity: &ConsensusIdentity,
+        entity: &EntityPath,
+        local: u64,
+        stores: [RotatingVoterStore<'a>; 3],
+    ) -> Result<Self, ApplicationError> {
+        let voters = identity.voters();
+        let selected = voters.iter().position(|voter| voter.id == local).ok_or(
+            crate::consensus::ConsensusError::Identity("local ID is not a configured voter"),
+        )?;
+        let authority = LocalApplicationIndex::new(
+            identity.namespace().clone(),
+            entity.clone(),
+            stores[selected].index.clone(),
+        )?;
+        let mut prepared = prepare_group(
+            identity,
+            entity,
+            stores.map(Into::into),
+            &options(),
+            ApplicationLimits::default(),
+            false,
+        )?;
+        let target = prepared.remove(selected);
+        let StoreWrapping::Rotating(keys) = target.wrapping else {
+            return Err(ApplicationError::Corrupt("expected rotating store"));
+        };
+        let owner = Self {
+            storage: target.physical,
+            authority,
+            keys,
+            _other_voters: prepared.into_iter().map(|voter| voter.physical).collect(),
+        };
+        owner
+            .storage
+            .lock()
+            .map_err(|_| storage::StorageError::LockPoisoned)?
+            .activate_rotation(&owner.keys)
+            .map_err(FixtureError::from)?;
+        Ok(owner)
+    }
+
+    pub fn rotate_to(&mut self, active: u64) -> Result<(), ApplicationError> {
+        self.storage
+            .lock()
+            .map_err(|_| storage::StorageError::LockPoisoned)?
+            .rotate_to(&self.keys, active)
+            .map_err(FixtureError::from)?;
+        Ok(())
+    }
+
+    /// Rewrite at most one bounded page. A resumed scan can start at `b""`;
+    /// rows already on the active version are authenticated and skipped.
+    pub fn rewrite_page(&mut self, cursor: &[u8]) -> Result<RewritePage, ApplicationError> {
+        Ok(self
+            .storage
+            .lock()
+            .map_err(|_| storage::StorageError::LockPoisoned)?
+            .rewrite_page(cursor, |address| self.authority.address(address))
+            .map_err(FixtureError::from)?)
+    }
+}
