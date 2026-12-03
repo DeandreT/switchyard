@@ -15,7 +15,7 @@ use server::{Broker, BrokerHandle, LocalProposer, ManualClock, classify_admin_er
 use sha2::{Digest, Sha256};
 use storage::StateStore;
 use testkit::{DurableProvider, StoreProvider};
-use tokio::{net::TcpListener, process::Command, time::timeout};
+use tokio::{io::AsyncReadExt, net::TcpListener, process::Command, time::timeout};
 
 #[allow(dead_code)]
 mod admin_tls;
@@ -27,6 +27,53 @@ const SELECTOR: &str = "client::switchyard_management_gate::actual_management_cl
 const CHILD_LIMIT: Duration = Duration::from_secs(40);
 const GET: &str = "?api-version=2021-05";
 const LIST: &str = "?api-version=2021-05&%24skip=0&%24top=100";
+
+struct ChildReceipt {
+    exit: Option<i32>,
+    stdout: Vec<u8>,
+    failure: Option<String>,
+}
+
+async fn run_sift(command: &mut Command) -> ChildReceipt {
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return ChildReceipt {
+                exit: None,
+                stdout: Vec::new(),
+                failure: Some(format!("spawn failed: {error}")),
+            };
+        }
+    };
+    let mut output = Vec::new();
+    let mut stdout = child.stdout.take().expect("piped Sift stdout");
+    let result = timeout(CHILD_LIMIT, async {
+        let (status, _) = tokio::try_join!(child.wait(), stdout.read_to_end(&mut output))?;
+        Ok::<_, std::io::Error>(status.code())
+    })
+    .await;
+    let (exit, failure) = match result {
+        Ok(Ok(exit)) => (exit, None),
+        result => {
+            let reason = match result {
+                Ok(Err(error)) => format!("wait or stdout failed: {error}"),
+                Err(_) => "40-second child deadline expired".into(),
+                Ok(Ok(_)) => unreachable!(),
+            };
+            let kill = child.start_kill();
+            let reaped = timeout(Duration::from_secs(5), child.wait()).await;
+            (
+                None,
+                Some(format!("{reason}; kill: {kill:?}; reap: {reaped:?}")),
+            )
+        }
+    };
+    ChildReceipt {
+        exit,
+        stdout: output,
+        failure,
+    }
+}
 
 fn digest(path: &Path) -> String {
     format!("{:x}", Sha256::digest(std::fs::read(path).unwrap()))
@@ -189,11 +236,11 @@ async fn pinned_sift_management_uses_real_https_routes() {
                 "target": "/$namespaceinfo?api-version=2021-05", "status": control_status,
             })
         );
-        let output = timeout(
-            CHILD_LIMIT,
+        let output = run_sift(
             Command::new(&binary)
                 .args([SELECTOR, "--ignored", "--exact", "--nocapture"])
                 .stdin(Stdio::null())
+                .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
                 .kill_on_drop(true)
                 .env_clear()
@@ -204,8 +251,7 @@ async fn pinned_sift_management_uses_real_https_routes() {
                     "SWITCHYARD_SIFT_MEMBER",
                     admin_tls::sign(admin_tls::claims("member")),
                 )
-                .env("SWITCHYARD_SIFT_NONCE", &nonce)
-                .output(),
+                .env("SWITCHYARD_SIFT_NONCE", &nonce),
         )
         .await;
         retire.request();
@@ -213,11 +259,9 @@ async fn pinned_sift_management_uses_real_https_routes() {
     };
     let (_, (control_status, output)) = tokio::join!(listener.serve(), run);
     timeout(CHILD_LIMIT, listener.finish()).await.unwrap();
-    assert!(listener.take_failure().is_none());
-    let output = output.expect("pinned Sift timed out").unwrap();
-    let stdout = String::from_utf8(output.stdout).unwrap();
+    let listener_failure = listener.take_failure();
+    let stdout = String::from_utf8_lossy(&output.stdout);
     print!("{stdout}");
-    eprint!("{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!(digest(&binary), sha256);
     drop(broker);
     drop(db);
@@ -238,11 +282,13 @@ async fn pinned_sift_management_uses_real_https_routes() {
         "SWITCHYARD_SIFT_REOPEN {}",
         serde_json::json!({
             "nonce": nonce, "catalog_effect": catalog_effect, "sibling_present": sibling_present,
-            "child_exit": output.status.code(),
+            "child_exit": output.exit, "child_failure": output.failure,
         })
     );
+    assert!(listener_failure.is_none(), "{listener_failure:?}");
     assert_eq!(control_status, Some(501));
-    assert_eq!(output.status.code(), Some(0));
+    assert!(output.failure.is_none(), "{:?}", output.failure);
+    assert_eq!(output.exit, Some(0));
     assert!(stdout.contains("test result: ok. 1 passed; 0 failed;"));
     let mut observations = stdout.lines().filter_map(|line| {
         line.split_once("SWITCHYARD_SIFT_OBSERVATION ")
@@ -301,7 +347,7 @@ async fn pinned_sift_management_uses_real_https_routes() {
         "SWITCHYARD_SIFT_CUSTODY {}",
         serde_json::json!({
             "schema": 1, "nonce": nonce, "source": SIFT_SOURCE, "binary": binary,
-            "sha256": sha256, "exit": output.status.code(), "durable_effect": "exact rule removed",
+            "sha256": sha256, "exit": output.exit, "durable_effect": "exact rule removed",
         })
     );
 }

@@ -27,7 +27,8 @@ inventory, tool exits, nonce-linked client request targets and results, and
 the durable-state witness. A separate Rust TLS control checks the same
 listener and fixture credential before the Sift child. Sift emits request
 preparation, received peer/status and typed results as they happen. Its
-named Delete is attempted before the discovery/refusal checks. A successful
-run qualifies this management-library
-test executable on the selected Switchyard revision. It does not qualify the
+named Delete is attempted before the discovery/refusal checks. The listener
+drains and the store is checked after a normal child exit or a watchdog
+timeout. A successful run qualifies this management-library test executable
+on the selected Switchyard revision. It does not qualify the
 desktop startup, a cloud account, ARM, SAS, or AMQP data operations.
