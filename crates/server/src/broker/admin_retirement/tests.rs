@@ -229,7 +229,7 @@ async fn fjall_owner_keeps_custody_after_request_loss_and_reopen() {
 }
 
 #[test]
-fn cleanup_completes_selected_and_pre_cursor_jobs_during_new_arrivals() {
+fn cleanup_completes_selected_pre_cursor_and_forward_jobs_during_new_arrivals() {
     let ns = NamespaceName::new("tenant").unwrap();
     let original = EntityPath::new("orders").unwrap();
     let proposer = LocalProposer::new(
@@ -291,12 +291,34 @@ fn cleanup_completes_selected_and_pre_cursor_jobs_during_new_arrivals() {
         begin(&proposer, behind_binding.clone()),
         Ok(RetirementStart::Hidden(_)),
     ));
+    let forward = EntityPath::new(format!("z-{:03}", FORWARD_JOBS_PER_REVISIT - 1)).unwrap();
+    let forward_binding = create(&forward);
+    proposer
+        .propose(
+            &ns,
+            &forward,
+            CommandKind::SendBatch {
+                messages: (0..40)
+                    .map(|index| MessageInput {
+                        message_id: format!("forward-{index}"),
+                        ..Default::default()
+                    })
+                    .collect(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        begin(&proposer, forward_binding.clone()),
+        Ok(RetirementStart::Hidden(_)),
+    ));
     for index in 0..FORWARD_JOBS_PER_REVISIT + 3 {
         let path = EntityPath::new(format!("z-{index:03}")).unwrap();
-        assert!(matches!(
-            begin(&proposer, create(&path)),
-            Ok(RetirementStart::Hidden(_)),
-        ));
+        if path != forward {
+            assert!(matches!(
+                begin(&proposer, create(&path)),
+                Ok(RetirementStart::Hidden(_)),
+            ));
+        }
         assert!(page(&proposer, &ns, &mut scan).unwrap());
         // New work keeps the suffix nonempty, including on the revisit turn.
         assert!(machine.retirement_generation(&ns, &path).unwrap().is_some());
@@ -306,12 +328,27 @@ fn cleanup_completes_selected_and_pre_cursor_jobs_during_new_arrivals() {
         }
     }
     assert!(machine.retirement_complete(&behind_binding).unwrap());
+    assert!(!machine.retirement_complete(&forward_binding).unwrap());
 
-    // Crossing the fixed revisit endpoint returns to the forward sweep.
-    assert!(page(&proposer, &ns, &mut scan).unwrap());
-    assert!(page(&proposer, &ns, &mut scan).unwrap());
-    let resumed = EntityPath::new(format!("z-{:03}", FORWARD_JOBS_PER_REVISIT - 1)).unwrap();
-    assert_eq!(machine.retirement_generation(&ns, &resumed).unwrap(), None);
+    // Keep adding jobs ahead of the revisit cursor but below its saved end.
+    // The forward job needs two pages and must finish before that range drains.
+    for index in 0..4 {
+        let path = EntityPath::new(format!("b-{index:03}")).unwrap();
+        assert!(matches!(
+            begin(&proposer, create(&path)),
+            Ok(RetirementStart::Hidden(_)),
+        ));
+        assert!(page(&proposer, &ns, &mut scan).unwrap());
+        assert!(machine.retirement_generation(&ns, &path).unwrap().is_some());
+        if index == 0 {
+            assert!(!machine.retirement_complete(&forward_binding).unwrap());
+            let ready = machine.ready_sequences(&ns, &forward, 40).unwrap();
+            assert!(!ready.is_empty() && ready.len() < 40);
+        }
+    }
+    assert!(machine.retirement_complete(&forward_binding).unwrap());
+    let visited = EntityPath::new("b-001").unwrap();
+    assert_eq!(machine.retirement_generation(&ns, &visited).unwrap(), None);
 }
 
 #[tokio::test]

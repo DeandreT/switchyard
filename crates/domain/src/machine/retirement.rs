@@ -30,7 +30,7 @@ pub(crate) fn is_retirement_path(path: &EntityPath) -> bool {
 }
 
 /// An exclusive bookmark in the persisted retirement job index.
-#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct RetirementCursor(Vec<u8>);
 
 impl RetirementCursor {

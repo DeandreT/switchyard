@@ -99,9 +99,15 @@ pub(super) struct Cleanup {
 
 #[derive(Default)]
 pub(super) struct CleanupScan {
-    position: CleanupPosition,
-    revisit_end: Option<RetirementCursor>,
+    forward: CleanupPosition,
+    revisit: Option<Revisit>,
     forward_jobs: usize,
+}
+
+struct Revisit {
+    end: RetirementCursor,
+    position: CleanupPosition,
+    next_turn: bool,
 }
 
 #[derive(Default)]
@@ -206,40 +212,64 @@ pub(super) fn page<S: StateStore, C: Clock>(
     scan: &mut CleanupScan,
 ) -> Result<bool, RetirementError> {
     let machine = proposer.machine();
-    let cursor = match std::mem::take(&mut scan.position) {
+    if scan.revisit.is_none()
+        && scan.forward_jobs == FORWARD_JOBS_PER_REVISIT
+        && let CleanupPosition::After(end) = &scan.forward
+    {
+        scan.revisit = Some(Revisit {
+            end: end.clone(),
+            position: CleanupPosition::Start,
+            next_turn: true,
+        });
+        scan.forward_jobs = 0;
+    }
+    // A fixed key bounds the revisit range, but new jobs within it can still
+    // extend the work. Reserve every other turn for the forward cursor.
+    let revisiting = scan.revisit.is_some();
+    let (position, end) = match scan.revisit.as_mut() {
+        Some(revisit) if revisit.next_turn => {
+            revisit.next_turn = false;
+            (&mut revisit.position, Some(&revisit.end))
+        }
+        Some(revisit) => {
+            revisit.next_turn = true;
+            (&mut scan.forward, None)
+        }
+        None => (&mut scan.forward, None),
+    };
+    let cursor = match std::mem::take(position) {
         CleanupPosition::Resume(cursor) => cursor,
-        position => {
-            let mut after = match position {
+        previous => {
+            let after = match &previous {
                 CleanupPosition::After(cursor) => Some(cursor),
                 _ => None,
             };
-            // Periodically revisit the prefix behind the forward cursor. Its
-            // saved endpoint keeps later arrivals from extending the revisit,
-            // and lets the next forward turn keep moving past that endpoint.
-            if scan.forward_jobs == FORWARD_JOBS_PER_REVISIT {
-                scan.revisit_end = after.take();
-                scan.forward_jobs = 0;
-            }
-            let next = match machine.next_retirement(namespace, after.as_ref()) {
+            let next = match machine.next_retirement(namespace, after) {
                 Ok(next) => next,
                 Err(error) => {
-                    scan.position = after.map_or(CleanupPosition::Start, CleanupPosition::After);
+                    *position = previous;
                     return Err(ProposeError::from(error).into());
                 }
             };
-            if let Some(end) = scan.revisit_end.take() {
-                if next.as_ref().is_none_or(|cursor| cursor > &end) {
-                    scan.position = CleanupPosition::After(end);
-                    return Ok(true);
-                }
-                scan.revisit_end = Some(end);
-            } else if next.is_some() {
-                scan.forward_jobs += 1;
+            if let Some(end) = end
+                && next.as_ref().is_none_or(|cursor| cursor > end)
+            {
+                scan.revisit = None;
+                return Ok(true);
             }
             let Some(cursor) = next else {
+                if revisiting {
+                    // Keep the forward cursor at the end until the prefix
+                    // revisit has finished; don't scan the same keys twice.
+                    *position = previous;
+                    return Ok(true);
+                }
                 scan.forward_jobs = 0;
                 return Ok(after.is_some());
             };
+            if !revisiting {
+                scan.forward_jobs += 1;
+            }
             cursor
         }
     };
@@ -258,9 +288,9 @@ pub(super) fn page<S: StateStore, C: Clock>(
             outcome => Err(unexpected(&outcome)),
         }
     })();
-    // Once selected, a hidden owner has a fixed backlog. Finish it one page
-    // per turn so new keys cannot displace it. Failure still advances the scan.
-    scan.position = match progress {
+    // Each cursor resumes its selected job on its next turn until complete.
+    // A failing job still advances that cursor.
+    *position = match progress {
         Ok(false) => CleanupPosition::Resume(cursor),
         _ => CleanupPosition::After(cursor),
     };
