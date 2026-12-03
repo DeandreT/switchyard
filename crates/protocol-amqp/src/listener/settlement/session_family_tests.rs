@@ -26,8 +26,8 @@ async fn actual_session_adopts_all_six_leaf_kinds_and_services_survive_until_pro
     for mode in [ReceiverSettleMode::First, ReceiverSettleMode::Second] {
         let actor = Actor::new(false, false);
         let (mut wire, session) = AdmissionWire::new().await;
-        let mut ended = Box::pin(session.on_end_owned());
-        let mut old_incarnation = Box::pin(session.on_end_owned());
+        let mut ended = std::pin::pin!(session.on_end_owned());
+        let mut old_incarnation = std::pin::pin!(session.on_end_owned());
         let authorization = authorization();
         let management = ConnectionManagement::new();
         let notice = ConnectionRetirementRequest::capture(&wire.connection);
@@ -89,7 +89,7 @@ async fn actual_session_processed_end_keeps_send_and_batch_originals_through_can
             for after in [false, true] {
                 let mut actor = Actor::new(durable, false);
                 let (mut wire, session) = AdmissionWire::new().await;
-                let mut ended = Box::pin(session.on_end_owned());
+                let mut ended = std::pin::pin!(session.on_end_owned());
                 let notice = ConnectionRetirementRequest::capture(&wire.connection);
                 let mut custody = SessionCustody::new(session, Some(notice.clone()));
                 let observer = AdoptionObserver::new(false);
@@ -246,7 +246,7 @@ async fn actual_session_processed_end_joins_complete_before_one_captured_release
                     let id = SessionId::new("family-session").unwrap();
                     let sequence = actor.send("family-complete", Some(id.clone()));
                     let (mut wire, session) = AdmissionWire::new().await;
-                    let mut ended = Box::pin(session.on_end_owned());
+                    let mut ended = std::pin::pin!(session.on_end_owned());
                     let notice = ConnectionRetirementRequest::capture(&wire.connection);
                     let management = ConnectionManagement::new();
                     let mut custody = SessionCustody::new(session, Some(notice.clone()));
@@ -318,7 +318,7 @@ async fn actual_session_processed_end_joins_complete_before_one_captured_release
                     drop(original);
                     custody.record_primary(primary);
                     for _ in 0..2 {
-                        let mut finish = Box::pin(custody.finish());
+                        let mut finish = std::pin::pin!(custody.finish());
                         pending_once(finish.as_mut()).await;
                     }
                     assert_eq!(actor.complete_count(), 1);
@@ -344,7 +344,7 @@ async fn actual_session_processed_end_joins_complete_before_one_captured_release
                         0
                     );
                     for _ in 0..2 {
-                        let mut finish = Box::pin(custody.finish());
+                        let mut finish = std::pin::pin!(custody.finish());
                         pending_once(finish.as_mut()).await;
                     }
                     actor
@@ -359,7 +359,7 @@ async fn actual_session_processed_end_joins_complete_before_one_captured_release
                         actor.gate.reached(true).await;
                     }
                     for _ in 0..2 {
-                        let mut finish = Box::pin(custody.finish());
+                        let mut finish = std::pin::pin!(custody.finish());
                         pending_once(finish.as_mut()).await;
                     }
                     assert_eq!(
@@ -376,7 +376,7 @@ async fn actual_session_processed_end_joins_complete_before_one_captured_release
                     })
                     .await;
                     for _ in 0..2 {
-                        let mut finish = Box::pin(custody.finish());
+                        let mut finish = std::pin::pin!(custody.finish());
                         pending_once(finish.as_mut()).await;
                     }
                     assert!(custody.family().finished().is_empty());
@@ -566,7 +566,7 @@ async fn actual_session_reply_cleanup_preserves_usable_same_address_replacements
     for cbs in [true, false] {
         let actor = Actor::new(false, false);
         let (mut wire, session) = AdmissionWire::new().await;
-        let mut ended = Box::pin(session.on_end_owned());
+        let mut ended = std::pin::pin!(session.on_end_owned());
         let authorization = authorization();
         let management = ConnectionManagement::new();
         let notice = ConnectionRetirementRequest::capture(&wire.connection);
@@ -621,7 +621,7 @@ async fn actual_session_reply_cleanup_preserves_usable_same_address_replacements
         custody.record_primary(primary);
         if cbs {
             for _ in 0..2 {
-                let mut finish = Box::pin(custody.finish());
+                let mut finish = std::pin::pin!(custody.finish());
                 pending_once(finish.as_mut()).await;
             }
             assert!(custody.family().finished().is_empty());
@@ -633,7 +633,7 @@ async fn actual_session_reply_cleanup_preserves_usable_same_address_replacements
         assert!(!notice.is_requested());
         // Reuse the native channel only after its End is positively processed.
         let session = wire.begin(FAMILY_CHANNEL).await;
-        let mut ended = Box::pin(session.on_end_owned());
+        let mut ended = std::pin::pin!(session.on_end_owned());
         let request = if cbs {
             Admission::CbsRequest
         } else {
@@ -678,7 +678,7 @@ async fn actual_session_refusal_remote_detach_and_retired_intake_create_no_fault
     for role in [Admission::DataSend, Admission::DataReceive] {
         let actor = Actor::new(false, false);
         let (mut wire, session) = AdmissionWire::new().await;
-        let mut ended = Box::pin(session.on_end_owned());
+        let mut ended = std::pin::pin!(session.on_end_owned());
         let notice = ConnectionRetirementRequest::capture(&wire.connection);
         let observer = AdoptionObserver::new(false);
         let original = tokio::spawn(ADOPTIONS.scope(
@@ -732,7 +732,7 @@ async fn actual_session_refusal_remote_detach_and_retired_intake_create_no_fault
     for role in ADMISSIONS {
         let actor = Actor::new(false, false);
         let (mut wire, session) = AdmissionWire::new().await;
-        let mut ended = Box::pin(session.on_end_owned());
+        let mut ended = std::pin::pin!(session.on_end_owned());
         let notice = ConnectionRetirementRequest::capture(&wire.connection);
         let observer = AdoptionObserver::new(false);
         wire.offer(role, 1, ReceiverSettleMode::First, None).await;

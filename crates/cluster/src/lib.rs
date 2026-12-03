@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+// Protected consensus tests spawn complete peers on a Tokio task set.
+#![cfg_attr(test, recursion_limit = "256")]
 
 pub mod consensus;
 #[cfg(test)]

@@ -144,9 +144,11 @@ async fn qualified_request_grant_poison_stops_actual_ack_or_reject_without_write
                 control.clone(),
             ));
             {
-                let mut original = Box::pin(custody.token.as_mut().unwrap().observe());
-                pending_once(Box::pin(tokio::task::unconstrained(original.as_mut())).as_mut())
-                    .await;
+                let mut original = std::pin::pin!(custody.token.as_mut().unwrap().observe());
+                pending_once(std::pin::pin!(tokio::task::unconstrained(
+                    original.as_mut()
+                )))
+                .await;
             }
             assert!(control.started());
             assert_eq!(grant_guard.as_ref().unwrap().as_slice(), before.as_slice());
@@ -196,7 +198,7 @@ async fn qualified_request_grant_poison_stops_actual_ack_or_reject_without_write
                 }}).await.unwrap();
             }
             {
-                let mut finish = Box::pin(custody.finish_with_retirement(Some(&notice)));
+                let mut finish = std::pin::pin!(custody.finish_with_retirement(Some(&notice)));
                 pending_once(finish.as_mut()).await;
             }
             assert!(!notice.is_requested());
@@ -348,7 +350,7 @@ async fn actual_reply_write_or_confirmation_error_notifies_before_cancelled_rout
         assert!(route.is_closed());
         assert!(wire.writes.state.lock().unwrap().held);
         {
-            let mut finish = Box::pin(custody.finish_with_retirement(Some(&notice)));
+            let mut finish = std::pin::pin!(custody.finish_with_retirement(Some(&notice)));
             pending_once(finish.as_mut()).await;
         }
         notice.request();
@@ -411,8 +413,11 @@ async fn actual_no_credit_reply_error_notifies_before_same_conditional_unregiste
         control.clone(),
     ));
     {
-        let mut original = Box::pin(custody.original.as_mut().unwrap().observe());
-        pending_once(Box::pin(tokio::task::unconstrained(original.as_mut())).as_mut()).await;
+        let mut original = std::pin::pin!(custody.original.as_mut().unwrap().observe());
+        pending_once(std::pin::pin!(tokio::task::unconstrained(
+            original.as_mut()
+        )))
+        .await;
     }
     assert!(control.started());
     wire.barrier().await;
@@ -446,7 +451,7 @@ async fn actual_no_credit_reply_error_notifies_before_same_conditional_unregiste
         .unwrap_err() as *const EngineError;
     let poll_count = polls.load(Ordering::SeqCst);
     {
-        let mut finish = Box::pin(custody.finish_with_retirement(Some(&notice)));
+        let mut finish = std::pin::pin!(custody.finish_with_retirement(Some(&notice)));
         pending_once(finish.as_mut()).await;
     }
     assert_eq!(polls.load(Ordering::SeqCst), poll_count);
@@ -548,7 +553,7 @@ async fn qualified_reply_original_poison_is_cached_before_route_wait_and_never_r
     assert!(wire.writes.state.lock().unwrap().held);
     let poll_count = polls.load(Ordering::SeqCst);
     {
-        let mut finish = Box::pin(custody.finish_with_retirement(Some(&notice)));
+        let mut finish = std::pin::pin!(custody.finish_with_retirement(Some(&notice)));
         pending_once(finish.as_mut()).await;
     }
     assert_eq!(polls.load(Ordering::SeqCst), poll_count);
@@ -676,8 +681,11 @@ async fn previously_completed_actual_errors_do_not_become_cleanup_first_notices(
             control,
         ));
         {
-            let mut original = Box::pin(custody.original.as_mut().unwrap().observe());
-            pending_once(Box::pin(tokio::task::unconstrained(original.as_mut())).as_mut()).await;
+            let mut original = std::pin::pin!(custody.original.as_mut().unwrap().observe());
+            pending_once(std::pin::pin!(tokio::task::unconstrained(
+                original.as_mut()
+            )))
+            .await;
         }
         wire.barrier().await;
         wire.detach().await;
@@ -692,7 +700,7 @@ async fn previously_completed_actual_errors_do_not_become_cleanup_first_notices(
             authorization.register_reply_route(ADDRESS.to_owned()).await;
         let route_guard = authorization.reply_route_lock().await;
         {
-            let mut finish = Box::pin(custody.finish_with_retirement(Some(&notice)));
+            let mut finish = std::pin::pin!(custody.finish_with_retirement(Some(&notice)));
             pending_once(finish.as_mut()).await;
         }
         assert!(
@@ -773,7 +781,7 @@ async fn qualified_previously_poisoned_originals_remain_terminal_without_new_not
             assert_payload(raw, &payload);
             let route_guard = authorization.reply_route_lock().await;
             {
-                let mut finish = Box::pin(custody.finish_with_retirement(Some(&notice)));
+                let mut finish = std::pin::pin!(custody.finish_with_retirement(Some(&notice)));
                 pending_once(finish.as_mut()).await;
             }
             assert!(!notice.is_requested());
@@ -1066,7 +1074,7 @@ async fn unstarted_actual_work_and_reached_reporting_only_panic_do_not_notify() 
         ))
         .catch_unwind(),
     );
-    let mut observed = Box::pin(poll_fn(|context| {
+    let mut observed = std::pin::pin!(poll_fn(|context| {
         tracing::dispatcher::with_default(&dispatch, || serving.as_mut().poll(context))
     }));
     let raw = timeout(WAIT, observed.as_mut()).await.unwrap().unwrap_err();

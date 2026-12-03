@@ -21,6 +21,8 @@ FIXTURE_SPEC.loader.exec_module(fixture)
 
 
 class HandoffTests(unittest.TestCase):
+    toolchain = {"cargo": "cargo pinned\n", "rustc": "rustc pinned\n"}
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -46,7 +48,7 @@ class HandoffTests(unittest.TestCase):
         self.addCleanup(isolated.stop)
 
     def guarded_run(self, receipt, original):
-        with patch.object(guard, "target_path", return_value=self.target), patch.object(guard.os, "sched_getaffinity", return_value={14, 15}), patch.object(guard.subprocess, "check_output", side_effect=lambda command, **kwargs: command[0] + " 1.97.1 (pinned)\n"), patch.object(guard, "original_process", side_effect=original):
+        with patch.object(guard, "target_path", return_value=self.target), patch.object(guard.os, "sched_getaffinity", return_value={14, 15}), patch.object(guard, "pinned_toolchain", return_value=self.toolchain), patch.object(guard, "original_process", side_effect=original):
             guard.run(self.root, self.target, ["cargo", "test", "--workspace"], receipt, 0, 10)
 
     def user_config(self, body):
@@ -168,6 +170,47 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(flags["environment"]["RUSTFLAGS"], "-C debuginfo=1")
         self.assertEqual(flags["environment"]["CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER"], "clang")
 
+    def test_repository_frontend_flags_are_fingerprinted_without_overriding_user_targets(self):
+        body = (Path(__file__).parents[2] / ".cargo/config.toml").read_text()
+        directory = self.root / ".cargo"
+        directory.mkdir()
+        config = directory / "config.toml"
+        config.write_text(body)
+        user_config = self.user_config('[target.x86_64-unknown-linux-gnu]\nrustflags=["-C", "link-arg=-fuse-ld=mold"]\n')
+        environment = {"CARGO_HOME": str(self.cargo_home)}
+        recorded = guard.configuration(self.root, environment)
+        self.assertEqual(recorded["files"][str(config)], guard.digest(body.encode()))
+        self.assertIn(str(user_config), recorded["user_target_settings"])
+        config.write_text(body + 'linker="cc"\n')
+        with self.assertRaisesRegex(guard.Refused, "unsupported Cargo configuration"):
+            guard.configuration(self.root, environment)
+        config.unlink()
+        ancestor = self.base / ".cargo"
+        ancestor.mkdir()
+        (ancestor / "config.toml").write_text(body)
+        with self.assertRaisesRegex(guard.Refused, "unsupported Cargo configuration"):
+            guard.configuration(self.root, environment)
+
+    def test_active_cargo_and_rustc_must_match_the_dated_pin(self):
+        pin = self.root / "rust-toolchain.toml"
+        pin.write_text('[toolchain]\nchannel="nightly"\n')
+        with self.assertRaisesRegex(guard.Refused, "dated nightly"):
+            guard.pinned_toolchain(self.root, {})
+        channel = "nightly-2026-10-01"
+        pin.write_text(f'[toolchain]\nchannel="{channel}"\n')
+        checked = []
+
+        def versions(command, **kwargs):
+            checked.append(command)
+            return self.toolchain[command[-2]]
+
+        with patch.object(guard.subprocess, "check_output", side_effect=versions):
+            self.assertEqual(guard.pinned_toolchain(self.root, {}), self.toolchain)
+        self.assertEqual(checked, [["rustup", "run", channel, "cargo", "-Vv"], ["cargo", "-Vv"], ["rustup", "run", channel, "rustc", "-Vv"], ["rustc", "-Vv"]])
+        with patch.object(guard.subprocess, "check_output", side_effect=[self.toolchain["cargo"]] * 2 + [self.toolchain["rustc"], "different rustc"]):
+            with self.assertRaisesRegex(guard.Refused, "active rustc"):
+                guard.pinned_toolchain(self.root, {})
+
     def test_wrapper_with_other_unsupported_settings_or_outside_cargo_home_still_refuses(self):
         def original(command, root, environment, directory, name, timeout):
             self.fail("refused configuration reached Cargo")
@@ -266,7 +309,7 @@ class HandoffTests(unittest.TestCase):
             guard.initialize(self.root, self.target)
         lock = self.root / "Cargo.lock"
         lock.write_text(lock.read_text() + '\n[[package]]\nname="api"\nversion="9.0.0"\n')
-        with patch.object(guard, "target_path", return_value=self.target), patch.object(guard.os, "sched_getaffinity", return_value={14, 15}), patch.object(guard.subprocess, "check_output", side_effect=["cargo 1.97.1 (pinned)\n", "rustc 1.97.1 (pinned)\n"]), patch.object(guard, "original_process") as original:
+        with patch.object(guard, "target_path", return_value=self.target), patch.object(guard.os, "sched_getaffinity", return_value={14, 15}), patch.object(guard, "pinned_toolchain", return_value=self.toolchain), patch.object(guard, "original_process") as original:
             with self.assertRaisesRegex(guard.Refused, "ambiguous locked"):
                 guard.run(self.root, self.target, ["cargo", "test", "--workspace"], self.base / "collision-receipt", 0, 10)
         original.assert_not_called()
@@ -340,7 +383,7 @@ class HandoffTests(unittest.TestCase):
             (self.target / "CACHEDIR.TAG").write_text("test double of Cargo's own cache tag\n")
             return {"command": command, "exit_code": 0}
 
-        with patch.object(guard, "target_path", return_value=self.target), patch.object(guard.os, "sched_getaffinity", return_value={14, 15}), patch.object(guard.subprocess, "check_output", side_effect=["cargo 1.97.1 (pinned)\n", "rustc 1.97.1 (pinned)\n"]), patch.object(guard, "configuration", return_value={}), patch.object(guard, "original_process", side_effect=original):
+        with patch.object(guard, "target_path", return_value=self.target), patch.object(guard.os, "sched_getaffinity", return_value={14, 15}), patch.object(guard, "pinned_toolchain", return_value=self.toolchain), patch.object(guard, "configuration", return_value={}), patch.object(guard, "original_process", side_effect=original):
             guard.run(self.root, self.target, ["cargo", "test", "--workspace"], receipt, 0, 10)
         self.assertEqual(len(commands), 1)
         self.assertEqual(commands[0][:2], ["cargo", "test"])
@@ -383,7 +426,7 @@ class HandoffTests(unittest.TestCase):
             self.target.mkdir()
             return {"command": command, "exit_code": 0}
 
-        with patch.object(guard, "target_path", return_value=self.target), patch.object(guard.os, "sched_getaffinity", return_value={14, 15}), patch.object(guard.subprocess, "check_output", side_effect=["cargo 1.97.1 (pinned)\n", "rustc 1.97.1 (pinned)\n"]), patch.object(guard, "configuration", return_value={}), patch.object(guard, "original_process", side_effect=original):
+        with patch.object(guard, "target_path", return_value=self.target), patch.object(guard.os, "sched_getaffinity", return_value={14, 15}), patch.object(guard, "pinned_toolchain", return_value=self.toolchain), patch.object(guard, "configuration", return_value={}), patch.object(guard, "original_process", side_effect=original):
             with self.assertRaisesRegex(guard.Refused, "Cargo did not create"):
                 guard.run(self.root, self.target, ["cargo", "test", "--workspace"], receipt, 0, 10)
         self.assertFalse(guard.read_json(receipt / "receipt.json")["accepted"])
@@ -469,7 +512,7 @@ class HandoffTests(unittest.TestCase):
             results.append(result)
             return result
 
-        with patch.object(guard, "target_path", return_value=self.target), patch.object(guard.os, "sched_getaffinity", return_value={14, 15}), patch.object(guard.subprocess, "check_output", side_effect=["cargo 1.97.1 (pinned)\n", "rustc 1.97.1 (pinned)\n"]), patch.object(guard, "configuration", return_value={}), patch.object(guard, "original_process", side_effect=original):
+        with patch.object(guard, "target_path", return_value=self.target), patch.object(guard.os, "sched_getaffinity", return_value={14, 15}), patch.object(guard, "pinned_toolchain", return_value=self.toolchain), patch.object(guard, "configuration", return_value={}), patch.object(guard, "original_process", side_effect=original):
             with self.assertRaisesRegex(guard.Refused, "source/configuration drift"):
                 guard.run(self.root, self.target, ["cargo", "test", "--workspace"], receipt, 0, 10)
         report = guard.read_json(receipt / "receipt.json")
@@ -556,7 +599,7 @@ class HandoffTests(unittest.TestCase):
                 result[output] = {"path": str(path), "sha256": guard.digest(body), "bytes": len(body)}
             return result
 
-        with patch.object(guard, "target_path", return_value=self.target), patch.object(guard.os, "sched_getaffinity", return_value={14, 15}), patch.object(guard.subprocess, "check_output", side_effect=lambda command, **kwargs: command[0] + " 1.97.1 (pinned)\n"), patch.object(guard, "configuration", return_value={}), patch.object(guard, "original_process", side_effect=original):
+        with patch.object(guard, "target_path", return_value=self.target), patch.object(guard.os, "sched_getaffinity", return_value={14, 15}), patch.object(guard, "pinned_toolchain", return_value=self.toolchain), patch.object(guard, "configuration", return_value={}), patch.object(guard, "original_process", side_effect=original):
             guard.initialize(self.root, self.target)
             for phase in ("first", "same-input"):
                 guard.run(self.root, self.target, ["cargo", "test", "--workspace"], self.base / phase, 0, 10)
@@ -603,7 +646,7 @@ class HandoffTests(unittest.TestCase):
 
         path = self.root / "api/src/lib.rs"
         old_timestamp = path.stat().st_mtime_ns - 3_600_000_000_000
-        with patch.object(guard, "target_path", return_value=self.target), patch.object(guard.os, "sched_getaffinity", return_value={14, 15}), patch.object(guard.subprocess, "check_output", side_effect=lambda command, **kwargs: command[0] + " 1.97.1 (pinned)\n"), patch.object(guard, "configuration", return_value={}), patch.object(guard, "original_process", side_effect=original):
+        with patch.object(guard, "target_path", return_value=self.target), patch.object(guard.os, "sched_getaffinity", return_value={14, 15}), patch.object(guard, "pinned_toolchain", return_value=self.toolchain), patch.object(guard, "configuration", return_value={}), patch.object(guard, "original_process", side_effect=original):
             guard.initialize(self.root, self.target)
             for phase, value in (("a", 1), ("b", 2), ("return-a", 1)):
                 path.write_text(f"pub fn value()->u32 {{ {value} }}\n")
@@ -646,7 +689,7 @@ class HandoffTests(unittest.TestCase):
                 result[output] = {"path": str(path), "sha256": guard.digest(body), "bytes": len(body)}
             return result
 
-        with patch.object(guard, "target_path", return_value=self.target), patch.object(guard.os, "sched_getaffinity", return_value={14, 15}), patch.object(guard.subprocess, "check_output", side_effect=lambda command, **kwargs: command[0] + " 1.97.1 (pinned)\n"), patch.object(guard, "configuration", return_value={}), patch.object(guard, "original_process", side_effect=original):
+        with patch.object(guard, "target_path", return_value=self.target), patch.object(guard.os, "sched_getaffinity", return_value={14, 15}), patch.object(guard, "pinned_toolchain", return_value=self.toolchain), patch.object(guard, "configuration", return_value={}), patch.object(guard, "original_process", side_effect=original):
             guard.initialize(self.root, self.target)
             guard.run(self.root, self.target, ["cargo", "test", "--workspace"], self.base / "success", 0, 10)
             trusted = guard.read_json(self.target.parent / guard.MARKER)["snapshot"]

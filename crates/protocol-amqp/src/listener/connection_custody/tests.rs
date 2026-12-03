@@ -300,7 +300,7 @@ async fn outer_connection_panic_stops_held_writer_and_full_native_queue_before_c
         !*request.requested.borrow(),
         "outer fault does not lose cleanup before Stop"
     );
-    pending_once(Box::pin(custody.finish()).as_mut()).await;
+    pending_once(std::pin::pin!(custody.finish())).await;
     assert!(
         *request.requested.borrow(),
         "Stop request precedes the pending native join"
@@ -358,7 +358,7 @@ async fn outer_connection_panic_drains_begun_acceptance_or_timeout_close_without
         custody.record_primary(result);
         assert!(custody.original.as_ref().unwrap().started);
         assert!(custody.original.as_ref().unwrap().packet.is_none());
-        pending_once(Box::pin(custody.finish()).as_mut()).await;
+        pending_once(std::pin::pin!(custody.finish())).await;
         assert!(custody.original.as_ref().unwrap().retired);
         timeout(WAIT, custody.finish()).await.unwrap();
         assert!(matches!(
@@ -549,12 +549,12 @@ async fn connection_cleanup_retains_poison_and_primary_precedence_without_repoll
             panic!("secondary poisoned native primitive")
         },
     )))));
-    pending_once(Box::pin(custody.original.as_mut().unwrap().observe()).as_mut()).await;
+    pending_once(std::pin::pin!(custody.original.as_mut().unwrap().observe())).await;
     let identity = Arc::new(());
     let primary =
         std::panic::catch_unwind(|| std::panic::panic_any(Arc::clone(&identity))).unwrap_err();
     custody.record_primary(Err(primary));
-    pending_once(Box::pin(custody.finish()).as_mut()).await;
+    pending_once(std::pin::pin!(custody.finish())).await;
     assert!(custody.original.as_ref().unwrap().poisoned);
     assert!(custody.original.as_ref().unwrap().packet.is_none());
     timeout(WAIT, custody.finish()).await.unwrap();
@@ -586,7 +586,7 @@ async fn connection_cleanup_keeps_primary_and_original_native_errors_before_seco
         writes.hold();
         let mut custody = ConnectionCustody::new(connection);
         custody.begin_close(None);
-        pending_once(Box::pin(custody.original.as_mut().unwrap().observe()).as_mut()).await;
+        pending_once(std::pin::pin!(custody.original.as_mut().unwrap().observe())).await;
         writes.reached().await;
         // Precedence primitive with a real original native error, not an
         // injected native result or a whole task-tree panic claim.
@@ -596,7 +596,7 @@ async fn connection_cleanup_keeps_primary_and_original_native_errors_before_seco
             Ok(())
         }));
         custody.secondary_panic = Some(Box::new("secondary cleanup panic primitive"));
-        pending_once(Box::pin(custody.finish()).as_mut()).await;
+        pending_once(std::pin::pin!(custody.finish())).await;
         timeout(WAIT, custody.finish()).await.unwrap();
         assert!(matches!(
             custody.native_error.as_ref(),

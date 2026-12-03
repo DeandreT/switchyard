@@ -203,7 +203,7 @@ async fn queued_refusals_do_not_observe_clock_apply_or_wake<P: StoreProvider>(
         queue.dead_letter_queue()?,
         child.dead_letter_queue()?,
     ] {
-        let mut wake = Box::pin(handle.deliverable(&namespace, &target));
+        let mut wake = std::pin::pin!(handle.deliverable(&namespace, &target));
         let before_bind = raw.snapshot()?;
         observations.reset(&clock);
         let binding = handle.bind_entity_blocking(namespace.clone(), target.clone())?;
