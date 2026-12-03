@@ -1,8 +1,10 @@
 use ring::{aead, digest, hkdf, hmac, rand::SecureRandom};
 use zeroize::Zeroizing;
 
-use super::WrappingOperations;
-use super::{Entity, Error, Record, Scope, WrappedDataKey, WrappingContext, WrappingFailure};
+use super::{
+    Entity, Error, Record, RotationContext, RotationOperations, RotationTag, Scope, WrappedDataKey,
+    WrappingContext, WrappingFailure, WrappingOperations,
+};
 
 const VERSION: u8 = 1;
 const HEADER: usize = 57;
@@ -10,6 +12,7 @@ const TAG: usize = 16;
 pub(super) const OVERHEAD: usize = HEADER + TAG;
 const RECORD_AAD: &[u8] = b"switchyard/fixture/record/v1\0";
 const WRAP_AAD: &[u8] = b"switchyard/fixture/wrap/v1\0";
+const ROTATION_CONTROL: &[u8] = b"switchyard/fixture/rotation-control/v1\0";
 const MAX_INVOCATIONS: u64 = 1 << 20;
 const MAX_EPOCH_BYTES: u64 = 1 << 30;
 pub(super) const MAX_VALUE: usize = 4 * 1024 * 1024;
@@ -90,6 +93,14 @@ pub struct WrappingKey {
 }
 
 impl WrappingKey {
+    #[cfg(test)]
+    pub(super) fn test_key(version: u64, material: [u8; 32]) -> Self {
+        Self {
+            version,
+            material: Zeroizing::new(material),
+        }
+    }
+
     /// Generates an ephemeral, process-held fixture key. There is no key
     /// import, provisioning or external provider in this profile.
     pub fn generate(version: u64) -> Result<Self, Error> {
@@ -107,34 +118,16 @@ impl WrappingKey {
         self.version
     }
 
-    pub(super) fn control_key(&self, scope: &Scope) -> Result<hmac::Key, Error> {
-        const LABEL: &[u8] = b"switchyard/fixture/rotation-control/v1\0";
-        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, LABEL).extract(&*self.material);
-        let mut context = base_aad(LABEL, scope);
-        context.extend_from_slice(&self.version.to_be_bytes());
-        let fields = [context.as_slice()];
+    fn control_key(&self, context: &RotationContext<'_>) -> Result<hmac::Key, WrappingFailure> {
+        if context.version() != self.version {
+            return Err(WrappingFailure::Unavailable);
+        }
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, ROTATION_CONTROL).extract(&*self.material);
+        let fields = [context.derivation_info()];
         let output = prk
             .expand(&fields, hmac::HMAC_SHA256)
-            .map_err(|_| Error::Corrupt)?;
+            .map_err(|_| WrappingFailure::Integrity)?;
         Ok(hmac::Key::from(output))
-    }
-
-    pub(super) fn new_epoch(
-        &self,
-        scope: &Scope,
-        already_present: impl FnOnce(KeyRef) -> bool,
-    ) -> Result<(Epoch, Vec<u8>), Error> {
-        let (epoch, wrapped) = new_epoch(self, scope, self.version, already_present)?;
-        Ok((epoch, wrapped.to_vec()))
-    }
-
-    pub(super) fn unwrap(
-        &self,
-        scope: &Scope,
-        reference: KeyRef,
-        wrapped: &[u8],
-    ) -> Result<DataKey, Error> {
-        unwrap_key(self, scope, self.version, reference, wrapped)
     }
 
     fn derive(&self, aad: &[u8]) -> Result<DataKey, Error> {
@@ -147,6 +140,29 @@ impl WrappingKey {
             .fill(&mut *key)
             .map_err(|_| Error::Corrupt)?;
         DataKey::new(&*key)
+    }
+}
+
+impl RotationOperations for WrappingKey {
+    fn sign_rotation(
+        &self,
+        context: &RotationContext<'_>,
+        bytes: &[u8],
+    ) -> Result<RotationTag, WrappingFailure> {
+        hmac::sign(&self.control_key(context)?, bytes)
+            .as_ref()
+            .try_into()
+            .map_err(|_| WrappingFailure::Integrity)
+    }
+
+    fn verify_rotation(
+        &self,
+        context: &RotationContext<'_>,
+        bytes: &[u8],
+        tag: &RotationTag,
+    ) -> Result<(), WrappingFailure> {
+        hmac::verify(&self.control_key(context)?, bytes, tag)
+            .map_err(|_| WrappingFailure::Integrity)
     }
 }
 
@@ -365,6 +381,12 @@ pub(super) fn wrap_aad(scope: &Scope, reference: KeyRef) -> Vec<u8> {
     let mut aad = base_aad(WRAP_AAD, scope);
     aad.extend_from_slice(&reference.encode());
     aad
+}
+
+pub(super) fn rotation_control_info(scope: &Scope, version: u64) -> Vec<u8> {
+    let mut info = base_aad(ROTATION_CONTROL, scope);
+    info.extend_from_slice(&version.to_be_bytes());
+    info
 }
 
 fn base_aad(domain: &[u8], scope: &Scope) -> Vec<u8> {

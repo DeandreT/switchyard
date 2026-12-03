@@ -42,8 +42,13 @@ the owner receives only the data key, never the wrapping key. Unavailable
 versions and integrity failures refuse without creating a writer, changing
 inventory or records, or falling back to another version or plaintext. The
 local ephemeral-key entry points use the same encoding and can reopen
-compatible images in either direction. This seam does not change the
-separate rotating profile or connect to an external provider.
+compatible images in either direction. The rotating fixture extends these
+operations with signing and verification of the existing scoped control and
+local image tags. The store owns the canonical encoding and pin/version
+changes; neither the wrapping key nor the derived MAC key is passed to it. The
+store verifies the retained tags and publishes a new active version and its
+wrapped writer key in one local batch. These seams use the existing fixture
+formats and do not connect to an external provider.
 
 ## Non-Serving Protected Index Fixture
 

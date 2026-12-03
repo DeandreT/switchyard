@@ -463,7 +463,7 @@ fn mixed_version_restore_keeps_index_epoch_fifo_and_applied_identity() {
                 &store.ciphertext(&keys::clock())?.unwrap()[1..9],
                 &1u64.to_be_bytes()
             );
-            store.capture_protected_image()
+            store.capture_protected_image(&keys)
         })
         .unwrap();
     let foreign =
@@ -490,7 +490,7 @@ fn mixed_version_restore_keeps_index_epoch_fifo_and_applied_identity() {
             store.apply(WriteBatch::default().delete(primary.clone()), |key| {
                 fixture.view.authority.address(key)
             })?;
-            store.capture_protected_image()
+            store.capture_protected_image(&keys)
         })
         .unwrap();
     assert!(matches!(
@@ -514,7 +514,7 @@ fn mixed_version_restore_keeps_index_epoch_fifo_and_applied_identity() {
                     .delete(b"\xf1switchyard/replay\0\x01".to_vec()),
                 |key| fixture.view.authority.address(key),
             )?;
-            store.capture_protected_image()
+            store.capture_protected_image(&keys)
         })
         .unwrap();
     assert!(matches!(

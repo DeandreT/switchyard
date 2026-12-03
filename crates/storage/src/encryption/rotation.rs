@@ -6,12 +6,13 @@ use std::{
     path::Path,
 };
 
-use ring::{digest, hmac, rand::SecureRandom};
+use ring::{digest, rand::SecureRandom};
 
 use super::{
-    Backend, Error, FixtureStore, Key, MAX_EPOCHS, MAX_PHYSICAL_BYTES, MAX_ROWS, Record, Scope,
-    Value, WrappingKey, WriteBatch,
-    codec::{DataKey, KeyRef, MAX_KEY, frame_reference},
+    Backend, Error, FixtureStore, Key, MAX_EPOCHS, MAX_PHYSICAL_BYTES, MAX_ROWS, Record,
+    RotationContext, RotationOperations, RotationTag, Scope, Value, WrappedDataKey,
+    WrappingContext, WrappingFailure, WrappingKey, WrappingOperations, WriteBatch,
+    codec::{DataKey, Epoch, KeyRef, MAX_KEY, frame_reference, new_epoch, unwrap_key},
 };
 use crate::{FjallStore, durable::PROTECTED_FIXTURE_KEY_PREFIX};
 
@@ -31,56 +32,129 @@ impl FixtureKeyProvider for BTreeMap<u64, WrappingKey> {
     }
 }
 
-fn required(keys: &impl FixtureKeyProvider, version: u64) -> Result<&WrappingKey, Error> {
-    keys.key(version)
-        .filter(|key| version != 0 && key.version() == version)
-        .ok_or(Error::KeyUnavailable)
+/// Adapts the original local registry without exposing its keys to the owner.
+pub struct FixtureKeyOperations<'a, T: ?Sized>(pub &'a T);
+
+impl<T: FixtureKeyProvider + ?Sized> FixtureKeyOperations<'_, T> {
+    fn required(&self, version: u64) -> Result<&WrappingKey, WrappingFailure> {
+        self.0
+            .key(version)
+            .filter(|key| key.version() == version)
+            .ok_or(WrappingFailure::Unavailable)
+    }
+}
+
+impl<T: FixtureKeyProvider + ?Sized> WrappingOperations for FixtureKeyOperations<'_, T> {
+    fn wrap(
+        &self,
+        context: &WrappingContext<'_>,
+        data_key: &[u8; 32],
+    ) -> Result<WrappedDataKey, WrappingFailure> {
+        self.required(context.version())?.wrap(context, data_key)
+    }
+
+    fn unwrap(
+        &self,
+        context: &WrappingContext<'_>,
+        wrapped: &WrappedDataKey,
+        data_key: &mut [u8; 32],
+    ) -> Result<(), WrappingFailure> {
+        self.required(context.version())?
+            .unwrap(context, wrapped, data_key)
+    }
+}
+
+impl<T: FixtureKeyProvider + ?Sized> RotationOperations for FixtureKeyOperations<'_, T> {
+    fn sign_rotation(
+        &self,
+        context: &RotationContext<'_>,
+        bytes: &[u8],
+    ) -> Result<RotationTag, WrappingFailure> {
+        self.required(context.version())?
+            .sign_rotation(context, bytes)
+    }
+
+    fn verify_rotation(
+        &self,
+        context: &RotationContext<'_>,
+        bytes: &[u8],
+        tag: &RotationTag,
+    ) -> Result<(), WrappingFailure> {
+        self.required(context.version())?
+            .verify_rotation(context, bytes, tag)
+    }
 }
 
 pub(super) struct Control {
     active: u64,
     pins: BTreeMap<ImageId, BTreeSet<u64>>,
-    key: hmac::Key,
+    tag: RotationTag,
 }
 
 impl Control {
-    fn fresh(scope: &Scope, wrapping: &WrappingKey) -> Result<Self, Error> {
-        Ok(Self {
-            active: wrapping.version(),
-            pins: BTreeMap::new(),
-            key: wrapping.control_key(scope)?,
-        })
+    fn sign(
+        scope: &Scope,
+        active: u64,
+        pins: BTreeMap<ImageId, BTreeSet<u64>>,
+        operations: &dyn RotationOperations,
+    ) -> Result<Self, Error> {
+        if active == 0 {
+            return Err(Error::KeyUnavailable);
+        }
+        let tag = operations.sign_rotation(
+            &RotationContext::new(scope, active),
+            &Self::contents(active, &pins),
+        )?;
+        Ok(Self { active, pins, tag })
     }
 
-    fn bytes(&self) -> Value {
-        let mut value = self.active.to_be_bytes().to_vec();
-        value.push(self.pins.len() as u8);
-        for (id, versions) in &self.pins {
+    fn contents(active: u64, pins: &BTreeMap<ImageId, BTreeSet<u64>>) -> Value {
+        let mut value = active.to_be_bytes().to_vec();
+        value.push(pins.len() as u8);
+        for (id, versions) in pins {
             value.extend_from_slice(id);
             value.push(versions.len() as u8);
             for version in versions {
                 value.extend_from_slice(&version.to_be_bytes());
             }
         }
-        let mac = hmac::sign(&self.key, &value);
-        value.extend_from_slice(mac.as_ref());
         value
     }
 
-    fn decode(scope: &Scope, keys: &impl FixtureKeyProvider, bytes: &[u8]) -> Result<Self, Error> {
+    fn bytes(&self) -> Value {
+        let mut value = Self::contents(self.active, &self.pins);
+        value.extend_from_slice(&self.tag);
+        value
+    }
+
+    fn verify(&self, scope: &Scope, operations: &dyn RotationOperations) -> Result<(), Error> {
+        operations.verify_rotation(
+            &RotationContext::new(scope, self.active),
+            &Self::contents(self.active, &self.pins),
+            &self.tag,
+        )?;
+        Ok(())
+    }
+
+    fn decode(
+        scope: &Scope,
+        operations: &dyn RotationOperations,
+        bytes: &[u8],
+    ) -> Result<Self, Error> {
         const MAX: usize = 9 + MAX_IMAGES * (17 + (MAX_EPOCHS + 1) * 8) + 32;
         if !(9 + 32..=MAX).contains(&bytes.len()) {
             return Err(Error::Corrupt);
         }
         let (contents, tag) = bytes.split_at(bytes.len() - 32);
         let active = version(&contents[..8])?;
-        let mut control = Self::fresh(scope, required(keys, active)?)?;
-        hmac::verify(&control.key, contents, tag).map_err(|_| Error::Corrupt)?;
+        let tag = tag.try_into().map_err(|_| Error::Corrupt)?;
+        operations.verify_rotation(&RotationContext::new(scope, active), contents, &tag)?;
         let count = contents[8] as usize;
         let mut rest = &contents[9..];
         if count > MAX_IMAGES {
             return Err(Error::Corrupt);
         }
+        let mut pins = BTreeMap::new();
         for _ in 0..count {
             let (header, tail) = rest.split_at_checked(17).ok_or(Error::Corrupt)?;
             let size = header[16] as usize;
@@ -95,13 +169,13 @@ impl Control {
                 .map(|item| version(item))
                 .collect::<Result<BTreeSet<_>, _>>()?;
             let id = header[..16].try_into().map_err(|_| Error::Corrupt)?;
-            control.pins.insert(id, versions);
+            pins.insert(id, versions);
             rest = tail;
         }
-        if !rest.is_empty() || control.bytes() != bytes {
+        if !rest.is_empty() || Self::contents(active, &pins) != contents {
             return Err(Error::Corrupt);
         }
-        Ok(control)
+        Ok(Self { active, pins, tag })
     }
 }
 
@@ -135,7 +209,7 @@ pub struct ProtectedImage {
     control: Value,
     inventory: Vec<(Key, Value)>,
     records: Vec<(Key, Value)>,
-    tag: hmac::Tag,
+    tag: RotationTag,
 }
 
 impl std::fmt::Debug for ProtectedImage {
@@ -174,6 +248,22 @@ pub struct RewritePage {
     pub next: Option<Key>,
 }
 
+/// A prepared writer epoch borrows its exclusive store until publication or
+/// drop. Publishing it calls no wrapping or tag operation.
+#[must_use = "drop the preparation to leave the store unchanged"]
+pub struct PreparedRotationActivation<'a> {
+    store: &'a mut FixtureStore,
+    writer: Epoch,
+    wrapped: WrappedDataKey,
+}
+
+impl PreparedRotationActivation<'_> {
+    pub fn publish(self) -> Result<(), Error> {
+        let control = self.store.control()?.bytes();
+        self.store.publish_epoch(control, self.writer, self.wrapped)
+    }
+}
+
 impl FixtureStore {
     pub fn create_rotating_fjall(
         path: &Path,
@@ -181,11 +271,22 @@ impl FixtureStore {
         keys: &impl FixtureKeyProvider,
         active: u64,
     ) -> Result<Self, Error> {
+        Self::create_rotating_fjall_with_provider(path, scope, &FixtureKeyOperations(keys), active)
+    }
+
+    pub fn create_rotating_fjall_with_provider(
+        path: &Path,
+        scope: Scope,
+        operations: &dyn RotationOperations,
+        active: u64,
+    ) -> Result<Self, Error> {
         let scope = rotating_scope(scope);
-        let control = Control::fresh(&scope, required(keys, active)?)?;
+        let control = Control::sign(&scope, active, BTreeMap::new(), operations)?;
+        let (writer, wrapped) = new_epoch(operations, &scope, active, |_| false)?;
         let native = FjallStore::create_envelope_fixture(path, scope.profile)?;
+        native.require_empty_fixture()?;
         let mut store = Self::rotating(Backend::Fjall(native), scope, control, BTreeMap::new());
-        store.activate_rotation(keys)?;
+        store.publish_epoch(store.control()?.bytes(), writer, wrapped)?;
         Ok(store)
     }
 
@@ -195,6 +296,20 @@ impl FixtureStore {
         keys: &impl FixtureKeyProvider,
         resolve: impl Fn(&[u8]) -> Result<Record<'a>, Error>,
     ) -> Result<Self, Error> {
+        Self::recover_rotating_fjall_with_provider(
+            path,
+            scope,
+            &FixtureKeyOperations(keys),
+            resolve,
+        )
+    }
+
+    pub fn recover_rotating_fjall_with_provider<'a>(
+        path: &Path,
+        scope: Scope,
+        operations: &dyn RotationOperations,
+        resolve: impl Fn(&[u8]) -> Result<Record<'a>, Error>,
+    ) -> Result<Self, Error> {
         let scope = rotating_scope(scope);
         let native = FjallStore::recover_envelope_fixture(path, scope.profile)?;
         let inventory = native.fixture_inventory()?;
@@ -202,8 +317,8 @@ impl FixtureStore {
             .iter()
             .find(|(key, _)| key == CONTROL)
             .ok_or(Error::Corrupt)?;
-        let control = Control::decode(&scope, keys, &control.1)?;
-        let historical = Self::unwrap_inventory(&scope, keys, &inventory)?;
+        let control = Control::decode(&scope, operations, &control.1)?;
+        let historical = Self::unwrap_inventory(&scope, operations, &inventory)?;
         let mut store = Self::rotating(Backend::Fjall(native), scope, control, historical);
         let mut cursor = Vec::new();
         let mut total = 0;
@@ -241,7 +356,7 @@ impl FixtureStore {
 
     fn unwrap_inventory(
         scope: &Scope,
-        keys: &impl FixtureKeyProvider,
+        operations: &dyn RotationOperations,
         inventory: &[(Key, Value)],
     ) -> Result<BTreeMap<KeyRef, DataKey>, Error> {
         let mut result = BTreeMap::new();
@@ -253,7 +368,7 @@ impl FixtureStore {
                 .strip_prefix(PROTECTED_FIXTURE_KEY_PREFIX)
                 .ok_or(Error::Corrupt)?;
             let reference = KeyRef::decode(address)?;
-            let secret = required(keys, reference.version)?.unwrap(scope, reference, wrapped)?;
+            let secret = unwrap_key(operations, scope, reference.version, reference, wrapped)?;
             if result.insert(reference, secret).is_some() || result.len() > MAX_EPOCHS {
                 return Err(Error::Corrupt);
             }
@@ -316,24 +431,46 @@ impl FixtureStore {
     /// Called only after validation of the caller's original logical schema.
     /// Allocates a fresh data key under the persisted active wrapping version.
     pub fn activate_rotation(&mut self, keys: &impl FixtureKeyProvider) -> Result<(), Error> {
+        self.prepare_rotation_activation(&FixtureKeyOperations(keys))?
+            .publish()
+    }
+
+    /// Verify the retained control tag and prepare a fresh wrapped data key
+    /// without publishing an inventory row or enabling a writer.
+    pub fn prepare_rotation_activation(
+        &mut self,
+        operations: &dyn RotationOperations,
+    ) -> Result<PreparedRotationActivation<'_>, Error> {
+        self.check_rotation_activation()?;
         let control = self.control()?;
-        if self.writer.is_some() {
-            return Err(Error::Address);
-        }
-        let wrapping = required(keys, control.active)?;
-        let verified = Control::decode(&self.scope, keys, &control.bytes())?;
-        self.publish_epoch(verified, wrapping)
+        control.verify(&self.scope, operations)?;
+        let (writer, wrapped) = self.prepare_epoch(control.active, operations)?;
+        Ok(PreparedRotationActivation {
+            store: self,
+            writer,
+            wrapped,
+        })
     }
 
     pub fn rotate_to(&mut self, keys: &impl FixtureKeyProvider, active: u64) -> Result<(), Error> {
+        self.rotate_to_with_provider(&FixtureKeyOperations(keys), active)
+    }
+
+    pub fn rotate_to_with_provider(
+        &mut self,
+        operations: &dyn RotationOperations,
+        active: u64,
+    ) -> Result<(), Error> {
         let control = self.control()?;
         if self.writer.is_none() || active <= control.active {
             return Err(Error::Address);
         }
-        let wrapping = required(keys, active)?;
-        let mut next = Control::fresh(&self.scope, wrapping)?;
-        next.pins.clone_from(&control.pins);
-        self.publish_epoch(next, wrapping)
+        self.require_epoch_capacity()?;
+        let next = Control::sign(&self.scope, active, control.pins.clone(), operations)?;
+        let (writer, wrapped) = self.prepare_epoch(active, operations)?;
+        self.publish_epoch(next.bytes(), writer, wrapped)?;
+        self.rotation = Some(next);
+        Ok(())
     }
 
     fn require_epoch_capacity(&self) -> Result<(), Error> {
@@ -343,25 +480,35 @@ impl FixtureStore {
         Ok(())
     }
 
-    fn publish_epoch(&mut self, control: Control, wrapping: &WrappingKey) -> Result<(), Error> {
-        self.require_epoch_capacity()?;
-        let (epoch, wrapped) = wrapping.new_epoch(&self.scope, |reference| {
+    fn prepare_epoch(
+        &self,
+        active: u64,
+        operations: &dyn RotationOperations,
+    ) -> Result<(Epoch, WrappedDataKey), Error> {
+        new_epoch(operations, &self.scope, active, |reference| {
             self.historical.contains_key(&reference)
                 || self
                     .writer
                     .as_ref()
                     .is_some_and(|previous| previous.reference == reference)
-        })?;
+        })
+    }
+
+    fn publish_epoch(
+        &mut self,
+        control: Value,
+        epoch: Epoch,
+        wrapped: WrappedDataKey,
+    ) -> Result<(), Error> {
         // The active version and the key it selects reach disk in one batch.
         self.publish_control(
             WriteBatch::default()
-                .put(CONTROL.to_vec(), control.bytes())
-                .put(inventory_key(epoch.reference), wrapped),
+                .put(CONTROL.to_vec(), control)
+                .put(inventory_key(epoch.reference), wrapped.to_vec()),
         )?;
         if let Some(previous) = self.writer.replace(epoch) {
             self.historical.insert(previous.reference, previous.key);
         }
-        self.rotation = Some(control);
         Ok(())
     }
 
@@ -400,7 +547,17 @@ impl FixtureStore {
         Ok(RewritePage { rewritten, next })
     }
 
-    pub fn capture_protected_image(&mut self) -> Result<ProtectedImage, Error> {
+    pub fn capture_protected_image(
+        &mut self,
+        keys: &impl FixtureKeyProvider,
+    ) -> Result<ProtectedImage, Error> {
+        self.capture_protected_image_with_provider(&FixtureKeyOperations(keys))
+    }
+
+    pub fn capture_protected_image_with_provider(
+        &mut self,
+        operations: &dyn RotationOperations,
+    ) -> Result<ProtectedImage, Error> {
         let control = self.control()?;
         if control.pins.len() == MAX_IMAGES {
             return Err(Error::Limit);
@@ -432,15 +589,16 @@ impl FixtureStore {
             .map(|reference| reference.version)
             .collect::<BTreeSet<_>>();
         versions.insert(control.active);
-        let mut updated = Control {
-            active: control.active,
-            pins: control.pins.clone(),
-            key: control.key.clone(),
-        };
-        updated.pins.insert(id, versions);
+        control.verify(&self.scope, operations)?;
+        let mut pins = control.pins.clone();
+        pins.insert(id, versions);
+        let updated = Control::sign(&self.scope, control.active, pins, operations)?;
         let bytes = updated.bytes();
         let claim = image_claim(id, &inventory, &records);
-        let tag = hmac::sign(&updated.key, claim.as_ref());
+        let tag = operations.sign_rotation(
+            &RotationContext::new(&self.scope, updated.active),
+            claim.as_ref(),
+        )?;
         self.publish_control(WriteBatch::default().put(CONTROL.to_vec(), bytes.clone()))?;
         self.rotation = Some(updated);
         Ok(ProtectedImage {
@@ -455,22 +613,33 @@ impl FixtureStore {
     /// A refused release returns the only handle that can clear the pin.
     pub fn release_protected_image(
         &mut self,
+        keys: &impl FixtureKeyProvider,
         image: ProtectedImage,
     ) -> Result<(), Box<(Error, ProtectedImage)>> {
-        self.release_image_pin(image.id)
+        self.release_protected_image_with_provider(&FixtureKeyOperations(keys), image)
+    }
+
+    pub fn release_protected_image_with_provider(
+        &mut self,
+        operations: &dyn RotationOperations,
+        image: ProtectedImage,
+    ) -> Result<(), Box<(Error, ProtectedImage)>> {
+        self.release_image_pin(operations, image.id)
             .map_err(|error| Box::new((error, image)))
     }
 
-    fn release_image_pin(&mut self, id: ImageId) -> Result<(), Error> {
+    fn release_image_pin(
+        &mut self,
+        operations: &dyn RotationOperations,
+        id: ImageId,
+    ) -> Result<(), Error> {
         let control = self.control()?;
-        let mut updated = Control {
-            active: control.active,
-            pins: control.pins.clone(),
-            key: control.key.clone(),
-        };
-        if updated.pins.remove(&id).is_none() {
+        let mut pins = control.pins.clone();
+        if pins.remove(&id).is_none() {
             return Err(Error::Address);
         }
+        control.verify(&self.scope, operations)?;
+        let updated = Control::sign(&self.scope, control.active, pins, operations)?;
         self.publish_control(WriteBatch::default().put(CONTROL.to_vec(), updated.bytes()))?;
         self.rotation = Some(updated);
         Ok(())
@@ -487,11 +656,32 @@ impl FixtureStore {
         resolve: impl Fn(&[u8]) -> Result<Record<'a>, Error>,
         verify: impl FnOnce(&Self) -> Result<(), Error>,
     ) -> Result<Self, Error> {
+        Self::restore_rotating_fjall_with_provider(
+            path,
+            scope,
+            &FixtureKeyOperations(keys),
+            image,
+            resolve,
+            verify,
+        )
+    }
+
+    pub fn restore_rotating_fjall_with_provider<'a>(
+        path: &Path,
+        scope: Scope,
+        operations: &dyn RotationOperations,
+        image: &ProtectedImage,
+        resolve: impl Fn(&[u8]) -> Result<Record<'a>, Error>,
+        verify: impl FnOnce(&Self) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
         let scope = rotating_scope(scope);
-        let captured = Control::decode(&scope, keys, &image.control)?;
+        let captured = Control::decode(&scope, operations, &image.control)?;
         let claim = image_claim(image.id, &image.inventory, &image.records);
-        hmac::verify(&captured.key, claim.as_ref(), image.tag.as_ref())
-            .map_err(|_| Error::Corrupt)?;
+        operations.verify_rotation(
+            &RotationContext::new(&scope, captured.active),
+            claim.as_ref(),
+            &image.tag,
+        )?;
         let pins = captured.pins.get(&image.id).ok_or(Error::Corrupt)?;
         let refs = image
             .records
@@ -506,11 +696,11 @@ impl FixtureStore {
         if &versions != pins {
             return Err(Error::Corrupt);
         }
-        let historical = Self::unwrap_inventory(&scope, keys, &image.inventory)?;
+        let historical = Self::unwrap_inventory(&scope, operations, &image.inventory)?;
         if !historical.keys().eq(refs.iter()) {
             return Err(Error::Corrupt);
         }
-        let control = Control::fresh(&scope, required(keys, captured.active)?)?;
+        let control = Control::sign(&scope, captured.active, BTreeMap::new(), operations)?;
         let mut store = Self::rotating(
             Backend::Memory(crate::MemoryStore::default()),
             scope,
