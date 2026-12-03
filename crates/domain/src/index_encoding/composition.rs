@@ -12,43 +12,68 @@ use super::{
     store::{F0, F1, F2},
 };
 
-/// Recognizes the two ordinary delivery originals supported by the composed
-/// fixture. A matching original still needs its exact live queue verified.
-pub fn ordinary_delivery_binding(original: &DurableProposal) -> Option<&EntityBinding> {
-    let DurableProposalAuthority::Bound(binding) = original.authority() else {
-        return None;
-    };
-    (binding.kind() == EntityBindingKind::Queue
-        && binding.owner() == binding.target()
-        && binding.generation() == 1
-        && matches!(
-            original.command().kind,
+/// An original in the composed fixture's ordinary delivery or scheduling
+/// profile. Command shape alone does not prove live queue authority.
+pub struct OrdinaryQueueOriginal<'a> {
+    binding: &'a EntityBinding,
+    scheduling: bool,
+}
+
+impl<'a> OrdinaryQueueOriginal<'a> {
+    pub fn classify(original: &'a DurableProposal) -> Option<Self> {
+        let DurableProposalAuthority::Bound(binding) = original.authority() else {
+            return None;
+        };
+        if binding.kind() != EntityBindingKind::Queue
+            || binding.owner() != binding.target()
+            || binding.generation() != 1
+        {
+            return None;
+        }
+        let scheduling = match original.command().kind {
+            CommandKind::Send {
+                scheduled_enqueue_at: Some(_),
+                time_to_live_millis: None,
+                session_id: None,
+                envelope: None,
+                ..
+            }
+            | CommandKind::CancelScheduled { .. }
+            | CommandKind::ActivateScheduled => true,
             CommandKind::Receive {
                 mode: ReceiveMode::PeekLock,
                 session: None,
                 ..
-            } | CommandKind::Complete { .. }
-        ))
-    .then_some(binding)
-}
-
-/// Read-only queue/profile proof shared by proposal admission and apply. Do
-/// not inspect the message token here: its failure is an indexed refusal.
-pub fn admits_ordinary_delivery<S: StateStore>(
-    machine: &StateMachine<S>,
-    binding: &EntityBinding,
-) -> Result<bool, StorageError> {
-    let namespace = binding.namespace();
-    let target = binding.target();
-    match machine.bind_entity(namespace, target) {
-        Ok(actual) if &actual == binding => {}
-        Err(BrokerError::Storage(error)) => return Err(error),
-        _ => return Ok(false),
+            }
+            | CommandKind::Complete { .. } => false,
+            _ => return None,
+        };
+        Some(Self {
+            binding,
+            scheduling,
+        })
     }
-    match machine.queue_config(namespace, target) {
-        Ok(Some(config)) => Ok(!config.requires_session && !config.capacity.is_finite()),
-        Err(BrokerError::Storage(error)) => Err(error),
-        _ => Ok(false),
+
+    /// Recheck the exact live queue at proposal admission and apply. Message
+    /// tokens and placeholder sequences are checked by the indexed writer.
+    pub fn admits<S: StateStore>(&self, machine: &StateMachine<S>) -> Result<bool, StorageError> {
+        let namespace = self.binding.namespace();
+        let target = self.binding.target();
+        match machine.bind_entity(namespace, target) {
+            Ok(actual) if &actual == self.binding => {}
+            Err(BrokerError::Storage(error)) => return Err(error),
+            _ => return Ok(false),
+        }
+        let config = match machine.queue_config(namespace, target) {
+            Ok(Some(config)) => config,
+            Err(BrokerError::Storage(error)) => return Err(error),
+            _ => return Ok(false),
+        };
+        Ok(!config.requires_session
+            && !config.capacity.is_finite()
+            && (!self.scheduling
+                || (!config.requires_duplicate_detection
+                    && config.default_time_to_live_millis.is_none())))
     }
 }
 

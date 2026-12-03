@@ -1,6 +1,7 @@
 //! Explicit standalone owner for a single finite topic. The ordinary local
 //! and replicated owners never receive this ledger or its backend.
 
+use admin_api::atom::topic::FiniteTopicBackend;
 use domain::{
     BoundCommand, BrokerError, Command, RetirementCursor,
     topic_accounting::{TopicLedger, TopicLedgerError},
@@ -22,7 +23,7 @@ struct FiniteTopic<C> {
 impl Broker {
     /// Selects the finite topic as this local broker's sole writer. The caller
     /// opens a fresh or validated resumed ledger; ordinary stores, consensus,
-    /// queue transactions, and public definition writes are not selected here.
+    /// and queue transactions are not selected here.
     pub fn spawn_finite_topic<C: Clock>(
         ledger: TopicLedger,
         clock: C,
@@ -92,27 +93,107 @@ impl<C: Clock> OwnerAdapter for FiniteTopic<C> {
         false
     }
 
-    // Public definition APIs cannot represent the selected mode truthfully yet.
+    fn write_finite_topic(
+        &mut self,
+        namespace: &NamespaceName,
+        path: &EntityPath,
+        request: FiniteTopicWrite,
+    ) -> Result<TopicConfig, AdminError> {
+        self.require_scope(namespace).map_err(admin_error)?;
+        let actual_limit = self.ledger.max_size_bytes().map(|limit| limit.get());
+        if path != self.ledger.topic_path() {
+            return Err(ServiceError::NotFound {
+                target: EntityTarget::Entity(path.clone()),
+            });
+        }
+        if Some(request.max_size_bytes) != actual_limit {
+            return Err(ServiceError::Unsupported(UnsupportedFeature::Capacity));
+        }
+        let (config, command, expected) = match request.write {
+            TopicWrite::Create(config) => (
+                config,
+                CommandKind::CreateTopic { config },
+                CommandOutcome::TopicCreated,
+            ),
+            TopicWrite::Update {
+                update,
+                requires_duplicate_detection,
+                duplicate_detection_history_millis,
+            } => {
+                let Some(AdminCatalogEntry::FiniteTopic { topic, .. }) =
+                    self.ledger.admin_topic().map_err(ledger_admin_error)?
+                else {
+                    return Err(ServiceError::NotFound {
+                        target: EntityTarget::Entity(path.clone()),
+                    });
+                };
+                if topic.config.requires_duplicate_detection != requires_duplicate_detection
+                    || duplicate_detection_history_millis.is_some_and(|window| {
+                        window != topic.config.duplicate_detection_history_millis
+                    })
+                {
+                    return Err(ServiceError::Unsupported(
+                        UnsupportedFeature::DefinitionProfile,
+                    ));
+                }
+                let config = update
+                    .apply(topic.config)
+                    .map_err(|error| admin_error(BrokerError::from(error).into()))?;
+                (
+                    config,
+                    CommandKind::UpdateTopic { update },
+                    CommandOutcome::TopicUpdated,
+                )
+            }
+        };
+        if !FiniteTopicWrite::supports_reply(config, request.max_size_bytes) {
+            return Err(ServiceError::Unsupported(
+                UnsupportedFeature::DefinitionProfile,
+            ));
+        }
+        let actual = self.apply(namespace, path, command).map_err(admin_error)?;
+        if actual != expected {
+            return Err(ServiceError::UnexpectedOutcome {
+                expected: Box::new(expected),
+                actual: Box::new(actual),
+            });
+        }
+        Ok(config)
+    }
+
     fn admin_get(
         &self,
-        _: &NamespaceName,
-        _: EntityTarget,
+        namespace: &NamespaceName,
+        target: EntityTarget,
     ) -> Result<Option<AdminCatalogEntry>, AdminError> {
-        Err(ServiceError::Unsupported(
-            UnsupportedFeature::DefinitionProfile,
-        ))
+        self.require_scope(namespace).map_err(admin_error)?;
+        match target {
+            EntityTarget::Entity(path) if &path == self.ledger.topic_path() => {
+                self.ledger.admin_topic().map_err(ledger_admin_error)
+            }
+            EntityTarget::Entity(_) => Ok(None),
+            EntityTarget::Subscription { .. } => Err(ServiceError::Unsupported(
+                UnsupportedFeature::DefinitionProfile,
+            )),
+        }
     }
 
     fn admin_list(
         &self,
-        _: &NamespaceName,
-        _: AdminCatalogKind,
-        _: Option<&AdminCatalogCursor>,
-        _: usize,
+        namespace: &NamespaceName,
+        kind: AdminCatalogKind,
+        after: Option<&AdminCatalogCursor>,
+        limit: usize,
     ) -> Result<AdminCatalogPage, AdminError> {
-        Err(ServiceError::Unsupported(
-            UnsupportedFeature::DefinitionProfile,
-        ))
+        self.require_scope(namespace).map_err(admin_error)?;
+        if kind != AdminCatalogKind::Topics {
+            return Err(ServiceError::Unsupported(
+                UnsupportedFeature::DefinitionProfile,
+            ));
+        }
+        self.ledger
+            .admin_catalog_page(kind, after, limit)
+            .map_err(ledger_admin_error)
     }
 
     fn bind_entity(
@@ -193,6 +274,40 @@ impl<C: Clock> OwnerAdapter for FiniteTopic<C> {
         scan: &mut CleanupScan,
     ) -> Result<bool, RetirementError> {
         admin_retirement::page(self, namespace, scan)
+    }
+}
+
+impl FiniteTopicBackend for BrokerHandle {
+    async fn write_finite_topic(
+        &self,
+        namespace: NamespaceName,
+        path: EntityPath,
+        write: FiniteTopicWrite,
+    ) -> Result<TopicConfig, AdminError> {
+        let (reply, result) = flume::bounded(1);
+        self.enqueue(Request::FiniteTopicWrite {
+            namespace,
+            path,
+            write,
+            reply,
+        })
+        .await
+        .map_err(|_| ServiceError::Backend(SubmitError::BrokerStopped))?;
+        result
+            .recv_async()
+            .await
+            .map_err(|_| admin_error(ProposeError::LocalTopicOutcomeUnknown))?
+    }
+}
+
+fn admin_error(error: ProposeError) -> AdminError {
+    ServiceError::Backend(error.into())
+}
+
+fn ledger_admin_error(error: TopicLedgerError) -> AdminError {
+    match error {
+        TopicLedgerError::Catalog(error) => ServiceError::Catalog(error),
+        error => admin_error(propose_error(error)),
     }
 }
 

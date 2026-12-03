@@ -1,5 +1,7 @@
 //! Ordinary non-finite topics on the same singleton route as queues.
+mod finite;
 mod xml;
+pub use finite::{FiniteTopicBackend, FiniteTopicDefinitions, FiniteTopicWrite};
 
 use std::future::Future;
 

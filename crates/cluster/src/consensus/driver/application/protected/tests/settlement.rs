@@ -3,7 +3,7 @@ use domain::{
     BrokerError, Delivery, DeliveryOrigin, LockToken, MessageState, ReceiveMode, SessionDelivery,
     SessionHold, StateMachine,
 };
-use storage::{ConsensusBackend, MemoryStore};
+use storage::MemoryStore;
 
 fn receive(mode: ReceiveMode, session: Option<SessionHold>) -> CommandKind {
     CommandKind::Receive {
@@ -66,28 +66,6 @@ fn assert_lock(fixture: &Fixture, peer: &ProtectedRaftPeer, delivery: &Delivery)
         view.get(&keys::ready(namespace, entity, delivery.sequence))
             .unwrap(),
         None
-    );
-}
-
-fn assert_original<B: ConsensusBackend>(
-    peer: &ProtectedRaftPeer,
-    store: &ConsensusStore<B>,
-    result: &ApplicationResult,
-    original: &[u8],
-    context: &[u8],
-) {
-    let entry = store
-        .read_entries(result.raft_index, 1)
-        .unwrap()
-        .pop()
-        .unwrap();
-    assert_eq!(entry.data.as_ref(), original);
-    assert_eq!(entry.context.as_ref(), context);
-    let key = crate::journal::entry_key(result.application_ordinal);
-    let row = peer.0.hub.readonly().get(&key).unwrap().unwrap();
-    assert_eq!(
-        crate::journal::decode_entry(&key, &row).unwrap().payload(),
-        original
     );
 }
 

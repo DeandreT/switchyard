@@ -300,7 +300,7 @@ pub(super) fn checked_original(
     ) && matches!(original.authority(), DurableProposalAuthority::Bound(_));
     if supports_queue_create_or_send(&command.kind)
         || named_hold
-        || domain::index_encoding::ordinary_delivery_binding(&original).is_some()
+        || domain::index_encoding::OrdinaryQueueOriginal::classify(&original).is_some()
     {
         Ok(original)
     } else {

@@ -25,6 +25,7 @@ slog = "2.8"
 storage.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 domain = { workspace = true, features = ["protected-index-fixture"] }

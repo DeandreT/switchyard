@@ -23,8 +23,13 @@ use std::{
 
 use admin_api::{
     EntityTarget, ServiceError, UnsupportedFeature,
-    atom::queue::QueueWrite,
-    atom::{https::Refusal, rules::RuleQuery, subscription::SubscriptionWrite, topic::TopicWrite},
+    atom::{
+        https::Refusal,
+        queue::QueueWrite,
+        rules::RuleQuery,
+        subscription::SubscriptionWrite,
+        topic::{FiniteTopicWrite, TopicWrite},
+    },
 };
 use cluster::consensus::driver::primary::{PrimaryError, PrimaryRouter};
 use domain::{
@@ -58,6 +63,12 @@ use replicated_adapter::ReplicatedAdapter;
 const COMMAND_QUEUE_DEPTH: usize = 1_024;
 
 enum Request {
+    FiniteTopicWrite {
+        namespace: NamespaceName,
+        path: EntityPath,
+        write: FiniteTopicWrite,
+        reply: flume::Sender<Result<TopicConfig, AdminError>>,
+    },
     AtomQueueWrite {
         namespace: NamespaceName,
         path: EntityPath,
@@ -114,6 +125,7 @@ enum Request {
         binding: EntityBinding,
         kind: Box<CommandKind>,
         reply: flume::Sender<Result<CommandOutcome, ProposeError>>,
+        receipt_trace: tracing::Span,
     },
     ApplyQueueTransaction {
         transaction: QueueTransaction,
@@ -529,6 +541,7 @@ impl BrokerHandle {
             binding,
             kind: Box::new(kind),
             reply,
+            receipt_trace: tracing::Span::none(),
         })?;
         outcome
             .recv()
@@ -543,10 +556,15 @@ impl BrokerHandle {
         kind: CommandKind,
     ) -> Result<CommandOutcome, SubmitError> {
         let (reply, outcome) = flume::bounded(1);
+        let receipt_trace = match kind {
+            CommandKind::Receive { .. } => tracing::Span::current(),
+            _ => tracing::Span::none(),
+        };
         self.enqueue(Request::ApplyBound {
             binding,
             kind: Box::new(kind),
             reply,
+            receipt_trace,
         })
         .await
         .map_err(|_| SubmitError::BrokerStopped)?;
@@ -686,6 +704,15 @@ impl Broker {
                         },
                     };
                     match request {
+                        Request::FiniteTopicWrite {
+                            namespace,
+                            path,
+                            write,
+                            reply,
+                        } => {
+                            let _ =
+                                reply.send(proposer.write_finite_topic(&namespace, &path, write));
+                        }
                         Request::AtomQueueWrite {
                             namespace,
                             path,
@@ -777,8 +804,10 @@ impl Broker {
                             binding,
                             kind,
                             reply,
+                            receipt_trace,
                         } => {
-                            let outcome = proposer.propose_bound(&binding, *kind);
+                            let outcome =
+                                receipt_trace.in_scope(|| proposer.propose_bound(&binding, *kind));
                             if let Ok(outcome) = outcome.as_ref() {
                                 watching.notify_outcome(
                                     binding.namespace(),

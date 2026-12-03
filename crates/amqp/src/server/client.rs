@@ -725,6 +725,15 @@ where
     // ordinary or error return, including the retirement-budget refusal, joins
     // that same reader before publishing connection closure.
     let result = drive_client(&mut writer, remote_max_frame_size, commands, frames).await;
+    if std::env::var_os("SWITCHYARD_TRACE_RECEIVE_WITNESS").is_some() {
+        match &result {
+            Err(EngineError::Io(error)) => {
+                eprintln!("receipt client origin=actor-io kind={:?}", error.kind());
+            }
+            Err(_) => eprintln!("receipt client origin=actor-error"),
+            Ok(()) => {}
+        }
+    }
     reader_stop.send_replace(true);
     let joined = original_reader.await;
     #[cfg(test)]
@@ -768,6 +777,8 @@ async fn drive_client<W: AsyncWrite + Unpin>(
     let mut pending_detaches = PendingDetaches::new();
     let mut closing: Option<oneshot::Sender<Result<(), EngineError>>> = None;
     let mut detach_errors = HashMap::<(u16, u32), DetachErrorSlot>::new();
+    let trace_link = std::env::var("SWITCHYARD_TRACE_RECEIVE_LINK").ok();
+    let mut traced = None;
 
     loop {
         tokio::select! {
@@ -777,7 +788,21 @@ async fn drive_client<W: AsyncWrite + Unpin>(
                 }
             }
             frame = frames.recv() => {
-                let Some(Ok(frame)) = frame else { break };
+                let frame = match frame {
+                    Some(Ok(frame)) => frame,
+                    Some(Err(error)) => {
+                        if let Some((channel, handle)) = traced {
+                            eprintln!("receipt client channel={channel} handle={handle} origin=read-io kind={:?}", error.kind());
+                        }
+                        break;
+                    }
+                    None => {
+                        if let Some((channel, handle)) = traced {
+                            eprintln!("receipt client channel={channel} handle={handle} origin=reader-ended");
+                        }
+                        break;
+                    }
+                };
                 let Frame::Amqp { channel, performative, payload } = frame else { break };
                 let Some(performative) = performative else { continue };
                 if engine::incoming::discard_ending_frame(channel, &performative, &mut ending_sessions) {
@@ -800,6 +825,10 @@ async fn drive_client<W: AsyncWrite + Unpin>(
                             continue;
                         }
                         if let Some(pending) = pending_attaches.remove(&(channel, attach.name.clone())) {
+                            if trace_link.as_deref() == Some(attach.name.as_str()) {
+                                traced = Some((channel, attach.handle));
+                                eprintln!("receipt client link={} channel={channel} handle={}", attach.name, attach.handle);
+                            }
                             if attach.role == Role::Sender {
                                 if let Some(LinkState::Receiving(link)) = sessions.get_mut(&channel).and_then(|session| session.links.get_mut(&pending.handle)) {
                                     link.credit = engine::incoming::ReceivingCredit::new(attach.initial_delivery_count.unwrap_or(0));
@@ -851,6 +880,14 @@ async fn drive_client<W: AsyncWrite + Unpin>(
                     }
                     Performative::Detach(detach) => {
                         let locally_initiated = pending_detaches.remove(&(channel, detach.handle));
+                        if traced == Some((channel, detach.handle)) {
+                            eprintln!(
+                                "receipt client channel={channel} handle={} origin=Detach local_close={} condition={:?}",
+                                detach.handle, locally_initiated.is_some(),
+                                detach.error.as_ref().map(|error| &error.condition)
+                            );
+                            traced = None;
+                        }
                         let mut answer_needed = false;
                         for (_, pending) in pending_attaches.extract_if(|(owner, _), pending| *owner == channel && pending.handle == detach.handle) {
                             let _ = pending.reply.send(Err(EngineError::RemoteDetached));
@@ -883,6 +920,10 @@ async fn drive_client<W: AsyncWrite + Unpin>(
                         Ok(false)
                     }
                     Performative::End(_) => {
+                        if traced.is_some_and(|(owner, _)| owner == channel) {
+                            eprintln!("receipt client channel={channel} origin=End");
+                            traced = None;
+                        }
                         if let Some(mut session) = sessions.remove(&channel) {
                             for link in session.links.values_mut() {
                                 stop_link(link);
@@ -894,6 +935,9 @@ async fn drive_client<W: AsyncWrite + Unpin>(
                         Ok(false)
                     }
                     Performative::Close(_) => {
+                        if let Some((channel, handle)) = traced {
+                            eprintln!("receipt client channel={channel} handle={handle} origin=Close");
+                        }
                         if let Some(reply) = closing.take() {
                             let _ = reply.send(Ok(()));
                         } else {
