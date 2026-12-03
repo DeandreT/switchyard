@@ -26,9 +26,10 @@ the term. A delayed response to an earlier context cannot authorize a later
 request. The owner consumes the matching ReadState after Ready and LightReady
 persistence and waits until real application has reached its Raft index.
 Mutation admission additionally waits for application to reach the latest
-durable commit. A small typed read surface exposes retained entity binding and
-bounded ready-sequence pages from the same owner turn; no general reader, lease,
-reusable proof or caller callback is returned.
+durable commit. Typed reads expose retained entity binding, bounded ready-sequence
+pages, native administration Get/List, timer catalogs and applied time from the
+same owner turn. No general reader, lease, reusable proof or caller callback is
+returned.
 
 The primary samples its own clock once per mutation attempt after those checks.
 The floor includes timestamps of all applied originals (including deterministic
@@ -51,8 +52,31 @@ Dropping a borrower does not cancel work that already entered the core.
 The existing application and F2-only APIs keep their separate contracts. The
 primary path retains the existing bounded original pool and caps pending core
 ReadIndex contexts. It does not change persisted formats, provide authenticated
-peers, enable production startup, wire broker/AMQP consumers or certify
-three-process routed behavior. `LocalProposer` remains the development path.
+peers or enable production startup. `LocalProposer` remains the development path.
+
+## Explicit broker adapter
+
+`Broker::spawn_replicated` attaches the existing broker owner queue to a
+`PrimaryRouter`. Cloned handles keep their existing queue and notification
+behavior; they hold neither a state machine nor a separate writer. The caller
+retains the original replica/runtime owners and keeps them live through broker
+drain. The ordinary executable still uses `LocalProposer`.
+
+| Consumer | Fixed-group owner operation |
+| --- | --- |
+| AMQP entity binding for senders, receivers and management | Typed quorum read |
+| Sends, lock-taking/deferral receives, dispositions and lock renewal | Named or retained-bound original through quorum commit and indexed apply |
+| Session claims/releases/state, scheduling/cancel, and rule management | Same original command path; retained bindings are passed unchanged |
+| Existing AMQP Peek, GetSessionState and ListRules commands | Existing indexed command semantics, including owner time and authority checks |
+| Native administration Create | Indexed original; no direct store write |
+| Native administration Get/List, timer catalog scans and applied-clock reads | Typed quorum read; a Get's queue/topic probes run in one owner turn |
+| Timer activation, duplicate history and expiry work | Indexed originals; wakeups are delivery hints only |
+
+Unavailable means pre-admission; an unknown mutation outcome has a distinct
+AMQP internal-error and native RPC Internal description. Neither transparently
+re-submits the request. Unsupported durable commands refuse without a local
+fallback. The standalone retained-capacity and retirement proposal profiles are
+not selected by this adapter.
 
 ## Qualification
 
@@ -63,5 +87,8 @@ stamping with regressing clocks, current-term and applied-index barriers,
 mutation catch-up beyond its own ReadIndex, replayed heartbeat refusal, minority
 availability, pre-receipt and committed timeout ambiguity, and rerouting to an
 elected majority. The baseline placement/binding case also
-runs without the testkit. Broker consumer wiring and three-process routed
-qualification are separate increments.
+runs without the testkit. `cargo test --locked -p server --test replicated_broker`
+exercises cloned handles plus actual administration and timer calls with three
+real owners and stores in one process. The explicit loopback executable path,
+cross-process ingress and three-process consumer/shutdown qualification are
+separate increments.

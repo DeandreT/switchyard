@@ -712,6 +712,13 @@ Actual applied progress remains zero; no domain profile-3 projection, server
 routing, consumers or production startup is enabled. Existing formats and
 snapshot/configuration/V11 refusal fences remain unchanged.
 
+The explicit [replicated broker adapter](consensus-primary.md#explicit-broker-adapter)
+uses the separate committed-application and primary APIs for broker operations
+and quorum-barrier reads. In that adapter, AMQP and native RPC distinguish
+pre-admission unavailability from a possibly committed mutation; the latter is
+an internal error with an explicit unknown-outcome description. The ordinary
+server still uses its standalone proposer and refuses production activation.
+
 Fjall stores use format 3. Ordinary opening never upgrades format 2; development
 startup refuses it before listening and names the offline
 `switchyardctl store upgrade --data-dir <path>` command. The upgrade preflights

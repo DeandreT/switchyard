@@ -15,7 +15,7 @@ use raft::eraftpb::Entry;
 use std::sync::Arc;
 use storage::StateStore;
 
-use crate::consensus::driver::primary::{ReadQuery, ReadValue};
+use crate::consensus::driver::primary::{PrimaryError, ReadQuery, ReadValue};
 
 enum Stage {
     Append(Entry, u64),
@@ -192,22 +192,17 @@ impl Policy {
         &self,
         namespace: &NamespaceName,
         query: ReadQuery,
-    ) -> Result<Result<ReadValue, BrokerError>, ApplicationError> {
+    ) -> Result<Result<ReadValue, PrimaryError>, ApplicationError> {
         let Self::Committed(p) = self else {
             return Err(ApplicationError::Corrupt("read without application owner"));
         };
         let machine = StateMachine::new(p.hub.readonly());
-        let result = match query {
-            ReadQuery::BindEntity(entity) => machine
-                .bind_entity(namespace, &entity)
-                .map(ReadValue::Binding),
-            ReadQuery::ReadySequences { entity, limit } => machine
-                .ready_sequences(namespace, &entity, limit)
-                .map(ReadValue::ReadySequences),
-        };
-        match result {
-            Err(BrokerError::Storage(error)) => Err(error.into()),
-            _ => Ok(result),
+        match query.execute(&machine, namespace) {
+            Err(
+                PrimaryError::Read(BrokerError::Storage(error))
+                | PrimaryError::Catalog(domain::AdminCatalogError::Storage(error)),
+            ) => Err(error.into()),
+            result => Ok(result),
         }
     }
 

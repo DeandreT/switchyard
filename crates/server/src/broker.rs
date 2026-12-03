@@ -22,6 +22,7 @@ use std::{
 };
 
 use admin_api::{EntityTarget, ServiceError};
+use cluster::consensus::driver::primary::{PrimaryError, PrimaryRouter};
 use domain::{
     AdminCatalogCursor, AdminCatalogEntry, AdminCatalogKind, AdminCatalogPage, CommandKind,
     CommandOutcome, EntityBinding, EntityPath, NamespaceName, Timestamp,
@@ -37,6 +38,8 @@ mod owner_adapter;
 use owner_adapter::{LocalAdapter, OwnerAdapter};
 #[cfg(feature = "capacity-conservation-test-support")]
 pub(crate) mod capacity_test_adapter;
+mod replicated_adapter;
+use replicated_adapter::ReplicatedAdapter;
 
 /// Commands that may be waiting ahead of a caller's own.
 ///
@@ -486,6 +489,12 @@ impl Broker {
         Self::spawn_core(LocalAdapter(proposer))
     }
 
+    /// Explicit local replication path. The replica owners and their runtime
+    /// must outlive the broker; clones retain only the common request sender.
+    pub fn spawn_replicated(router: PrimaryRouter, runtime: tokio::runtime::Handle) -> Self {
+        Self::spawn_core(ReplicatedAdapter::new(router, runtime))
+    }
+
     /// Explicit nondefault-feature test path. Normal spawn always selects the
     /// ordinary adapter, including in all-features builds of the shipped node.
     #[cfg(feature = "capacity-conservation-test-support")]
@@ -670,6 +679,14 @@ fn protocol_rejection(error: SubmitError) -> protocol_amqp::BrokerRejection {
         SubmitError::Propose(ProposeError::Broker(refused)) => {
             protocol_amqp::BrokerRejection::Refused(refused)
         }
+        SubmitError::Propose(ProposeError::Primary(PrimaryError::Unknown)) => {
+            protocol_amqp::BrokerRejection::MutationOutcomeUnknown
+        }
+        SubmitError::Propose(ProposeError::Primary(
+            refused @ (PrimaryError::WrongNamespace
+            | PrimaryError::InvalidCommand(_)
+            | PrimaryError::InvalidRead),
+        )) => protocol_amqp::BrokerRejection::InvalidRequest(refused.to_string()),
         other => protocol_amqp::BrokerRejection::Unavailable(other.to_string()),
     }
 }
@@ -691,6 +708,18 @@ mod tests {
 
     use super::*;
     use crate::ManualClock;
+
+    #[test]
+    fn unknown_mutation_outcome_is_not_advertised_as_retryable_unavailability() {
+        let unknown = protocol_rejection(ProposeError::from(PrimaryError::Unknown).into());
+        let unavailable = protocol_rejection(ProposeError::from(PrimaryError::Unavailable).into());
+        assert_eq!(
+            unknown,
+            protocol_amqp::BrokerRejection::MutationOutcomeUnknown
+        );
+        assert_eq!(unknown.condition(), protocol_amqp::INTERNAL_ERROR);
+        assert_eq!(unavailable.condition(), protocol_amqp::RESOURCE_LOCKED);
+    }
 
     fn names() -> (NamespaceName, EntityPath) {
         (

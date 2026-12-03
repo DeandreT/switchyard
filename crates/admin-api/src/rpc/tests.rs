@@ -929,6 +929,7 @@ async fn errors_are_classified_without_exposing_backend_or_request_details() {
             Code::FailedPrecondition,
         ),
         (BackendErrorKind::Unavailable, Code::Unavailable),
+        (BackendErrorKind::MutationOutcomeUnknown, Code::Internal),
         (BackendErrorKind::Internal, Code::Internal),
     ] {
         backend.0.lock().unwrap().failure = Some(kind);
