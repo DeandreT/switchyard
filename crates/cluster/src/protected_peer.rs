@@ -28,6 +28,7 @@ impl LinkKey {
 
 /// Row = local voter, column = remote voter, both in configured voter order.
 pub type LinkKeys<'a> = [[Option<&'a LinkKey>; VOTERS]; VOTERS];
+const PAIRS: [(usize, usize); 3] = [(0, 1), (0, 2), (1, 2)];
 
 #[derive(Debug, Error)]
 pub enum PeerError {
@@ -160,6 +161,22 @@ impl<'a, 'keys> ProtectedPeers<'a, 'keys> {
         for (i, claim) in claims.iter().enumerate() {
             if claim.group != group || claim.voter != identity.voters()[i].id {
                 return Err(PeerError::Incompatible);
+            }
+        }
+        // Fixture keys cannot be imported or cloned. Pointer identity is
+        // sufficient to reject accidental reuse of one generated handle.
+        for (i, &(left, right)) in PAIRS.iter().enumerate() {
+            let endpoints = [keys[left][right], keys[right][left]];
+            for &(other_left, other_right) in &PAIRS[..i] {
+                let other = [keys[other_left][other_right], keys[other_right][other_left]];
+                if endpoints.into_iter().flatten().any(|key| {
+                    other
+                        .into_iter()
+                        .flatten()
+                        .any(|other| std::ptr::eq(key, other))
+                }) {
+                    return Err(PeerError::Authentication);
+                }
             }
         }
         // Each end proves knowledge of its injected pairwise connection key

@@ -248,6 +248,39 @@ fn stale_round_wrong_direction_and_duplicate_frames_refuse_before_persistence() 
 }
 
 #[test]
+fn compatible_owners_still_require_the_final_link_and_distinct_pair_keys() {
+    let fixture = Fixture::new();
+    let [mut a, mut b, mut c] =
+        std::array::from_fn(|i| fixture.owner((i + 1) as u64, fixture.index.clone()));
+    a.persist_local_original(&fixture.create(), b"").unwrap();
+    let before = [
+        a.progress().unwrap(),
+        b.progress().unwrap(),
+        c.progress().unwrap(),
+    ];
+    let mut incomplete = fixture.topology();
+    incomplete[2][1] = None;
+    let only = Some(&fixture.links[0]);
+    let reused = [[None, only, only], [only, None, only], [only, only, None]];
+    for keys in [incomplete, reused] {
+        assert!(matches!(
+            ProtectedPeers::admit(&fixture.identity, [&mut a, &mut b, &mut c], keys),
+            Err(PeerError::Authentication)
+        ));
+        assert_eq!(
+            before,
+            [
+                a.progress().unwrap(),
+                b.progress().unwrap(),
+                c.progress().unwrap()
+            ]
+        );
+        assert!(b.retained_peer_original(1).is_err());
+        assert!(c.retained_peer_original(1).is_err());
+    }
+}
+
+#[test]
 fn authenticated_wrong_profile_group_and_stale_challenge_are_rejected() {
     let link = LinkKey::generate().unwrap();
     let base = Claim {
