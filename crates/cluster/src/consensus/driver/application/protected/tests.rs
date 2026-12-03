@@ -516,7 +516,8 @@ async fn protected_raft_rejects_a_persisted_incompatible_index_epoch_before_writ
             outcome,
             Err(DriverError::Transport(TransportError::ProtectedPeer))
         ),
-        "expected ProtectedPeer refusal at {endpoints:?}, got {outcome:?}",
+        "expected ProtectedPeer refusal at {endpoints:?}, got {outcome:?}; \
+         per-voter unchanged (ciphertext, writer metadata): {unchanged:?}",
     );
 }
 
