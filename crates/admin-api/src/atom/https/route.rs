@@ -118,9 +118,12 @@ pub(super) fn profile(uri: &Uri, address: &Address, method: &Method) -> Result<P
         let (key, value) = pair.split_once('=').ok_or(Refusal::Invalid)?;
         let key = decode(&key.replace('+', " "))?;
         let value = decode(&value.replace('+', " "))?;
-        if !["api-version", "enrich", "$skip", "$top"].contains(&key.as_str())
-            || values.insert(key, value).is_some()
-        {
+        let supported_key = match key.as_str() {
+            "api-version" | "enrich" | "$skip" | "$top" => true,
+            "definition-only" => matches!(address, Address::Topics),
+            _ => false,
+        };
+        if !supported_key || values.insert(key, value).is_some() {
             return Err(Refusal::Invalid);
         }
     }
@@ -159,12 +162,17 @@ pub(super) fn profile(uri: &Uri, address: &Address, method: &Method) -> Result<P
             return Err(Refusal::Invalid);
         }
     }
-    if method == Method::GET
-        && matches!(address, Address::Topics)
-        && values.get("enrich").is_some_and(|value| value == "False")
-        && let Some(skip) = skip
-    {
-        return Ok(Profile::TopicDefinitions { skip });
+    if let Some(mode) = values.get("definition-only") {
+        // Both SDK collection methods normally send the same request. A
+        // successful definition feed cannot double as runtime evidence.
+        if method == Method::GET
+            && mode == "true"
+            && values.get("enrich").is_some_and(|value| value == "False")
+            && let Some(skip) = skip
+        {
+            return Ok(Profile::TopicDefinitions { skip });
+        }
+        return Err(Refusal::Invalid);
     }
     if matches!(address, Address::Unsupported) {
         return Ok(Profile::Unsupported);

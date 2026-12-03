@@ -2,20 +2,22 @@
 use std::{error::Error, num::NonZeroU64, process::Stdio, sync::Arc, time::Duration};
 
 use admin_api::{
-    EntityAddress, GetEntityRequest, ListEntitiesRequest,
     atom::{
         https::{Configuration, HttpsListener},
         topic::FiniteTopicDefinitions,
     },
+    wire,
 };
 use auth::{JwtPolicy, ResourceScope};
 use domain::{
-    AdminCatalogKind, CommandKind, CommandOutcome, EntityPath, NamespaceName, SubscriptionConfig,
-    SubscriptionName, TopicConfig, topic_accounting::TopicLedger,
+    CommandKind, CommandOutcome, EntityPath, NamespaceName, SubscriptionConfig, SubscriptionName,
+    TopicConfig, topic_accounting::TopicLedger,
 };
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
-use server::{AdminService, Broker, ManualClock, classify_admin_error};
+use server::{
+    AdminListenerService, AdminTlsConfig, Broker, BrokerHandle, ManualClock, classify_admin_error,
+};
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -118,15 +120,84 @@ async fn exchange(
         tls.write_all(request.as_bytes()).await?;
         let mut reply = Vec::new();
         tls.take(256 * 1024).read_to_end(&mut reply).await?;
-        Ok::<_, Box<dyn Error>>(String::from_utf8(reply)?)
+        let response = String::from_utf8(reply)?;
+        let status = response.split_ascii_whitespace().nth(1).ok_or("missing HTTP status")?;
+        println!("SWITCHYARD_FINITE_ATOM_WIRE method={method} path={target} status={status}");
+        Ok::<_, Box<dyn Error>>(response)
     }).await?
+}
+
+async fn native_usage(
+    handle: BrokerHandle,
+    namespace: NamespaceName,
+    path: &EntityPath,
+    expected_limit: Option<u64>,
+) -> Result<Option<u64>> {
+    let CertifiedKey { cert, key_pair } = generate_simple_self_signed(vec!["localhost".into()])?;
+    let tls = protocol_amqp::tls_server_config(
+        cert.pem().as_bytes(),
+        key_pair.serialize_pem().as_bytes(),
+    )?;
+    let config = AdminTlsConfig::new(
+        tls,
+        JwtPolicy::from_json(&admin_tls::policy().to_string())?,
+        ResourceScope::parse(admin_tls::ROOT)?,
+    )?;
+    let socket = TcpListener::bind("127.0.0.1:0").await?;
+    let address = socket.local_addr()?;
+    let mut listener = AdminListenerService::new(socket, config, handle, namespace.clone(), IO);
+    let retirement = listener.retirement_handle();
+    let calls = async {
+        let mut client = admin_tls::client(address, &cert.pem(), "localhost").await?;
+        let token = admin_tls::sign(admin_tls::claims("operator"));
+        let got = client
+            .get_entity(admin_tls::request(
+                wire::GetEntityRequest {
+                    namespace: namespace.to_string(),
+                    path: path.to_string(),
+                    ..Default::default()
+                },
+                &token,
+            ))
+            .await?
+            .into_inner();
+        assert_eq!(got.kind, wire::EntityKind::Topic as i32);
+        assert_eq!(got.path, path.as_str());
+        assert_eq!(got.max_size_bytes, expected_limit);
+        let listed = client
+            .list_entities(admin_tls::request(
+                wire::ListEntitiesRequest {
+                    namespace: namespace.to_string(),
+                    selection: wire::EntitySelection::Topics as i32,
+                    page_size: 10,
+                    ..Default::default()
+                },
+                &token,
+            ))
+            .await?
+            .into_inner();
+        assert_eq!(listed.entities, [got.clone()]);
+        println!(
+            "SWITCHYARD_FINITE_GRPC path={} limit_bytes={:?} usage_bytes={:?}",
+            got.path, got.max_size_bytes, got.used_logical_bytes,
+        );
+        Ok::<_, Box<dyn Error>>(got.used_logical_bytes)
+    };
+    let commands = async {
+        let result = timeout(IO, calls).await;
+        retirement.request();
+        result
+    };
+    let (_, result) = tokio::join!(listener.serve(), commands);
+    timeout(IO, listener.finish()).await?;
+    assert!(listener.take_failure().is_none());
+    result?
 }
 
 #[tokio::test]
 async fn real_https_finite_mode_and_native_usage_round_trip_without_widening() -> Result {
     let mut fixture = Fixture::open("orders").await?;
     let handle = fixture.broker.handle();
-    let service = AdminService::new(fixture.namespace.clone(), handle.clone());
     let mut roots = RootCertStore::empty();
     roots.add(fixture.cert.der().clone())?;
     let client = TlsConnector::from(Arc::new(
@@ -144,7 +215,8 @@ async fn real_https_finite_mode_and_native_usage_round_trip_without_widening() -
         let unrelated = admin_tls::sign(admin_tls::claims("entity"));
         let put = "/orders?api-version=2024-05";
         let get = "/orders?api-version=2024-05&enrich=False";
-        let list = "/$Resources/Topics?api-version=2024-05&enrich=False&$skip=0&$top=100";
+        let shared_list = "/$Resources/Topics?api-version=2024-05&enrich=False&$skip=0&$top=100";
+        let list = format!("{shared_list}&definition-only=true");
         let media = "Content-Type: application/atom+xml\r\n";
         let replace = "Content-Type: application/atom+xml\r\nIf-Match: *\r\n";
         let refused = exchange(
@@ -175,7 +247,7 @@ async fn real_https_finite_mode_and_native_usage_round_trip_without_widening() -
                 && created.contains("<MaxSizeInMegabytes>2048</MaxSizeInMegabytes>"),
             "{created}"
         );
-        let forbidden = exchange(port, &client, "GET", list, &unrelated, "", "").await?;
+        let forbidden = exchange(port, &client, "GET", &list, &unrelated, "", "").await?;
         assert!(forbidden.starts_with("HTTP/1.1 403 "), "{forbidden}");
         let refused = exchange(
             port,
@@ -208,7 +280,7 @@ async fn real_https_finite_mode_and_native_usage_round_trip_without_widening() -
                 && updated.contains("<MaxMessageSizeInKilobytes>64</MaxMessageSizeInKilobytes>"),
             "{updated}"
         );
-        let listed = exchange(port, &client, "GET", list, &operator, "", "").await?;
+        let listed = exchange(port, &client, "GET", &list, &operator, "", "").await?;
         assert!(
             listed.starts_with("HTTP/1.1 200 ")
                 && listed.contains("<MaxSizeInMegabytes>2048</MaxSizeInMegabytes>"),
@@ -227,6 +299,14 @@ async fn real_https_finite_mode_and_native_usage_round_trip_without_widening() -
         assert!(runtime.starts_with("HTTP/1.1 400 "), "{runtime}");
         let deleted = exchange(port, &client, "DELETE", put, &operator, "", "").await?;
         assert!(deleted.starts_with("HTTP/1.1 501 "), "{deleted}");
+        let marked_singleton = format!("{get}&definition-only=true");
+        let misplaced =
+            exchange(port, &client, "GET", &marked_singleton, &operator, "", "").await?;
+        assert!(misplaced.starts_with("HTTP/1.1 400 "), "{misplaced}");
+        assert_eq!(
+            native_usage(handle.clone(), namespace.clone(), &path, Some(LIMIT)).await?,
+            Some(0)
+        );
 
         handle
             .submit(
@@ -255,25 +335,15 @@ async fn real_https_finite_mode_and_native_usage_round_trip_without_widening() -
                 .await?,
             CommandOutcome::Published { .. },
         ));
-        let got = service
-            .get(GetEntityRequest {
-                namespace: namespace.to_string(),
-                address: EntityAddress::Entity {
-                    path: path.to_string(),
-                },
-            })
-            .await?;
-        assert_eq!(got.max_size_bytes, Some(LIMIT));
-        let used = got.used_logical_bytes.filter(|used| *used > 0).unwrap();
-        let page = service
-            .list(ListEntitiesRequest {
-                namespace: namespace.to_string(),
-                kind: AdminCatalogKind::Topics,
-                limit: 10,
-                continuation: None,
-            })
-            .await?;
-        assert_eq!(page.entities, [got]);
+        let ambiguous = exchange(port, &client, "GET", shared_list, &operator, "", "").await?;
+        assert!(
+            ambiguous.starts_with("HTTP/1.1 400 ") && !ambiguous.contains("<feed"),
+            "{ambiguous}"
+        );
+        let used = native_usage(handle.clone(), namespace.clone(), &path, Some(LIMIT))
+            .await?
+            .filter(|used| *used > 0)
+            .expect("nonempty topic logical usage");
         Ok::<_, Box<dyn Error>>(used)
     };
     let commands = async {
@@ -292,6 +362,7 @@ async fn real_https_finite_mode_and_native_usage_round_trip_without_widening() -
         .sum::<u64>();
     assert_eq!(used?, raw_actual);
     assert_eq!(ledger.max_size_bytes().map(NonZeroU64::get), Some(LIMIT));
+    println!("SWITCHYARD_FINITE_RAW quota_bytes={LIMIT} usage_bytes={raw_actual} display_mib=2048");
     Ok(())
 }
 
@@ -382,18 +453,23 @@ async fn default_owner_refuses_the_explicit_finite_write_path() -> Result {
     ));
     use storage::StateStore;
     assert!(store.snapshot()?.entries().is_empty());
+    println!("SWITCHYARD_FINITE_DEFAULT write=refused snapshot_rows=0");
     assert_eq!(
         broker
             .handle()
             .submit(
-                namespace,
-                path,
+                namespace.clone(),
+                path.clone(),
                 CommandKind::CreateTopic {
                     config: TopicConfig::default()
                 }
             )
             .await?,
         CommandOutcome::TopicCreated,
+    );
+    assert_eq!(
+        native_usage(broker.handle(), namespace, &path, None).await?,
+        None
     );
     Ok(())
 }
