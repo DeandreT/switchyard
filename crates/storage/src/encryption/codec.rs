@@ -1,7 +1,8 @@
-use ring::{aead, hkdf, hmac, rand::SecureRandom};
+use ring::{aead, digest, hkdf, hmac, rand::SecureRandom};
 use zeroize::Zeroizing;
 
-use super::{Entity, Error, Record, Scope};
+use super::WrappingOperations;
+use super::{Entity, Error, Record, Scope, WrappedDataKey, WrappingContext, WrappingFailure};
 
 const VERSION: u8 = 1;
 const HEADER: usize = 57;
@@ -42,16 +43,27 @@ impl KeyRef {
     }
 }
 
-pub(super) struct DataKey(aead::LessSafeKey);
+pub(super) struct DataKey {
+    aead: aead::LessSafeKey,
+    // In-memory confirmation for rechecking a recovered key before activation.
+    fingerprint: digest::Digest,
+}
 
 impl DataKey {
     fn new(bytes: &[u8]) -> Result<Self, Error> {
         let key = aead::UnboundKey::new(&aead::AES_256_GCM, bytes).map_err(|_| Error::Corrupt)?;
-        Ok(Self(aead::LessSafeKey::new(key)))
+        Ok(Self {
+            aead: aead::LessSafeKey::new(key),
+            fingerprint: digest::digest(&digest::SHA256, bytes),
+        })
+    }
+
+    pub fn same_key(&self, other: &Self) -> bool {
+        self.fingerprint.as_ref() == other.fingerprint.as_ref()
     }
 
     fn seal(&self, nonce: [u8; 12], aad: &[u8], value: &mut Vec<u8>) -> Result<(), Error> {
-        self.0
+        self.aead
             .seal_in_place_append_tag(
                 aead::Nonce::assume_unique_for_key(nonce),
                 aead::Aad::from(aad),
@@ -61,7 +73,7 @@ impl DataKey {
     }
 
     fn open(&self, nonce: [u8; 12], aad: &[u8], value: &mut [u8]) -> Result<usize, Error> {
-        self.0
+        self.aead
             .open_in_place(
                 aead::Nonce::assume_unique_for_key(nonce),
                 aead::Aad::from(aad),
@@ -112,30 +124,8 @@ impl WrappingKey {
         scope: &Scope,
         already_present: impl FnOnce(KeyRef) -> bool,
     ) -> Result<(Epoch, Vec<u8>), Error> {
-        let rng = ring::rand::SystemRandom::new();
-        let mut id = [0; 32];
-        let mut secret = Zeroizing::new([0; 32]);
-        rng.fill(&mut id).map_err(|_| Error::Entropy)?;
-        rng.fill(&mut *secret).map_err(|_| Error::Entropy)?;
-        let reference = KeyRef {
-            version: self.version,
-            id,
-        };
-        if already_present(reference) {
-            return Err(Error::Entropy);
-        }
-        let aad = wrap_aad(scope, reference);
-        let mut wrapped = Zeroizing::new(secret.to_vec());
-        self.derive(&aad)?.seal([0; 12], &aad, &mut wrapped)?;
-        Ok((
-            Epoch {
-                reference,
-                key: DataKey::new(&*secret)?,
-                invocations: 0,
-                bytes: 0,
-            },
-            wrapped.to_vec(),
-        ))
+        let (epoch, wrapped) = new_epoch(self, scope, self.version, already_present)?;
+        Ok((epoch, wrapped.to_vec()))
     }
 
     pub(super) fn unwrap(
@@ -144,16 +134,7 @@ impl WrappingKey {
         reference: KeyRef,
         wrapped: &[u8],
     ) -> Result<DataKey, Error> {
-        if reference.version != self.version {
-            return Err(Error::KeyUnavailable);
-        }
-        if wrapped.len() != 32 + TAG {
-            return Err(Error::Corrupt);
-        }
-        let aad = wrap_aad(scope, reference);
-        let mut secret = Zeroizing::new(wrapped.to_vec());
-        self.derive(&aad)?.open([0; 12], &aad, &mut secret)?;
-        DataKey::new(&secret[..32])
+        unwrap_key(self, scope, self.version, reference, wrapped)
     }
 
     fn derive(&self, aad: &[u8]) -> Result<DataKey, Error> {
@@ -167,6 +148,94 @@ impl WrappingKey {
             .map_err(|_| Error::Corrupt)?;
         DataKey::new(&*key)
     }
+}
+
+impl WrappingOperations for WrappingKey {
+    fn wrap(
+        &self,
+        context: &WrappingContext<'_>,
+        data_key: &[u8; 32],
+    ) -> Result<WrappedDataKey, WrappingFailure> {
+        if context.version() != self.version {
+            return Err(WrappingFailure::Unavailable);
+        }
+        let aad = context.associated_data();
+        let mut wrapped = Zeroizing::new(Vec::with_capacity(32 + TAG));
+        wrapped.extend_from_slice(data_key);
+        self.derive(aad)
+            .and_then(|key| key.seal([0; 12], aad, &mut wrapped))
+            .map_err(|_| WrappingFailure::Integrity)?;
+        wrapped
+            .as_slice()
+            .try_into()
+            .map_err(|_| WrappingFailure::Integrity)
+    }
+
+    fn unwrap(
+        &self,
+        context: &WrappingContext<'_>,
+        wrapped: &WrappedDataKey,
+        data_key: &mut [u8; 32],
+    ) -> Result<(), WrappingFailure> {
+        if context.version() != self.version {
+            return Err(WrappingFailure::Unavailable);
+        }
+        let aad = context.associated_data();
+        let mut clear = Zeroizing::new(*wrapped);
+        self.derive(aad)
+            .and_then(|key| key.open([0; 12], aad, &mut *clear))
+            .map_err(|_| WrappingFailure::Integrity)?;
+        data_key.copy_from_slice(&clear[..32]);
+        Ok(())
+    }
+}
+
+pub(super) fn new_epoch(
+    provider: &dyn WrappingOperations,
+    scope: &Scope,
+    version: u64,
+    already_present: impl FnOnce(KeyRef) -> bool,
+) -> Result<(Epoch, WrappedDataKey), Error> {
+    if version == 0 {
+        return Err(Error::KeyUnavailable);
+    }
+    let rng = ring::rand::SystemRandom::new();
+    let mut id = [0; 32];
+    let mut secret = Zeroizing::new([0; 32]);
+    rng.fill(&mut id).map_err(|_| Error::Entropy)?;
+    rng.fill(&mut *secret).map_err(|_| Error::Entropy)?;
+    let reference = KeyRef { version, id };
+    if already_present(reference) {
+        return Err(Error::Entropy);
+    }
+    let context = WrappingContext::new(scope, reference);
+    let wrapped = provider.wrap(&context, &secret)?;
+    Ok((
+        Epoch {
+            reference,
+            key: DataKey::new(&*secret)?,
+            invocations: 0,
+            bytes: 0,
+        },
+        wrapped,
+    ))
+}
+
+pub(super) fn unwrap_key(
+    provider: &dyn WrappingOperations,
+    scope: &Scope,
+    version: u64,
+    reference: KeyRef,
+    wrapped: &[u8],
+) -> Result<DataKey, Error> {
+    if reference.version != version {
+        return Err(Error::KeyUnavailable);
+    }
+    let wrapped = wrapped.try_into().map_err(|_| Error::Corrupt)?;
+    let context = WrappingContext::new(scope, reference);
+    let mut secret = Zeroizing::new([0; 32]);
+    provider.unwrap(&context, wrapped, &mut secret)?;
+    DataKey::new(&*secret)
 }
 
 pub(super) fn frame_reference(frame: &[u8]) -> Result<KeyRef, Error> {
@@ -292,7 +361,7 @@ fn record_aad(
     Ok(aad)
 }
 
-fn wrap_aad(scope: &Scope, reference: KeyRef) -> Vec<u8> {
+pub(super) fn wrap_aad(scope: &Scope, reference: KeyRef) -> Vec<u8> {
     let mut aad = base_aad(WRAP_AAD, scope);
     aad.extend_from_slice(&reference.encode());
     aad

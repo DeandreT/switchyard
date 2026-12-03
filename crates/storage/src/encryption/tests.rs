@@ -1,5 +1,7 @@
 use super::*;
 
+mod provider;
+
 fn scope() -> Scope {
     Scope::new("fixture".into(), [9; 32]).unwrap()
 }
