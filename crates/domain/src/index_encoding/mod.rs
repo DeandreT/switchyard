@@ -85,11 +85,15 @@ impl ProtectedIndexFixture {
             FixtureStore::recover_fjall(path, authority.scope(store_id)?, Some(wrapping), |key| {
                 authority.address(key)
             })?;
-        if storage.read(Record::Owner, CHECK)?.as_deref()
-            != Some(authority.confirmation().as_slice())
-        {
-            return Err(Error::Corrupt.into());
-        }
+        let fixture = Self::recover_view(authority, storage)?;
+        fixture
+            .view
+            .with_store(|store| store.start_epoch(wrapping))?;
+        Ok(fixture)
+    }
+
+    fn recover_view(authority: Authority, storage: FixtureStore) -> Result<Self, FixtureError> {
+        authority.verify_epoch(&storage)?;
         let view = IndexStore::new(authority, storage);
         view.validate_recovery()?;
         let fixture = Self::open(view)?;
@@ -106,9 +110,6 @@ impl ProtectedIndexFixture {
                 return Err(Error::Corrupt.into());
             }
         }
-        fixture
-            .view
-            .with_store(|store| store.start_epoch(wrapping))?;
         Ok(fixture)
     }
 

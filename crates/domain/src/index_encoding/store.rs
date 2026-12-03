@@ -46,6 +46,13 @@ impl Authority {
         self.secret.confirmation(&self.namespace, &self.entity)
     }
 
+    pub fn verify_epoch(&self, store: &FixtureStore) -> Result<(), Error> {
+        if store.read(Record::Owner, CHECK)?.as_deref() != Some(self.confirmation().as_slice()) {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
     pub fn address(&self, key: &[u8]) -> Result<Record<'_>, Error> {
         if key == keys::clock() {
             return Ok(Record::Clock);

@@ -532,3 +532,82 @@ fn foreign_or_opaque_originals_and_anchors_refuse_before_effects() {
     assert_eq!(fixture.ciphertext(&keys::clock()), None);
     assert!(fixture.scan_from(F1, F1, 2).unwrap().is_empty());
 }
+
+#[test]
+fn rotating_fjall_restore_preserves_f2_f0_and_pending_replay_identity() {
+    use std::collections::BTreeMap;
+
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let target = root.path().join("restored");
+    let keys = BTreeMap::from([
+        (1, WrappingKey::generate(1).unwrap()),
+        (2, WrappingKey::generate(2).unwrap()),
+    ]);
+    let fixture =
+        LocalFixture::new(FixtureStore::create_rotating_fjall(&source, scope(), &keys, 1).unwrap());
+    let plain = MemoryStore::default();
+    let mut expected = IndexedWriter::open(plain.clone()).unwrap();
+    let create = create(namespace());
+    expected.apply(1, &create).unwrap();
+    let send = send(&plain);
+    let entries = [
+        log_entry(1, create.encode().unwrap()),
+        log_entry(2, send.encode().unwrap()),
+    ];
+    let mut local = ConsensusStore::bootstrap(
+        LocalConsensus(fixture.clone()),
+        identity(),
+        1,
+        RetainedLogLimits::default(),
+    )
+    .unwrap();
+    local.persist(&entries, Some(&hard_state(2))).unwrap();
+    drop(local);
+    for entry in &entries {
+        fixture.append(entry.index, &entry.data).unwrap();
+    }
+    Journal::open(fixture.clone()).unwrap().commit(2).unwrap();
+    let mut replay = verify_reopen(&fixture);
+    assert_eq!(replay.replay_batch(1).unwrap().applied_index, 1);
+    let digest = replay.latest_applied_digest().unwrap();
+    drop(replay);
+    let before = fixture.scan_from(b"", b"", 4096).unwrap();
+    let image = {
+        let mut view = fixture.lock().unwrap();
+        view.rotate_to(&keys, 2).unwrap();
+        assert_eq!(view.rewrite_page(b"", address).unwrap().rewritten, 4);
+        view.capture_protected_image().unwrap()
+    };
+    assert_eq!(fixture.scan_from(b"", b"", 4096).unwrap(), before);
+    drop(fixture);
+
+    let restored = LocalFixture::new(
+        FixtureStore::restore_rotating_fjall(&target, scope(), &keys, &image, address, |_| Ok(()))
+            .unwrap(),
+    );
+    let local = ConsensusStore::open(
+        LocalConsensus(restored.clone()),
+        identity(),
+        1,
+        RetainedLogLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(local.read_entries(1, 2).unwrap(), entries);
+    assert_eq!(local.hard_state().unwrap(), &hard_state(2));
+    assert_eq!(local.application_ordinal(2).unwrap(), Some(2));
+    drop(local);
+    let mut replay = verify_reopen(&restored);
+    assert_eq!(replay.applied_index().unwrap(), 1);
+    assert_eq!(replay.committed_index().unwrap(), 2);
+    assert_eq!(replay.latest_applied_digest().unwrap(), digest);
+    assert_eq!(restored.scan_from(b"", b"", 4096).unwrap(), before);
+    restored.lock().unwrap().activate_rotation(&keys).unwrap();
+    assert_eq!(replay.replay_batch(1).unwrap().applied_index, 2);
+    expected.apply(2, &send).unwrap();
+    assert_eq!(
+        replay.latest_applied_digest().unwrap(),
+        expected.latest_applied_digest().unwrap()
+    );
+    assert_domain(&restored, &plain);
+}

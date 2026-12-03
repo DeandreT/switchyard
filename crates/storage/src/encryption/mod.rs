@@ -5,6 +5,7 @@
 //! No raw writer, plaintext snapshot or peer/server integration is exposed.
 
 mod codec;
+mod rotation;
 
 use std::{collections::BTreeMap, path::Path};
 
@@ -15,6 +16,7 @@ use crate::{FjallStore, Key, MemoryStore, Mutation, StateStore, StorageError, Va
 use codec::{DataKey, Epoch, KeyRef, MAX_KEY, MAX_VALUE, OVERHEAD, open_value};
 
 pub use codec::WrappingKey;
+pub use rotation::{FixtureKeyProvider, ProtectedImage, RewritePage};
 
 // Reserved for this non-serving fixture only, not a production profile number.
 pub const PROFILE: u32 = 0x5359_4501;
@@ -46,6 +48,8 @@ pub enum Error {
     Entropy,
     #[error("protected fixture writer is retired; reopen before further use")]
     Retired,
+    #[error("fixture wrapping-key version is active or still referenced")]
+    VersionInUse,
 }
 
 pub struct Scope {
@@ -152,6 +156,7 @@ pub struct FixtureStore {
     writer: Option<Epoch>,
     sizes: BTreeMap<Key, usize>,
     retired: bool,
+    rotation: Option<rotation::Control>,
 }
 
 impl FixtureStore {
@@ -178,6 +183,7 @@ impl FixtureStore {
             writer: None,
             sizes: BTreeMap::new(),
             retired: false,
+            rotation: None,
         };
         store.start_epoch(key)?;
         Ok(store)
@@ -213,6 +219,7 @@ impl FixtureStore {
             writer: None,
             sizes: BTreeMap::new(),
             retired: false,
+            rotation: None,
         };
         let mut start = Vec::new();
         let mut total = 0;
@@ -241,7 +248,7 @@ impl FixtureStore {
     /// supported by this fixture. No epoch is reused, including after an error.
     pub fn start_epoch(&mut self, key: &WrappingKey) -> Result<(), Error> {
         self.check_usable()?;
-        if self.writer.is_some() {
+        if self.writer.is_some() || self.rotation.is_some() {
             return Err(Error::Address);
         }
         if self.historical.len() == MAX_EPOCHS {
