@@ -1,0 +1,22 @@
+{
+  "declared-current": {
+    "Azure.Messaging.ServiceBus": {
+      "sha256": "372ec01462c17124f57453303b14da7baa7692dcca7e8667e2161ccc989b595c",
+      "source_revision": "4e4c19469fe598b9f28a73d065514106985e7560"
+    },
+    "Azure.Core": {
+      "sha256": "f227e1b14d58dbb9775bfc57e1d6f74b6de0bdf62a4773ee57e550b2779b1d46",
+      "source_revision": "86e9f4dd0218b07ec408b9452893f9efea974ff8"
+    }
+  },
+  "previous": {
+    "Azure.Messaging.ServiceBus": {
+      "sha256": "5a17fc64011851ca787bc96fc660981ebcdb07fe6841f42d3b7698f3b4e99d63",
+      "source_revision": "f81988005453a91be7a974bba8c1b69012758e0f"
+    },
+    "Azure.Core": {
+      "sha256": "9a7ddf4794c90d3099acf7eacf3d9935e20a62cf5aacc87eaf4d924fd32ca0fc",
+      "source_revision": "84e76f0ebc1bb8ce92b5c28b2eddfa6016cfdc4a"
+    }
+  }
+}
