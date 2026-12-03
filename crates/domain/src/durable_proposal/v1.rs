@@ -664,10 +664,10 @@ impl Kind {
             | CommandKind::SendContentBatch { .. }
             | CommandKind::AbandonWithPatch { .. }
             | CommandKind::DeferWithPatch { .. }
-            | CommandKind::DeadLetterWithPatch { .. } => {
-                return Err(Error::UnsupportedCommandVersion(1));
-            }
-            CommandKind::CreateRuleWithAction { .. } => {
+            | CommandKind::DeadLetterWithPatch { .. }
+            | CommandKind::CreateRuleWithAction { .. }
+            | CommandKind::BeginEntityRetirement
+            | CommandKind::ContinueEntityRetirement { .. } => {
                 return Err(Error::UnsupportedCommandVersion(1));
             }
         })

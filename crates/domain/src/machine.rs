@@ -21,6 +21,7 @@ mod expiry;
 mod incarnations;
 mod patch;
 mod peek;
+mod retirement;
 mod rules;
 mod scheduling;
 mod send;
@@ -34,7 +35,7 @@ use storage::{StateStore, WriteBatch};
 
 use crate::{
     AcceptedSession, BrokerError, Command, CommandKind, CommandOutcome, DeadLetterInfo,
-    DeadLetterReason, Delivery, DeliveryLock, DeliveryOrigin, EntityPath, LockToken,
+    DeadLetterReason, Delivery, DeliveryLock, DeliveryOrigin, EntityBinding, EntityPath, LockToken,
     MessageContent, MessageRecord, MessageRecordFormat, MessageState, NamespaceName, QueueConfig,
     QueueConfigUpdate, QueueCounters, ReceiveMode, SequenceNumber, SessionHold, SessionId,
     SessionLock, SessionRecord, Timestamp, codec, keys,
@@ -48,8 +49,9 @@ pub use self::admin_catalog::{
     AdminCatalogCursor, AdminCatalogEntry, AdminCatalogError, AdminCatalogKind, AdminCatalogPage,
     AdminQueue, AdminSubscription, AdminTopic, MAX_ADMIN_CATALOG_PAGE, MAX_ADMIN_CATALOG_SCAN,
 };
-pub(crate) use self::incarnations::decode_catalog_owner;
+pub(crate) use self::incarnations::{decode_catalog_head, decode_catalog_owner};
 pub use self::peek::{MAX_PEEK_BATCH, MAX_PEEK_SCAN};
+pub use self::retirement::MAX_RETIREMENT_KEYS;
 
 /// Ready entries a single receive may walk past while discarding expired
 /// messages. Bounds the work one command performs so a large backlog of
@@ -146,6 +148,9 @@ impl<S: StateStore> StateMachine<S> {
 
     /// Applies one replicated command.
     ///
+    /// The caller must serialize preparation and commit against all writers to
+    /// this store, including other machine handles.
+    ///
     /// On error nothing is written, so a rejection leaves state untouched on
     /// every replica.
     pub fn apply(&self, command: &Command) -> Result<CommandOutcome, BrokerError> {
@@ -163,6 +168,9 @@ impl<S: StateStore> StateMachine<S> {
         command: &Command,
     ) -> Result<(CommandOutcome, WriteBatch), PreparationFailure> {
         crate::capacity_fence::check_command(&self.store, &command.namespace, &command.entity)?;
+        if matches!(command.kind, CommandKind::BeginEntityRetirement) {
+            return Err(BrokerError::InvalidEntityBinding.into());
+        }
         self.prepare_unfenced(command)
     }
 
@@ -171,6 +179,14 @@ impl<S: StateStore> StateMachine<S> {
     fn prepare_unfenced(
         &self,
         command: &Command,
+    ) -> Result<(CommandOutcome, WriteBatch), PreparationFailure> {
+        self.prepare_command(command, None)
+    }
+
+    fn prepare_command(
+        &self,
+        command: &Command,
+        binding: Option<&EntityBinding>,
     ) -> Result<(CommandOutcome, WriteBatch), PreparationFailure> {
         let last_applied = self.last_applied_time()?;
         if command.issued_at < last_applied {
@@ -424,6 +440,14 @@ impl<S: StateStore> StateMachine<S> {
             }
             CommandKind::UpdateSubscription { name, update } => {
                 self.update_subscription(command, name, *update, &mut batch)?
+            }
+            CommandKind::BeginEntityRetirement => self.begin_retirement(
+                command,
+                binding.ok_or(BrokerError::InvalidEntityBinding)?,
+                &mut batch,
+            )?,
+            CommandKind::ContinueEntityRetirement { generation } => {
+                self.continue_retirement(command, *generation, &mut batch)?
             }
         };
 
@@ -856,6 +880,7 @@ impl<S: StateStore> StateMachine<S> {
         let (record, locked_until, _) = self.held_lock(command, sequence, lock_token)?;
         let namespace = &command.namespace;
         let entity = &command.entity;
+        self.fence_retired_target(namespace, entity)?;
 
         batch.push_delete(keys::message(namespace, entity, sequence));
         batch.push_delete(keys::lock(namespace, entity, locked_until, sequence));
@@ -1185,6 +1210,7 @@ impl<S: StateStore> StateMachine<S> {
     ) -> Result<CommandOutcome, BrokerError> {
         let namespace = &command.namespace;
         let entity = &command.entity;
+        self.fence_retired_target(namespace, entity)?;
         let prefix = keys::session_lock_prefix(namespace, entity);
         let locks = self.store.scan_prefix(&prefix, TIMER_SCAN_LIMIT)?;
 
@@ -1254,6 +1280,7 @@ impl<S: StateStore> StateMachine<S> {
                 locked_until: lock.locked_until,
             });
         }
+        self.fence_retired_target(&command.namespace, &command.entity)?;
         Ok(record)
     }
 

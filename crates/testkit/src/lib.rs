@@ -58,6 +58,7 @@ impl StoreProvider for MemoryProvider {
 #[derive(Debug)]
 pub struct DurableProvider {
     directory: TempDir,
+    preserve_on_panic: bool,
 }
 
 impl DurableProvider {
@@ -68,11 +69,30 @@ impl DurableProvider {
                     "could not create a temporary store directory: {error}"
                 ))
             })?,
+            preserve_on_panic: false,
         })
+    }
+
+    /// Keeps the fixture directory for inspection if an assertion unwinds.
+    pub fn preserving_failures(mut self) -> Self {
+        self.preserve_on_panic = true;
+        self
     }
 
     pub fn path(&self) -> &Path {
         self.directory.path()
+    }
+}
+
+impl Drop for DurableProvider {
+    fn drop(&mut self) {
+        if self.preserve_on_panic && std::thread::panicking() {
+            self.directory.disable_cleanup(true);
+            eprintln!(
+                "Preserved failing fixture: {}",
+                self.directory.path().display()
+            );
+        }
     }
 }
 
