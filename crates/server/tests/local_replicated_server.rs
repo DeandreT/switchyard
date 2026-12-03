@@ -40,6 +40,7 @@ use tonic::{Code, transport::Channel};
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 const WAIT: Duration = Duration::from_secs(15);
 const SHUTDOWN_SECONDS: u64 = 10;
+const SESSION_LOCK_MILLIS: u64 = 120_000;
 const NAMESPACE: &str = "tenant";
 
 struct Process {
@@ -210,6 +211,7 @@ fn create(path: &str) -> wire::CreateEntityRequest {
         path: path.into(),
         kind: EntityKind::Queue as i32,
         requires_session: (path == "sessions").then_some(true),
+        lock_duration_millis: (path == "sessions").then_some(SESSION_LOCK_MILLIS),
         ..Default::default()
     }
 }
@@ -416,6 +418,7 @@ async fn session_delivery(session: &mut Session) -> Result<Receiver> {
 }
 
 async fn timer_delivery(session: &mut Session, orders: &mut Sender) -> Result {
+    eprintln!("timer phase: send TTL message");
     let mut expiry = Sender::attach(session, "ttl-sender", "expiry").await?;
     let mut ttl = message("expires", None);
     ttl.header = Some(Header {
@@ -424,6 +427,7 @@ async fn timer_delivery(session: &mut Session, orders: &mut Sender) -> Result {
     });
     assert!(matches!(expiry.send(ttl).await?, Outcome::Accepted(_)));
 
+    eprintln!("timer phase: attach receiver and submit scheduled send");
     let mut receiver = Receiver::attach(session, "scheduled", "orders").await?;
     let mut scheduled = message("scheduled", None);
     let due = i64::try_from(SystemClock.now().as_millis())? + 3000;
@@ -439,11 +443,13 @@ async fn timer_delivery(session: &mut Session, orders: &mut Sender) -> Result {
             .await
             .is_err()
     );
+    eprintln!("timer phase: await activated AMQP transfer");
     let activated = receiver.recv().await?;
     assert_message(activated.message(), "scheduled");
     assert!(SystemClock.now().as_millis() >= u64::try_from(due)?);
     receiver.accept(&activated).await?;
     receiver.close().await?;
+    eprintln!("timer phase: activated transfer accepted");
     Ok(())
 }
 
@@ -546,7 +552,7 @@ fn assert_persisted(
     assert_eq!(
         proposals
             .iter()
-            .filter(|proposal| matches!(proposal.command().kind, CommandKind::Send { .. }))
+            .filter(|proposal| matches!(proposal.command().kind, CommandKind::SendContent { .. }))
             .count(),
         5
     );
@@ -579,18 +585,27 @@ fn assert_persisted(
     let CommandKind::SessionDelivery(completed) = &complete.command().kind else {
         unreachable!()
     };
-    assert!(proposals.iter().any(|proposal| matches!(&proposal.command().kind,
-        CommandKind::SessionDelivery(delivery)
-            if delivery.hold() == completed.hold()
-                && proposal.authority() == complete.authority()
-                && matches!(delivery.operation(), CommandKind::Receive { mode: ReceiveMode::PeekLock, .. })
-    )));
+    assert!(proposals.iter().any(|proposal| {
+        proposal.authority() == complete.authority()
+            && matches!(&proposal.command().kind,
+                CommandKind::Receive { mode: ReceiveMode::PeekLock, session: Some(hold), .. }
+                if hold == completed.hold()
+            )
+    }));
     assert!(
         leader_log.iter().any(|bytes| matches!(
             DurableProposal::decode(bytes).unwrap().command().kind,
             CommandKind::ReleaseSession { ref session } if session == completed.hold()
         )),
         "shutdown cleanup released the original grant"
+    );
+    let persisted_session = replicas[leader - 1]
+        .1
+        .session(&ns, &sessions, &completed.hold().session_id)?
+        .expect("session record was applied");
+    assert!(
+        persisted_session.lock.is_none(),
+        "shutdown must clear the held grant"
     );
     println!("three persisted projections share {common} exact applied originals, including V13");
     Ok(())
@@ -655,7 +670,7 @@ async fn qualify() -> Result {
     assert_eq!(log_field(&observed, "term"), Some(term));
     let mut admin = admin_tls::client(ingress.admin, &cert, "localhost").await?;
     let mut catalog = Vec::new();
-    for queue in ["orders", "sessions", "expiry"] {
+    for queue in ["orders", "expiry"] {
         catalog.push(
             admin
                 .create_entity(admin_tls::request(create(queue), &token))
@@ -663,20 +678,19 @@ async fn qualify() -> Result {
                 .into_inner(),
         );
     }
-    assert_catalog(&mut admin, &token, &catalog).await?;
+    eprintln!("follower phase: scheduled delivery and TTL expiry");
     let mut connection = Connection::builder()
         .container_id("follower-consumer")
         .open(format!("amqp://{}", ingress.amqp).as_str())
         .await?;
     let mut session = Session::begin(&mut connection).await?;
     let mut sender = Sender::attach(&mut session, "orders-sender", "orders").await?;
-    timeout(
-        WAIT,
-        unsettled_and_staged(&mut session, &mut sender, ingress.amqp),
-    )
-    .await??;
-    let _held = timeout(WAIT, session_delivery(&mut session)).await??;
-    timeout(WAIT, timer_delivery(&mut session, &mut sender)).await??;
+    // Complete timer work before adding a session queue or running the
+    // settlement traffic. Each extra queue and shadow adds five originals
+    // per sweep; an early sweep may visit orders before its message is due.
+    timeout(WAIT, timer_delivery(&mut session, &mut sender))
+        .await
+        .map_err(|_| "timer phase did not finish within its 15-second budget")??;
     ingress
         .wait_log(|line| {
             line.contains("sweep applied timer work")
@@ -689,6 +703,22 @@ async fn qualify() -> Result {
                 && log_field(line, "messages_dead_lettered") == Some(1)
         })
         .await?;
+    eprintln!("follower phase: unsettled and staged receive");
+    timeout(
+        WAIT,
+        unsettled_and_staged(&mut session, &mut sender, ingress.amqp),
+    )
+    .await??;
+    eprintln!("follower phase: held session receive and settlement");
+    catalog.push(
+        admin
+            .create_entity(admin_tls::request(create("sessions"), &token))
+            .await?
+            .into_inner(),
+    );
+    let _held = timeout(WAIT, session_delivery(&mut session)).await??;
+    eprintln!("quorum read phase: compare catalogs from all three listeners");
+    assert_catalog(&mut admin, &token, &catalog).await?;
     assert_catalog(&mut first_admin, &token, &catalog).await?;
     let mut second_admin = admin_tls::client(second.admin, &cert, "localhost").await?;
     assert_catalog(&mut second_admin, &token, &catalog).await?;
@@ -698,10 +728,12 @@ async fn qualify() -> Result {
     let mut header = [0; 8];
     timeout(WAIT, handshaking.read_exact(&mut header)).await??;
     assert_eq!(&header, b"AMQP\0\x01\0\0");
+    eprintln!("shutdown phase: signal follower with the held session and incomplete handshake");
     ingress.signal()?;
     let (ingress_exit, ingress_log) = ingress.wait().await?;
     let mut last = [0; 1];
     assert_eq!(timeout(WAIT, handshaking.read(&mut last)).await??, 0);
+    eprintln!("shutdown phase: signal the other two voters");
     first.signal()?;
     second.signal()?;
     let (first_exit, first_log) = first.wait().await?;

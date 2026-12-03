@@ -579,8 +579,18 @@ fn run() -> Result<(), StartupError> {
         transport = ?arguments.transport,
         "configuration is valid"
     );
-    let mut broker = None;
-    let mut timer = None;
+    // Preserve standalone startup custody: a bind failure still tears down
+    // the already-started timer and broker within the shutdown budget.
+    let mut broker = standalone.map(|state| match state {
+        NodeState::Memory(machine) => Broker::spawn(LocalProposer::new(machine, SystemClock)),
+        NodeState::Durable(machine) => Broker::spawn(LocalProposer::new(machine, SystemClock)),
+    });
+    let sweep_interval = Duration::from_millis(arguments.sweep_interval_millis);
+    let mut timer = broker
+        .as_ref()
+        .map(|owner| spawn_timer(owner.handle(), sweep_interval))
+        .transpose()
+        .map_err(|error| StartupError::Runtime(error.to_string()))?;
     let mut replication = None;
     let shutdown_timeout = Duration::from_secs(arguments.shutdown_timeout_secs.get());
 
@@ -613,24 +623,21 @@ fn run() -> Result<(), StartupError> {
             },
             _ => None,
         };
-        let started_broker = match (local, standalone) {
-            (Some(config), _) => {
-                let (broker, owners) = config.start(shutdown_timeout).await?;
-                replication = Some(owners);
-                broker
-            }
-            (None, Some(NodeState::Memory(machine))) => Broker::spawn(LocalProposer::new(machine, SystemClock)),
-            (None, Some(NodeState::Durable(machine))) => Broker::spawn(LocalProposer::new(machine, SystemClock)),
-            (None, None) => unreachable!("standalone storage was opened"),
+        let handle = if let Some(config) = local {
+            let (owner, owners) = config.start(shutdown_timeout).await?;
+            let handle = owner.handle();
+            broker = Some(owner);
+            replication = Some(owners);
+            timer = Some(spawn_timer(handle.clone(), sweep_interval)
+                .map_err(|error| StartupError::Runtime(error.to_string()))?);
+            handle
+        } else {
+            broker.as_ref().expect("standalone broker was started").handle()
         };
-        let handle = started_broker.handle();
-        broker = Some(started_broker);
         #[cfg(feature = "workload-tls")]
         broker_slot
             .set(handle.clone())
             .map_err(|_| StartupError::Runtime("AMQP broker already installed".into()))?;
-        timer = Some(spawn_timer(handle.clone(), Duration::from_millis(arguments.sweep_interval_millis))
-            .map_err(|error| StartupError::Runtime(error.to_string()))?);
 
         // Every configured socket is bound before any serving family starts.
         let mut admin = admin_bound.map(|(socket, config)| AdminListenerService::new(socket, config, handle.clone(), namespace.clone(), Duration::from_secs(arguments.admission_timeout_secs.get())));
