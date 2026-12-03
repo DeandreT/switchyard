@@ -65,19 +65,20 @@ def kill_original_group(child):
     child.wait(timeout=10)
 
 
-def run(command, timeout, stacks=False):
+def run(command, timeout, stacks=False, *, diagnostics=None, **process_options):
     if os.name != "posix":
         raise ValueError("bounded-test requires POSIX process-group ownership")
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be finite and positive")
-    print(f"bounded-test: original process deadline {timeout:g}s", file=sys.stderr, flush=True)
-    child = subprocess.Popen(command, start_new_session=True)
+    diagnostics = sys.stderr if diagnostics is None else diagnostics
+    print(f"bounded-test: original process deadline {timeout:g}s", file=diagnostics, flush=True)
+    child = subprocess.Popen(command, start_new_session=True, **process_options)
     try:
         return child.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         print("bounded-test: DEADLINE EXPIRED; inspect per-test markers for incomplete phases. "
               "Termination is not successful drain; do not reopen its store.",
-              file=sys.stderr, flush=True)
+              file=diagnostics, flush=True)
         try:
             if stacks:
                 capture_stacks(child.pid)

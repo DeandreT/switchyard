@@ -8,9 +8,10 @@ internal static class SubscriptionDefinitionControls
     {
         string topic = $"sdk-subscriptions-{inputs.Selector}";
         const string name = "selected";
-        string path = $"/{topic}/subscriptions/{name}";
+        string collection = $"/{topic}/subscriptions";
+        string path = $"{collection}/{name}";
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        using var loopback = new DefinitionLoopback(7, path);
+        using var loopback = new DefinitionLoopback(10, path, collection);
         var admin = loopback.Admin;
         var token = deadline.Token;
         var options = new CreateSubscriptionOptions(topic, name)
@@ -55,11 +56,24 @@ internal static class SubscriptionDefinitionControls
         Require(updated.Value.MaxDeliveryCount == 17 && final.MaxDeliveryCount == 17
             && final.DefaultMessageTimeToLive == TimeSpan.MaxValue && final.RequiresSession
             && !final.EnableDeadLetteringOnFilterEvaluationExceptions, "incorrect Update or TTL clear");
+
+        await DefinitionLoopback.RequireBadRequest(() => admin.GetSubscriptionRuntimePropertiesAsync(topic, name, token));
+        await DefinitionLoopback.RequireBadRequest(() =>
+            DefinitionLoopback.ReadFirstPage(admin.GetSubscriptionsAsync(topic, token)));
+        await DefinitionLoopback.RequireBadRequest(() =>
+            DefinitionLoopback.ReadFirstPage(admin.GetSubscriptionsRuntimePropertiesAsync(topic, token)));
+
         string create = $"PUT start api-version={inputs.ApiVersion}";
         string read = $"GET read api-version={inputs.ApiVersion}&enrich=False";
         string update = $"PUT replace api-version={inputs.ApiVersion}";
-        Require(loopback.Requests.SequenceEqual(new[] { create, create, read, update, read, update, read })
-            && loopback.Paths.All(actual => actual == path), "pinned subscription request shape drift");
+        string page = read + "&$skip=0&$top=100";
+        Require(loopback.Requests.SequenceEqual(new[]
+        {
+            create, create, read, update, read, update, read,
+            $"GET read api-version={inputs.ApiVersion}&enrich=True", page, page,
+        }) && loopback.Paths.SequenceEqual(Enumerable.Repeat(path, 8).Concat(new[] { collection, collection }))
+            && loopback.Statuses.SequenceEqual(new[] { 400, 201, 200, 400, 200, 200, 200, 400, 400, 400 }),
+            "pinned subscription request shape or status drift");
         Console.WriteLine("SWITCHYARD_ATOM_SUBSCRIPTION_OBSERVATION " + JsonSerializer.Serialize(new
         {
             schema = 1, nonce = Environment.GetEnvironmentVariable("SWITCHYARD_SDK_NONCE"),
