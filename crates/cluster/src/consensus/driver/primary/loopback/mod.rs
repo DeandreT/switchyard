@@ -21,6 +21,8 @@ use super::{
     attempt_local,
 };
 use crate::consensus::ConsensusIdentity;
+#[cfg(feature = "consensus-driver-testkit")]
+use crate::consensus::driver::testing::NetworkControl;
 
 const MAGIC: &[u8; 8] = b"SWLOCAL1";
 const MAX_EXCHANGES: usize = 4;
@@ -188,6 +190,8 @@ pub struct ForwardOwner {
     lose_mutation_reply: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "consensus-driver-testkit")]
     mutation_forwards: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(feature = "consensus-driver-testkit")]
+    partition: Option<NetworkControl>,
 }
 
 /// The bound listener owns no replica or store until explicitly attached.
@@ -202,6 +206,27 @@ impl ForwardListener {
     pub fn attach(
         self,
         replica: PrimaryReplica,
+    ) -> Result<(ForwardOwner, PrimaryRouter), ForwardError> {
+        self.attach_inner(
+            replica,
+            #[cfg(feature = "consensus-driver-testkit")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "consensus-driver-testkit")]
+    pub fn attach_partition(
+        self,
+        replica: PrimaryReplica,
+        partition: NetworkControl,
+    ) -> Result<(ForwardOwner, PrimaryRouter), ForwardError> {
+        self.attach_inner(replica, Some(partition))
+    }
+
+    fn attach_inner(
+        self,
+        replica: PrimaryReplica,
+        #[cfg(feature = "consensus-driver-testkit")] partition: Option<NetworkControl>,
     ) -> Result<(ForwardOwner, PrimaryRouter), ForwardError> {
         let Self {
             placement,
@@ -222,6 +247,8 @@ impl ForwardListener {
                 slots: outbound.clone(),
                 #[cfg(feature = "consensus-driver-testkit")]
                 mutation_forwards: mutation_forwards.clone(),
+                #[cfg(feature = "consensus-driver-testkit")]
+                partition: partition.clone(),
             }),
         };
         Ok((
@@ -236,6 +263,8 @@ impl ForwardListener {
                 lose_mutation_reply: Arc::default(),
                 #[cfg(feature = "consensus-driver-testkit")]
                 mutation_forwards,
+                #[cfg(feature = "consensus-driver-testkit")]
+                partition,
             },
             router,
         ))
@@ -283,11 +312,15 @@ impl ForwardOwner {
                         let replica = self.replica.clone();
                         #[cfg(feature = "consensus-driver-testkit")]
                         let lose_mutation_reply = self.lose_mutation_reply.clone();
+                        #[cfg(feature = "consensus-driver-testkit")]
+                        let partition = self.partition.clone();
                         self.tasks.spawn(async move {
                             incoming(
                                 stream, placement, replica,
                                 #[cfg(feature = "consensus-driver-testkit")]
                                 lose_mutation_reply,
+                                #[cfg(feature = "consensus-driver-testkit")]
+                                partition,
                             ).await
                         });
                     }
@@ -323,6 +356,8 @@ pub(super) struct ForwardRouter {
     slots: Arc<Semaphore>,
     #[cfg(feature = "consensus-driver-testkit")]
     mutation_forwards: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(feature = "consensus-driver-testkit")]
+    partition: Option<NetworkControl>,
 }
 
 impl ForwardRouter {
@@ -409,6 +444,14 @@ impl ForwardRouter {
         deadline: Instant,
     ) -> Result<Reply, AttemptError> {
         let target = self.placement.identity.voters()[slot].id;
+        #[cfg(feature = "consensus-driver-testkit")]
+        if self
+            .partition
+            .as_ref()
+            .is_some_and(|links| links.blocked(target))
+        {
+            return Err(AttemptError::Reroute);
+        }
         let hello = self.placement.hello(self.replica.0.local(), target);
         let receipt = crate::consensus::driver::receipt_span();
         let mut stream = timeout_at(deadline, async {
@@ -533,6 +576,7 @@ async fn incoming(
     #[cfg(feature = "consensus-driver-testkit")] lose_mutation_reply: Arc<
         std::sync::atomic::AtomicBool,
     >,
+    #[cfg(feature = "consensus-driver-testkit")] partition: Option<NetworkControl>,
 ) -> io::Result<()> {
     let arrival = Instant::now();
     let read_deadline = arrival + MAX_BUDGET;
@@ -540,6 +584,15 @@ async fn incoming(
         let mut hello = [0; HELLO_BYTES];
         stream.read_exact(&mut hello).await?;
         if !placement.accepts(&hello, replica.0.local()) {
+            stream.write_u8(REFUSE).await?;
+            return Ok(None);
+        }
+        #[cfg(feature = "consensus-driver-testkit")]
+        if partition.as_ref().is_some_and(|links| {
+            links.blocked(u64::from_be_bytes(
+                hello[40..48].try_into().expect("hello source"),
+            ))
+        }) {
             stream.write_u8(REFUSE).await?;
             return Ok(None);
         }
