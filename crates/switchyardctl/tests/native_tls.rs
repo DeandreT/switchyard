@@ -18,13 +18,14 @@ use admin_api::wire::{
     entity_service_server::{EntityService, EntityServiceServer},
 };
 use auth::{JwtPolicy, ResourceScope};
-use domain::{NamespaceName, StateMachine};
+use domain::{CommandKind, CommandOutcome, EntityPath, NamespaceName, StateMachine};
 use jwt_fixture::{ROOT, claims, policy, sign};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use serde_json::Value;
 use server::{
     AdminListenerService, AdminRetirement, AdminTlsConfig, Broker, LocalProposer, SystemClock,
 };
+use storage::{MemoryStore, StateStore};
 use tempfile::TempDir;
 use tokio::{net::TcpListener, task::JoinHandle};
 use tonic::{
@@ -43,6 +44,7 @@ fn compatibility_and_argument_boundaries_need_no_connection_setup() -> Result {
         .output()?;
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("HTTPS Create/Get/List"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("generation-bound Delete"));
     for args in [
         vec!["queue", "list"],
         vec!["queue", "list", "--page-size", "0"],
@@ -137,9 +139,14 @@ struct Real {
     retirement: AdminRetirement,
     task: JoinHandle<AdminListenerService>,
     broker: Broker,
+    store: MemoryStore,
 }
 impl Real {
     async fn start() -> Result<Self> {
+        Self::with_lifecycle(false, TcpListener::bind("127.0.0.1:0").await?).await
+    }
+
+    async fn with_lifecycle(enabled: bool, socket: TcpListener) -> Result<Self> {
         let CertifiedKey { cert, key_pair } =
             generate_simple_self_signed(vec!["localhost".into()])?;
         let config = AdminTlsConfig::new(
@@ -150,19 +157,16 @@ impl Real {
             JwtPolicy::from_json(&policy().to_string())?,
             ResourceScope::parse(ROOT)?,
         )?;
-        let broker = Broker::spawn(LocalProposer::new(
-            StateMachine::new(storage::MemoryStore::default()),
-            SystemClock,
-        ));
-        let socket = TcpListener::bind("127.0.0.1:0").await?;
+        let namespace = NamespaceName::new("tenant")?;
+        let store = MemoryStore::default();
+        let proposer = LocalProposer::new(StateMachine::new(store.clone()), SystemClock);
+        let broker = if enabled {
+            Broker::spawn_with_admin_retirement(proposer, namespace.clone())
+        } else {
+            Broker::spawn(proposer)
+        };
         let files = Files::new(&cert.pem(), socket.local_addr()?.port())?;
-        let mut admin = AdminListenerService::new(
-            socket,
-            config,
-            broker.handle(),
-            NamespaceName::new("tenant")?,
-            WAIT,
-        );
+        let mut admin = AdminListenerService::new(socket, config, broker.handle(), namespace, WAIT);
         let retirement = admin.retirement_handle();
         let task = tokio::spawn(async move {
             admin.serve().await;
@@ -173,6 +177,7 @@ impl Real {
             retirement,
             task,
             broker,
+            store,
         })
     }
     async fn finish(self) -> Result {
@@ -183,6 +188,147 @@ impl Real {
         drop((admin, self.broker));
         Ok(())
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawned_lifecycle_updates_and_hides_the_exact_kind_over_tls() -> Result {
+    let socket = TcpListener::bind("127.0.0.1:0").await?;
+    let address = socket.local_addr()?;
+    let real = Real::with_lifecycle(true, socket).await?;
+    let cli = &real.files;
+    cli.ok(&[
+        "queue",
+        "create",
+        "orders",
+        "--default-ttl-millis",
+        "120000",
+    ])
+    .await?;
+    let handle = real.broker.handle();
+    let namespace = NamespaceName::new("tenant")?;
+    let path = EntityPath::new("orders")?;
+    let binding = handle.bind_entity(namespace.clone(), path.clone()).await?;
+    let authority = cli.ok(&["queue", "generation", "orders"]).await?;
+    assert_eq!(authority["generation"], binding.generation());
+    let generation = binding.generation().to_string();
+    let listener_epoch = authority["listener_epoch"]
+        .as_str()
+        .expect("listener epoch");
+    let CommandOutcome::Sent { sequence } = handle
+        .submit(
+            namespace.clone(),
+            path.clone(),
+            CommandKind::Send {
+                message_id: "retained".into(),
+                body: b"before update".to_vec(),
+                time_to_live_millis: None,
+                session_id: None,
+                scheduled_enqueue_at: None,
+                envelope: None,
+            },
+        )
+        .await?
+    else {
+        panic!("ordinary queue did not retain the message")
+    };
+    let key = domain::keys::message(&namespace, &path, sequence);
+    let prior = real.store.get(&key)?.expect("retained message");
+    assert!(domain::codec::message::decode(&prior)?.expires_at.is_some());
+    let updated = cli
+        .ok(&[
+            "queue",
+            "update",
+            "orders",
+            "--unlimited-default-ttl",
+            "--max-delivery-count",
+            "7",
+        ])
+        .await?;
+    assert_eq!(updated["state"], "updated");
+    let definition = cli.ok(&["queue", "get", "orders"]).await?;
+    assert!(definition["default_ttl_millis"].is_null());
+    assert_eq!(definition["max_delivery_count"], 7);
+    assert_eq!(real.store.get(&key)?, Some(prior));
+    cli.fail(
+        &[
+            "topic",
+            "delete",
+            "orders",
+            "--expected-generation",
+            &generation,
+            "--listener-epoch",
+            listener_epoch,
+        ],
+        "not found",
+    )
+    .await?;
+    let delete = [
+        "queue",
+        "delete",
+        "orders",
+        "--expected-generation",
+        &generation,
+        "--listener-epoch",
+        listener_epoch,
+    ];
+    let hidden = cli.ok(&delete).await?;
+    assert_eq!(hidden["state"], "hidden");
+    cli.fail(&["queue", "get", "orders"], "not found").await?;
+    cli.fail(
+        &["queue", "update", "orders", "--max-delivery-count", "8"],
+        "not found",
+    )
+    .await?;
+    let machine = StateMachine::new(real.store.clone());
+    tokio::time::timeout(WAIT, async {
+        while !machine.retirement_complete(&binding)? {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<_, domain::BrokerError>(())
+    })
+    .await??;
+    let recreated = cli.ok(&["queue", "create", "orders"]).await?;
+    let new_binding = handle.bind_entity(namespace, path).await?;
+    assert_eq!(new_binding.generation(), binding.generation() + 1);
+    cli.fail(&delete, "server precondition refused").await?;
+    assert!(matches!(
+        admin_api::EntityBackend::retire(&handle, binding).await,
+        Err(admin_api::ServiceError::Backend(
+            server::SubmitError::Propose(server::ProposeError::Broker(
+                domain::BrokerError::StaleEntityBinding
+            ))
+        ))
+    ));
+    assert_eq!(cli.ok(&["queue", "get", "orders"]).await?, recreated);
+    real.finish().await?;
+
+    // This new memory owner reuses both the TCP address and generation 1.
+    let fresh = Real::with_lifecycle(true, TcpListener::bind(address).await?).await?;
+    let cli = &fresh.files;
+    let replacement = cli.ok(&["queue", "create", "orders"]).await?;
+    let before = fresh.store.snapshot()?;
+    cli.fail(&delete, "server precondition refused").await?;
+    assert_eq!(fresh.store.snapshot()?, before);
+    assert_eq!(cli.ok(&["queue", "get", "orders"]).await?, replacement);
+    let renewed = cli.ok(&["queue", "generation", "orders"]).await?;
+    assert_eq!(renewed["generation"], authority["generation"]);
+    let renewed_epoch = renewed["listener_epoch"]
+        .as_str()
+        .expect("new listener epoch");
+    assert_ne!(renewed_epoch, listener_epoch);
+    let hidden = cli
+        .ok(&[
+            "queue",
+            "delete",
+            "orders",
+            "--expected-generation",
+            &generation,
+            "--listener-epoch",
+            renewed_epoch,
+        ])
+        .await?;
+    assert_eq!(hidden["state"], "hidden");
+    fresh.finish().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -401,6 +547,20 @@ impl EntityService for Script {
     ) -> std::result::Result<Response<wire::Entity>, Status> {
         Err(Status::unimplemented("test paging service"))
     }
+    async fn update_entity(
+        &self,
+        _: Request<wire::UpdateEntityRequest>,
+    ) -> std::result::Result<Response<wire::Operation>, Status> {
+        Err(Status::unimplemented("unused scripted update"))
+    }
+
+    async fn get_entity_generation(
+        &self,
+        _: Request<wire::GetEntityGenerationRequest>,
+    ) -> std::result::Result<Response<wire::EntityGeneration>, Status> {
+        Err(Status::unimplemented("unused scripted generation"))
+    }
+
     async fn delete_entity(
         &self,
         _: Request<wire::DeleteEntityRequest>,
