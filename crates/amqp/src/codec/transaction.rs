@@ -5,15 +5,16 @@ use std::io;
 
 use serde_amqp::{
     Value,
+    descriptor::Descriptor,
     primitives::{Array, Binary, Symbol},
 };
 
 use crate::{DeliveryState, Outcome};
 
 use super::{
-    ACCEPTED, MODIFIED, REJECTED, RELEASED, binary_field, bool_field, delivery_state_from_value,
-    delivery_state_to_value, described, field, invalid_data, list, symbol_array,
-    symbol_array_field, take_described, take_list,
+    ACCEPTED, ERROR, MODIFIED, REJECTED, RELEASED, binary_field, bool_field,
+    delivery_state_from_value, delivery_state_to_value, described, field, invalid_data, list,
+    symbol_array, symbol_array_field, take_list,
 };
 
 const COORDINATOR: u64 = 0x30;
@@ -52,10 +53,12 @@ pub struct Coordinator {
 
 impl Coordinator {
     pub fn new(capabilities: Option<Array<Symbol>>) -> io::Result<Self> {
+        let capabilities = capabilities.filter(|values| !values.is_empty());
         if capabilities.as_ref().is_some_and(|values| {
             values.len() > MAX_CAPABILITIES
                 || values.iter().any(|symbol| {
-                    symbol.as_str().is_empty() || symbol.as_str().len() > MAX_CAPABILITY_BYTES
+                    let text = symbol.as_str();
+                    text.is_empty() || text.len() > MAX_CAPABILITY_BYTES || !text.is_ascii()
                 })
         }) {
             return Err(invalid_data("transaction coordinator capability bound"));
@@ -77,7 +80,11 @@ impl Coordinator {
             return Err(invalid_data("terminus is not an AMQP coordinator"));
         }
         limit(&fields, 1)?;
-        Self::new(symbol_array_field(&fields, 0)?)
+        let capabilities = match field(&fields, 0) {
+            Value::Symbol(symbol) => Some(Array::from(vec![symbol])),
+            _ => symbol_array_field(&fields, 0)?,
+        };
+        Self::new(capabilities)
     }
 }
 
@@ -185,7 +192,7 @@ impl TransactionalState {
             outcome: match field(&fields, 1) {
                 Value::Null => None,
                 outcome => {
-                    let (code, nested) = composite(outcome)?;
+                    let (code, mut nested) = composite(outcome)?;
                     let maximum = match code {
                         ACCEPTED | RELEASED => 0,
                         REJECTED => 1,
@@ -193,6 +200,19 @@ impl TransactionalState {
                         _ => return Err(invalid_data("unsupported nested transaction outcome")),
                     };
                     limit(&nested, maximum)?;
+                    if code == REJECTED
+                        && let Some(error) = nested.first_mut()
+                        && *error != Value::Null
+                    {
+                        let (code, fields) = composite(std::mem::replace(error, Value::Null))?;
+                        if code != ERROR {
+                            return Err(invalid_data(
+                                "transaction rejection requires an AMQP error",
+                            ));
+                        }
+                        limit(&fields, 3)?;
+                        *error = described(ERROR, Value::List(fields));
+                    }
                     let state = delivery_state_from_value(described(code, Value::List(nested)))?;
                     Some(
                         Outcome::try_from(state)
@@ -205,8 +225,26 @@ impl TransactionalState {
 }
 
 fn composite(value: Value) -> io::Result<(u64, Vec<Value>)> {
-    let (code, value) = take_described(value)?;
-    Ok((code, take_list(value)?))
+    let Value::Described(value) = value else {
+        return Err(invalid_data("AMQP transaction value is not described"));
+    };
+    let code = match value.descriptor {
+        Descriptor::Code(code) => code,
+        Descriptor::Name(name) => match name.as_str() {
+            "amqp:coordinator:list" => COORDINATOR,
+            "amqp:declare:list" => DECLARE,
+            "amqp:discharge:list" => DISCHARGE,
+            "amqp:declared:list" => DECLARED,
+            "amqp:transactional-state:list" => TRANSACTIONAL_STATE,
+            "amqp:accepted:list" => ACCEPTED,
+            "amqp:rejected:list" => REJECTED,
+            "amqp:released:list" => RELEASED,
+            "amqp:modified:list" => MODIFIED,
+            "amqp:error:list" => ERROR,
+            _ => return Err(invalid_data("unknown symbolic transaction descriptor")),
+        },
+    };
+    Ok((code, take_list(value.value)?))
 }
 
 fn limit(fields: &[Value], maximum: usize) -> io::Result<()> {
