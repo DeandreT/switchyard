@@ -473,6 +473,32 @@ or certify naturally reached exhaustion.
 See [atomicity and lifecycle](lifecycle.md#atomicity-and-lifecycle) for settlement,
 deferral, scheduling, DLQ and replay contracts.
 
+### Standalone Queue Transactions
+
+The domain `QueueTransaction` API runs immediate raw sends and completion of
+existing message locks on one retained ordinary, non-session, non-finite
+primary queue. A completion must carry the original delivery's binding as
+well as its sequence and token. Queue-local token numbers can coincide across
+owners and do not authorize moving a completion between them. Operations
+cannot choose other targets or provide separate timestamps. Bindings are
+retained within the caller's store; they are not cross-store identity proofs.
+
+One transaction accepts 1–32 operations and at most 262,144 aggregate bytes
+of UTF-8 message IDs plus raw send bodies, both inclusive. The ordinary
+per-message size, ID, TTL, duplicate history and lock validity rules still
+apply. A caller with exclusive write ownership of the ordinary unindexed
+store supplies one timestamp. The existing bound command planners run in
+order against private staged changes, so they see earlier counters, history
+and removed locks. A refusal discards every staged change, including Clock.
+The full successful batch uses one atomic Memory/Fjall write. A commit error
+can mean the whole batch persisted and must be reconciled before retry.
+
+Topic, subscription, DLQ, session, finite-capacity and cross-primary batches
+are unsupported. There is no AMQP coordinator, transaction registry, outbox,
+serialized transaction command, SWDP version, or indexed/consensus admission
+for this API. Existing capacity V11 and separate retirement/session proposal
+contracts are unaffected.
+
 ### Topic Integrity
 
 Selected routing/page and rule readers validate listed graphs and canonical rows
