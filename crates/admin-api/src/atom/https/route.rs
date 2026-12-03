@@ -253,6 +253,28 @@ pub(super) fn profile(uri: &Uri, address: &Address, method: &Method) -> Result<P
     Ok(Profile::DefinitionSingleton)
 }
 
+fn decode(value: &str) -> Result<String, Refusal> {
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len()
+                || !bytes[index + 1].is_ascii_hexdigit()
+                || !bytes[index + 2].is_ascii_hexdigit()
+            {
+                return Err(Refusal::Invalid);
+            }
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    percent_decode_str(value)
+        .decode_utf8()
+        .map(|value| value.into_owned())
+        .map_err(|_| Refusal::Invalid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,26 +310,4 @@ mod tests {
             Ok(Profile::RuntimeUnavailable)
         );
     }
-}
-
-fn decode(value: &str) -> Result<String, Refusal> {
-    let bytes = value.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            if index + 2 >= bytes.len()
-                || !bytes[index + 1].is_ascii_hexdigit()
-                || !bytes[index + 2].is_ascii_hexdigit()
-            {
-                return Err(Refusal::Invalid);
-            }
-            index += 3;
-        } else {
-            index += 1;
-        }
-    }
-    percent_decode_str(value)
-        .decode_utf8()
-        .map(|value| value.into_owned())
-        .map_err(|_| Refusal::Invalid)
 }
