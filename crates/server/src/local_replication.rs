@@ -34,7 +34,7 @@ use tokio::{
     task::{JoinError, JoinHandle},
     time::{Instant, sleep},
 };
-use tracing::info;
+use tracing::{Level, debug, enabled, info};
 
 const MAX_PLACEMENT_BYTES: u64 = 4096;
 
@@ -127,6 +127,7 @@ impl Configuration {
             forwarding,
             directory,
         } = self;
+        let listener = forwarding.bind(local).await.map_err(runtime_error)?;
         let samples = Arc::new(AtomicU64::new(0));
         let clock = PrimaryClock::new(
             {
@@ -149,7 +150,7 @@ impl Configuration {
         )
         .await
         .map_err(runtime_error)?;
-        let forwarded = ForwardOwner::bind(forwarding, replica.clone()).await;
+        let forwarded = listener.attach(replica.clone());
         let mut running = Running {
             primary: Some(OwnerTask::spawn(|stop| {
                 run_primary(primary, replica, local, samples, stop)
@@ -276,7 +277,7 @@ async fn run_primary(
     let early = tokio::select! {
         _ = stop => false,
         _ = owner.run() => true,
-        never = observe_initial_primary(&replica, local) => match never {},
+        never = observe_primary(&replica, local) => match never {},
     };
     let report = owner.finish().await;
     let status = replica.driver_status();
@@ -303,17 +304,36 @@ async fn run_primary(
 }
 
 // Diagnostic only; requests still wait for quorum through the normal router.
-async fn observe_initial_primary(replica: &PrimaryReplica, local: u64) -> std::convert::Infallible {
+async fn observe_primary(replica: &PrimaryReplica, local: u64) -> std::convert::Infallible {
+    let trace = enabled!(Level::DEBUG);
+    let mut observed = false;
+    let mut prior = None;
     loop {
         let status = replica.driver_status();
-        if status.leader_id != 0 && status.applied != 0 {
+        let epoch = (status.term, status.role, status.leader_id);
+        if trace && prior != Some(epoch) {
+            debug!(
+                local,
+                term = status.term,
+                role = ?status.role,
+                leader = status.leader_id,
+                commit = status.observed_commit,
+                applied = status.applied,
+                "local replica changed leadership"
+            );
+            prior = Some(epoch);
+        }
+        if !observed && status.leader_id != 0 && status.applied != 0 {
             info!(
                 local,
                 term = status.term,
                 leader = status.leader_id,
                 "local replica observed primary"
             );
-            break;
+            if !trace {
+                break;
+            }
+            observed = true;
         }
         sleep(Duration::from_millis(50)).await;
     }
@@ -323,6 +343,40 @@ async fn observe_initial_primary(replica: &PrimaryReplica, local: u64) -> std::c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn occupied_forwarding_port_leaves_store_unopened() {
+        let reserve = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let raft: [_; 3] = std::array::from_fn(|_| reserve());
+        let forward: [_; 3] = std::array::from_fn(|_| reserve());
+        let identity = ConsensusIdentity::new(
+            "fixture".into(),
+            "group".into(),
+            NamespaceName::new("development").unwrap(),
+            std::array::from_fn(|i| Voter {
+                id: i as u64 + 1,
+                endpoint: raft[i].local_addr().unwrap(),
+            }),
+        )
+        .unwrap();
+        let forwarding = ForwardPlacement::new(
+            identity.clone(),
+            forward.each_ref().map(|s| s.local_addr().unwrap()),
+        )
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("must-not-open");
+        let config = Configuration {
+            local: 1,
+            identity,
+            forwarding,
+            directory: directory.clone(),
+        };
+        drop(raft);
+        assert!(config.start(Duration::from_secs(10)).await.is_err());
+        assert!(!directory.exists());
+        drop(forward);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn replica_uses_only_the_budget_left_after_forwarding() {

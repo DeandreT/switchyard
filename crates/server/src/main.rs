@@ -27,9 +27,9 @@ use rustls::ServerConfig;
 use server::{
     AdminListenerService, AdminRetirement, AdminTlsConfig, Broker, BrokerHandle,
     DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_SWEEP_INTERVAL, LocalProposer, NodeState,
-    SHUTDOWN_EXPIRED_EXIT_CODE, ShutdownBudget, ShutdownExpired, ShutdownTrigger, StartupError,
-    StorageChoice, SystemClock, TimerThread, serve_all_transports, shut_down_all_transports,
-    stop_timer_and_broker,
+    SHUTDOWN_EXPIRED_EXIT_CODE, ShutdownBudget, ShutdownExpired, ShutdownStage, ShutdownTrigger,
+    StartupError, StorageChoice, SystemClock, TimerThread, serve_all_transports,
+    shut_down_all_transports, stop_timer_and_broker,
 };
 #[cfg(debug_assertions)]
 use server::{Shutdown, TimerWorker};
@@ -593,11 +593,12 @@ fn run() -> Result<(), StartupError> {
         .map_err(|error| StartupError::Runtime(error.to_string()))?;
     let mut replication = None;
     let shutdown_timeout = Duration::from_secs(arguments.shutdown_timeout_secs.get());
+    let trigger = ShutdownTrigger::default();
 
     let served = runtime.block_on(async {
         // Registered before the listener exists, so a signal during startup
         // waits for the listener rather than killing the process outright.
-        let signals =
+        let mut signals =
             ProcessSignals::register().map_err(|error| StartupError::Runtime(error.to_string()))?;
         let listener = tokio::net::TcpListener::bind(listen)
             .await
@@ -624,12 +625,33 @@ fn run() -> Result<(), StartupError> {
             _ => None,
         };
         let handle = if let Some(config) = local {
-            let (owner, owners) = config.start(shutdown_timeout).await?;
+            // Native open can block. Keep its original task and observe
+            // signals while it owns the stores and bound sockets.
+            let runtime = tokio::runtime::Handle::current();
+            let mut startup = tokio::task::spawn_blocking(move || {
+                runtime.block_on(config.start(shutdown_timeout))
+            });
+            let joined = tokio::select! {
+                biased;
+                Some(signal) = signals.next() => {
+                    trigger.request();
+                    info!(signal = %signal, "shutting down during replica startup");
+                    let budget = ShutdownBudget::new(trigger.started().unwrap_or_else(Instant::now), shutdown_timeout);
+                    match budget.stage(ShutdownStage::ReplicaStartup, startup).await {
+                        Ok(joined) => joined,
+                        Err(expired) => abandon_shutdown(expired, shutdown_timeout),
+                    }
+                }
+                joined = &mut startup => joined,
+            };
+            let (owner, owners) = joined.map_err(|error| StartupError::Runtime(error.to_string()))??;
             let handle = owner.handle();
             broker = Some(owner);
             replication = Some(owners);
-            timer = Some(spawn_timer(handle.clone(), sweep_interval)
-                .map_err(|error| StartupError::Runtime(error.to_string()))?);
+            if trigger.started().is_none() {
+                timer = Some(spawn_timer(handle.clone(), sweep_interval)
+                    .map_err(|error| StartupError::Runtime(error.to_string()))?);
+            }
             handle
         } else {
             broker.as_ref().expect("standalone broker was started").handle()
@@ -647,7 +669,9 @@ fn run() -> Result<(), StartupError> {
                 namespace.clone(), handle.clone(), server::classify_admin_error,
             ))));
         if atom.is_some() { info!("Atom HTTPS boundary bound; ordinary queue definitions and subscription definition Get"); }
-        info!(address = %address, namespace = %namespace, tls = secure, transport = ?arguments.transport, max_connections = ?arguments.max_connections, admission_timeout_secs = arguments.admission_timeout_secs, shutdown_timeout_secs = arguments.shutdown_timeout_secs, "accepting AMQP connections");
+        if trigger.started().is_none() {
+            info!(address = %address, namespace = %namespace, tls = secure, transport = ?arguments.transport, max_connections = ?arguments.max_connections, admission_timeout_secs = arguments.admission_timeout_secs, shutdown_timeout_secs = arguments.shutdown_timeout_secs, "accepting AMQP connections");
+        }
         #[cfg(not(feature = "workload-tls"))]
         let mut service = {
         let amqp = AmqpListener::new(handle, namespace).with_admission_timeout(
@@ -672,7 +696,6 @@ fn run() -> Result<(), StartupError> {
         };
         #[cfg(feature = "workload-tls")]
         let mut service = prepared_amqp.into_service(listener, arguments.transport);
-        let trigger = ShutdownTrigger::default();
         let (stop_signals, stopped) = tokio::sync::oneshot::channel();
         let signal_task = tokio::spawn({
             let trigger = trigger.clone();
@@ -690,7 +713,10 @@ fn run() -> Result<(), StartupError> {
         // All original owners stay here if select cancels another accept
         // borrower. Any terminal transport retires the others immediately.
         let serving = serve_all_transports(&mut service, admin.as_mut(), atom.as_mut(), &trigger);
-        let replication_error = if let Some(owners) = replication.as_mut() {
+        let replication_error = if trigger.started().is_some() {
+            // A startup signal retired admission before these pumps ever ran.
+            None
+        } else if let Some(owners) = replication.as_mut() {
             tokio::select! {
                 () = serving => None,
                 error = owners.failed() => {
@@ -740,7 +766,10 @@ fn run() -> Result<(), StartupError> {
     // signal handlers are still installed, so this teardown gets the same
     // budget rather than an unbounded wait nobody can interrupt.
     if timer.is_some() || broker.is_some() || replication.is_some() {
-        let budget = ShutdownBudget::new(Instant::now(), shutdown_timeout);
+        let budget = ShutdownBudget::new(
+            trigger.started().unwrap_or_else(Instant::now),
+            shutdown_timeout,
+        );
         let stopped = runtime.block_on(stop_timer_and_broker(&budget, &mut timer, &mut broker));
         if let Err(expired) = stopped {
             if let Err(error) = &served {

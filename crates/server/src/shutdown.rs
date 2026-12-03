@@ -52,6 +52,7 @@ pub const SHUTDOWN_EXPIRED_EXIT_CODE: u8 = 3;
 /// One step of the shutdown sequence, in the order they run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShutdownStage {
+    ReplicaStartup,
     ListenerAdmission,
     ProtocolCleanup,
     Timer,
@@ -64,6 +65,7 @@ impl ShutdownStage {
     /// The name logged for this stage.
     pub const fn name(self) -> &'static str {
         match self {
+            Self::ReplicaStartup => "replica-startup",
             Self::ListenerAdmission => "listener-admission",
             Self::ProtocolCleanup => "protocol-cleanup",
             Self::Timer => "timer",

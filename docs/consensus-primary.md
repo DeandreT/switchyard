@@ -157,6 +157,9 @@ stay live through that drain. Forwarding is then retired and joined, followed
 by the replica, its peer transport, and the store. All stages draw from the
 same `--shutdown-timeout-secs` deadline; an expired stage causes the existing
 status-3 exit, without claiming that later stages ran.
+The local forwarding socket is reserved before a fresh store is opened. If a
+signal arrives during that open, it starts the same deadline and the server
+keeps custody of the startup task without admitting protocol traffic.
 
 ## Qualification
 

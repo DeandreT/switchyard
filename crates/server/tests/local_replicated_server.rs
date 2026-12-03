@@ -109,7 +109,10 @@ impl Process {
             .arg(root.join("key.pem"))
             .arg("--admin-jwt-policy-file")
             .arg(root.join("policy.json"))
-            .env("RUST_LOG", "info,server::timer=debug")
+            .env(
+                "RUST_LOG",
+                "info,server::timer=debug,server::admin_listener=debug,switchyard::local_replication=debug",
+            )
             .env("NO_COLOR", "1")
             .env("TOKIO_WORKER_THREADS", "2")
             .stdout(file.try_clone()?)
@@ -217,17 +220,21 @@ fn create(path: &str) -> wire::CreateEntityRequest {
 }
 
 async fn assert_catalog(
+    voter: usize,
     admin: &mut EntityServiceClient<Channel>,
     token: &str,
     expected: &[wire::Entity],
 ) -> Result {
+    eprintln!("quorum read: voter {voter} ListEntities");
     let listed = admin
         .list_entities(admin_tls::request(admin_tls::list(), token))
-        .await?
+        .await
+        .map_err(|error| format!("voter {voter} ListEntities: {error}"))?
         .into_inner()
         .entities;
     assert_eq!(listed.len(), expected.len());
     for entity in expected {
+        eprintln!("quorum read: voter {voter} GetEntity {}", entity.path);
         let get = wire::GetEntityRequest {
             namespace: NAMESPACE.into(),
             path: entity.path.clone(),
@@ -236,7 +243,8 @@ async fn assert_catalog(
         assert_eq!(
             &admin
                 .get_entity(admin_tls::request(get, token))
-                .await?
+                .await
+                .map_err(|error| format!("voter {voter} GetEntity {}: {error}", entity.path))?
                 .into_inner(),
             entity
         );
@@ -703,6 +711,19 @@ async fn qualify() -> Result {
                 && log_field(line, "messages_dead_lettered") == Some(1)
         })
         .await?;
+    catalog.push(
+        admin
+            .create_entity(admin_tls::request(create("sessions"), &token))
+            .await?
+            .into_inner(),
+    );
+    // Compare the whole catalog after its writes have committed, before
+    // parked receiving links add Receive traffic during the same ReadIndex work.
+    eprintln!("quorum read phase: compare catalogs from all three listeners");
+    let mut second_admin = admin_tls::client(second.admin, &cert, "localhost").await?;
+    assert_catalog(3, &mut admin, &token, &catalog).await?;
+    assert_catalog(1, &mut first_admin, &token, &catalog).await?;
+    assert_catalog(2, &mut second_admin, &token, &catalog).await?;
     eprintln!("follower phase: unsettled and staged receive");
     timeout(
         WAIT,
@@ -710,18 +731,7 @@ async fn qualify() -> Result {
     )
     .await??;
     eprintln!("follower phase: held session receive and settlement");
-    catalog.push(
-        admin
-            .create_entity(admin_tls::request(create("sessions"), &token))
-            .await?
-            .into_inner(),
-    );
     let _held = timeout(WAIT, session_delivery(&mut session)).await??;
-    eprintln!("quorum read phase: compare catalogs from all three listeners");
-    assert_catalog(&mut admin, &token, &catalog).await?;
-    assert_catalog(&mut first_admin, &token, &catalog).await?;
-    let mut second_admin = admin_tls::client(second.admin, &cert, "localhost").await?;
-    assert_catalog(&mut second_admin, &token, &catalog).await?;
 
     let mut handshaking = TcpStream::connect(ingress.amqp).await?;
     handshaking.write_all(b"AMQP\0\x01\0\0").await?;
