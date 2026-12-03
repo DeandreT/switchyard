@@ -26,6 +26,7 @@ pub use rotation::{FixtureKeyProvider, ProtectedImage, RewritePage};
 pub const PROFILE: u32 = 0x5359_4501;
 const INDEXED_PROFILE: u32 = 0x5359_4502;
 pub const APPLICATION_PROFILE: u32 = 0x5359_4505;
+pub const ROTATING_APPLICATION_PROFILE: u32 = APPLICATION_PROFILE + 2;
 pub(super) const MAX_EPOCHS: usize = 64;
 const MAX_ROWS: usize = 4096;
 const MAX_PHYSICAL_BYTES: usize = 32 * 1024 * 1024;

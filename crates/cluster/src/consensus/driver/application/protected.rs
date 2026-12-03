@@ -12,7 +12,7 @@ use domain::{
 };
 use raft::eraftpb::Entry;
 use sha2::{Digest, Sha256};
-use storage::encryption::{FixtureStore, WrappingKey, WrappingOperations};
+use storage::encryption::{FixtureKeyProvider, FixtureStore, WrappingKey, WrappingOperations};
 use tokio::net::TcpListener;
 
 use super::{
@@ -25,10 +25,15 @@ use crate::{
     consensus::{ConsensusIdentity, RetainedLogLimits},
     protected_application::{canonical_queue_original, supports_queue_create_or_send},
     protected_peer::Claim,
-    transport::{TransportError, TransportReport, protected::admit_group},
+    transport::{
+        TransportError, TransportReport,
+        protected::{StoreProfile, admit_group},
+    },
 };
 
+mod rotating;
 pub use crate::transport::protected::GroupKeys;
+pub use rotating::{RotatingVoterStore, StoppedRotatingVoter, bind_rotating_group};
 
 /// One exclusive directory and the independently injected fixture keys for it.
 pub struct VoterStore<'a> {
@@ -102,6 +107,25 @@ pub async fn bind_group_with_provider(
     keys: GroupKeys,
     fresh: bool,
 ) -> Result<[(ProtectedRaftPeer, ApplicationHandle); 3], DriverError> {
+    bind(
+        identity,
+        entity,
+        stores.map(Into::into),
+        keys,
+        fresh,
+        StoreProfile::Fixed,
+    )
+    .await
+}
+
+async fn bind(
+    identity: ConsensusIdentity,
+    entity: EntityPath,
+    stores: [StoreInput<'_>; 3],
+    keys: GroupKeys,
+    fresh: bool,
+    profile: StoreProfile,
+) -> Result<[(ProtectedRaftPeer, ApplicationHandle); 3], DriverError> {
     let options = options();
     let limits = ApplicationLimits::default();
     limits.validate(&options)?;
@@ -123,11 +147,17 @@ pub async fn bind_group_with_provider(
             .await
             .map_err(TransportError::from)?,
     ];
-    let mut prepared = Vec::with_capacity(3);
-    for (voter, input) in voters.iter().zip(stores) {
-        prepared.push(Prepared::open(
-            &identity, &entity, voter.id, input, &options, limits, fresh,
-        )?);
+    let prepared = prepare_group(&identity, &entity, stores, &options, limits, fresh)?;
+    if !fresh && matches!(profile, StoreProfile::Rotating) {
+        for voter in &prepared {
+            voter
+                .physical
+                .lock()
+                .map_err(|_| storage::StorageError::LockPoisoned)?
+                .check_rotation_activation()
+                .map_err(FixtureError::from)
+                .map_err(ApplicationError::from)?;
+        }
     }
     let claims = array::from_fn(|i| prepared[i].claim);
     let listeners = admit_group(
@@ -136,6 +166,7 @@ pub async fn bind_group_with_provider(
         claims,
         keys,
         options.transport.io_timeout,
+        profile,
     )
     .await?;
     let mut peers = Vec::with_capacity(3);
@@ -144,14 +175,14 @@ pub async fn bind_group_with_provider(
             validated,
             physical,
             wrapping,
-            wrapping_version,
             claim,
         } = opened;
         if !fresh {
-            physical
+            let mut store = physical
                 .lock()
-                .map_err(|_| storage::StorageError::LockPoisoned)?
-                .start_epoch_with_provider(wrapping_version, wrapping)
+                .map_err(|_| storage::StorageError::LockPoisoned)?;
+            wrapping
+                .activate(&mut store)
                 .map_err(FixtureError::from)
                 .map_err(ApplicationError::from)?;
         }
@@ -210,9 +241,72 @@ fn options() -> DriverOptions {
 struct Prepared<'a> {
     validated: Validated,
     physical: Arc<Mutex<FixtureStore>>,
-    wrapping: &'a (dyn WrappingOperations + Sync),
-    wrapping_version: u64,
+    wrapping: StoreWrapping<'a>,
     claim: Claim,
+}
+
+fn prepare_group<'a>(
+    identity: &ConsensusIdentity,
+    entity: &EntityPath,
+    stores: [StoreInput<'a>; 3],
+    options: &DriverOptions,
+    limits: ApplicationLimits,
+    fresh: bool,
+) -> Result<Vec<Prepared<'a>>, ApplicationError> {
+    identity
+        .voters()
+        .iter()
+        .zip(stores)
+        .map(|(voter, input)| {
+            Prepared::open(identity, entity, voter.id, input, options, limits, fresh)
+        })
+        .collect()
+}
+
+struct StoreInput<'a> {
+    path: &'a Path,
+    index: Arc<IndexSecret>,
+    wrapping: StoreWrapping<'a>,
+}
+
+impl<'a> From<ProviderVoterStore<'a>> for StoreInput<'a> {
+    fn from(input: ProviderVoterStore<'a>) -> Self {
+        Self {
+            path: input.path,
+            index: input.index,
+            wrapping: StoreWrapping::Fixed {
+                version: input.wrapping_version,
+                operations: input.wrapping,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+impl<'a> From<VoterStore<'a>> for StoreInput<'a> {
+    fn from(input: VoterStore<'a>) -> Self {
+        ProviderVoterStore::from(input).into()
+    }
+}
+
+enum StoreWrapping<'a> {
+    Fixed {
+        version: u64,
+        operations: &'a (dyn WrappingOperations + Sync),
+    },
+    Rotating(rotating::KeyRegistry<'a>),
+}
+
+impl StoreWrapping<'_> {
+    fn activate(&self, store: &mut FixtureStore) -> Result<(), storage::encryption::Error> {
+        match self {
+            Self::Fixed {
+                version,
+                operations,
+            } => store.start_epoch_with_provider(*version, *operations),
+            Self::Rotating(keys) => store.activate_rotation(keys),
+        }
+    }
 }
 
 impl<'a> Prepared<'a> {
@@ -220,37 +314,80 @@ impl<'a> Prepared<'a> {
         identity: &ConsensusIdentity,
         entity: &EntityPath,
         local: u64,
-        input: ProviderVoterStore<'a>,
+        input: StoreInput<'a>,
         options: &DriverOptions,
         limits: ApplicationLimits,
         fresh: bool,
     ) -> Result<Self, ApplicationError> {
+        let StoreInput {
+            path,
+            index,
+            wrapping,
+        } = input;
         let group = identity.fingerprint();
         let authority =
-            LocalApplicationIndex::new(identity.namespace().clone(), entity.clone(), input.index)?;
+            LocalApplicationIndex::new(identity.namespace().clone(), entity.clone(), index)?;
         let scope = authority
             .scope(scope_id(&group, local))
             .map_err(FixtureError::from)?;
-        let physical = if fresh {
-            FixtureStore::create_fjall_with_provider(
-                input.path,
+        let physical = match (&wrapping, fresh) {
+            (
+                StoreWrapping::Fixed {
+                    version,
+                    operations,
+                },
+                true,
+            ) => FixtureStore::create_fjall_with_provider(path, scope, *version, *operations),
+            (
+                StoreWrapping::Fixed {
+                    version,
+                    operations,
+                },
+                false,
+            ) => FixtureStore::recover_fjall_with_provider(
+                path,
                 scope,
-                input.wrapping_version,
-                input.wrapping,
-            )
-        } else {
-            FixtureStore::recover_fjall_with_provider(
-                input.path,
-                scope,
-                input.wrapping_version,
-                input.wrapping,
+                *version,
+                *operations,
                 |key| authority.address(key),
-            )
+            ),
+            (StoreWrapping::Rotating(keys), true) => {
+                FixtureStore::create_rotating_fjall(path, scope, keys, keys.active)
+            }
+            (StoreWrapping::Rotating(keys), false) => {
+                FixtureStore::recover_rotating_fjall(path, scope, keys, |key| {
+                    authority.address(key)
+                })
+            }
         }
         .map_err(FixtureError::from)?;
+        let active = match &wrapping {
+            StoreWrapping::Fixed { .. } => None,
+            StoreWrapping::Rotating(keys) => {
+                let active = physical
+                    .active_wrapping_version()
+                    .map_err(FixtureError::from)?;
+                if active != keys.active {
+                    return Err(ApplicationError::Corrupt(
+                        "unexpected active wrapping version",
+                    ));
+                }
+                Some(active)
+            }
+        };
         let physical = Arc::new(Mutex::new(physical));
         let index = authority.attach(physical.clone(), fresh)?;
-        let (profile, epoch) = index.local_peer_profile(&group)?;
+        let (profile, mut epoch) = index.local_peer_profile(&group)?;
+        if let Some(active) = active {
+            // The same fixed-width authenticated field binds both compatibility
+            // facts under the separate rotating profile. Fixed peers keep the
+            // original index-epoch field and cannot negotiate this profile.
+            let mut digest = Sha256::new();
+            digest.update(b"switchyard rotating raft compatibility v1\0");
+            digest.update(epoch);
+            digest.update(active.to_be_bytes());
+            epoch = digest.finalize().into();
+        }
         let hub = Hub::protected(index, limits);
         let validated = validation::open(&hub, identity.clone(), local, options.retained, fresh)?;
         let store = validated.store();
@@ -266,8 +403,7 @@ impl<'a> Prepared<'a> {
         Ok(Self {
             validated,
             physical,
-            wrapping: input.wrapping,
-            wrapping_version: input.wrapping_version,
+            wrapping,
             claim,
         })
     }
