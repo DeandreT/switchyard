@@ -152,11 +152,12 @@ only the pinned API version in the query. Conditions, runtime queries, and
 supplementary authorization headers are unsupported.
 
 - `DELETE /{name}` is shared by queues and topics. A queue-only `QueueDelete`
-  wrapper refuses a topic at the path. A combined singleton handler dispatches
+  wrapper returns 404 for a topic at the path. A combined singleton handler dispatches
   by the kind of the captured live binding after authorizing the canonical
   resource. Derived entity paths are outside the singleton profile.
-- `DELETE /{topic}/subscriptions/{name}` requires Manage covering the exact
-  parent and member. `SubscriptionDelete` delegates definition Get/PUT and can
+- `DELETE /{topic}/subscriptions/{name}` requires Manage on the canonical
+  subscription; a grant on just that subscription is sufficient.
+  `SubscriptionDelete` delegates definition Get/PUT and can
   delegate singleton Delete to the installed handler. It hides the selected
   subscription and its DLQ definition without changing the parent or siblings.
 
@@ -179,6 +180,16 @@ contains the absolute approved Atom DLL path followed by the five normal
 custody arguments from the [pinned harness](../crates/conformance/atom-fixtures/dotnet/README.md#parent-owned-commands).
 The fixture passes a fresh endpoint, test credential, and leaf digest to the
 child without using machine trust or an external service.
+
+The selectors below are ignored tests in the `server` crate's
+`atom_queue_definitions` integration binary. With the matching environment
+variable set, invoke one on purpose:
+
+```sh
+cargo test --locked -p server --test atom_queue_definitions -j2 -- "$selector" --ignored --exact
+```
+
+Set `selector` to the full name in the second column and require one test to run.
 
 | Case | Variable and selector |
 | --- | --- |

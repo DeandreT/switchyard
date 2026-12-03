@@ -320,7 +320,8 @@ tests do not close gates.
 - [ ] Crash/fsync/snapshot recovery and partition/leader-change replay tests
 - [ ] Production proposals, timers, and consistent reads use real quorum
   routing with no local fallback
-- [ ] Authorization, hard quotas/fairness, KMS outage/rotation, and audit integrity
+- [ ] Authorization, hard quotas/fairness, KMS outage/rotation, and committed
+  audit integrity
 - [ ] Full-state restart/install/compaction, corrupt-backup refusal,
   empty-cluster restore, and rolling-upgrade checks under faults
 - [ ] Parser fuzzing, model/property tests, and protocol/configuration golden vectors
