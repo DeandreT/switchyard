@@ -3,7 +3,7 @@
 use amqp::{Body, Fields, Message, MessageId, encode_message};
 use domain::{
     CommandKind, CommandOutcome, Delivery, EntityPath, LockToken, NamespaceName, ReceiveMode,
-    SequenceNumber,
+    SequenceNumber, SessionHold,
 };
 use serde_amqp::{
     Value,
@@ -99,6 +99,7 @@ pub(super) async fn receive_by_sequence_number<B: Broker>(
             }
         },
     };
+    let hold = session.map(|session| session.hold);
     let result = broker
         .submit_bound(
             binding.clone(),
@@ -106,7 +107,7 @@ pub(super) async fn receive_by_sequence_number<B: Broker>(
                 sequences,
                 mode: if staged { ReceiveMode::PeekLock } else { mode },
                 lock_duration_millis: None,
-                session: session.map(|session| session.hold),
+                session: hold.clone(),
             },
         )
         .await;
@@ -167,6 +168,7 @@ pub(super) async fn receive_by_sequence_number<B: Broker>(
             broker,
             deliveries,
             staged_locks,
+            hold.as_ref(),
         )
         .await
         .unwrap_or(response);
@@ -174,7 +176,13 @@ pub(super) async fn receive_by_sequence_number<B: Broker>(
     for delivery in deliveries {
         if delivery.lock.is_some() {
             management
-                .register_request_response_delivery(entity.clone(), delivery, binding.clone())
+                .register_deferred_delivery(
+                    entity.clone(),
+                    delivery,
+                    binding.clone(),
+                    hold.clone(),
+                    tokio::time::Instant::now(),
+                )
                 .await;
         }
     }
@@ -196,6 +204,7 @@ async fn delete_staged<B: Broker>(
     broker: &B,
     deliveries: Vec<Delivery>,
     locks: Vec<Option<domain::DeliveryLock>>,
+    session: Option<&SessionHold>,
 ) -> Option<ManagementResponse> {
     let mut deleted = Vec::with_capacity(deliveries.len());
     let mut failure = None;
@@ -210,15 +219,16 @@ async fn delete_staged<B: Broker>(
             });
             continue;
         };
-        let completed = broker
-            .submit_bound(
-                binding.clone(),
-                CommandKind::Complete {
-                    sequence: delivery.sequence,
-                    lock_token: lock.token,
-                },
-            )
-            .await;
+        let completed = crate::broker::submit_delivery(
+            broker,
+            binding,
+            CommandKind::Complete {
+                sequence: delivery.sequence,
+                lock_token: lock.token,
+            },
+            session,
+        )
+        .await;
         match completed {
             Ok(CommandOutcome::Completed) => deleted.push(delivery),
             Ok(other) => {
@@ -266,7 +276,7 @@ pub(super) async fn update_disposition<B: Broker>(
     message: &Message,
     message_id: MessageId,
     tracking_id: Option<String>,
-    namespace: &NamespaceName,
+    _namespace: &NamespaceName,
     entity: &EntityPath,
     broker: &B,
     management: &ConnectionManagement,
@@ -341,11 +351,7 @@ pub(super) async fn update_disposition<B: Broker>(
         }
     };
 
-    match delivery
-        .managed
-        .submit(broker, namespace.clone(), entity.clone(), kind)
-        .await
-    {
+    match delivery.managed.submit(broker, kind).await {
         Ok(outcome) if expected.matches(&outcome) => {
             management.unregister_managed_delivery(&delivery).await;
             ManagementResponse::accepted(message_id, tracking_id, Value::Null)

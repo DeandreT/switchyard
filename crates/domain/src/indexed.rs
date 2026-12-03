@@ -468,6 +468,12 @@ impl<S: StateStore> CapacityIndexedHarness<S> {
 fn ordinary_deterministic_refusal(kind: &CommandKind, error: &BrokerError) -> bool {
     use BrokerError as E;
     use CommandKind as C;
+    // The grant changes authority, not the underlying operation's refusal
+    // rules. The checkpoint still hashes the full original proposal.
+    let kind = match kind {
+        C::SessionDelivery(delivery) => delivery.operation(),
+        kind => kind,
+    };
     match error {
         E::StaleEntityBinding
         | E::ClockRegression { .. }

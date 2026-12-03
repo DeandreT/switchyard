@@ -733,6 +733,29 @@ async fn a_session_receiver_manages_its_lock_and_state() -> Result<(), Box<dyn E
 
     let delivery = receiver.recv().await?;
     assert_eq!(text_of(delivery.message()), "payload");
+    let token = delivery
+        .message()
+        .delivery_annotations
+        .as_ref()
+        .and_then(|fields| fields.get(&AnnotationKey::from("x-opt-lock-token")))
+        .expect("a live session delivery has a message lock");
+    let response = session_management_request(
+        &mut requests,
+        &mut responses,
+        reply_to,
+        "renew-session-delivery-1",
+        protocol_amqp::RENEW_LOCK_OPERATION,
+        link_name,
+        OrderedMap::from_iter([(
+            Value::String(protocol_amqp::LOCK_TOKENS.into()),
+            Value::Array(Array::from(vec![token.clone()])),
+        )]),
+    )
+    .await?;
+    let Body::Value(Value::Map(renewed)) = response.body else {
+        panic!("the message renewal response must carry an AMQP value map");
+    };
+    assert!(renewed.contains_key(&Value::String(protocol_amqp::EXPIRATIONS.into())));
     receiver.accept(&delivery).await?;
     connection.close().await?;
     Ok(())

@@ -84,43 +84,17 @@ struct RequestResponseDeliveryKey {
 pub(crate) struct ManagedDelivery {
     entity: EntityPath,
     sequence: SequenceNumber,
-    authority: DeliveryAuthority,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum DeliveryAuthority {
-    Receiving(crate::broker::ReceivingAuthority),
-    RequestResponse(domain::EntityBinding),
+    binding: domain::EntityBinding,
+    session: Option<SessionHold>,
 }
 
 impl ManagedDelivery {
     async fn submit<B: Broker>(
         &self,
         broker: &B,
-        namespace: NamespaceName,
-        entity: EntityPath,
         kind: CommandKind,
     ) -> Result<CommandOutcome, BrokerRejection> {
-        match &self.authority {
-            DeliveryAuthority::Receiving(authority) => {
-                authority.submit(broker, namespace, entity, kind).await
-            }
-            DeliveryAuthority::RequestResponse(binding) => {
-                broker.submit_bound(binding.clone(), kind).await
-            }
-        }
-    }
-
-    fn same_capability(&self, other: &Self) -> bool {
-        fn binding(authority: &DeliveryAuthority) -> &domain::EntityBinding {
-            match authority {
-                DeliveryAuthority::Receiving(authority) => authority.binding(),
-                DeliveryAuthority::RequestResponse(binding) => binding,
-            }
-        }
-        self.entity == other.entity
-            && self.sequence == other.sequence
-            && binding(&self.authority) == binding(&other.authority)
+        crate::broker::submit_delivery(broker, &self.binding, kind, self.session.as_ref()).await
     }
 }
 
@@ -134,6 +108,10 @@ pub(crate) struct DeliveryRegistration {
 impl DeliveryRegistration {
     pub(crate) fn lock_token(&self) -> LockToken {
         self.key.lock_token
+    }
+
+    pub(crate) fn session(&self) -> Option<&SessionHold> {
+        self.managed.session.as_ref()
     }
 }
 
@@ -275,6 +253,7 @@ impl ConnectionManagement {
         Arc::new(Self::default())
     }
 
+    #[cfg(test)]
     pub(crate) async fn register_delivery(
         &self,
         link_name: &str,
@@ -282,6 +261,26 @@ impl ConnectionManagement {
         sequence: SequenceNumber,
         lock_token: LockToken,
         authority: crate::broker::ReceivingAuthority,
+    ) -> DeliveryRegistration {
+        self.register_received_delivery(
+            link_name,
+            entity,
+            sequence,
+            lock_token,
+            authority.binding(),
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn register_received_delivery(
+        &self,
+        link_name: &str,
+        entity: EntityPath,
+        sequence: SequenceNumber,
+        lock_token: LockToken,
+        binding: &domain::EntityBinding,
+        session: Option<SessionHold>,
     ) -> DeliveryRegistration {
         let registration = DeliveryRegistration {
             key: DeliveryKey {
@@ -291,7 +290,8 @@ impl ConnectionManagement {
             managed: ManagedDelivery {
                 entity,
                 sequence,
-                authority: DeliveryAuthority::Receiving(authority),
+                binding: binding.clone(),
+                session,
             },
             identity: Arc::new(()),
         };
@@ -333,6 +333,7 @@ impl ConnectionManagement {
             .map(|registered| registered.managed.clone())
     }
 
+    #[cfg(test)]
     async fn register_request_response_delivery(
         &self,
         entity: EntityPath,
@@ -343,11 +344,24 @@ impl ConnectionManagement {
             .await
     }
 
+    #[cfg(test)]
     async fn register_request_response_delivery_at(
         &self,
         entity: EntityPath,
         delivery: Delivery,
         binding: domain::EntityBinding,
+        now: Instant,
+    ) -> RequestResponseDeliveryRegistration {
+        self.register_deferred_delivery(entity, delivery, binding, None, now)
+            .await
+    }
+
+    async fn register_deferred_delivery(
+        &self,
+        entity: EntityPath,
+        delivery: Delivery,
+        binding: domain::EntityBinding,
+        session: Option<SessionHold>,
         now: Instant,
     ) -> RequestResponseDeliveryRegistration {
         let sequence = delivery.sequence;
@@ -369,7 +383,8 @@ impl ConnectionManagement {
                 managed: ManagedDelivery {
                     entity,
                     sequence,
-                    authority: DeliveryAuthority::RequestResponse(binding),
+                    binding,
+                    session,
                 },
                 registration: registration.clone(),
                 expires_at: request_response_deadline(now, lock.lock_duration_millis),
@@ -497,7 +512,7 @@ impl ConnectionManagement {
         let request_response = deliveries.get(&key).filter(|registered| {
             ordinary
                 .as_ref()
-                .is_none_or(|ordinary| ordinary.managed.same_capability(&registered.managed))
+                .is_none_or(|ordinary| ordinary.managed == registered.managed)
         });
         let managed = ordinary
             .as_ref()
@@ -1373,7 +1388,7 @@ async fn renew_message_lock<B: Broker>(
     message: &Message,
     message_id: MessageId,
     tracking_id: Option<String>,
-    namespace: &NamespaceName,
+    _namespace: &NamespaceName,
     entity: &EntityPath,
     broker: &B,
     management: &ConnectionManagement,
@@ -1417,8 +1432,6 @@ async fn renew_message_lock<B: Broker>(
         .managed
         .submit(
             broker,
-            namespace.clone(),
-            entity.clone(),
             CommandKind::RenewLock {
                 sequence: delivery.managed.sequence,
                 lock_token,

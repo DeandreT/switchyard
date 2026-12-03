@@ -55,7 +55,12 @@ impl Broker for Witness {
             self.release.notified().await;
         }
         let deferred = matches!(kind, CommandKind::ReceiveDeferred { .. });
-        let complete = matches!(kind, CommandKind::Complete { .. });
+        let complete = match &kind {
+            CommandKind::SessionDelivery(delivery) => {
+                matches!(delivery.operation(), CommandKind::Complete { .. })
+            }
+            kind => matches!(kind, CommandKind::Complete { .. }),
+        };
         let result = self.actual.submit_bound(binding, kind).await;
         if (deferred && self.after_deferred.swap(false, Ordering::SeqCst))
             || (complete && self.after_complete.swap(false, Ordering::SeqCst))
@@ -620,10 +625,8 @@ async fn deferred_capabilities_without_associated_link_keep_receive_time_binding
                 .next()
                 .unwrap()
                 .clone();
-            assert_eq!(
-                row.managed.authority,
-                DeliveryAuthority::RequestResponse(binding.clone())
-            );
+            assert_eq!(row.managed.binding, binding);
+            assert_eq!(row.managed.session, None);
             let token = row.registration.key.lock_token;
             let mut entries = vec![(LOCK_TOKENS, token_value(token))];
             if operation == UPDATE_DISPOSITION_OPERATION {
@@ -743,14 +746,104 @@ async fn selected_session_state_renewal_and_optional_receive_never_use_request_l
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn deferred_management_delivery_retains_grant_across_renewal_expiry_and_replacement() {
+    for durable in [false, true] {
+        let mut actor = Actor::new(durable, true);
+        let (sequence, hold) = prepare_deferred(&actor, true);
+        let hold = hold.unwrap();
+        let management = ConnectionManagement::new();
+        install_hold(&management, &actor, hold.clone()).await;
+        let witness = Witness::new(&actor);
+        let binding = actor.authority().binding().clone();
+        let broker = RequestBroker::with_sender(witness.clone(), Arc::new(Ok(binding)));
+        let received = process(
+            &actor,
+            &actor.entity,
+            &broker,
+            &management,
+            &deferred_request(sequence, false, true),
+            None,
+        )
+        .await;
+        assert_eq!(received.status_code, 200);
+        let token = {
+            let rows = management.request_response_deliveries.read().await;
+            let row = rows.values().next().unwrap();
+            assert_eq!(row.managed.session.as_ref(), Some(&hold));
+            row.registration.key.lock_token
+        };
+        let renew = request(
+            RENEW_LOCK_OPERATION,
+            false,
+            [(LOCK_TOKENS, token_value(token))],
+        );
+        let disposition = request(
+            UPDATE_DISPOSITION_OPERATION,
+            true,
+            [
+                (LOCK_TOKENS, token_value(token)),
+                ("disposition-status", Value::String("abandoned".into())),
+                (SESSION_ID, Value::String(session_id().as_str().into())),
+                (
+                    "properties-to-modify",
+                    value_map([("attempt", Value::Int(2))]),
+                ),
+            ],
+        );
+        actor.clock.set(1_100);
+        let CommandOutcome::SessionLockRenewed { locked_until } =
+            actor.intent(CommandKind::RenewSessionLock {
+                session: hold.clone(),
+                lock_duration_millis: Some(1_000),
+            })
+        else {
+            panic!("session grant renewed");
+        };
+        actor.clock.set(1_200);
+        let response = process(&actor, &actor.entity, &broker, &management, &renew, None).await;
+        assert_eq!(response.status_code, 200, "{response:?}");
+
+        // The message's renewed lock extends beyond the session. Its
+        // request/response capability survives, but cannot authorize mutation.
+        actor.clock.set(locked_until.as_millis());
+        let before = actor.snapshot();
+        let response = process(&actor, &actor.entity, &broker, &management, &renew, None).await;
+        assert_eq!(response.status_code, 410);
+        assert_eq!(response.error_condition, Some(crate::SESSION_LOCK_LOST));
+        assert_eq!(actor.snapshot(), before);
+
+        let replacement = actor.accept();
+        assert_ne!(hold, replacement);
+        install_hold(&management, &actor, replacement).await;
+        let before = actor.snapshot();
+        for request in [&renew, &disposition] {
+            let response =
+                process(&actor, &actor.entity, &broker, &management, request, None).await;
+            assert_eq!(response.status_code, 410);
+            assert_eq!(response.error_condition, Some(crate::SESSION_LOCK_LOST));
+            assert_eq!(actor.snapshot(), before);
+        }
+        let operations = witness.operations.lock().unwrap();
+        assert_eq!(operations.len(), 5);
+        assert!(operations[1..].iter().all(|(_, kind)| {
+            matches!(kind, CommandKind::SessionDelivery(delivery) if delivery.hold() == &hold)
+        }));
+        drop(operations);
+        drop(broker);
+        drop(witness);
+        actor.reopen(&before);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn staged_deferred_delete_keeps_one_binding_through_hidden_receive_and_stale_complete() {
     for durable in [false, true] {
         for session in [false, true] {
             let mut actor = Actor::new(durable, session);
             let (sequence, hold) = prepare_deferred(&actor, session);
             let management = ConnectionManagement::new();
-            if let Some(hold) = hold {
-                install_hold(&management, &actor, hold).await;
+            if let Some(hold) = &hold {
+                install_hold(&management, &actor, hold.clone()).await;
             }
             let witness = Witness::new(&actor);
             witness.after_deferred.store(true, Ordering::SeqCst);
@@ -774,13 +867,18 @@ async fn staged_deferred_delete_keeps_one_binding_through_hidden_receive_and_sta
             drop(original);
             no_effects(&actor, &before, observed);
             let operations = witness.operations.lock().unwrap().clone();
-            assert!(matches!(
-                &operations[..],
-                [
-                    (_, CommandKind::ReceiveDeferred { .. }),
-                    (_, CommandKind::Complete { .. })
-                ]
-            ));
+            let [(_, CommandKind::ReceiveDeferred { .. }), (_, complete)] = &operations[..] else {
+                panic!("expected one deferred receive and one completion: {operations:?}");
+            };
+            let complete = match (&hold, complete) {
+                (Some(hold), CommandKind::SessionDelivery(delivery)) => {
+                    assert_eq!(delivery.hold(), hold);
+                    delivery.operation()
+                }
+                (None, complete) => complete,
+                other => panic!("staged deletion lost its grant: {other:?}"),
+            };
+            assert!(matches!(complete, CommandKind::Complete { .. }));
             assert!(operations.iter().all(|(actual, _)| actual == &binding));
             assert!(
                 management
@@ -963,10 +1061,8 @@ async fn generation_aliases_do_not_refresh_or_remove_a_new_deferred_registration
                 selected.request_response.is_none(),
                 "different incarnation is not an alias"
             );
-            assert_eq!(
-                selected.managed.authority,
-                DeliveryAuthority::Receiving(actor.authority())
-            );
+            assert_eq!(&selected.managed.binding, actor.authority().binding());
+            assert_eq!(selected.managed.session, None);
             let witness = Witness::new(&actor);
             let broker = RequestBroker::with_sender(
                 witness.clone(),

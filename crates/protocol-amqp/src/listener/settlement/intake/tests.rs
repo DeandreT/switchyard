@@ -743,7 +743,7 @@ async fn natural_terminal_drains_receive_before_releasing_an_already_held_sessio
                         assert!(releases[1].1.returned);
                         assert!(releases.iter().all(|(_, entry)| matches!(&entry.kind, CommandKind::ReleaseSession { session } if session == &hold)));
                         assert!(receives[1].0 < releases[0].0);
-                        assert!(!log.iter().any(|entry| matches!(entry.kind, CommandKind::Complete { .. } | CommandKind::Abandon { .. } | CommandKind::Defer { .. } | CommandKind::DeadLetter { .. })));
+                        assert!(!log.iter().any(|entry| matches!(delivery_operation(&entry.kind), CommandKind::Complete { .. } | CommandKind::Abandon { .. } | CommandKind::Defer { .. } | CommandKind::DeadLetter { .. })));
                     }
                     match mode {
                         ReceiveMode::PeekLock => {

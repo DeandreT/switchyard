@@ -1,6 +1,6 @@
 //! A frozen persistence envelope, not a client authentication or grant format.
 //!
-//! V1 through V10 carry intent, including intent the state machine may refuse.
+//! V1 through V10 and V13 carry intent, including intent the state machine may refuse.
 //! Decoding does not consult the catalog, acquire authority, apply a command, or
 //! parse message content.
 //! The byte ceiling bounds encoded input/output and copied variable data, not
@@ -13,6 +13,7 @@ use crate::{BoundCommand, Command, CommandKind, EntityBinding};
 mod v1;
 mod v10;
 mod v12;
+mod v13;
 mod v2;
 mod v3;
 mod v4;
@@ -60,6 +61,8 @@ impl DurableProposal {
                 command: command.clone(),
                 binding: Some(binding.clone()),
             })?;
+        } else if matches!(command.kind, CommandKind::SessionDelivery(_)) {
+            v13::validate(&binding, &command)?;
         } else if uses_v2(&command.kind) {
             v2::validate_binding(&binding, &command)?;
         } else {
@@ -90,9 +93,12 @@ impl DurableProposal {
     /// Only subscription creation that discards filter-error copies and
     /// subscription updates naming that setting use V8.
     /// Azure-text-ID sends require V9.
+    /// Settlement and renewal carrying session authority require V13.
     /// No proposal format uses the ordinary Command serde shape.
     pub fn encode(&self) -> Result<Vec<u8>, DurableProposalError> {
-        if matches!(self.command.kind, CommandKind::CreateRuleWithAction { .. }) {
+        if let CommandKind::SessionDelivery(delivery) = &self.command.kind {
+            v13::encode(self, delivery)
+        } else if matches!(self.command.kind, CommandKind::CreateRuleWithAction { .. }) {
             encode_version(&v10::Proposal::capture(self)?, 10)
         } else if v9::carries(&self.command.kind) {
             encode_version(&v9::Proposal::capture(self)?, 9)
@@ -125,14 +131,16 @@ impl DurableProposal {
             return Err(DurableProposalError::Malformed);
         }
         let version = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        if !matches!(version, 1..=10) {
+        if !matches!(version, 1..=10 | 13) {
             return Err(DurableProposalError::UnsupportedVersion(version));
         }
         let length = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
         if length != bytes.len() - HEADER_BYTES {
             return Err(DurableProposalError::Malformed);
         }
-        if version == 1 {
+        if version == 13 {
+            v13::decode(bytes)
+        } else if version == 1 {
             decode_version::<v1::Proposal>(bytes, version)?.restore()
         } else if version == 2 {
             decode_version::<v2::Proposal>(bytes, version)?.restore()
@@ -210,8 +218,8 @@ fn encode_version_bounded<T: serde::Serialize>(
     Ok(output)
 }
 
-fn decode_version<T: serde::de::DeserializeOwned + serde::Serialize>(
-    bytes: &[u8],
+fn decode_version<'a, T: serde::Deserialize<'a> + serde::Serialize>(
+    bytes: &'a [u8],
     version: u32,
 ) -> Result<T, DurableProposalError> {
     let (value, unused) = postcard::take_from_bytes::<T>(&bytes[HEADER_BYTES..])

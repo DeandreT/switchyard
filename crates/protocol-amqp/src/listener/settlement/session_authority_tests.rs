@@ -18,6 +18,117 @@ fn assert_frontier(actor: &Actor, broker: &Witness) {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn native_settlement_refuses_expired_and_replaced_grants_with_a_live_message_lock() {
+    tokio::spawn(async {
+        for durable in [false, true] {
+            for replace in [false, true] {
+                let mut actor = Actor::new(durable, true);
+                let id = super::super::session_id();
+                let sequence = actor.send("live-message-lock", Some(id.clone()));
+                let management = ConnectionManagement::new();
+                let broker = Witness::new(&actor);
+                let (mut wire, task) = attached_with_session(
+                    &actor,
+                    broker.clone(),
+                    management.clone(),
+                    &actor.entity,
+                    ReceiveMode::PeekLock,
+                    None,
+                    Some(false),
+                )
+                .await;
+                let (_, hold) = management.registered_session(LINK).await.unwrap();
+                credit(&mut wire, 1).await;
+                let Frame::Amqp {
+                    performative: Some(Performative::Transfer(transfer)),
+                    ..
+                } = timeout(WAIT, read_frame(&mut wire.peer))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                else {
+                    panic!("session delivery");
+                };
+                let machine = StateMachine::new(actor.store().clone());
+                let old_grant = machine
+                    .session(&actor.namespace, &actor.entity, &id)
+                    .unwrap()
+                    .unwrap()
+                    .lock
+                    .unwrap();
+                let tag: &[u8] = transfer.delivery_tag.as_ref().unwrap().as_ref();
+                let lock_token =
+                    domain::LockToken::new(u64::from_be_bytes(tag[8..].try_into().unwrap()));
+                actor.clock.set(old_grant.locked_until.as_millis() - 1);
+                assert!(matches!(
+                    actor.intent(CommandKind::RenewLock {
+                        sequence,
+                        lock_token,
+                        lock_duration_millis: Some(60_000),
+                    }),
+                    CommandOutcome::LockRenewed { .. }
+                ));
+                actor.clock.set(old_grant.locked_until.as_millis());
+                if replace {
+                    let CommandOutcome::SessionAccepted(Some(new_grant)) =
+                        actor.intent(CommandKind::AcceptSession {
+                            session_id: Some(id),
+                            lock_duration_millis: None,
+                        })
+                    else {
+                        panic!("replacement grant");
+                    };
+                    assert_ne!(new_grant.hold(), hold);
+                }
+                let before = actor.store().snapshot().unwrap();
+                write_frame(
+                    &mut wire.peer,
+                    &frame(
+                        CHANNEL,
+                        Performative::Disposition(Disposition {
+                            role: Role::Receiver,
+                            first: transfer.delivery_id.unwrap(),
+                            last: None,
+                            settled: false,
+                            state: Some(DeliveryState::Accepted(amqp::Accepted)),
+                            batchable: false,
+                        }),
+                    ),
+                )
+                .await
+                .unwrap();
+                let Performative::Disposition(confirmation) =
+                    control(&mut wire.peer, CHANNEL).await
+                else {
+                    panic!("second-mode disposition confirmation");
+                };
+                assert!(confirmation.settled);
+                let Some(DeliveryState::Rejected(rejected)) = confirmation.state else {
+                    panic!("stale session was acknowledged");
+                };
+                assert_eq!(
+                    rejected.error.unwrap().condition.as_symbol().as_str(),
+                    crate::SESSION_LOCK_LOST
+                );
+                assert_eq!(actor.store().snapshot().unwrap(), before);
+                assert!(broker.commands.lock().unwrap().iter().any(|kind| {
+                    matches!(kind, CommandKind::SessionDelivery(delivery)
+                        if delivery.hold() == &hold
+                            && matches!(delivery.operation(), CommandKind::Complete { .. }))
+                }));
+                stop(wire, task).await;
+                drop(machine);
+                drop(broker);
+                actor.reopen();
+                assert_eq!(actor.store().snapshot().unwrap(), before);
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn named_and_next_available_keep_echo_fifo_isolation_and_release_in_both_modes() {
     tokio::spawn(async {
         for durable in [false, true] {

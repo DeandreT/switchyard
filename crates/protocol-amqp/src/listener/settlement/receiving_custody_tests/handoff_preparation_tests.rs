@@ -77,7 +77,7 @@ impl<B: Broker> Broker for CloneProbe<B> {
         kind: CommandKind,
     ) -> Result<CommandOutcome, BrokerRejection> {
         let receive = matches!(kind, CommandKind::Receive { .. });
-        let complete = matches!(kind, CommandKind::Complete { .. });
+        let complete = is_complete(&kind);
         let result = self.actual.submit_bound(binding, kind).await;
         if receive {
             *self.control.received.lock().unwrap() = Some(result.clone());
@@ -307,14 +307,14 @@ async fn actual_active_native_success_moves_prepared_context_without_a_second_cl
                     .lock()
                     .unwrap()
                     .iter()
-                    .filter(|entry| matches!(entry.kind, CommandKind::Complete { .. }))
+                    .filter(|entry| is_complete(&entry.kind))
                     .cloned()
                     .collect();
                 assert_eq!(submissions.len(), 2);
                 assert!(!submissions[0].returned && submissions[1].returned);
                 assert_eq!(submissions[0].worker, submissions[1].worker);
                 assert!(
-                    matches!(submissions[0].kind, CommandKind::Complete { sequence: retained, lock_token } if retained == sequence && lock_token == token)
+                    matches!(delivery_operation(&submissions[0].kind), CommandKind::Complete { sequence: retained, lock_token } if *retained == sequence && *lock_token == token)
                 );
                 assert!(management.delivery(LINK, token).await.is_some());
                 assert_eq!(
@@ -432,7 +432,7 @@ async fn actual_late_native_success_moves_one_context_across_cancelled_cleanup()
                     assert_eq!(actor.complete_count(), 1);
                     assert_eq!(releases(&actor), 0);
                     let worker = actor.log.lock().unwrap().iter()
-                        .find(|entry| !entry.returned && matches!(entry.kind, CommandKind::Complete { .. }))
+                        .find(|entry| !entry.returned && is_complete(&entry.kind))
                         .unwrap().worker;
                     let mut borrowed = Box::pin(custody.finish(&context));
                     pending_once(borrowed.as_mut()).await;

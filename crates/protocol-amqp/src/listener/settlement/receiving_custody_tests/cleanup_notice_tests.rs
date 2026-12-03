@@ -664,8 +664,7 @@ impl Broker for CompletePanicBroker {
         binding: domain::EntityBinding,
         kind: CommandKind,
     ) -> Result<CommandOutcome, BrokerRejection> {
-        let panic =
-            matches!(kind, CommandKind::Complete { sequence, .. } if sequence == self.first);
+        let panic = matches!(delivery_operation(&kind), CommandKind::Complete { sequence, .. } if *sequence == self.first);
         let raw = self.actual.submit_bound(binding, kind).await;
         if panic {
             self.reached.notify_one();
@@ -680,8 +679,7 @@ impl Broker for CompletePanicBroker {
         entity: EntityPath,
         kind: CommandKind,
     ) -> Result<CommandOutcome, BrokerRejection> {
-        let panic =
-            matches!(kind, CommandKind::Complete { sequence, .. } if sequence == self.first);
+        let panic = matches!(delivery_operation(&kind), CommandKind::Complete { sequence, .. } if *sequence == self.first);
         let raw = self.actual.submit(namespace, entity, kind).await;
         if panic {
             self.reached.notify_one();
