@@ -149,7 +149,8 @@ pub(super) fn carries(kind: &CommandKind) -> bool {
         }
         // Subscription intent that names the filter-error setting is V8.
         CommandKind::CreateSubscription { config, .. } => {
-            !config.dead_lettering_on_message_expiration
+            !config.requires_session
+                && !config.dead_lettering_on_message_expiration
                 && config.dead_lettering_on_filter_evaluation_exceptions
         }
         CommandKind::UpdateSubscription { update, .. } => {
@@ -308,6 +309,7 @@ impl Kind {
                     default_time_to_live_millis,
                     dead_lettering_on_message_expiration,
                     dead_lettering_on_filter_evaluation_exceptions: true,
+                    requires_session: false,
                 },
             },
             Self::UpdateSubscription {

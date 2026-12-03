@@ -123,7 +123,7 @@ impl Text {
 pub(super) fn carries(kind: &CommandKind) -> bool {
     match kind {
         CommandKind::CreateSubscription { config, .. } => {
-            !config.dead_lettering_on_filter_evaluation_exceptions
+            !config.requires_session && !config.dead_lettering_on_filter_evaluation_exceptions
         }
         CommandKind::UpdateSubscription { update, .. } => update
             .dead_lettering_on_filter_evaluation_exceptions
@@ -203,6 +203,7 @@ impl Kind {
                     default_time_to_live_millis,
                     dead_lettering_on_message_expiration,
                     dead_lettering_on_filter_evaluation_exceptions: false,
+                    requires_session: false,
                 },
             },
             Self::UpdateSubscription {

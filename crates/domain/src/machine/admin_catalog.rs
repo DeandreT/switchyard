@@ -366,7 +366,8 @@ impl<S: StateStore> StateMachine<S> {
             .store()
             .get(&keys::queue_config(namespace, &path))?
             .ok_or(AdminCatalogError::CorruptCatalog)?;
-        let backing = codec::queue::decode(&raw).map_err(|_| AdminCatalogError::CorruptCatalog)?;
+        let backing = codec::queue::decode_endpoint(&path, &raw)
+            .map_err(|_| AdminCatalogError::CorruptCatalog)?;
         let config = SubscriptionConfig::from_profile(
             backing,
             dead_lettering_on_filter_evaluation_exceptions,
@@ -510,7 +511,8 @@ impl<S: StateStore> StateMachine<S> {
         path: &EntityPath,
         raw: &[u8],
     ) -> Result<AdminTopic, AdminCatalogError> {
-        let config = codec::topic::decode(raw).map_err(|_| AdminCatalogError::CorruptCatalog)?;
+        let (config, _) =
+            codec::topic::decode_profile(raw).map_err(|_| AdminCatalogError::CorruptCatalog)?;
         config
             .validate()
             .map_err(|_| AdminCatalogError::CorruptCatalog)?;

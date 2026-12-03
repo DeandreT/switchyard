@@ -139,6 +139,8 @@ impl TryFrom<EntityDefinition> for wire::Entity {
                 entity.default_ttl_millis = config.default_time_to_live_millis;
                 entity.lock_duration_millis = Some(config.lock_duration_millis);
                 entity.max_delivery_count = Some(config.max_delivery_count);
+                // Keep the existing absent field on ordinary subscriptions.
+                entity.requires_session = config.requires_session.then_some(true);
                 // The typed service exposes canonical composite paths. Split the
                 // validated marker, never revalidate a composite as a public path.
                 let (topic, name) = value

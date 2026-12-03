@@ -5,8 +5,8 @@ use std::{error::Error, io, time::Duration};
 use amqp::{
     AnnotationKey, ApplicationProperties, Body, ClientConnection as Connection,
     ClientReceiver as Receiver, ClientSender as Sender, ClientSession as Session,
-    DeliveryAnnotations, Footer, Header, Message, MessageAnnotations, Outcome, Properties, Symbol,
-    Value, encode_message,
+    DeliveryAnnotations, FilterSet, Footer, Header, Message, MessageAnnotations, Outcome,
+    Properties, Source, Symbol, Value, encode_message,
 };
 use domain::{
     CommandKind, CommandOutcome, StateMachine, SubscriptionConfig, SubscriptionName, TopicConfig,
@@ -31,6 +31,10 @@ struct Node {
 
 impl Node {
     async fn start() -> Result<Self, Box<dyn Error>> {
+        Self::start_with_sessions(false).await
+    }
+
+    async fn start_with_sessions(accounting_sessions: bool) -> Result<Self, Box<dyn Error>> {
         let broker = Broker::spawn(LocalProposer::new(
             StateMachine::new(MemoryStore::default()),
             ManualClock::at(1_000),
@@ -53,7 +57,10 @@ impl Node {
                 topic.clone(),
                 CommandKind::CreateSubscription {
                     name: SubscriptionName::new(name)?,
-                    config: SubscriptionConfig::default(),
+                    config: SubscriptionConfig {
+                        requires_session: accounting_sessions && name == "accounting",
+                        ..SubscriptionConfig::default()
+                    },
                 },
             )?;
             assert!(
@@ -97,6 +104,135 @@ fn text_of(message: &Message) -> String {
             .collect(),
         _ => String::new(),
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_subscription_receives_its_fifo_and_missing_ids_only_reach_its_dlq()
+-> Result<(), Box<dyn Error>> {
+    let node = Node::start_with_sessions(true).await?;
+    let mut connection = node.connect("session-subscription-client").await?;
+    let mut session = Session::begin(&mut connection).await?;
+    let mut sender = Sender::attach(&mut session, "topic-publisher", TOPIC).await?;
+    let source = |id: &str| {
+        let mut filter = FilterSet::default();
+        filter.insert(
+            Symbol::from(protocol_amqp::SESSION_FILTER),
+            Value::String(id.into()),
+        );
+        Source::builder().address(ACCOUNTING).filter(filter).build()
+    };
+    let message = |text, id: Option<&str>| {
+        let mut message = Message::builder().body(body(text)).build();
+        message.properties = Some(Properties {
+            group_id: id.map(str::to_owned),
+            ..Properties::default()
+        });
+        message
+    };
+    let mut grouped = Receiver::builder()
+        .name("cart-holder")
+        .source(source("Cart"))
+        .attach(&mut session)
+        .await?;
+    assert_eq!(
+        grouped
+            .source()
+            .as_ref()
+            .unwrap()
+            .filter
+            .as_ref()
+            .unwrap()
+            .get(&Symbol::from(protocol_amqp::SESSION_FILTER)),
+        Some(&Value::String("Cart".into())),
+    );
+    let mut rival = Receiver::builder()
+        .name("cart-rival")
+        .source(source("Cart"))
+        .attach(&mut session)
+        .await?;
+    assert!(tokio::time::timeout(WAIT, rival.recv()).await?.is_err());
+    assert_eq!(
+        rival.detach_error().unwrap().condition.as_symbol().as_str(),
+        protocol_amqp::SESSION_CANNOT_BE_LOCKED,
+    );
+    let malformed = service_bus_batch(&[
+        message("must-not-arrive", Some("Cart")),
+        message("invalid-session-id", Some("")),
+    ])?;
+    assert!(matches!(
+        sender
+            .send_with_format(malformed, protocol_amqp::SERVICE_BUS_BATCH_MESSAGE_FORMAT)
+            .await?,
+        Outcome::Rejected(_),
+    ));
+    assert!(matches!(
+        sender.send(message("first", Some("Cart"))).await?,
+        Outcome::Accepted(_)
+    ));
+    let batch = service_bus_batch(&[
+        message("other", Some("Other")),
+        message("missing", None),
+        message("second", Some("Cart")),
+    ])?;
+    assert!(matches!(
+        sender
+            .send_with_format(batch, protocol_amqp::SERVICE_BUS_BATCH_MESSAGE_FORMAT)
+            .await?,
+        Outcome::Accepted(_),
+    ));
+    for expected in ["first", "second"] {
+        let delivery = tokio::time::timeout(WAIT, grouped.recv()).await??;
+        assert_eq!(text_of(delivery.message()), expected);
+        grouped.accept(&delivery).await?;
+    }
+    let mut other = Receiver::builder()
+        .name("other-holder")
+        .source(source("Other"))
+        .attach(&mut session)
+        .await?;
+    let delivery = tokio::time::timeout(WAIT, other.recv()).await??;
+    assert_eq!(text_of(delivery.message()), "other");
+    other.accept(&delivery).await?;
+
+    let mut ordinary = Receiver::attach(&mut session, "ordinary-sibling", ANALYTICS).await?;
+    for (expected, group) in [
+        ("first", Some("Cart")),
+        ("other", Some("Other")),
+        ("missing", None),
+        ("second", Some("Cart")),
+    ] {
+        let delivery = tokio::time::timeout(WAIT, ordinary.recv()).await??;
+        assert_eq!(text_of(delivery.message()), expected);
+        assert_eq!(
+            delivery
+                .message()
+                .properties
+                .as_ref()
+                .and_then(|properties| properties.group_id.as_deref()),
+            group
+        );
+        ordinary.accept(&delivery).await?;
+    }
+    let mut dlq = Receiver::attach(
+        &mut session,
+        "session-dlq",
+        "events/Subscriptions/accounting/$deadletterqueue",
+    )
+    .await?;
+    let delivery = tokio::time::timeout(WAIT, dlq.recv()).await??;
+    assert_eq!(text_of(delivery.message()), "missing");
+    assert_eq!(
+        delivery
+            .message()
+            .application_properties
+            .as_ref()
+            .unwrap()
+            .get("DeadLetterReason"),
+        Some(&Value::String("Session ID is null".into())),
+    );
+    dlq.accept(&delivery).await?;
+    connection.close().await?;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]

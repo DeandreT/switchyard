@@ -266,7 +266,8 @@ impl<S: StateStore> StateMachine<S> {
                     self.send(command, input, &mut batch)?
                 }
             }
-            CommandKind::SendContentBatch { messages } => {
+            CommandKind::SendContentBatch { messages }
+            | CommandKind::PublishSessionContent { messages } => {
                 // Every child derives before any state is read, against one
                 // shared command-wide projection budget, so one invalid or
                 // over-budget child refuses the whole batch with no effects.
@@ -276,7 +277,11 @@ impl<S: StateStore> StateMachine<S> {
                     .zip(messages)
                     .map(|(input, content)| SendInput::content(input, content))
                     .collect::<Vec<_>>();
-                self.send_inputs(command, &inputs, &mut batch)?
+                if matches!(operation, CommandKind::PublishSessionContent { .. }) {
+                    self.publish(command, &inputs, &mut batch)?
+                } else {
+                    self.send_inputs(command, &inputs, &mut batch)?
+                }
             }
             CommandKind::CancelScheduled { sequences } => {
                 if self.topic_exists(command)? {
