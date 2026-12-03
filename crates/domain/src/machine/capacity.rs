@@ -13,7 +13,7 @@ use super::{PreparationFailure, StateMachine};
 use crate::{
     BrokerError, CommandKind, CommandOutcome, DurableProposalAuthority, EntityBinding,
     EntityBindingKind, EntityPath, MessageRecord, MessageState, QueueCapacity, QueueConfig,
-    SequenceNumber, Timestamp,
+    QueueCounters, SequenceNumber, Timestamp,
     capacity_fence::{self, CapacityIntent},
     codec, keys,
     retained_accounting::{
@@ -28,8 +28,18 @@ type Groups = BTreeMap<(EntityPath, SequenceNumber), Vec<(Key, Value)>>;
 fn corrupt() -> BrokerError {
     BrokerError::CapacityStateCorrupt
 }
+
+fn arithmetic() -> BrokerError {
+    BrokerError::CapacityArithmeticCorrupt
+}
+
 fn checked<T>(value: Result<T, accounting::AccountingError>) -> Result<T, BrokerError> {
-    value.map_err(|_| corrupt())
+    value.map_err(|error| match error {
+        accounting::AccountingError::Overflow | accounting::AccountingError::Underflow => {
+            arithmetic()
+        }
+        _ => corrupt(),
+    })
 }
 
 /// A page bound, not a bound on total validation work or raw-value allocation.
@@ -103,6 +113,17 @@ impl OwnerImage {
         for endpoint in [owner.parent(), owner.shadow()] {
             let key = keys::queue_config(owner.namespace(), endpoint);
             let raw = store.get(&key)?.ok_or_else(corrupt)?;
+            if endpoint == owner.parent() && raw.first() != Some(&capacity_fence::PROFILE_VERSION) {
+                // A historical profile cannot opt in to V11 by presenting a
+                // matching catalog generation. Mixed legacy/owned rows still
+                // fail the old-writer preflight as corruption.
+                capacity_fence::check_command(store, owner.namespace(), endpoint)?;
+                let legacy = codec::queue::decode(&raw).map_err(|_| corrupt())?;
+                if legacy.validate().is_err() || codec::queue::encode(&legacy)? != raw {
+                    return Err(corrupt());
+                }
+                return Err(BrokerError::CapacityStateUnsupported);
+            }
             let config = checked(capacity_fence::decode_profile(owner, endpoint, &raw))?;
             virtual_rows.insert(key.clone(), codec::queue::encode(&config)?);
             configs.push(config);
@@ -134,7 +155,12 @@ impl OwnerImage {
         let raw_usage = store
             .get(&accounting::keys::usage(owner))?
             .ok_or(BrokerError::CapacityUsageMissing)?;
-        let usage = checked(usage_codec::decode(owner, &raw_usage))?;
+        let usage = match usage_codec::decode(owner, &raw_usage) {
+            Err(accounting::AccountingError::UnsupportedVersion) => {
+                return Err(BrokerError::CapacityStateUnsupported);
+            }
+            result => checked(result)?,
+        };
         let (actual, reservations) = validate_rows(owner, &virtual_rows, &rows)?;
         if usage != actual {
             return Err(corrupt());
@@ -218,10 +244,10 @@ fn validate_rows(
         ))?;
         actual = actual
             .checked_add(reservation.retained_bytes)
-            .ok_or_else(corrupt)?;
+            .ok_or_else(arithmetic)?;
         reserved = reserved
             .checked_add(reservation.reserved_growth_bytes)
-            .ok_or_else(corrupt)?;
+            .ok_or_else(arithmetic)?;
         if reservations.insert(sequence, reservation).is_some() {
             return Err(corrupt());
         }
@@ -243,7 +269,7 @@ fn validate_rows(
         owner.generation(),
         actual,
         reserved,
-        u64::try_from(reservations.len()).map_err(|_| corrupt())?,
+        u64::try_from(reservations.len()).map_err(|_| arithmetic())?,
     ))?;
     Ok((usage, reservations))
 }
@@ -320,7 +346,7 @@ impl<S: StateStore> StateMachine<S> {
             .total
             .checked_sub(old.ceiling_bytes)
             .and_then(|value| value.checked_add(candidate.ceiling_bytes))
-            .ok_or_else(corrupt)?;
+            .ok_or_else(arithmetic)?;
         let mut proof = context.proof.lock().map_err(|_| corrupt())?;
         if committed > context.limit {
             proof.healthy_refusal = Some((committed, context.limit));
@@ -380,23 +406,151 @@ fn allowed(kind: &CommandKind) -> bool {
     )
 }
 
-pub(crate) fn check_kind(kind: &CommandKind) -> Result<(), BrokerError> {
-    if allowed(kind) {
-        Ok(())
-    } else {
-        Err(BrokerError::CapacityStateUnsupported)
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Execution {
+    Conservation,
+    Admission,
+}
+
+impl Execution {
+    pub(crate) fn check_kind(self, kind: &CommandKind) -> Result<(), BrokerError> {
+        if allowed(kind)
+            || (matches!(self, Self::Admission)
+                && matches!(
+                    kind,
+                    CommandKind::CreateQueue { .. } | CommandKind::UpdateQueue { .. }
+                ))
+        {
+            Ok(())
+        } else {
+            Err(BrokerError::CapacityStateUnsupported)
+        }
     }
+}
+
+fn frame_profiles(owner: &CapacityOwner, batch: WriteBatch) -> Result<WriteBatch, BrokerError> {
+    let parent_key = keys::queue_config(owner.namespace(), owner.parent());
+    let shadow_key = keys::queue_config(owner.namespace(), owner.shadow());
+    let mut framed = WriteBatch::default();
+    for mutation in batch.into_mutations() {
+        match mutation {
+            Mutation::Put { key, mut value } => {
+                let endpoint = if key == parent_key {
+                    Some(owner.parent())
+                } else if key == shadow_key {
+                    Some(owner.shadow())
+                } else {
+                    None
+                };
+                if let Some(endpoint) = endpoint {
+                    let config = codec::queue::decode(&value)?;
+                    value = checked(capacity_fence::encode_profile(owner, endpoint, &config))?;
+                }
+                framed.push_put(key, value);
+            }
+            Mutation::Delete { .. } => return Err(corrupt()),
+        }
+    }
+    Ok(framed)
+}
+
+fn prepare_create<S: StateStore>(
+    store: &S,
+    intent: &CapacityIntent,
+    config: QueueConfig,
+) -> Result<(CommandOutcome, WriteBatch), PreparationFailure> {
+    let owner = intent.owner();
+    let command = intent.original().command();
+    if &command.entity != owner.parent()
+        || !matches!(
+            intent.original().authority(),
+            DurableProposalAuthority::Unbound
+        )
+    {
+        return Err(BrokerError::InvalidEntityBinding.into());
+    }
+    if !config.capacity.is_finite() {
+        return Err(BrokerError::CapacityStateUnsupported.into());
+    }
+    let parent_key = keys::queue_config(owner.namespace(), owner.parent());
+    let raw_parent = store.get(&parent_key)?;
+    if raw_parent
+        .as_ref()
+        .is_some_and(|raw| raw.first() == Some(&capacity_fence::PROFILE_VERSION))
+    {
+        OwnerImage::load(store, owner)?;
+        return Err(BrokerError::QueueAlreadyExists.into());
+    }
+    if raw_parent.is_none() {
+        for endpoint in [owner.parent(), owner.shadow()] {
+            if let Some(raw) = store.get(&keys::queue_counters(owner.namespace(), endpoint))? {
+                let counters: QueueCounters = codec::decode(&raw).map_err(|_| corrupt())?;
+                if counters.next_sequence == 0
+                    || counters.next_lock_token == 0
+                    || codec::encode(&counters)? != raw
+                {
+                    return Err(corrupt().into());
+                }
+                // Retirement can retain legacy allocation frontiers even after
+                // the profile is gone. They are not empty finite keyspace.
+                return Err(BrokerError::CapacityStateUnsupported.into());
+            }
+            let mut prefix = keys::queue_config(owner.namespace(), endpoint);
+            for tag in 2..=16 {
+                prefix[0] = tag;
+                if !store.scan_prefix(&prefix, 1)?.is_empty() {
+                    return Err(corrupt().into());
+                }
+                if tag >= 14 {
+                    let mut isolated = vec![capacity_fence::DATA_TAG];
+                    isolated.extend_from_slice(&prefix);
+                    if !store.scan_prefix(&isolated, 1)?.is_empty() {
+                        return Err(corrupt().into());
+                    }
+                }
+            }
+            prefix[0] = accounting::keys::USAGE_TAG;
+            if store.get(&prefix)?.is_some() {
+                return Err(corrupt().into());
+            }
+        }
+    }
+    // Reuse the ordinary creation checks, generation allocation and Clock.
+    // This is preparation only; none of its historical profiles get written.
+    let (outcome, logical) = StateMachine::new(store.clone()).prepare(command)?;
+    let head_key = keys::entity_metadata(owner.namespace(), owner.parent());
+    let head = logical
+        .mutations()
+        .iter()
+        .find_map(|mutation| match mutation {
+            Mutation::Put { key, value } if key == &head_key => Some(value),
+            _ => None,
+        })
+        .ok_or_else(corrupt)?;
+    let generation = super::decode_catalog_owner(head, EntityBindingKind::Queue)?;
+    if generation != owner.generation() {
+        return Err(BrokerError::StaleEntityBinding.into());
+    }
+    let mut batch = frame_profiles(owner, logical)?;
+    let usage = checked(RetainedUsage::new(generation, 0, 0, 0))?;
+    batch.push_put(
+        accounting::keys::usage(owner),
+        checked(usage_codec::encode(owner, usage))?,
+    );
+    Ok((outcome, batch))
 }
 
 pub(crate) fn prepare<S: StateStore>(
     store: &S,
     intent: &CapacityIntent,
+    execution: Execution,
 ) -> Result<(CommandOutcome, WriteBatch), PreparationFailure> {
     // Recheck canonical typed framing, including the total outer byte bound.
     intent.encode().map_err(|_| corrupt())?;
     let command = intent.original().command();
-    if !allowed(&command.kind) {
-        return Err(BrokerError::CapacityStateUnsupported.into());
+    execution.check_kind(&command.kind)?;
+    if let CommandKind::CreateQueue { config } = command.kind {
+        return prepare_create(store, intent, config);
     }
     let image = OwnerImage::load(store, intent.owner())?;
     if let DurableProposalAuthority::Bound(binding) = intent.original().authority() {
@@ -448,6 +602,20 @@ pub(crate) fn prepare<S: StateStore>(
     };
     if logical.is_empty() {
         return Ok((outcome, logical));
+    }
+    if let CommandKind::UpdateQueue { update } = command.kind {
+        let updated = update.apply(image.config).map_err(BrokerError::from)?;
+        let QueueCapacity::Finite { max_size_bytes } = updated.capacity else {
+            return Err(corrupt().into());
+        };
+        let committed = context.total;
+        if committed > max_size_bytes {
+            return Err(PreparationFailure::HealthyRetainedCapacity {
+                committed,
+                limit: max_size_bytes,
+            });
+        }
+        return Ok((outcome, frame_profiles(&image.owner, logical)?));
     }
     let mut batch = WriteBatch::default();
     let mut after = image.rows.clone();
@@ -521,13 +689,6 @@ pub(crate) fn prepare<S: StateStore>(
             return Err(corrupt().into());
         }
     }
-    let committed = checked(new_usage.committed_bytes())?;
-    if committed > limit {
-        if ingress {
-            return Err(PreparationFailure::HealthyRetainedCapacity { committed, limit });
-        }
-        return Err(corrupt().into());
-    }
     let before = image
         .rows
         .iter()
@@ -546,6 +707,13 @@ pub(crate) fn prepare<S: StateStore>(
         },
     ))?;
     if predicted != new_usage {
+        return Err(corrupt().into());
+    }
+    let committed = checked(new_usage.committed_bytes())?;
+    if committed > limit {
+        if ingress {
+            return Err(PreparationFailure::HealthyRetainedCapacity { committed, limit });
+        }
         return Err(corrupt().into());
     }
     // Only the fully proved candidate gets publishable counter/usage/Clock rows.
@@ -727,7 +895,11 @@ mod tests {
                     CommandKind::ExpireMessages,
                 ] {
                     assert!(matches!(
-                        prepare(&NoClock(s.clone()), &intent(g.owner().clone(), kind)),
+                        prepare(
+                            &NoClock(s.clone()),
+                            &intent(g.owner().clone(), kind),
+                            Execution::Conservation,
+                        ),
                         Err(PreparationFailure::Ordinary(
                             BrokerError::CapacityMessageUnsupported { version: 4 }
                         ))
@@ -757,7 +929,8 @@ mod tests {
         assert!(matches!(
             prepare(
                 &NoClock(s.clone()),
-                &intent(stale, CommandKind::ExpireLocks)
+                &intent(stale, CommandKind::ExpireLocks),
+                Execution::Conservation,
             ),
             Err(PreparationFailure::Ordinary(
                 BrokerError::StaleEntityBinding
@@ -768,7 +941,8 @@ mod tests {
         assert!(matches!(
             prepare(
                 &NoClock(s),
-                &intent(g.owner().clone(), CommandKind::ExpireLocks)
+                &intent(g.owner().clone(), CommandKind::ExpireLocks),
+                Execution::Conservation,
             ),
             Err(PreparationFailure::Ordinary(
                 BrokerError::CapacityUsageMissing

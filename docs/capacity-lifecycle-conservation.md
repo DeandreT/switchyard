@@ -1,12 +1,13 @@
-# Ordinary queue lifecycle conservation test support
+# Standalone ordinary queue capacity
 
 The nondefault `capacity-conservation-test-support` feature exposes explicit,
 test-named domain, indexed, replay and Broker facades. Normal `StateMachine`,
 `LocalProposer`, `Broker::spawn`, indexed/replay open, snapshots, anchors,
 compaction and offline upgrade retain their capacity-owned refusal policies,
 including when the feature is compiled into the shipped binary. No runtime flag
-selects the test path. Finite creation, adoption/migration, resize and production
-admission remain a separate activation contract.
+selects the test path. The explicit standalone domain writers can create and
+resize finite ordinary queues; they do not adopt a historical finite queue or
+activate it in production.
 
 Historical finite queue profile V3 and application proposal V7 remain
 metadata-only. They never acquire a ledger by detection, open or replay.
@@ -49,6 +50,24 @@ images and activation old/new-sequence provenance drive one finalizer. Counter,
 usage and Clock publication follows all candidate proofs in the same atomic
 StateStore apply; indexed application appends its F1 checkpoint to that batch.
 
+## Creation, ingress and resize
+
+Standalone creation uses an unbound `CreateQueue` inside the existing V11
+envelope. It commits the live catalog generation, both fenced profiles and
+zero usage in one batch with Clock. A finite `UpdateQueue` keeps the generation
+and checks the new limit against current actual plus reserved bytes before any
+profile change. Equality is allowed. Sessions and duplicate detection are
+rejected, and existing non-finite and historical finite queues cannot change mode
+or enter the ledger through this API. A retired ordinary name with retained
+legacy allocation counters also refuses finite creation; its sequence and lock
+frontiers are never reset or copied into the owned keyspace.
+
+Single sends and batches, including scheduled entries, use the complete encoded
+candidate and its future headroom. An over-limit batch publishes no domain rows,
+counter, Clock or broker wakeup. A corrected retry gets the same next sequence
+slots. On the AMQP sender link, quota refusal is `amqp:resource-limit-exceeded`;
+the per-message/link size error remains `amqp:link:message-size-exceeded`.
+
 ## External changes and automatic transitions
 
 Abandon, defer and application-DLQ whole replacements and sparse patches first
@@ -86,18 +105,20 @@ that erases the owner before execution. Indexed identity hashes the complete
 canonical outer envelope. Exact latest duplicates are read-free AlreadyApplied
 results, not recovered acknowledgements or command outcomes.
 
-The sealed `TestGenesis` builds only an exact empty canonical fixture. It cannot
-install into an existing store. The test indexed no-checkpoint opener requires
-that exact domain baseline, excluding actual F0 journal rows; populated arbitrary
-state is not adopted and no checkpoint is fabricated. Later opens validate the
-actual image/checkpoint. The direct unindexed harness refuses F0/F1 ownership.
+The sealed `TestGenesis` still supplies an exact baseline for conservation
+replay. The explicit indexed admission opener starts from an empty domain
+image and applies creation as a real V11 original, without seed rows or a
+fabricated checkpoint. On reopen, it validates the selected owned image and
+persisted checkpoint. The direct unindexed harness refuses F0/F1 ownership.
 
 Typed test replay uses the same total committed-schema preflight and advance
 core as ordinary replay. All committed originals, including applied history,
 validate before any prefix executes. Only a privately minted healthy capacity
-refusal can checkpoint an over-limit decision without domain effects. Unsupported
-messages, corrupt images and arithmetic faults do not become healthy quota
-refusals. A failed or panicking attempted apply retires its owner; reopen resolves
+refusal can checkpoint an over-limit send, rewrite or resize without domain
+effects. An ordinary deterministic per-message size refusal also checkpoints,
+with its own error. Missing or corrupt usage, incompatible formats and
+accounting overflow or underflow do not advance the checkpoint. A failed or
+panicking attempted apply retires its owner; reopen resolves
 the actual durable image rather than assuming the failed return meant rollback.
 
 The test Broker constructor accepts only a concrete validated test proposer and

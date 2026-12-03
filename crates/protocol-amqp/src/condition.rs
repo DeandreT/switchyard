@@ -102,6 +102,7 @@ pub fn condition_for(error: &BrokerError) -> &'static str {
         BrokerError::DanglingIndexEntry { .. }
         | BrokerError::CapacityStateUnsupported
         | BrokerError::CapacityStateCorrupt
+        | BrokerError::CapacityArithmeticCorrupt
         | BrokerError::CapacityUsageMissing
         | BrokerError::CapacityMessageUnsupported { .. }
         | BrokerError::CapacityWriterUnusable

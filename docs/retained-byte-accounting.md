@@ -1,8 +1,8 @@
 # Retained-byte accounting kernel
 
-`domain::retained_accounting` is an opt-in pure calculation library. Existing
-finite queue profiles remain metadata only: no command reads or writes a usage
-row, reserves capacity, or rejects a send based on retained bytes. Existing
+`domain::retained_accounting` is a pure calculation library used by the explicit
+[standalone finite queue writer](capacity-lifecycle-conservation.md). Historical
+finite queue profiles remain metadata only. Existing
 message V1/V2/V3, legacy profile and proposal formats (including V7 finite intent
 and V9 proposals) are unchanged. Inert new-owner compatibility framing is
 specified in [capacity writer fences](capacity-writer-fences.md).
@@ -101,9 +101,9 @@ The ordered integration is writer/recovery fences (#342), lifecycle conservation
 writer refusal (including profile-bypassing Complete and shadow writers), missing
 usage refusal, snapshot/reopen verification and atomic reservation updates belong
 to those integrations. The kernel does not adopt existing finite queues, stamp
-populated stores or reinterpret V7 intent. Current runtime/recovery explicitly
-refuse new-owner state; no live writer persists usage until lifecycle
-conservation and admission are implemented.
+populated stores or reinterpret V7 intent. Ordinary runtime and generic recovery
+explicitly refuse new-owner state; the standalone writer validates its own
+persisted capacity image.
 
 ## Usage key and codec
 
