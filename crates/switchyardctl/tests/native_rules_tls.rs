@@ -282,7 +282,7 @@ async fn authenticated_cli_and_grpc_round_trip_typed_rules_and_reopen() -> TestR
         .list_rules(fixture.request(list("workers", 1, Some(cursor.clone()))))
         .await?
         .into_inner();
-    assert_eq!(second.rules, [sql_rule.clone()]);
+    assert_eq!(second.rules.as_slice(), std::slice::from_ref(&sql_rule));
     assert!(second.continuation.is_some());
     assert_eq!(
         client
