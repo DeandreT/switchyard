@@ -11,7 +11,7 @@ use thiserror::Error;
 use crate::machine::PreparationFailure;
 use crate::{
     BrokerError, CommandKind, CommandOutcome, DurableProposal, DurableProposalAuthority,
-    DurableProposalError, StateMachine,
+    DurableProposalError, IndexedRetirementProposal, StateMachine,
 };
 
 const PREFIX: &[u8] = b"\xF1switchyard/replay\0";
@@ -149,7 +149,7 @@ impl<S: StateStore> IndexedWriter<S> {
     }
 
     fn require_empty(store: &S) -> Result<(), IndexedApplyError> {
-        for tag in 0x00..=crate::capacity_fence::DATA_TAG {
+        for tag in 0x00..=crate::keys::TAG_ENTITY_RETIREMENT {
             if !store.scan_prefix(&[tag], 1)?.is_empty() {
                 return Err(IndexedApplyError::PopulatedStore);
             }
@@ -171,6 +171,13 @@ impl<S: StateStore> IndexedWriter<S> {
 
     /// The domain-owned proposal identity, distinct from journal/frame hashes.
     pub fn proposal_digest(proposal: &DurableProposal) -> Result<[u8; 32], IndexedApplyError> {
+        Ok(checksum(PROPOSAL_HASH_SCOPE, &proposal.encode()?))
+    }
+
+    /// Standalone V12 proposal identity in the same indexed checkpoint space.
+    pub fn retirement_digest(
+        proposal: &IndexedRetirementProposal,
+    ) -> Result<[u8; 32], IndexedApplyError> {
         Ok(checksum(PROPOSAL_HASH_SCOPE, &proposal.encode()?))
     }
 
@@ -233,6 +240,15 @@ impl<S: StateStore> IndexedWriter<S> {
         self.verify_digest(Self::proposal_digest(proposal)?)
     }
 
+    /// Checks a standalone V12 checkpoint without reading domain state.
+    pub fn verify_latest_retirement(
+        &self,
+        proposal: &IndexedRetirementProposal,
+    ) -> Result<(), IndexedApplyError> {
+        self.require_usable()?;
+        self.verify_digest(Self::retirement_digest(proposal)?)
+    }
+
     fn verify_digest(&self, digest: [u8; 32]) -> Result<(), IndexedApplyError> {
         self.require_usable()?;
         let latest = self
@@ -264,6 +280,27 @@ impl<S: StateStore> IndexedWriter<S> {
                 DurableProposalAuthority::Bound(binding) => {
                     machine.prepare_bound(proposal.command(), binding)
                 }
+            },
+        )
+    }
+
+    /// Applies standalone V12 through the same atomic indexed commit boundary.
+    /// Ordinary admission and committed consensus replay cannot construct this
+    /// intent from their proposal decoder.
+    pub fn apply_retirement(
+        &mut self,
+        index: u64,
+        proposal: &IndexedRetirementProposal,
+    ) -> Result<IndexedApplyOutcome, IndexedApplyError> {
+        self.require_usable()?;
+        let command = proposal.command();
+        self.apply_core(
+            index,
+            Self::retirement_digest(proposal)?,
+            command,
+            |machine| match proposal.binding() {
+                Some(binding) => machine.prepare_bound(command, binding),
+                None => machine.prepare(command),
             },
         )
     }
@@ -338,6 +375,15 @@ impl<S: StateStore> IndexedWriter<S> {
 }
 
 fn deterministic_refusal(kind: &CommandKind, failure: &PreparationFailure) -> bool {
+    if matches!(
+        kind,
+        CommandKind::BeginEntityRetirement | CommandKind::ContinueEntityRetirement { .. }
+    ) {
+        return matches!(
+            failure,
+            PreparationFailure::Ordinary(BrokerError::StaleEntityBinding)
+        );
+    }
     match failure {
         #[cfg(feature = "capacity-conservation-test-support")]
         PreparationFailure::HealthyRetainedCapacity { .. } => true,
