@@ -6,6 +6,17 @@ use super::admin_retirement::CleanupScan;
 use super::*;
 
 pub(super) trait OwnerAdapter: Send + 'static {
+    fn atom_queue_write(
+        &mut self,
+        _: &NamespaceName,
+        _: &EntityPath,
+        _: QueueWrite,
+    ) -> Result<QueueConfig, AdminError> {
+        Err(ServiceError::Unsupported(
+            UnsupportedFeature::DefinitionProfile,
+        ))
+    }
+
     fn admin_get(
         &self,
         namespace: &NamespaceName,
@@ -69,6 +80,57 @@ pub(super) trait OwnerAdapter: Send + 'static {
 pub(super) struct LocalAdapter<S, C>(pub(super) LocalProposer<S, C>);
 
 impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
+    fn atom_queue_write(
+        &mut self,
+        namespace: &NamespaceName,
+        path: &EntityPath,
+        write: QueueWrite,
+    ) -> Result<QueueConfig, AdminError> {
+        let (config, kind, expected) = match write {
+            QueueWrite::Create(config) => (
+                config,
+                CommandKind::CreateQueue { config },
+                CommandOutcome::QueueCreated,
+            ),
+            QueueWrite::Update(update) => {
+                let existing = self
+                    .0
+                    .machine()
+                    .admin_queue(namespace, path)
+                    .map_err(ServiceError::Catalog)?
+                    .ok_or_else(|| ServiceError::NotFound {
+                        target: EntityTarget::Entity(path.clone()),
+                    })?;
+                let config = update.apply(existing.config).map_err(|error| {
+                    ServiceError::Backend(
+                        ProposeError::from(domain::BrokerError::from(error)).into(),
+                    )
+                })?;
+                (
+                    config,
+                    CommandKind::UpdateQueue { update },
+                    CommandOutcome::QueueUpdated,
+                )
+            }
+        };
+        if !QueueWrite::supports_reply(config) {
+            return Err(ServiceError::Unsupported(
+                UnsupportedFeature::DefinitionProfile,
+            ));
+        }
+        let actual = self
+            .0
+            .propose(namespace, path, kind)
+            .map_err(|error| ServiceError::Backend(error.into()))?;
+        if actual != expected {
+            return Err(ServiceError::UnexpectedOutcome {
+                expected: Box::new(expected),
+                actual: Box::new(actual),
+            });
+        }
+        Ok(config)
+    }
+
     fn admin_get(
         &self,
         namespace: &NamespaceName,

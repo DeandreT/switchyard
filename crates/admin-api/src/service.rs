@@ -116,6 +116,7 @@ pub enum UnsupportedFeature {
     Sessions,
     DuplicateDetection,
     DuplicateHistory,
+    DefinitionProfile,
 }
 
 /// Backend errors remain typed. In the real adapter this includes the exact

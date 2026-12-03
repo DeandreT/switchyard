@@ -1,58 +1,13 @@
 //! Write-only XML with a pre-allocation byte guard; no raw markup or input parser.
 use super::Failure;
 use domain::SubscriptionConfig;
-use quick_xml::{
-    Writer,
-    events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event},
-};
-use std::io::{self, Write};
+use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
+use std::io;
 
-pub(super) const XML_BYTES: usize = 4096;
-pub(super) const MAX_TTL_MILLIS: u64 = (i64::MAX as u64) / 10_000;
-pub(super) const ATOM: &str = "http://www.w3.org/2005/Atom";
-pub(super) const CONNECT: &str =
-    "http://schemas.microsoft.com/netservices/2010/10/servicebus/connect";
-
-struct Bounded {
-    bytes: Vec<u8>,
-    limit: usize,
-}
-impl Write for Bounded {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
-            return Err(io::Error::other("XML output bound"));
-        }
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-fn writer() -> Writer<Bounded> {
-    Writer::new(Bounded {
-        bytes: Vec::with_capacity(XML_BYTES),
-        limit: XML_BYTES,
-    })
-}
-fn scalar(writer: &mut Writer<Bounded>, name: &'static str, value: &str) -> io::Result<()> {
-    if value.len() > 128 || !value.chars().all(|c| matches!(c, '\u{9}' | '\u{A}' | '\u{D}' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')) { return Err(io::Error::other("invalid XML scalar")); }
-    writer
-        .create_element(name)
-        .write_text_content(BytesText::new(value))?;
-    Ok(())
-}
-fn duration(millis: u64) -> String {
-    let seconds = millis / 1000;
-    format!(
-        "P{}DT{}H{}M{}.{:03}S",
-        seconds / 86400,
-        seconds / 3600 % 24,
-        seconds / 60 % 60,
-        seconds % 60,
-        millis % 1000
-    )
-}
+#[cfg(test)]
+pub(super) use crate::atom::xml::XML_BYTES;
+pub(super) use crate::atom::xml::{ATOM, CONNECT, MAX_TTL_MILLIS};
+use crate::atom::xml::{UNLIMITED, duration, scalar, writer};
 
 pub(super) fn entry(name: &str, config: SubscriptionConfig) -> Result<Vec<u8>, Failure> {
     // The only textual identity is a domain-valid ASCII subscription name.
@@ -97,7 +52,7 @@ pub(super) fn entry(name: &str, config: SubscriptionConfig) -> Result<Vec<u8>, F
             "DefaultMessageTimeToLive",
             &default_time_to_live_millis
                 .map(duration)
-                .unwrap_or_else(|| "P10675199DT2H48M5.4775807S".into()),
+                .unwrap_or_else(|| UNLIMITED.into()),
         )?;
         scalar(
             &mut w,
@@ -124,7 +79,7 @@ pub(super) fn entry(name: &str, config: SubscriptionConfig) -> Result<Vec<u8>, F
         Ok(())
     })();
     result.map_err(|_| Failure::Internal)?;
-    Ok(w.into_inner().bytes)
+    Ok(w.into_inner().into_bytes())
 }
 
 pub(super) fn error(failure: Failure) -> io::Result<Vec<u8>> {
@@ -134,37 +89,22 @@ pub(super) fn error(failure: Failure) -> io::Result<Vec<u8>> {
     scalar(&mut w, "Code", &failure.status().as_u16().to_string())?;
     scalar(&mut w, "Detail", failure.message())?;
     w.write_event(Event::End(BytesEnd::new("Error")))?;
-    Ok(w.into_inner().bytes)
+    Ok(w.into_inner().into_bytes())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn sink_and_scalars_fail_before_extending() {
-        let mut sink = Bounded {
-            bytes: Vec::new(),
-            limit: 4,
-        };
-        sink.write_all(b"1234").unwrap();
-        assert!(sink.write_all(b"5").is_err());
-        assert_eq!(sink.bytes, b"1234");
-        let mut full = Bounded {
-            bytes: Vec::with_capacity(XML_BYTES),
-            limit: XML_BYTES,
-        };
-        full.write_all(&vec![b'x'; XML_BYTES]).unwrap();
-        assert!(full.write_all(b"x").is_err());
-        assert_eq!(full.bytes.len(), XML_BYTES);
-        assert_eq!(full.bytes.capacity(), XML_BYTES);
+    fn scalar_encoding_is_exact_and_forbids_invalid_xml() {
         let mut w = writer();
         scalar(&mut w, "value", "<&\"'>").unwrap();
         assert_eq!(
-            std::str::from_utf8(&w.get_ref().bytes).unwrap(),
+            std::str::from_utf8(&w.into_inner().into_bytes()).unwrap(),
             "<value>&lt;&amp;&quot;&apos;&gt;</value>"
         );
         for value in ["\0", "\u{FFFE}", "\u{FFFF}"] {
-            assert!(scalar(&mut w, "value", value).is_err());
+            assert!(scalar(&mut writer(), "value", value).is_err());
         }
     }
 }

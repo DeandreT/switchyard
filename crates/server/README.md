@@ -147,14 +147,13 @@ open; no URL, key or bearer value is a command-line argument. These options do
 not enable AMQP JWT or native h2, nor bypass the existing production guards.
 All configured sockets bind before any serving family starts.
 
-The server installs only the [ordinary subscription definition Get profile](../../docs/atom-subscription-get.md)
-over the existing namespace-bound typed owner service. After authorization,
-`GET /topic/Subscriptions/name` with explicit `enrich=False` and API version
-2021-05 or 2024-05 can return one truthful Atom entry. No request XML parser is
-installed. Queue/topic definition singletons stay 501; ambiguous collections,
-runtime profiles and unsupported writes stay 400. Unknown/duplicate query
-options and unsupported versions refuse. Rule/namespace endpoints remain closed.
-This is not mutable CRUD, runtime metadata or SDK administration certification.
+The server installs [ordinary queue definition Get/Create/Update](../../docs/atom-queue-definitions.md)
+and [ordinary subscription definition Get](../../docs/atom-subscription-get.md)
+over the existing namespace-bound typed owner service. GET requires explicit
+`enrich=False` and API version `2021-05` or `2024-05`. Queue PUT takes the API
+version alone in the query and a bounded `QueueDescription` body. Topic
+definitions, ambiguous collections, runtime data, Delete, and rule or
+namespace endpoints remain refused.
 
 Each request independently requires exactly one Bearer credential, validated
 against the [offline policy](../../docs/offline-jwt.md) at the current time.

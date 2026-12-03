@@ -1,9 +1,12 @@
 //! Real owner adapter for the transport-free administration service.
 
-use admin_api::{EntityBackend, EntityService, EntityTarget, ServiceError};
+use admin_api::{
+    EntityBackend, EntityService, EntityTarget, ServiceError,
+    atom::queue::{QueueBackend, QueueWrite},
+};
 use domain::{
     AdminCatalogCursor, AdminCatalogEntry, AdminCatalogKind, AdminCatalogPage, CommandKind,
-    CommandOutcome, EntityPath, NamespaceName,
+    CommandOutcome, EntityPath, NamespaceName, QueueConfig,
 };
 
 use crate::{BrokerHandle, SubmitError};
@@ -41,5 +44,16 @@ impl EntityBackend for BrokerHandle {
         limit: usize,
     ) -> Result<AdminCatalogPage, AdminError> {
         self.admin_list(namespace, kind, after, limit).await
+    }
+}
+
+impl QueueBackend for BrokerHandle {
+    async fn write_queue(
+        &self,
+        namespace: NamespaceName,
+        path: EntityPath,
+        write: QueueWrite,
+    ) -> Result<QueueConfig, AdminError> {
+        self.atom_queue_write(namespace, path, write).await
     }
 }

@@ -1,4 +1,4 @@
-//! The real startup installation opens only the explicit subscription Get profile.
+//! The real startup installation retains the selected subscription Get profile.
 #![cfg(target_os = "linux")]
 #[allow(dead_code)]
 mod admin_tls;
@@ -31,7 +31,7 @@ fn address() -> SocketAddr {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn spawned_opt_in_installs_only_subscription_definition_get_and_drains() -> TestResult {
+async fn spawned_opt_in_serves_subscription_definition_get_and_drains() -> TestResult {
     let root = TempDir::new()?;
     let identity = Identity::new()?;
     fs::write(root.path().join("cert.pem"), &identity.chain)?;
@@ -157,7 +157,7 @@ async fn spawned_opt_in_installs_only_subscription_definition_get_and_drains() -
     );
     for (target, status) in [
         ("/topic?api-version=2024-05&enrich=False", 501),
-        ("/orders?api-version=2024-05&enrich=False", 501),
+        ("/orders?api-version=2024-05&enrich=False", 404),
         ("/topic/Subscriptions?api-version=2024-05&enrich=False", 400),
         (
             "/topic/Subscriptions/sub?api-version=2024-05&enrich=True",
@@ -168,10 +168,10 @@ async fn spawned_opt_in_installs_only_subscription_definition_get_and_drains() -
             501,
         ),
     ] {
+        let response = atom_http::exchange(atom, &identity, &token, target).await?;
         assert!(
-            atom_http::exchange(atom, &identity, &token, target)
-                .await?
-                .starts_with(&format!("HTTP/1.1 {status}"))
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "unexpected response for {target}: {response}"
         );
     }
     rustix::process::kill_process(

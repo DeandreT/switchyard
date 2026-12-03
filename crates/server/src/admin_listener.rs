@@ -373,7 +373,7 @@ impl wire::entity_service_server::EntityService for OwnedRpc {
     }
 }
 
-fn classify(error: &SubmitError) -> BackendErrorKind {
+pub fn classify(error: &SubmitError) -> BackendErrorKind {
     use cluster::consensus::driver::primary::PrimaryError;
 
     match error {

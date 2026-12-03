@@ -1,4 +1,4 @@
-//! Three actual transports in the real process. Atom routes deliberately stay closed.
+//! Three actual transports in the real process with the selected Atom profile.
 #![cfg(target_os = "linux")]
 #[allow(dead_code)]
 mod admin_tls;
@@ -111,7 +111,7 @@ impl Process {
                     .is_ok()
                 && atom_http::exchange(atom, identity, &token, TARGET)
                     .await
-                    .is_ok_and(|response| response.starts_with("HTTP/1.1 501"))
+                    .is_ok_and(|response| response.starts_with("HTTP/1.1 404"))
             {
                 process.amqp = amqp;
                 process.native = native;
@@ -211,7 +211,7 @@ fn bounded_output(command: &mut Command) -> TestResult<Output> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn three_transports_keep_atom_closed_and_stop_under_one_budget() -> TestResult {
+async fn three_transports_serve_queue_definitions_and_stop_under_one_budget() -> TestResult {
     let root = TempDir::new()?;
     let identity = Identity::new()?;
     let (mut process, mut native) = Process::start(root.path(), &identity, &[], &[]).await?;
@@ -231,10 +231,12 @@ async fn three_transports_keep_atom_closed_and_stop_under_one_budget() -> TestRe
             &token,
         ))
         .await?;
+    let definition = atom_http::exchange(process.atom, &identity, &token, TARGET).await?;
+    assert!(definition.starts_with("HTTP/1.1 200"), "{definition}");
+    assert!(definition.contains("<QueueDescription "), "{definition}");
     assert!(
-        atom_http::exchange(process.atom, &identity, &token, TARGET)
-            .await?
-            .starts_with("HTTP/1.1 501")
+        definition.contains("<title type=\"text\">orders</title>"),
+        "{definition}"
     );
     assert!(
         atom_http::exchange(

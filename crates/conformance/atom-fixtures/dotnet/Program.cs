@@ -2,17 +2,22 @@ using System.Text.Json;
 
 return await SdkCustody.RunAsync(args, async arguments =>
 {
-    if (arguments.Length != 5 && !(arguments.Length == 6 && arguments[5] == "subscription-get"))
+    if (arguments.Length != 5 && !(arguments.Length == 6 && arguments[5] is "subscription-get" or "queue-definitions"))
     {
         Console.Error.WriteLine(
-            "usage: <declared-current|previous> <absolute-fixture-root> <absolute-approved-assets.json> <expected-entry-sha256> <expected-approval-sha256> [subscription-get]");
+            "usage: <declared-current|previous> <absolute-fixture-root> <absolute-approved-assets.json> <expected-entry-sha256> <expected-approval-sha256> [subscription-get|queue-definitions]");
         return 2;
     }
 
     using var inputs = new FixtureInputs(arguments);
-    if (arguments.Length == 6)
+    string? mode = arguments.Length == 6 ? arguments[5] : null;
+    if (mode == "subscription-get")
     {
         await SubscriptionGetControls.RunAsync(inputs);
+    }
+    else if (mode == "queue-definitions")
+    {
+        await QueueDefinitionControls.RunAsync(inputs);
     }
     else
     {
@@ -24,8 +29,13 @@ return await SdkCustody.RunAsync(args, async arguments =>
         schema = 1,
         nonce = Environment.GetEnvironmentVariable("SWITCHYARD_SDK_NONCE"),
         selector = inputs.Selector,
-        transport = "in-memory-no-network",
-        response_evidence = arguments.Length == 6 ? "rust-test-https-captures-in-memory-sdk-controls" : "synthetic-fixtures",
+        transport = mode == "queue-definitions" ? "pinned-loopback-https" : "in-memory-no-network",
+        response_evidence = mode switch
+        {
+            "subscription-get" => "rust-test-https-captures-in-memory-sdk-controls",
+            "queue-definitions" => "live-task-owned-atom-https-owner",
+            _ => "synthetic-fixtures",
+        },
         fixture_inputs = inputs.Fingerprints,
     }));
     return 0;
