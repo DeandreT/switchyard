@@ -672,14 +672,25 @@ async fn incoming(
         ),
     };
     #[cfg(feature = "consensus-driver-testkit")]
-    if matches!(result, Ok(Reply::Mutation(_)))
+    if let Ok(Reply::Mutation(original)) = &result
         && lose_mutation_reply.swap(false, std::sync::atomic::Ordering::AcqRel)
     {
+        let outcome = match original.outcome {
+            domain::IndexedApplyOutcome::Applied(domain::CommandOutcome::QueueCreated) => {
+                "QueueCreated"
+            }
+            domain::IndexedApplyOutcome::Applied(_) => "applied",
+            domain::IndexedApplyOutcome::Refused(_) => "refused",
+            domain::IndexedApplyOutcome::AlreadyApplied => "already applied",
+        };
         trace_link(
             replica.0.local(),
             &stream,
             "fixture drops applied reply",
-            "",
+            format_args!(
+                "term={} raft_index={} ordinal={} outcome={outcome}",
+                original.term, original.raft_index, original.application_ordinal
+            ),
         );
         return Ok(());
     }

@@ -321,7 +321,34 @@ impl OwnedRpc {
                 async move {
                     // This original task survives stream cancellation and retains
                     // the backend response until it can answer or observe disconnect.
+                    #[cfg(all(feature = "local-recovery-test-support", target_os = "linux", debug_assertions))]
+                    let result = if tracing::enabled!(target: "switchyard_local_recovery", tracing::Level::DEBUG) {
+                        let mut send = send;
+                        let mut work = std::pin::pin!(work);
+                        let result = tokio::select! {
+                            biased;
+                            _ = send.closed() => {
+                                tracing::debug!(target: "switchyard_local_recovery", "native caller canceled while original remained owned");
+                                work.await
+                            }
+                            result = &mut work => result,
+                        };
+                        (send, result)
+                    } else {
+                        (send, work.await)
+                    };
+                    #[cfg(all(feature = "local-recovery-test-support", target_os = "linux", debug_assertions))]
+                    let (send, result) = result;
+                    #[cfg(not(all(feature = "local-recovery-test-support", target_os = "linux", debug_assertions)))]
                     let result = work.await;
+                    #[cfg(all(feature = "local-recovery-test-support", target_os = "linux", debug_assertions))]
+                    if send.is_closed() {
+                        tracing::debug!(
+                            target: "switchyard_local_recovery",
+                            success = result.is_ok(),
+                            "native original completed after its caller canceled"
+                        );
+                    }
                     let _ = send.send(result);
                 },
                 Some(permit),

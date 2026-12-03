@@ -11,6 +11,7 @@ default = []
 workload-tls = ["auth/workload-tls", "protocol-amqp/workload-tls", "admin-api/workload-tls"]
 capacity-conservation-test-support = ["domain/capacity-conservation-test-support", "cluster/capacity-conservation-test-support"]
 local-partition-test-support = ["cluster/consensus-driver-testkit"]
+local-recovery-test-support = ["local-partition-test-support"]
 
 [[bin]]
 name = "switchyard"

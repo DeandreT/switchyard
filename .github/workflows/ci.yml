@@ -72,6 +72,11 @@ jobs:
         run: |
           cargo check --locked -p cluster --features protected-peer-fixture
           cargo test --locked -p domain --features protected-index-fixture --doc local_application_read
+      - name: Native ambiguous results and crash recovery
+        run: |
+          cargo clippy --locked -p server --bin switchyard --test local_replicated_server --features local-recovery-test-support -- -D warnings
+          cargo test --locked -p server --test local_replicated_server --features local-recovery-test-support --no-run --message-format=json > "$RUNNER_TEMP/native-recovery-artifact.json"
+          python3 tools/bounded_test.py --timeout 100 --stacks --cargo-artifacts "$RUNNER_TEMP/native-recovery-artifact.json" --test-target local_replicated_server -- recovery::native_originals_fence_persistence_report_ambiguity_and_recover_committed_apply --exact --nocapture
       - name: Explicit standalone queue capacity
         run: |
           cargo test -p domain --features capacity-conservation-test-support --locked --test capacity_admission --test capacity_conservation --test capacity_framing

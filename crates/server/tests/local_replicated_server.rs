@@ -6,6 +6,10 @@ mod admin_tls;
 #[path = "local_replicated_server/partition.rs"]
 mod partition;
 
+#[cfg(all(feature = "local-recovery-test-support", debug_assertions))]
+#[path = "local_replicated_server/recovery.rs"]
+mod recovery;
+
 #[path = "local_replicated_server/session_renewal.rs"]
 mod session_renewal;
 
@@ -198,6 +202,7 @@ impl Process {
             .env("TOKIO_WORKER_THREADS", "2")
             .env_remove("SWITCHYARD_TEST_HOLD_REPLICA_OPEN")
             .env_remove("SWITCHYARD_TEST_PARTITION_PIPE")
+            .env_remove("SWITCHYARD_TEST_RECOVERY_PIPE")
             .stdout(file.try_clone()?)
             .stderr(file);
         if voters.is_none() {
