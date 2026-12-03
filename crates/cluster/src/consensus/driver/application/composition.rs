@@ -1,4 +1,7 @@
-use super::ApplicationLimits;
+use super::{ApplicationError, ApplicationLimits};
+#[cfg(any(test, feature = "protected-peer-fixture"))]
+use domain::index_encoding::{LogFamily, ProtectedIndexFixture};
+use domain::{DurableProposal, IndexedApplyOutcome, IndexedWriter};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -14,17 +17,49 @@ pub(super) fn error(detail: &str) -> StorageError {
     }
 }
 struct Physical {
-    backend: Box<dyn ConsensusBackend>,
+    backend: Backend,
     usable: bool,
     bytes: usize,
     rows: usize,
     limits: ApplicationLimits,
 }
+enum Backend {
+    Ordinary(Box<dyn ConsensusBackend>),
+    #[cfg(any(test, feature = "protected-peer-fixture"))]
+    Protected(Box<ProtectedIndexFixture>),
+}
+
+impl Backend {
+    fn get(&self, key: &[u8]) -> Result<Option<Value>, StorageError> {
+        match self {
+            Self::Ordinary(backend) => backend.get(key),
+            #[cfg(any(test, feature = "protected-peer-fixture"))]
+            Self::Protected(index) => index.local_application_read().get(key),
+        }
+    }
+
+    fn scan_from(
+        &self,
+        prefix: &[u8],
+        start: &[u8],
+        limit: usize,
+    ) -> Result<Vec<(Key, Value)>, StorageError> {
+        match self {
+            Self::Ordinary(backend) => backend.scan_from(prefix, start, limit),
+            #[cfg(any(test, feature = "protected-peer-fixture"))]
+            Self::Protected(index) => index
+                .local_application_read()
+                .scan_from(prefix, start, limit),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Hub(Arc<Mutex<Physical>>);
 #[derive(Clone, Copy)]
 enum Capability {
     ReadOnly,
+    Consensus,
     Journal,
     Indexed,
 }
@@ -37,8 +72,58 @@ pub(super) struct F2View {
     hub: Hub,
 }
 
+pub(super) enum Writer {
+    Ordinary(IndexedWriter<View>),
+    #[cfg(any(test, feature = "protected-peer-fixture"))]
+    Protected(Hub),
+}
+
+impl Writer {
+    pub fn apply(
+        &mut self,
+        index: u64,
+        proposal: &DurableProposal,
+    ) -> Result<IndexedApplyOutcome, ApplicationError> {
+        match self {
+            Self::Ordinary(writer) => Ok(writer.apply(index, proposal)?),
+            #[cfg(any(test, feature = "protected-peer-fixture"))]
+            Self::Protected(hub) => hub.apply_protected(index, proposal),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn ordinary(&self) -> &IndexedWriter<View> {
+        let Self::Ordinary(writer) = self else {
+            panic!("ordinary-only test writer");
+        };
+        writer
+    }
+
+    #[cfg(test)]
+    pub fn applied_index(&self) -> Result<u64, domain::IndexedApplyError> {
+        self.ordinary().applied_index()
+    }
+
+    #[cfg(test)]
+    pub fn verify_latest_applied(
+        &self,
+        proposal: &DurableProposal,
+    ) -> Result<(), domain::IndexedApplyError> {
+        self.ordinary().verify_latest_applied(proposal)
+    }
+}
+
 impl Hub {
     pub fn new(backend: Box<dyn ConsensusBackend>, limits: ApplicationLimits) -> Self {
+        Self::with_backend(Backend::Ordinary(backend), limits)
+    }
+
+    #[cfg(any(test, feature = "protected-peer-fixture"))]
+    pub fn protected(index: ProtectedIndexFixture, limits: ApplicationLimits) -> Self {
+        Self::with_backend(Backend::Protected(Box::new(index)), limits)
+    }
+
+    fn with_backend(backend: Backend, limits: ApplicationLimits) -> Self {
         Self(Arc::new(Mutex::new(Physical {
             backend,
             usable: true,
@@ -68,6 +153,41 @@ impl Hub {
             capability: Capability::Indexed,
         }
     }
+
+    pub fn writer(&self) -> Result<(Writer, u64), ApplicationError> {
+        #[cfg(any(test, feature = "protected-peer-fixture"))]
+        {
+            let p = self.0.lock().map_err(|_| error("physical lock poisoned"))?;
+            if let Backend::Protected(index) = &p.backend {
+                return Ok((Writer::Protected(self.clone()), index.applied_index()?));
+            }
+        }
+        let writer = IndexedWriter::open(self.indexed())?;
+        let applied = writer.applied_index()?;
+        Ok((Writer::Ordinary(writer), applied))
+    }
+
+    #[cfg(any(test, feature = "protected-peer-fixture"))]
+    fn apply_protected(
+        &self,
+        ordinal: u64,
+        proposal: &DurableProposal,
+    ) -> Result<IndexedApplyOutcome, ApplicationError> {
+        let mut physical = self.0.lock().map_err(|_| error("physical lock poisoned"))?;
+        let Physical {
+            backend, usable, ..
+        } = &mut *physical;
+        if !*usable {
+            return Err(error("composition retired").into());
+        }
+        let Backend::Protected(index) = backend else {
+            return Err(error("missing protected indexed writer").into());
+        };
+        *usable = false;
+        let outcome = index.apply(ordinal, proposal)?;
+        *usable = true;
+        Ok(outcome)
+    }
     pub fn poison(&self) {
         if let Ok(mut p) = self.0.lock() {
             p.usable = false;
@@ -79,10 +199,15 @@ impl Hub {
     pub fn into_backend(self) -> Result<Box<dyn ConsensusBackend>, StorageError> {
         let mutex = Arc::try_unwrap(self.0).map_err(|_| error("original views still owned"))?;
         // Only consuming closed-owner recovery may obtain a poisoned original.
-        Ok(mutex
+        match mutex
             .into_inner()
             .unwrap_or_else(|e| e.into_inner())
-            .backend)
+            .backend
+        {
+            Backend::Ordinary(backend) => Ok(backend),
+            #[cfg(any(test, feature = "protected-peer-fixture"))]
+            Backend::Protected(_) => Err(error("protected owner requires group reopen")),
+        }
     }
     pub fn image(&self) -> Result<Vec<(Key, Value)>, StorageError> {
         let records = self.scan(
@@ -191,14 +316,28 @@ impl Hub {
         }
         Ok(result)
     }
-    fn apply(
-        &self,
-        batch: WriteBatch,
-        allowed: impl Fn(&[u8]) -> bool,
-    ) -> Result<(), StorageError> {
+    fn apply(&self, batch: WriteBatch, capability: Capability) -> Result<(), StorageError> {
+        if matches!(capability, Capability::ReadOnly) {
+            return Err(error("startup view is read only"));
+        }
         let mut p = self.0.lock().map_err(|_| error("physical lock poisoned"))?;
         if !p.usable {
             return Err(error("composition retired"));
+        }
+        #[cfg(any(test, feature = "protected-peer-fixture"))]
+        if let Backend::Protected(index) = &p.backend {
+            let family = match capability {
+                Capability::Consensus => LogFamily::Consensus,
+                Capability::Journal => LogFamily::Journal,
+                _ => return Err(error("protected domain writes require indexed apply")),
+            };
+            let view = index.local_log_view(family, true);
+            // The protected envelope accounts for complete sealed bytes and
+            // rows itself, including changes made through the indexed writer.
+            p.usable = false;
+            view.apply(batch)?;
+            p.usable = true;
+            return Ok(());
         }
         let mut changed = BTreeMap::new();
         for m in batch.mutations() {
@@ -206,7 +345,13 @@ impl Hub {
                 Mutation::Put { key, value } => (key, Some(value)),
                 Mutation::Delete { key } => (key, None),
             };
-            if !allowed(k)
+            let allowed = match capability {
+                Capability::Consensus => k.first() == Some(&0xf2),
+                Capability::Journal => k.first() == Some(&0xf0),
+                Capability::Indexed => matches!(k.first(), Some(0x00..=0x11 | 0xf1)),
+                Capability::ReadOnly => false,
+            };
+            if !allowed
                 || k.is_empty()
                 || k.len() > p.limits.max_key_bytes
                 || value.is_some_and(|v| v.len() > p.limits.max_value_bytes)
@@ -237,7 +382,11 @@ impl Hub {
             return Err(error("committed physical image capacity exhausted"));
         }
         p.usable = false;
-        p.backend.apply(batch)?;
+        match &mut p.backend {
+            Backend::Ordinary(backend) => backend.apply(batch)?,
+            #[cfg(any(test, feature = "protected-peer-fixture"))]
+            Backend::Protected(_) => return Err(error("protected write dispatch")),
+        }
         p.bytes = bytes;
         p.rows = rows;
         p.usable = true;
@@ -255,7 +404,7 @@ impl ConsensusBackend for F2View {
         self.hub.scan(p, s, n, true)
     }
     fn apply(&mut self, b: WriteBatch) -> Result<(), StorageError> {
-        self.hub.apply(b, |k| k.first() == Some(&0xf2))
+        self.hub.apply(b, Capability::Consensus)
     }
 }
 impl StateStore for View {
@@ -269,12 +418,6 @@ impl StateStore for View {
         Err(error("private views cannot snapshot or escape an image"))
     }
     fn apply(&self, b: WriteBatch) -> Result<(), StorageError> {
-        match self.capability {
-            Capability::ReadOnly => Err(error("startup view is read only")),
-            Capability::Journal => self.hub.apply(b, |k| k.first() == Some(&0xf0)),
-            Capability::Indexed => self
-                .hub
-                .apply(b, |k| matches!(k.first(), Some(0x00..=0x11 | 0xf1))),
-        }
+        self.hub.apply(b, self.capability)
     }
 }

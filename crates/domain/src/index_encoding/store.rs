@@ -435,3 +435,63 @@ impl StateStore for IndexStore {
         Err(storage_error(Error::Address))
     }
 }
+
+/// Ordered startup validation view. It does not provide any write capability.
+#[derive(Clone)]
+pub(super) struct ApplicationRead(pub IndexStore);
+
+impl StateStore for ApplicationRead {
+    fn get(&self, key: &[u8]) -> Result<Option<Value>, StorageError> {
+        if key.first() == Some(&CHECK[0]) {
+            return Ok(None);
+        }
+        self.0.get(key)
+    }
+
+    fn scan_from(
+        &self,
+        prefix: &[u8],
+        start: &[u8],
+        limit: usize,
+    ) -> Result<Vec<(Key, Value)>, StorageError> {
+        if limit == 0 || prefix.first() == Some(&CHECK[0]) {
+            return Ok(Vec::new());
+        }
+        if !prefix.is_empty() && Family::from_key(prefix).is_none() {
+            return self.0.scan_from(prefix, start, limit);
+        }
+        // HMAC token order is not logical key order. The bounded image and
+        // token-family scans must sort before applying the logical cursor.
+        let physical_prefix = prefix.first().map_or(&[][..], std::slice::from_ref);
+        self.0
+            .with_store(|store| {
+                let mut rows = Vec::new();
+                for physical in store.scan_keys(physical_prefix, 4096)? {
+                    if physical == CHECK {
+                        continue;
+                    }
+                    let (key, value) = self
+                        .0
+                        .authority
+                        .checked_row(store, &physical)?
+                        .ok_or(Error::Corrupt)?;
+                    if key.starts_with(prefix) && key.as_slice() >= start {
+                        self.0.authority.validate_companion(store, &key, &value)?;
+                        rows.push((key, value));
+                    }
+                }
+                rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                rows.truncate(limit);
+                Ok(rows)
+            })
+            .map_err(storage_error)
+    }
+
+    fn snapshot(&self) -> Result<StoreSnapshot, StorageError> {
+        Err(storage_error(Error::Address))
+    }
+
+    fn apply(&self, _batch: WriteBatch) -> Result<(), StorageError> {
+        Err(storage_error(Error::Address))
+    }
+}

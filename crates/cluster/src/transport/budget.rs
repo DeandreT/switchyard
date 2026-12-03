@@ -4,7 +4,7 @@ use tokio::sync::watch;
 
 use crate::consensus::ConsensusIdentity;
 
-use super::{FRAME_HEADER_BYTES, TransportError, TransportLimits};
+use super::{TransportError, TransportLimits};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Usage {
@@ -95,12 +95,12 @@ impl Shared {
             .position(|v| v.id == id)
             .ok_or(TransportError::Identity)
     }
-    pub fn can_accept(&self) -> bool {
+    pub fn can_accept(&self, header_charge: usize) -> bool {
         let state = self.state.lock().expect("budget lock");
         !state.retired
             && fits(
                 state.global,
-                FRAME_HEADER_BYTES,
+                header_charge,
                 self.limits.max_connections,
                 self.limits.max_operations,
                 self.limits.max_bytes,

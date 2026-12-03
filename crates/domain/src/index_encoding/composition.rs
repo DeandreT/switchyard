@@ -123,6 +123,21 @@ impl LocalApplicationIndex {
 }
 
 impl ProtectedIndexFixture {
+    /// Read the logical application image without the private epoch confirmation.
+    /// Log writes use the family-specific views; domain and checkpoint writes
+    /// require indexed apply.
+    ///
+    /// ```compile_fail
+    /// use domain::index_encoding::ProtectedIndexFixture;
+    /// fn attach_plain(fixture: &ProtectedIndexFixture) {
+    ///     fn requires_backend<B: storage::ConsensusBackend>(_: B) {}
+    ///     requires_backend(fixture.local_application_read());
+    /// }
+    /// ```
+    pub fn local_application_read(&self) -> impl StateStore + use<> {
+        super::store::ApplicationRead(self.view.clone())
+    }
+
     /// Compatibility tag derived from the exact verified index secret and
     /// epoch, scoped to this fixed group and queue. No index key bytes escape.
     pub fn local_peer_profile(&self, group: &[u8; 32]) -> Result<(u32, [u8; 32]), FixtureError> {

@@ -21,6 +21,11 @@ pub(super) struct Validated {
     max_applied_time: domain::Timestamp,
 }
 impl Validated {
+    #[cfg(any(test, feature = "protected-peer-fixture"))]
+    pub fn store(&self) -> &ConsensusStore<F2View> {
+        &self.store
+    }
+
     pub fn consume(self) -> (ConsensusStore<F2View>, Hub, u64, domain::Timestamp) {
         (self.store, self.hub, self.actual, self.max_applied_time)
     }
