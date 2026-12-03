@@ -6,7 +6,7 @@ use crate::{
         driver::{Role, application::ApplicationResult},
     },
     protected_peer::LinkKey,
-    transport::FrameCodec,
+    transport::{FRAME_HEADER_BYTES, FrameCodec},
 };
 use domain::{
     Command, CommandKind, CommandOutcome, IndexedApplyOutcome, IndexedWriter, QueueConfig,
@@ -15,7 +15,12 @@ use domain::{
 use raft::eraftpb::{Message, MessageType};
 use std::{path::PathBuf, time::Duration};
 use storage::{ConsensusFjallStore, Key, StateStore, Value, WriteBatch};
-use tokio::{io::AsyncWriteExt, net::TcpStream, task::JoinSet, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    task::JoinSet,
+    time::timeout,
+};
 
 const WAIT: Duration = Duration::from_secs(30);
 const MESSAGE_ID: &str = "protected-message-id";
@@ -202,6 +207,15 @@ async fn eventually(mut check: impl FnMut() -> bool) {
     })
     .await
     .expect("expected frontier did not arrive");
+}
+
+async fn expect_peer_closed(stream: &mut TcpStream) {
+    let mut byte = [0; 1];
+    match timeout(WAIT, stream.read(&mut byte)).await.unwrap() {
+        Ok(0) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("expected the peer to close its socket, got {other:?}"),
+    }
 }
 
 async fn replicate(
@@ -475,9 +489,10 @@ async fn protected_raft_refuses_an_ordinary_frame_at_its_live_listener() {
     let mut stream = TcpStream::connect(destination.endpoint).await.unwrap();
     stream.write_all(&wire).await.unwrap();
     // Wait for the receiver to close the whole refused socket before retiring.
-    timeout(WAIT, stream.readable()).await.unwrap().unwrap();
-    append.mut_entries()[0].context = b"changed context".to_vec().into();
+    expect_peer_closed(&mut stream).await;
+    append.mut_entries()[0].context = b"authenticated contexT".to_vec().into();
     let changed = codec.encode(&append).unwrap();
+    assert_eq!(wire[..FRAME_HEADER_BYTES], changed[..FRAME_HEADER_BYTES]);
     let mut stream = TcpStream::connect(destination.endpoint).await.unwrap();
     timeout(
         WAIT,
@@ -493,7 +508,7 @@ async fn protected_raft_refuses_an_ordinary_frame_at_its_live_listener() {
     .await
     .unwrap()
     .unwrap();
-    timeout(WAIT, stream.readable()).await.unwrap().unwrap();
+    expect_peer_closed(&mut stream).await;
     let peers = finish(tasks, &handles).await;
     let refused = peers[1].0.transport_status().report;
     assert_eq!(refused.refused, 2);
