@@ -150,6 +150,12 @@ F1 still commit atomically through the indexed writer. This fixture admits
 ordinary queue creation, unscheduled raw-body sends, and named session
 acquire and release on one queue generation. Session commands need an
 original bound to the live queue; release also checks the original hold.
+On an ordinary, non-session queue, the fixture also accepts bound peek-lock
+receive and completion of the exact sequence and lock token. Wrong or
+missing queue authority and unsupported session delivery operations are
+refused before proposal. A wrong token or expired lock on an otherwise
+valid completion is an indexed refusal.
+
 It has bounded, uncompacted retention. Reopening the group
 recovers the on-disk images and authenticates the voter set again before
 starting new writer epochs.
