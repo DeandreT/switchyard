@@ -98,15 +98,21 @@ impl From<Filter> for wire::SubscriptionRuleFilter {
                 session_id: value.session_id,
                 reply_to_session_id: value.reply_to_session_id,
                 content_type: value.content_type,
-                application_properties: value.application_properties.into_iter().map(|item| {
-                    wire::RuleApplicationProperty {
+                application_properties: value
+                    .application_properties
+                    .into_iter()
+                    .map(|item| wire::RuleApplicationProperty {
                         name: item.name,
-                        operand: Some(wire::CorrelationOperand { value: Some(item.operand.into()) }),
-                    }
-                }).collect(),
+                        operand: Some(wire::CorrelationOperand {
+                            value: Some(item.operand.into()),
+                        }),
+                    })
+                    .collect(),
             }),
         };
-        Self { filter: Some(filter) }
+        Self {
+            filter: Some(filter),
+        }
     }
 }
 
@@ -126,18 +132,29 @@ impl TryFrom<WireFilter> for Filter {
                 session_id: value.session_id,
                 reply_to_session_id: value.reply_to_session_id,
                 content_type: value.content_type,
-                application_properties: value.application_properties.into_iter().map(|item| {
-                    let operand = item.operand.and_then(|operand| operand.value)
-                        .ok_or("server omitted a typed rule operand")?;
-                    Ok(Property { name: item.name, operand: operand.into() })
-                }).collect::<Result<_, Self::Error>>()?,
+                application_properties: value
+                    .application_properties
+                    .into_iter()
+                    .map(|item| {
+                        let operand = item
+                            .operand
+                            .and_then(|operand| operand.value)
+                            .ok_or("server omitted a typed rule operand")?;
+                        Ok(Property {
+                            name: item.name,
+                            operand: operand.into(),
+                        })
+                    })
+                    .collect::<Result<_, Self::Error>>()?,
             })),
         })
     }
 }
 
 pub(super) fn json(rule: wire::SubscriptionRule) -> Result<serde_json::Value, String> {
-    let filter = rule.filter.and_then(|filter| filter.filter)
+    let filter = rule
+        .filter
+        .and_then(|filter| filter.filter)
         .ok_or("server omitted the rule filter")?;
     let filter = Filter::try_from(filter)?;
     Ok(json!({

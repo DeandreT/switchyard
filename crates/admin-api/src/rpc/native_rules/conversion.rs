@@ -58,7 +58,9 @@ fn project(value: CorrelationValue) -> Result<Operand, Error> {
 }
 
 pub(super) fn filter(filter: Option<wire::SubscriptionRuleFilter>) -> Result<RuleFilter, Error> {
-    let filter = filter.and_then(|value| value.filter).ok_or(Error::Invalid)?;
+    let filter = filter
+        .and_then(|value| value.filter)
+        .ok_or(Error::Invalid)?;
     match filter {
         Filter::MatchAll(true) => Ok(RuleFilter::True),
         Filter::MatchAll(false) => Ok(RuleFilter::False),
@@ -66,8 +68,11 @@ pub(super) fn filter(filter: Option<wire::SubscriptionRuleFilter>) -> Result<Rul
         Filter::Correlation(filter) => {
             let mut application_properties = BTreeMap::new();
             for property in filter.application_properties {
-                let value = property.operand.and_then(|operand| operand.value)
-                    .and_then(operand).ok_or(Error::Invalid)?;
+                let value = property
+                    .operand
+                    .and_then(|operand| operand.value)
+                    .and_then(operand)
+                    .ok_or(Error::Invalid)?;
                 if application_properties
                     .insert(property.name.to_ascii_lowercase(), value)
                     .is_some()
@@ -99,11 +104,15 @@ pub(super) fn definition(
         RuleFilter::False => Filter::MatchAll(false),
         RuleFilter::Sql(filter) => Filter::Sql(filter.expression().to_owned()),
         RuleFilter::Correlation(filter) => {
-            let application_properties = filter.application_properties.into_iter()
+            let application_properties = filter
+                .application_properties
+                .into_iter()
                 .map(|(name, value)| {
                     Ok(wire::RuleApplicationProperty {
                         name,
-                        operand: Some(wire::CorrelationOperand { value: Some(project(value)?) }),
+                        operand: Some(wire::CorrelationOperand {
+                            value: Some(project(value)?),
+                        }),
                     })
                 })
                 .collect::<Result<Vec<_>, Error>>()?;
@@ -122,7 +131,9 @@ pub(super) fn definition(
     };
     Ok(wire::SubscriptionRule {
         name: rule.name.display_name().to_owned(),
-        filter: Some(wire::SubscriptionRuleFilter { filter: Some(filter) }),
+        filter: Some(wire::SubscriptionRuleFilter {
+            filter: Some(filter),
+        }),
         sql_action: rule.action.map(|action| action.expression().to_owned()),
         created_at_millis: rule.created_at.as_millis(),
         generation,

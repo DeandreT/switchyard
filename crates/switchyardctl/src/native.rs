@@ -313,49 +313,109 @@ pub fn run(connection: Connection, operation: Operation) -> Result<(), String> {
         connection,
         "command deadline exceeded; a submitted create may have completed",
         |channel, namespace, authorization, mut output| async move {
-            let mut client = EntityServiceClient::new(channel).max_decoding_message_size(MAX_RESPONSE);
+            let mut client =
+                EntityServiceClient::new(channel).max_decoding_message_size(MAX_RESPONSE);
             match operation {
                 Operation::Create(kind, address, options) => {
                     let body = wire::CreateEntityRequest {
-                        namespace, path: address.path, kind: kind.wire() as i32,
-                        subscription_topic: address.topic, subscription_name: address.name,
-                        default_ttl_millis: options.default_ttl_millis, lock_duration_millis: options.lock_duration_millis,
-                        max_delivery_count: options.max_delivery_count, max_message_bytes: options.max_message_bytes,
-                        requires_session: options.requires_session, requires_duplicate_detection: options.requires_duplicate_detection,
-                        duplicate_detection_history_millis: options.duplicate_detection_history_millis.unwrap_or(0), ..Default::default()
+                        namespace,
+                        path: address.path,
+                        kind: kind.wire() as i32,
+                        subscription_topic: address.topic,
+                        subscription_name: address.name,
+                        default_ttl_millis: options.default_ttl_millis,
+                        lock_duration_millis: options.lock_duration_millis,
+                        max_delivery_count: options.max_delivery_count,
+                        max_message_bytes: options.max_message_bytes,
+                        requires_session: options.requires_session,
+                        requires_duplicate_detection: options.requires_duplicate_detection,
+                        duplicate_detection_history_millis: options
+                            .duplicate_detection_history_millis
+                            .unwrap_or(0),
+                        ..Default::default()
                     };
-                    output.entity(client.create_entity(request(body, &authorization)).await.map_err(rpc_error)?.into_inner())?;
+                    output.entity(
+                        client
+                            .create_entity(request(body, &authorization))
+                            .await
+                            .map_err(rpc_error)?
+                            .into_inner(),
+                    )?;
                 }
                 Operation::Get(kind, address) => {
-                    let body = wire::GetEntityRequest { namespace, path: address.path, subscription_topic: address.topic, subscription_name: address.name };
-                    let entity = client.get_entity(request(body, &authorization)).await.map_err(rpc_error)?.into_inner();
-                    if entity.kind != kind.wire() as i32 { return Err("entity exists with a different kind than requested".into()); }
+                    let body = wire::GetEntityRequest {
+                        namespace,
+                        path: address.path,
+                        subscription_topic: address.topic,
+                        subscription_name: address.name,
+                    };
+                    let entity = client
+                        .get_entity(request(body, &authorization))
+                        .await
+                        .map_err(rpc_error)?
+                        .into_inner();
+                    if entity.kind != kind.wire() as i32 {
+                        return Err("entity exists with a different kind than requested".into());
+                    }
                     output.entity(entity)?;
                 }
                 Operation::List(kind, paging) => {
                     let mut continuation = match paging.continuation {
-                        Some(encoded) if encoded.len() <= MAX_CURSOR * 4 / 3 + 4 => Some(STANDARD.decode(encoded).map_err(|_| "invalid base64 continuation")?),
-                        Some(_) => return Err("continuation exceeds byte limit".into()), None => None,
+                        Some(encoded) if encoded.len() <= MAX_CURSOR * 4 / 3 + 4 => Some(
+                            STANDARD
+                                .decode(encoded)
+                                .map_err(|_| "invalid base64 continuation")?,
+                        ),
+                        Some(_) => return Err("continuation exceeds byte limit".into()),
+                        None => None,
                     };
                     let mut seen = HashSet::new();
-                    if let Some(cursor) = &continuation { check_cursor(cursor)?; seen.insert(Sha256::digest(cursor)); }
+                    if let Some(cursor) = &continuation {
+                        check_cursor(cursor)?;
+                        seen.insert(Sha256::digest(cursor));
+                    }
                     let mut first = true;
                     output.append(b"{\"entities\":[")?;
                     for page_index in 0..paging.max_pages {
-                        let body = wire::ListEntitiesRequest { namespace: namespace.clone(), page_size: paging.page_size, selection: kind.selection() as i32, continuation, ..Default::default() };
-                        let page = client.list_entities(request(body, &authorization)).await.map_err(rpc_error)?.into_inner();
+                        let body = wire::ListEntitiesRequest {
+                            namespace: namespace.clone(),
+                            page_size: paging.page_size,
+                            selection: kind.selection() as i32,
+                            continuation,
+                            ..Default::default()
+                        };
+                        let page = client
+                            .list_entities(request(body, &authorization))
+                            .await
+                            .map_err(rpc_error)?
+                            .into_inner();
                         reject_textual_continuation(&page)?;
-                        if page.entities.len() > paging.page_size as usize { return Err("server exceeded requested page size".into()); }
+                        if page.entities.len() > paging.page_size as usize {
+                            return Err("server exceeded requested page size".into());
+                        }
                         for entity in page.entities {
-                            if !first { output.append(b",")?; } first = false; output.entity(entity)?;
+                            if !first {
+                                output.append(b",")?;
+                            }
+                            first = false;
+                            output.entity(entity)?;
                         }
                         continuation = page.continuation;
                         match &continuation {
                             None => break,
                             Some(cursor) => {
                                 check_cursor(cursor)?;
-                                if !seen.insert(Sha256::digest(cursor)) { return Err("continuation cycle detected; no complete result emitted".into()); }
-                                if page_index + 1 == paging.max_pages { return Err("page budget exhausted; no complete result emitted".into()); }
+                                if !seen.insert(Sha256::digest(cursor)) {
+                                    return Err(
+                                        "continuation cycle detected; no complete result emitted"
+                                            .into(),
+                                    );
+                                }
+                                if page_index + 1 == paging.max_pages {
+                                    return Err(
+                                        "page budget exhausted; no complete result emitted".into(),
+                                    );
+                                }
                             }
                         }
                     }

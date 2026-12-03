@@ -8,7 +8,11 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Args, Subcommand};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tonic::{Code, Status, metadata::{Ascii, MetadataValue}, transport::Channel};
+use tonic::{
+    Code, Status,
+    metadata::{Ascii, MetadataValue},
+    transport::Channel,
+};
 
 use crate::native::{self, Connection, Output, Paging};
 
@@ -78,8 +82,16 @@ impl Commands {
                     .max_decoding_message_size(MAX_RULE_RPC_BYTES)
                     .max_encoding_message_size(MAX_RULE_RPC_BYTES);
                 match self.command {
-                    Command::Create { scope, name, definition_file } => {
-                        let bytes = native::read_bounded(&definition_file, MAX_RULE_RPC_BYTES, "rule definition")?;
+                    Command::Create {
+                        scope,
+                        name,
+                        definition_file,
+                    } => {
+                        let bytes = native::read_bounded(
+                            &definition_file,
+                            MAX_RULE_RPC_BYTES,
+                            "rule definition",
+                        )?;
                         let definition: definition::Definition = serde_json::from_slice(&bytes)
                             .map_err(|_| "invalid rule definition JSON")?;
                         let body = wire::CreateRuleRequest {
@@ -88,23 +100,45 @@ impl Commands {
                             filter: Some(definition.filter.into()),
                             sql_action: definition.sql_action,
                         };
-                        let reply = client.create_rule(native::request(body, &auth)).await
-                            .map_err(rpc_error)?.into_inner();
+                        let reply = client
+                            .create_rule(native::request(body, &auth))
+                            .await
+                            .map_err(rpc_error)?
+                            .into_inner();
                         append_json(&mut output, &json!({"generation": reply.generation}))?;
                     }
                     Command::Get { scope, name } => {
-                        let body = wire::GetRuleRequest { scope: Some(scope.wire(namespace)), name };
-                        let rule = client.get_rule(native::request(body, &auth)).await
-                            .map_err(rpc_error)?.into_inner();
+                        let body = wire::GetRuleRequest {
+                            scope: Some(scope.wire(namespace)),
+                            name,
+                        };
+                        let rule = client
+                            .get_rule(native::request(body, &auth))
+                            .await
+                            .map_err(rpc_error)?
+                            .into_inner();
                         append_json(&mut output, &definition::json(rule)?)?;
                     }
                     Command::List { scope, paging } => {
-                        list(&mut client, &auth, scope.wire(namespace), paging, &mut output).await?;
+                        list(
+                            &mut client,
+                            &auth,
+                            scope.wire(namespace),
+                            paging,
+                            &mut output,
+                        )
+                        .await?;
                     }
                     Command::Delete { scope, name } => {
-                        let body = wire::DeleteRuleRequest { scope: Some(scope.wire(namespace)), name };
-                        let reply = client.delete_rule(native::request(body, &auth)).await
-                            .map_err(rpc_error)?.into_inner();
+                        let body = wire::DeleteRuleRequest {
+                            scope: Some(scope.wire(namespace)),
+                            name,
+                        };
+                        let reply = client
+                            .delete_rule(native::request(body, &auth))
+                            .await
+                            .map_err(rpc_error)?
+                            .into_inner();
                         append_json(&mut output, &json!({"generation": reply.generation}))?;
                     }
                 }
@@ -127,9 +161,11 @@ async fn list(
     output: &mut Output,
 ) -> Result<(), String> {
     let mut cursor = match paging.continuation {
-        Some(encoded) if encoded.len() <= native::MAX_CURSOR * 4 / 3 + 4 => {
-            Some(STANDARD.decode(encoded).map_err(|_| "invalid base64 continuation")?)
-        }
+        Some(encoded) if encoded.len() <= native::MAX_CURSOR * 4 / 3 + 4 => Some(
+            STANDARD
+                .decode(encoded)
+                .map_err(|_| "invalid base64 continuation")?,
+        ),
         Some(_) => return Err("continuation exceeds byte limit".into()),
         None => None,
     };
@@ -146,12 +182,20 @@ async fn list(
             page_size: paging.page_size,
             continuation: cursor,
         };
-        let page = client.list_rules(native::request(body, auth)).await
-            .map_err(rpc_error)?.into_inner();
+        let page = client
+            .list_rules(native::request(body, auth))
+            .await
+            .map_err(rpc_error)?
+            .into_inner();
         if page.generation == 0
-            || scope.expected_generation.is_some_and(|generation| generation != page.generation)
+            || scope
+                .expected_generation
+                .is_some_and(|generation| generation != page.generation)
             || page.rules.len() > paging.page_size as usize
-            || page.rules.iter().any(|rule| rule.generation != page.generation)
+            || page
+                .rules
+                .iter()
+                .any(|rule| rule.generation != page.generation)
         {
             return Err("inconsistent rule page from server; no complete result emitted".into());
         }
@@ -165,7 +209,13 @@ async fn list(
         }
         cursor = page.continuation;
         let Some(bytes) = &cursor else {
-            return output.append(format!("],\"generation\":{},\"continuation\":null}}", page.generation).as_bytes());
+            return output.append(
+                format!(
+                    "],\"generation\":{},\"continuation\":null}}",
+                    page.generation
+                )
+                .as_bytes(),
+            );
         };
         native::check_cursor(bytes)?;
         if !seen.insert(Sha256::digest(bytes)) {
@@ -187,7 +237,9 @@ fn rpc_error(status: Status) -> String {
         Code::InvalidArgument => "invalid rule scope, definition or continuation",
         Code::Unimplemented => "operation unsupported by the selected owner",
         Code::FailedPrecondition => "server precondition refused the operation",
-        Code::DeadlineExceeded | Code::Internal => "rule operation did not complete normally; do not automatically resubmit a mutation",
+        Code::DeadlineExceeded | Code::Internal => {
+            "rule operation did not complete normally; do not automatically resubmit a mutation"
+        }
         Code::ResourceExhausted => "server capacity or rule limit reached",
         _ => "server could not complete the rule operation",
     };

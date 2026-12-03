@@ -54,7 +54,7 @@ fn main() -> ExitCode {
     match arguments.command {
         Command::Compatibility => {
             println!(
-                "{PROTOBUF_PACKAGE}: HTTPS Create/Get/List queues, topics and explicit subscriptions; namespace-root Manage JWT required (not AMQP CBS); offline store upgrade 2 to 3; no Delete/Update or other native services"
+                "{PROTOBUF_PACKAGE}: HTTPS Create/Get/List queues, topics and explicit subscriptions; Create/Get/List/Delete subscription rules on the ordinary local owner; namespace-root Manage JWT required (not AMQP CBS); offline store upgrade 2 to 3"
             );
         }
         Command::Store {

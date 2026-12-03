@@ -53,8 +53,8 @@ use owner_adapter::{LocalAdapter, OwnerAdapter};
 #[cfg(feature = "capacity-conservation-test-support")]
 pub(crate) mod capacity_test_adapter;
 mod finite_topic;
-mod subscription_rules;
 mod replicated_adapter;
+mod subscription_rules;
 use replicated_adapter::ReplicatedAdapter;
 
 /// Commands that may be waiting ahead of a caller's own.
@@ -804,7 +804,8 @@ impl Broker {
                             operation,
                             reply,
                         } => {
-                            let _ = reply.send(proposer.native_subscription_rules(scope, operation));
+                            let _ =
+                                reply.send(proposer.native_subscription_rules(scope, operation));
                         }
                         Request::AdminGet {
                             namespace,

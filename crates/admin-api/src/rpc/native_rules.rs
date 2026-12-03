@@ -38,8 +38,13 @@ struct Target {
 impl Target {
     fn new(namespace: NamespaceName, scope: wire::RuleScope) -> Result<Self, Error> {
         let topic = EntityPath::new(scope.topic).map_err(|_| Error::Invalid)?;
+        if topic.is_dead_letter_queue() || topic.is_subscription() || topic.is_management() {
+            return Err(Error::Invalid);
+        }
         let subscription = SubscriptionName::new(scope.subscription).map_err(|_| Error::Invalid)?;
-        let path = topic.subscription(&subscription).map_err(|_| Error::Invalid)?;
+        let path = topic
+            .subscription(&subscription)
+            .map_err(|_| Error::Invalid)?;
         if scope.expected_generation == Some(0) {
             return Err(Error::Invalid);
         }
@@ -74,11 +79,17 @@ impl Target {
             .map(u64::from_be_bytes)
             .filter(|generation| *generation != 0)
             .ok_or(Error::Invalid)?;
-        if self.scope.expected_generation.is_some_and(|value| value != generation) {
+        if self
+            .scope
+            .expected_generation
+            .is_some_and(|value| value != generation)
+        {
             return Err(Error::Invalid);
         }
         let prefix = self.cursor_prefix(generation);
-        let name = cursor.strip_prefix(prefix.as_slice()).ok_or(Error::Invalid)?;
+        let name = cursor
+            .strip_prefix(prefix.as_slice())
+            .ok_or(Error::Invalid)?;
         let name = std::str::from_utf8(name).map_err(|_| Error::Invalid)?;
         let after = RuleName::new(name).map_err(|_| Error::Invalid)?;
         if name != after.as_str() {
@@ -100,8 +111,8 @@ where
 {
     fn rule_target(&self, scope: Option<wire::RuleScope>) -> Result<Target, Status> {
         let requested = scope.ok_or_else(|| status(Error::Invalid))?;
-        let namespace = NamespaceName::new(requested.namespace.as_str())
-            .map_err(|_| status(Error::Invalid))?;
+        let namespace =
+            NamespaceName::new(requested.namespace.as_str()).map_err(|_| status(Error::Invalid))?;
         if &namespace != self.service.namespace() {
             return Err(denied());
         }
@@ -142,9 +153,18 @@ where
         let filter = conversion::filter(body.filter).map_err(status)?;
         let action = body.sql_action.map(domain::SqlRuleAction::new);
         let reply = self
-            .submit_rule(target.scope, Operation::Create { name, filter: Box::new(filter), action })
+            .submit_rule(
+                target.scope,
+                Operation::Create {
+                    name,
+                    filter: Box::new(filter),
+                    action,
+                },
+            )
             .await?;
-        Ok(Response::new(wire::RuleMutation { generation: reply.generation }))
+        Ok(Response::new(wire::RuleMutation {
+            generation: reply.generation,
+        }))
     }
 
     async fn get_rule(
@@ -154,9 +174,16 @@ where
         self.authorize(request.metadata())?;
         let body = request.into_inner();
         let target = self.rule_target(body.scope)?;
-        let reply = self.submit_rule(target.scope, Operation::Get(rule_name(body.name)?)).await?;
-        let [rule] = reply.rules.try_into().map_err(|_| status(Error::Internal))?;
-        Ok(Response::new(conversion::definition(rule, reply.generation).map_err(status)?))
+        let reply = self
+            .submit_rule(target.scope, Operation::Get(rule_name(body.name)?))
+            .await?;
+        let [rule] = reply
+            .rules
+            .try_into()
+            .map_err(|_| status(Error::Internal))?;
+        Ok(Response::new(
+            conversion::definition(rule, reply.generation).map_err(status)?,
+        ))
     }
 
     async fn list_rules(
@@ -169,11 +196,20 @@ where
         if !(1..=MAX_RULE_PAGE).contains(&body.page_size) {
             return Err(status(Error::Invalid));
         }
-        let after = body.continuation.as_deref().map(|cursor| target.use_cursor(cursor))
-            .transpose().map_err(status)?;
+        let after = body
+            .continuation
+            .as_deref()
+            .map(|cursor| target.use_cursor(cursor))
+            .transpose()
+            .map_err(status)?;
         let limit = body.page_size as usize;
-        let reply = self.submit_rule(target.scope.clone(), Operation::List { after, limit }).await?;
-        let mut page = wire::ListRulesResponse { generation: reply.generation, ..Default::default() };
+        let reply = self
+            .submit_rule(target.scope.clone(), Operation::List { after, limit })
+            .await?;
+        let mut page = wire::ListRulesResponse {
+            generation: reply.generation,
+            ..Default::default()
+        };
         let mut bytes = page.encoded_len();
         let mut last = None;
         for rule in reply.rules {
@@ -202,7 +238,11 @@ where
         self.authorize(request.metadata())?;
         let body = request.into_inner();
         let target = self.rule_target(body.scope)?;
-        let reply = self.submit_rule(target.scope, Operation::Delete(rule_name(body.name)?)).await?;
-        Ok(Response::new(wire::RuleMutation { generation: reply.generation }))
+        let reply = self
+            .submit_rule(target.scope, Operation::Delete(rule_name(body.name)?))
+            .await?;
+        Ok(Response::new(wire::RuleMutation {
+            generation: reply.generation,
+        }))
     }
 }
