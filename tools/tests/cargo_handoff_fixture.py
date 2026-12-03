@@ -186,9 +186,12 @@ def write_phase(root, identity, value, previous=None, age_all=False):
 def prepare(root, identity, value):
     (root / "api/src").mkdir(parents=True)
     (root / "consumer/src").mkdir(parents=True)
+    (root / ".cargo").mkdir()
+    repository = Path(__file__).resolve().parents[2]
+    for name in ("rust-toolchain.toml", ".cargo/config.toml"):
+        (root / name).write_bytes((repository / name).read_bytes())
     (root / "consumer/tests").mkdir()
     (root / "Cargo.toml").write_text('[workspace]\nresolver="3"\nmembers=["api","consumer"]\n')
-    (root / "rust-toolchain.toml").write_text('[toolchain]\nchannel="1.97.1"\nprofile="minimal"\n')
     (root / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "fixture-api"\nversion = "0.1.0"\n\n[[package]]\nname = "fixture-consumer"\nversion = "0.1.0"\ndependencies = ["fixture-api"]\n')
     (root / "api/Cargo.toml").write_text('[package]\nname="fixture-api"\nversion="0.1.0"\nedition="2024"\n[lib]\ndoctest=false\n')
     (root / "consumer/Cargo.toml").write_text('[package]\nname="fixture-consumer"\nversion="0.1.0"\nedition="2024"\n[lib]\ndoctest=false\n[dependencies]\nfixture-api={path="../api"}\n')
