@@ -2,10 +2,10 @@
 
 use std::path::Path;
 
-use crate::{FjallStore, StateStore, StorageError, StoreSnapshot};
+use crate::{FjallStore, Key, StateStore, StorageError, StoreSnapshot, Value, WriteBatch};
 
 /// Owns a fresh-only format-5 directory. This boundary does not expose a
-/// `StateStore`, ordinary writer, recovery adapter, or mutable raw handle.
+/// `StateStore`, ordinary writer, recovery adapter, or raw Fjall handle.
 #[derive(Debug)]
 pub struct TopicChargeFjallStore {
     inner: FjallStore,
@@ -31,14 +31,43 @@ impl TopicChargeFjallStore {
     pub fn snapshot(&self) -> Result<StoreSnapshot, StorageError> {
         self.inner.snapshot()
     }
+
+    pub fn get(&self, key: &[u8]) -> Result<Option<Value>, StorageError> {
+        self.inner.get(key)
+    }
+
+    pub fn scan_from(
+        &self,
+        prefix: &[u8],
+        start: &[u8],
+        limit: usize,
+    ) -> Result<Vec<(Key, Value)>, StorageError> {
+        self.inner.scan_from(prefix, start, limit)
+    }
+
+    /// Commits the explicit owner's fully validated domain and ledger batch.
+    /// The caller owns validation of both, and retires on an ambiguous write.
+    pub fn apply_accounting_batch(&mut self, batch: WriteBatch) -> Result<(), StorageError> {
+        for mutation in batch.mutations() {
+            let key = match mutation {
+                crate::Mutation::Put { key, .. } | crate::Mutation::Delete { key } => key,
+            };
+            if matches!(key.first(), Some(0x00..=0x11 | 0x15..=0x16)) {
+                continue;
+            }
+            return Err(StorageError::CorruptMetadata {
+                detail: "record is outside the topic accounting writer format".into(),
+            });
+        }
+        self.inner.apply(batch)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        ACTIVE_STORE_FORMAT, CONSENSUS_STORE_FORMAT, ConsensusFjallStore,
-        TOPIC_CHARGE_STORE_FORMAT, WriteBatch,
+        ACTIVE_STORE_FORMAT, CONSENSUS_STORE_FORMAT, ConsensusFjallStore, TOPIC_CHARGE_STORE_FORMAT,
     };
 
     #[test]

@@ -1,6 +1,6 @@
 # Isolated topic accounting records
 
-The standalone topic-accounting format identifies the physical encoded
+The standalone topic-accounting format tracks the physical encoded
 message and index bytes of parent schedules and subscription copies. It does
 not count its own ledger rows or promise a limit on Fjall, journal, or disk
 usage. It neither reserves future space nor admits public finite topics.
@@ -40,5 +40,21 @@ indexed, consensus and protected index records are refused. Ordinary
 format 3, consensus format 4 and the protected application marker
 `53 59 45 05` are independent profiles; none is converted or adopted.
 Generic domain snapshot and indexed/replay readers refuse the new tags.
-There is no ordinary `StateStore` handle or live mutation path on the
-format opener.
+There is no ordinary `StateStore` handle on the format opener.
+
+## Explicit writer
+
+`TopicLedger` starts on an empty Memory or isolated format-5 Fjall store.
+It creates and accounts for one non-finite topic and its subscriptions,
+using the same planner as ordinary commands. The prepared batch identifies
+the affected schedule, backing or DLQ rows. The ledger measures exact
+before and final primary/index rows, verifies the stored charge and generation,
+and commits the domain and ledger changes in one batch. This measures actual
+copies and indexes, including session-ready keys and SQL action overlays;
+unmatched or suppressed siblings produce no charge. Session grants/state
+and duplicate history are not charged message indexes.
+
+The writer cannot adopt an existing image or retire an entity. The
+format opener can inspect exact persisted bytes; resumable accounting
+ownership and bounded retirement require the next increment. Generic
+snapshot, indexed and replay recovery remain closed.

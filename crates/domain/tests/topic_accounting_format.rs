@@ -1,7 +1,8 @@
 use std::num::NonZeroU64;
 
 use domain::{
-    EntityPath, IndexedApplyError, IndexedWriter, NamespaceName, SequenceNumber, SubscriptionName,
+    EntityPath, IndexedApplyError, IndexedWriter, NamespaceName, SequenceNumber, SessionId,
+    SubscriptionName, Timestamp, keys,
     snapshot_validation::{SnapshotCatalogError, validate_catalog},
     topic_accounting::{
         ChargeId, ChargeLocation, TopicAccountingError as Error, TopicCharge, TopicOwner,
@@ -190,4 +191,51 @@ fn generic_indexed_and_snapshot_openers_refuse_topic_records_without_writing() {
         );
         assert_eq!(store.snapshot().unwrap(), before);
     }
+}
+
+#[test]
+fn encoded_physical_rows_charge_the_exact_copy_and_ignore_session_state() {
+    let owner = owner(1);
+    let namespace = NamespaceName::new("tenant").unwrap();
+    let topic = EntityPath::new("orders").unwrap();
+    let child = SubscriptionName::new("west").unwrap();
+    let backing = topic.subscription(&child).unwrap();
+    let shadow = backing.dead_letter_queue().unwrap();
+    let seq = SequenceNumber::new(42);
+    let session = SessionId::new("group-a").unwrap();
+
+    let ready = keys::session_ready(&namespace, &backing, &session, seq);
+    let row = owner.physical_charge_row(&ready, &[]).unwrap().unwrap();
+    assert_eq!(
+        row.id,
+        charge_id(ChargeLocation::Subscription(child.clone()))
+    );
+    assert_eq!(row.bytes, ready.len() as u64);
+
+    let dlq_message = keys::message(&namespace, &shadow, seq);
+    let value = vec![0; 71];
+    let row = owner
+        .physical_charge_row(&dlq_message, &value)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.id, charge_id(ChargeLocation::DeadLetter(child)));
+    assert_eq!(row.bytes, (dlq_message.len() + value.len()) as u64);
+
+    let scheduled = keys::scheduled(&namespace, &topic, Timestamp::from_millis(2), seq);
+    let row = owner.physical_charge_row(&scheduled, &[]).unwrap().unwrap();
+    assert_eq!(row.id, charge_id(ChargeLocation::Scheduled));
+    assert_eq!(row.bytes, scheduled.len() as u64);
+    assert_eq!(
+        owner.physical_charge_row(&ready, b"not empty"),
+        Err(Error::CorruptRecord)
+    );
+    assert_eq!(
+        owner.physical_charge_row(&keys::session(&namespace, &backing, &session), &value),
+        Ok(None)
+    );
+    let neighbor = EntityPath::new("orders-other/subscriptions/west").unwrap();
+    assert_eq!(
+        owner.physical_charge_row(&keys::message(&namespace, &neighbor, seq), &value),
+        Ok(None)
+    );
 }
