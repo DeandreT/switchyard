@@ -28,7 +28,9 @@ use thiserror::Error;
 
 pub use crate::{
     admin::{AdminError, AdminService},
-    admin_listener::{AdminListenerService, AdminRetirement, AdminTlsConfig},
+    admin_listener::{
+        AdminListenerService, AdminRetirement, AdminTlsConfig, classify as classify_admin_error,
+    },
     broker::{Broker, BrokerHandle, SubmitError},
     clock::{Clock, ManualClock, SystemClock},
     proposer::{DEFAULT_MAX_CLOCK_REGRESSION_MILLIS, LocalProposer, ProposeError},

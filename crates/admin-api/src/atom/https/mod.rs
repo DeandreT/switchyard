@@ -1,5 +1,5 @@
-//! Server-owned TLS/HTTP/1 boundary. Only the installed ordinary subscription
-//! definition Get adapter is supported; no mutation/rule/runtime routes.
+//! Server-owned TLS/HTTP/1 boundary. Operations require an installed handler;
+//! defaults are closed, including collections, runtime, and rules.
 mod listener;
 mod route;
 pub use listener::{HttpsListener, Retirement};
@@ -34,6 +34,8 @@ pub enum Refusal {
     Unauthenticated,
     Forbidden,
     Invalid,
+    NotFound,
+    AlreadyExists,
     Unsupported,
     RuntimeUnavailable,
     Encoding,
@@ -51,6 +53,8 @@ impl Refusal {
             Self::Unauthenticated => StatusCode::UNAUTHORIZED,
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::Invalid | Self::RuntimeUnavailable => StatusCode::BAD_REQUEST,
+            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::AlreadyExists => StatusCode::CONFLICT,
             Self::Unsupported => StatusCode::NOT_IMPLEMENTED,
             Self::Encoding => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -66,6 +70,8 @@ impl Refusal {
             Self::Unauthenticated => b"valid bearer credential required",
             Self::Forbidden => b"management permission required",
             Self::Invalid => b"unsupported Atom input",
+            Self::NotFound => b"entity definition not found",
+            Self::AlreadyExists => b"entity definition already exists",
             Self::Unsupported => b"Atom adapters unavailable",
             Self::RuntimeUnavailable => b"runtime profile unavailable",
             Self::Encoding => b"unsupported body encoding",
@@ -253,6 +259,8 @@ pub struct AuthorizedHead {
     scope: ResourceScope,
     method: Method,
     profile: Profile,
+    queue_replace: bool,
+    reply_bytes: usize,
 }
 impl AuthorizedHead {
     pub fn namespace(&self) -> &NamespaceName {
@@ -269,6 +277,12 @@ impl AuthorizedHead {
     }
     pub fn profile(&self) -> Profile {
         self.profile
+    }
+    pub(super) fn queue_replace(&self) -> bool {
+        self.queue_replace
+    }
+    pub(super) fn reply_bytes(&self) -> usize {
+        self.reply_bytes
     }
 }
 pub struct AuthorizedRequest {
@@ -307,8 +321,11 @@ impl Reply {
         }
     }
     pub(super) fn atom_entry(bytes: Vec<u8>) -> Self {
+        Self::definition(StatusCode::OK, bytes)
+    }
+    pub(super) fn definition(status: StatusCode, bytes: Vec<u8>) -> Self {
         Self {
-            status: StatusCode::OK,
+            status,
             bytes,
             media: ReplyMedia::Atom,
         }
@@ -431,7 +448,28 @@ impl Boundary {
             return Err(Refusal::Unauthenticated);
         }
         // Profile decisions (and every trusted handler callback) follow auth.
-        let profile = route::profile(&parts.uri, &address)?;
+        let profile = route::profile(&parts.uri, &address, &parts.method)?;
+        let queue_replace = if profile == Profile::DefinitionWrite {
+            if [
+                "if-none-match",
+                "if-unmodified-since",
+                "servicebus-supplementaryauthorization",
+                "servicebus-dlq-supplementaryauthorization",
+            ]
+            .into_iter()
+            .any(|name| parts.headers.contains_key(name))
+            {
+                return Err(Refusal::Invalid);
+            }
+            let mut condition = parts.headers.get_all(header::IF_MATCH).iter();
+            match (condition.next(), condition.next()) {
+                (None, _) => false,
+                (Some(value), None) if value.as_bytes() == b"*" => true,
+                _ => return Err(Refusal::Invalid),
+            }
+        } else {
+            false
+        };
         Ok(AuthorizedHead {
             #[cfg(feature = "workload-tls")]
             connection: self.connection.clone(),
@@ -440,6 +478,8 @@ impl Boundary {
             scope,
             method: parts.method.clone(),
             profile,
+            queue_replace,
+            reply_bytes: self.config.limits.reply_bytes,
         })
     }
 

@@ -2,7 +2,7 @@
 use super::Refusal;
 use auth::ResourceScope;
 use domain::{EntityPath, SubscriptionName};
-use hyper::Uri;
+use hyper::{Method, Uri};
 use percent_encoding::percent_decode_str;
 use std::collections::BTreeMap;
 
@@ -35,6 +35,7 @@ impl Address {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Profile {
     DefinitionSingleton,
+    DefinitionWrite,
     RuntimeUnavailable,
     Unsupported,
 }
@@ -100,7 +101,7 @@ fn ordinary(value: String) -> Result<EntityPath, Refusal> {
     Ok(path)
 }
 
-pub(super) fn profile(uri: &Uri, address: &Address) -> Result<Profile, Refusal> {
+pub(super) fn profile(uri: &Uri, address: &Address, method: &Method) -> Result<Profile, Refusal> {
     let mut values = BTreeMap::new();
     let query = uri.query().ok_or(Refusal::Invalid)?;
     if query.len() > 2048 {
@@ -149,6 +150,9 @@ pub(super) fn profile(uri: &Uri, address: &Address) -> Result<Profile, Refusal> 
     }
     if matches!(address, Address::Unsupported) {
         return Ok(Profile::Unsupported);
+    }
+    if method == Method::PUT && matches!(address, Address::Entity(_)) && values.len() == 1 {
+        return Ok(Profile::DefinitionWrite);
     }
     if collection || values.get("enrich").map(String::as_str) != Some("False") {
         return Ok(Profile::RuntimeUnavailable);
