@@ -300,6 +300,48 @@ pub enum CommandKind {
         filter: RuleFilter,
         action: crate::SqlRuleAction,
     },
+    /// Settlement or message-lock renewal under the grant that acquired the
+    /// delivery. Persistence uses the private V13 proposal codec.
+    #[serde(skip)]
+    SessionDelivery(SessionDelivery),
+}
+
+/// A delivery operation and its original session grant. Only existing
+/// settlement and message-renewal operations may be guarded this way.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionDelivery {
+    hold: SessionHold,
+    operation: Box<CommandKind>,
+}
+
+impl SessionDelivery {
+    pub fn new(hold: SessionHold, operation: CommandKind) -> Option<Self> {
+        if !matches!(
+            operation,
+            CommandKind::Complete { .. }
+                | CommandKind::Abandon { .. }
+                | CommandKind::AbandonWithPatch { .. }
+                | CommandKind::Defer { .. }
+                | CommandKind::DeferWithPatch { .. }
+                | CommandKind::DeadLetter { .. }
+                | CommandKind::DeadLetterWithPatch { .. }
+                | CommandKind::RenewLock { .. }
+        ) {
+            return None;
+        }
+        Some(Self {
+            hold,
+            operation: Box::new(operation),
+        })
+    }
+
+    pub fn hold(&self) -> &SessionHold {
+        &self.hold
+    }
+
+    pub fn operation(&self) -> &CommandKind {
+        &self.operation
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

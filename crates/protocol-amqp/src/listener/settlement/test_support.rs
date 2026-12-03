@@ -53,6 +53,19 @@ use crate::management::ConnectionManagement;
 use crate::{Broker, BrokerRejection};
 
 pub(super) use crate::test_deadline::WAIT;
+
+/// Observe completion without dropping the original command (and grant) from
+/// the fixture's evidence.
+pub(super) fn delivery_operation(kind: &CommandKind) -> &CommandKind {
+    match kind {
+        CommandKind::SessionDelivery(delivery) => delivery.operation(),
+        kind => kind,
+    }
+}
+
+pub(super) fn is_complete(kind: &CommandKind) -> bool {
+    matches!(delivery_operation(kind), CommandKind::Complete { .. })
+}
 // Binding is an additional asynchronous owner round trip before acceptance.
 // Drive the original until the named store frontier, not just its first Pending.
 pub(super) async fn drive_to_gate<F: Future + ?Sized>(future: Pin<&mut F>, gate: &CommitGate) {
@@ -286,9 +299,7 @@ impl Broker for ActualBroker {
             kind: kind.clone(),
             returned: false,
         });
-        if matches!(kind, CommandKind::Complete { .. })
-            && self.panic_complete.load(Ordering::SeqCst)
-        {
+        if is_complete(&kind) && self.panic_complete.load(Ordering::SeqCst) {
             panic!("older-settlement-failure");
         }
         let result = self.handle.submit_bound(binding, kind.clone()).await;
@@ -317,9 +328,7 @@ impl Broker for ActualBroker {
             kind: kind.clone(),
             returned: false,
         });
-        if matches!(kind, CommandKind::Complete { .. })
-            && self.panic_complete.load(Ordering::SeqCst)
-        {
+        if is_complete(&kind) && self.panic_complete.load(Ordering::SeqCst) {
             panic!("older-settlement-failure");
         }
         let result = self.handle.submit(namespace, entity, kind.clone()).await;
@@ -531,9 +540,7 @@ impl Actor {
             .lock()
             .unwrap()
             .iter()
-            .filter(|submission| {
-                !submission.returned && matches!(submission.kind, CommandKind::Complete { .. })
-            })
+            .filter(|submission| !submission.returned && is_complete(&submission.kind))
             .count()
     }
 

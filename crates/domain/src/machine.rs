@@ -182,7 +182,11 @@ impl<S: StateStore> StateMachine<S> {
         }
 
         let mut batch = WriteBatch::default();
-        let outcome = match &command.kind {
+        let operation = match &command.kind {
+            CommandKind::SessionDelivery(delivery) => delivery.operation(),
+            kind => kind,
+        };
+        let outcome = match operation {
             CommandKind::CreateQueue { config } => {
                 self.create_queue(command, *config, &mut batch)?
             }
@@ -424,6 +428,9 @@ impl<S: StateStore> StateMachine<S> {
             }
             CommandKind::UpdateSubscription { name, update } => {
                 self.update_subscription(command, name, *update, &mut batch)?
+            }
+            CommandKind::SessionDelivery(_) => {
+                unreachable!("delivery operation is already unwrapped")
             }
         };
 
@@ -1267,6 +1274,13 @@ impl<S: StateStore> StateMachine<S> {
         sequence: SequenceNumber,
         lock_token: LockToken,
     ) -> Result<(MessageRecord, Timestamp, DeliveryOrigin), BrokerError> {
+        let session = if let CommandKind::SessionDelivery(delivery) = &command.kind {
+            require_session_agreement(&self.load_config(command)?, true)?;
+            self.held_session(command, delivery.hold())?;
+            Some(delivery.hold())
+        } else {
+            None
+        };
         let record = self.load_message(command, sequence)?;
         match record.state {
             MessageState::Locked {
@@ -1281,6 +1295,13 @@ impl<S: StateStore> StateMachine<S> {
                     return Err(BrokerError::LockExpired {
                         sequence,
                         locked_until,
+                    });
+                }
+                if let Some(hold) = session
+                    && record.session_id.as_ref() != Some(&hold.session_id)
+                {
+                    return Err(BrokerError::SessionLockNotHeld {
+                        session_id: hold.session_id.clone(),
                     });
                 }
                 Ok((record, locked_until, origin))

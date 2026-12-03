@@ -392,14 +392,13 @@ pub(super) async fn serve_receiving_entry<B: Broker>(
             Err(error) => break 'pump PumpExit::Engine(error),
         }
         if let Some(lock) = staged_lock {
-            let completed = settlement_context.authority
-                .submit(
-                    &broker,
-                    namespace.clone(),
-                    entity.clone(),
-                    CommandKind::Complete { sequence: delivery.sequence, lock_token: lock.token },
-                )
-                .await;
+            let completed = crate::broker::submit_delivery(
+                &broker,
+                settlement_context.authority.binding(),
+                CommandKind::Complete { sequence: delivery.sequence, lock_token: lock.token },
+                session.as_ref(),
+            )
+            .await;
             match completed {
                 Ok(CommandOutcome::Completed) => {}
                 Ok(other) => {
@@ -413,7 +412,14 @@ pub(super) async fn serve_receiving_entry<B: Broker>(
         let lock_token = delivery.lock.map(|lock| lock.token);
         *transfer_registration = if let Some(lock) = delivery.lock {
             let registration = management
-                .register_delivery(&link_name, entity.clone(), delivery.sequence, lock.token, settlement_context.authority.clone())
+                .register_received_delivery(
+                    &link_name,
+                    entity.clone(),
+                    delivery.sequence,
+                    lock.token,
+                    settlement_context.authority.binding(),
+                    session.clone(),
+                )
                 .await;
             registered_deliveries.push(registration.clone());
             Some(registration)
@@ -691,11 +697,10 @@ async fn settle_started_delivery<B: Broker>(
 ) -> Result<(), SettlementFailure> {
     let SettlementContext {
         authority,
-        namespace,
-        entity,
         broker,
         authorization,
         management,
+        ..
     } = context;
     tokio::pin!(pending);
     // Observe an already-ready disposition even when retirement is sticky;
@@ -760,7 +765,16 @@ async fn settle_started_delivery<B: Broker>(
     // Service Bus treats the second-mode confirmation as the result of the
     // durable broker operation, not as an echo of the requested disposition.
     // A polled submission may already be queued, so retirement cannot cancel it.
-    match authority.submit(&broker, namespace, entity, kind).await {
+    match crate::broker::submit_delivery(
+        &broker,
+        authority.binding(),
+        kind,
+        registration
+            .as_ref()
+            .and_then(DeliveryRegistration::session),
+    )
+    .await
+    {
         Ok(outcome) if expected.matches(&outcome) => {
             confirm_if_needed(
                 confirmation,

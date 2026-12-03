@@ -326,7 +326,7 @@ a zero-credit drain completion can answer the echo in the same frame.
 | Behavior | Current contract |
 | --- | --- |
 | Session ID on ordinary queue | Refused (Azure ignores it); only session queues promise FIFO. |
-| Session settlement | Live message token/deadline suffice after session-lock loss; Azure also requires session ownership. |
+| Session settlement | Native AMQP delivery settlement and `$management` disposition/message-lock renewal require both the live message lock and the original session grant. Releasing, expiring or replacing the grant leaves the independent message lock in place until its own deadline. |
 | Next session | At most 32 candidates; all held returns unavailable/retry, not a full walk. |
 | Lock tokens | Message and session holds share the selected queue's token counter. MAX-1 is the last fresh token; MAX refuses new holds with nonretryable `LockTokenExhausted` (`amqp:resource-limit-exceeded`, management 403). Empty/no-selection and receive-delete operations need no token; named empty session acquisition does. Existing holds and expiry remain usable. |
 | TTL | Queues and subscriptions carry `dead_lettering_on_message_expiration`, defaulting on (Azure defaults off). On, expiry dead-letters as `TTLExpiredException`; off, it deletes the message and its indexes with no DLQ copy. Either applies on sweep, receive, abandon, lock expiry, deferred retrieval and activated schedules; delivery-count and application dead-lettering are unaffected. The setting is domain-only: administration and AMQP still create entities with the default. Expiry outcomes count deletions separately from DLQ copies, and the timer treats both as work for its paging and idle checks. Live locks remain settleable until expiry. |
@@ -386,8 +386,16 @@ their lock capabilities, including the SDK path without an associated data link.
 Both stages of a measured receive-delete use that same binding. Management
 message renewal and every disposition/property patch use the selected original
 ordinary or deferred delivery authority, not the request-link binding. Alias
-refresh and removal require the same entity, sequence and binding; conditional
+refresh and removal require the same entity, sequence, binding and grant; conditional
 registry updates also retain their registration identity and monotonic deadline.
+Session deliveries additionally retain their original session ID and token,
+including the two stages of a measured receive-delete. The state machine checks
+that grant at the command's stamped time and verifies that the message belongs to
+the held session before writing. Renewing the same session grant keeps its token;
+a replacement grant or receiver link cannot upgrade an earlier delivery. A failed
+grant check leaves the message, indexes and applied Clock unchanged. Existing
+trusted lock-only commands and ordinary queue and DLQ delivery paths keep their
+previous authority contract.
 Session state get/set, session-lock renewal and optional session Peek/deferred
 receive use the selected registration's original binding and exact full hold.
 Replacing a link or registry row cannot change an already-selected operation.
@@ -495,8 +503,11 @@ V1/V6 actionless creation envelope with exact UTF-8 action source. Only those
 nested versions are accepted, so nesting cannot recurse. Bound action intent
 requires the exact subscription target/owner and a nonzero retained generation.
 Invalid action source survives capture for deterministic admission refusal.
-New readers accept exactly V1 through V10; older
-readers refuse unsupported proposal versions. AMQP ingress sends every message as V9:
+Session-delivery settlement and renewal use V13: an exact bound V1 or V4
+delivery operation plus the original session ID and token. The general decoder
+accepts V1 through V10 and V13. Existing bytes and recorded state stay unchanged;
+older readers refuse V13. Rollback requires compatible readers or a coherent
+pre-feature journal/checkpoint image. AMQP ingress sends every message as V9:
 a transfer as `SendContent`, and a
 Service Bus batch or scheduled-message request as `SendContentBatch` with each child's
 original bytes. Nothing new emits V1 sends; historical V1 sends still decode and replay

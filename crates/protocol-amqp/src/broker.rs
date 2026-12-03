@@ -7,7 +7,10 @@
 
 use std::future::Future;
 
-use domain::{BrokerError, CommandKind, CommandOutcome, EntityBinding, EntityPath, NamespaceName};
+use domain::{
+    BrokerError, CommandKind, CommandOutcome, EntityBinding, EntityPath, NamespaceName,
+    SessionDelivery, SessionHold,
+};
 
 /// Why a command did not produce an outcome.
 ///
@@ -104,6 +107,23 @@ pub trait Broker: Clone + Send + Sync + 'static {
         namespace: &NamespaceName,
         entity: &EntityPath,
     ) -> impl Future<Output = ()> + Send;
+}
+
+/// A session delivery keeps the grant that acquired its message lock.
+pub(crate) async fn submit_delivery<B: Broker>(
+    broker: &B,
+    binding: &EntityBinding,
+    kind: CommandKind,
+    session: Option<&SessionHold>,
+) -> Result<CommandOutcome, BrokerRejection> {
+    let kind = match session {
+        Some(hold) => CommandKind::SessionDelivery(
+            SessionDelivery::new(hold.clone(), kind)
+                .ok_or_else(|| BrokerRejection::Unavailable("invalid delivery operation".into()))?,
+        ),
+        None => kind,
+    };
+    broker.submit_bound(binding.clone(), kind).await
 }
 
 /// Authority carried by a receiving link and its retained delivery capabilities.
