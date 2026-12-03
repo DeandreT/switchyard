@@ -339,8 +339,10 @@ async fn run_primary(
 // Diagnostic only; requests still wait for quorum through the normal router.
 async fn observe_primary(replica: &PrimaryReplica, local: u64) -> std::convert::Infallible {
     let trace = enabled!(Level::DEBUG);
+    let trace_apply = enabled!(target: "switchyard_local_restart", Level::DEBUG);
     let mut observed = false;
     let mut prior = None;
+    let mut applied = None;
     loop {
         let status = replica.driver_status();
         let epoch = (status.term, status.role, status.leader_id);
@@ -356,6 +358,10 @@ async fn observe_primary(replica: &PrimaryReplica, local: u64) -> std::convert::
             );
             prior = Some(epoch);
         }
+        if trace_apply && applied != Some(status.applied) {
+            debug!(target: "switchyard_local_restart", local, applied = status.applied, "local replicated apply advanced");
+            applied = Some(status.applied);
+        }
         if !observed && status.leader_id != 0 && status.applied != 0 {
             info!(
                 local,
@@ -363,7 +369,7 @@ async fn observe_primary(replica: &PrimaryReplica, local: u64) -> std::convert::
                 leader = status.leader_id,
                 "local replica observed primary"
             );
-            if !trace {
+            if !trace && !trace_apply {
                 break;
             }
             observed = true;
