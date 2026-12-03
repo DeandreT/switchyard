@@ -193,7 +193,15 @@ pub(super) fn begin<S: StateStore, C: Clock>(
     proposer: &LocalProposer<S, C>,
     binding: EntityBinding,
 ) -> Result<RetirementStart, RetirementError> {
-    match proposer.propose_bound(&binding, CommandKind::BeginEntityRetirement)? {
+    let outcome = proposer.propose_bound(&binding, CommandKind::BeginEntityRetirement)?;
+    start_result(binding, outcome)
+}
+
+pub(super) fn start_result(
+    binding: EntityBinding,
+    outcome: CommandOutcome,
+) -> Result<RetirementStart, RetirementError> {
+    match outcome {
         CommandOutcome::EntityRetirementStarted { .. } => {
             Ok(RetirementStart::Hidden(RetirementReceipt(binding)))
         }
@@ -221,12 +229,50 @@ pub(super) fn status<S: StateStore, C: Clock>(
     )
 }
 
-pub(super) fn page<S: StateStore, C: Clock>(
-    proposer: &LocalProposer<S, C>,
+pub(super) trait RetirementOwner {
+    fn next_retirement(
+        &self,
+        namespace: &NamespaceName,
+        after: Option<&RetirementCursor>,
+    ) -> Result<Option<RetirementCursor>, ProposeError>;
+    fn continue_retirement(
+        &mut self,
+        namespace: &NamespaceName,
+        owner: &EntityPath,
+    ) -> Result<CommandOutcome, ProposeError>;
+}
+
+impl<S: StateStore, C: Clock> RetirementOwner for &LocalProposer<S, C> {
+    fn next_retirement(
+        &self,
+        namespace: &NamespaceName,
+        after: Option<&RetirementCursor>,
+    ) -> Result<Option<RetirementCursor>, ProposeError> {
+        Ok(self.machine().next_retirement(namespace, after)?)
+    }
+
+    fn continue_retirement(
+        &mut self,
+        namespace: &NamespaceName,
+        owner: &EntityPath,
+    ) -> Result<CommandOutcome, ProposeError> {
+        let generation = self
+            .machine()
+            .retirement_generation(namespace, owner)?
+            .ok_or(BrokerError::EntityMetadataCorrupt)?;
+        self.propose(
+            namespace,
+            owner,
+            CommandKind::ContinueEntityRetirement { generation },
+        )
+    }
+}
+
+pub(super) fn page(
+    mut proposer: impl RetirementOwner,
     namespace: &NamespaceName,
     scan: &mut CleanupScan,
 ) -> Result<bool, RetirementError> {
-    let machine = proposer.machine();
     if scan.revisit.is_none()
         && scan.forward_jobs == FORWARD_JOBS_PER_REVISIT
         && let CleanupPosition::After(end) = &scan.forward
@@ -259,11 +305,11 @@ pub(super) fn page<S: StateStore, C: Clock>(
                 CleanupPosition::After(cursor) => Some(cursor),
                 _ => None,
             };
-            let next = match machine.next_retirement(namespace, after) {
+            let next = match proposer.next_retirement(namespace, after) {
                 Ok(next) => next,
                 Err(error) => {
                     *position = previous;
-                    return Err(ProposeError::from(error).into());
+                    return Err(error.into());
                 }
             };
             if let Some(end) = end
@@ -290,15 +336,7 @@ pub(super) fn page<S: StateStore, C: Clock>(
     };
     let progress = (|| {
         let owner = cursor.owner().map_err(ProposeError::from)?;
-        let generation = machine
-            .retirement_generation(namespace, &owner)
-            .map_err(ProposeError::from)?
-            .ok_or(ProposeError::Broker(BrokerError::EntityMetadataCorrupt))?;
-        match proposer.propose(
-            namespace,
-            &owner,
-            CommandKind::ContinueEntityRetirement { generation },
-        )? {
+        match proposer.continue_retirement(namespace, &owner)? {
             CommandOutcome::EntityRetirementProgress { complete, .. } => Ok(complete),
             outcome => Err(unexpected(&outcome)),
         }

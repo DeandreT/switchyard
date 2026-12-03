@@ -15,7 +15,7 @@ use thiserror::Error;
 
 use crate::{
     BoundCommand, BrokerError, Command, CommandKind, CommandOutcome, EntityBinding,
-    EntityBindingKind, EntityPath, NamespaceName, StateMachine, keys,
+    EntityBindingKind, EntityPath, NamespaceName, RetirementCursor, StateMachine, Timestamp, keys,
     machine::{PreparationFailure, decode_catalog_head},
 };
 
@@ -29,6 +29,8 @@ pub enum TopicLedgerError {
     Broker(#[from] BrokerError),
     #[error(transparent)]
     Storage(#[from] StorageError),
+    #[error("topic ledger commit outcome is unknown: {0}")]
+    Commit(StorageError),
     #[error(transparent)]
     Image(#[from] crate::snapshot_validation::SnapshotCompleteStateError),
     #[error("topic accounting requires an empty store")]
@@ -190,6 +192,33 @@ impl TopicLedger {
         self.limit
     }
 
+    pub fn namespace(&self) -> &NamespaceName {
+        &self.owner.namespace
+    }
+
+    pub fn last_applied_time(&self) -> Result<Timestamp, TopicLedgerError> {
+        self.ensure_usable()?;
+        Ok(StateMachine::new(self.store.clone()).last_applied_time()?)
+    }
+
+    pub fn queues_after(
+        &self,
+        after: Option<&(NamespaceName, EntityPath)>,
+        limit: usize,
+    ) -> Result<Vec<(NamespaceName, EntityPath)>, TopicLedgerError> {
+        self.ensure_usable()?;
+        Ok(StateMachine::new(self.store.clone()).queues_after(after, limit)?)
+    }
+
+    pub fn topics_after(
+        &self,
+        after: Option<&(NamespaceName, EntityPath)>,
+        limit: usize,
+    ) -> Result<Vec<(NamespaceName, EntityPath)>, TopicLedgerError> {
+        self.ensure_usable()?;
+        Ok(StateMachine::new(self.store.clone()).topics_after(after, limit)?)
+    }
+
     pub fn usage(&self) -> Result<TopicUsage, TopicLedgerError> {
         self.ensure_usable()?;
         let raw = self
@@ -214,6 +243,12 @@ impl TopicLedger {
         Ok(StateMachine::new(self.store.clone()).bind_entity(&self.owner.namespace, target)?)
     }
 
+    pub fn validate_binding(&self, binding: &EntityBinding) -> Result<(), TopicLedgerError> {
+        self.ensure_usable()?;
+        self.check_target(binding.namespace(), binding.target())?;
+        Ok(StateMachine::new(self.store.clone()).validate_binding(binding)?)
+    }
+
     pub fn apply(&mut self, command: &Command) -> Result<CommandOutcome, TopicLedgerError> {
         self.apply_inner(command, None)
     }
@@ -233,6 +268,14 @@ impl TopicLedger {
         self.check_target(&self.owner.namespace, target)?;
         Ok(StateMachine::new(self.store.clone())
             .retirement_generation(&self.owner.namespace, target)?)
+    }
+
+    pub fn next_retirement(
+        &self,
+        after: Option<&RetirementCursor>,
+    ) -> Result<Option<RetirementCursor>, TopicLedgerError> {
+        self.ensure_usable()?;
+        Ok(StateMachine::new(self.store.clone()).next_retirement(&self.owner.namespace, after)?)
     }
 
     pub fn retirement_complete(&self, binding: &EntityBinding) -> Result<bool, TopicLedgerError> {
@@ -352,7 +395,7 @@ impl TopicLedger {
         };
         self.usable = false;
         let backend = Arc::get_mut(&mut self.store.0).ok_or(TopicLedgerError::Unusable)?;
-        backend.apply(batch)?;
+        backend.apply(batch).map_err(TopicLedgerError::Commit)?;
         if let Some(owner) = recreated {
             self.owner = owner;
         }

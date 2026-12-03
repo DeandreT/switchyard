@@ -135,20 +135,26 @@ impl<S: StateStore, C: Clock> LocalProposer<S, C> {
     fn stamp(&self) -> Result<Timestamp, ProposeError> {
         let now = self.clock.now();
         let last_applied = self.machine.last_applied_time()?;
-        if now >= last_applied {
-            return Ok(now);
-        }
-
-        let regression_millis = last_applied.as_millis() - now.as_millis();
-        if regression_millis > self.max_clock_regression_millis {
-            return Err(ProposeError::ClockWentBackward {
-                last_applied,
-                now,
-                allowed_millis: self.max_clock_regression_millis,
-            });
-        }
-        Ok(last_applied)
+        stamp(now, last_applied, self.max_clock_regression_millis)
     }
+}
+
+pub(crate) fn stamp(
+    now: Timestamp,
+    last_applied: Timestamp,
+    allowed_millis: u64,
+) -> Result<Timestamp, ProposeError> {
+    if now >= last_applied {
+        return Ok(now);
+    }
+    if last_applied.as_millis() - now.as_millis() > allowed_millis {
+        return Err(ProposeError::ClockWentBackward {
+            last_applied,
+            now,
+            allowed_millis,
+        });
+    }
+    Ok(last_applied)
 }
 
 fn transaction_rejection(error: TransactionError) -> protocol_amqp::BrokerRejection {
@@ -177,6 +183,8 @@ pub enum ProposeError {
     /// proposer and the state machine disagree about what it does.
     #[error("command produced an unexpected outcome: {outcome}")]
     UnexpectedOutcome { outcome: String },
+    #[error("local topic mutation outcome is unknown")]
+    LocalTopicOutcomeUnknown,
     #[error(transparent)]
     Broker(#[from] BrokerError),
     #[error(transparent)]

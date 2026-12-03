@@ -45,6 +45,7 @@ mod owner_adapter;
 use owner_adapter::{LocalAdapter, OwnerAdapter};
 #[cfg(feature = "capacity-conservation-test-support")]
 pub(crate) mod capacity_test_adapter;
+mod finite_topic;
 mod replicated_adapter;
 use replicated_adapter::ReplicatedAdapter;
 
@@ -918,9 +919,9 @@ fn protocol_rejection(error: SubmitError) -> protocol_amqp::BrokerRejection {
         SubmitError::Propose(ProposeError::Broker(refused)) => {
             protocol_amqp::BrokerRejection::Refused(refused)
         }
-        SubmitError::Propose(ProposeError::Primary(PrimaryError::Unknown)) => {
-            protocol_amqp::BrokerRejection::MutationOutcomeUnknown
-        }
+        SubmitError::Propose(
+            ProposeError::Primary(PrimaryError::Unknown) | ProposeError::LocalTopicOutcomeUnknown,
+        ) => protocol_amqp::BrokerRejection::MutationOutcomeUnknown,
         SubmitError::Propose(ProposeError::Primary(PrimaryError::Unavailable)) => {
             protocol_amqp::BrokerRejection::QuorumUnavailable
         }
