@@ -33,6 +33,13 @@ struct AdmissionFence(Arc<Shared>);
 type DriverPeer = DriverHandle;
 #[cfg(feature = "consensus-driver-testkit")]
 type DriverPeer = super::testing::Handler;
+
+enum Binding {
+    Ordinary,
+    #[cfg(any(test, feature = "protected-peer-fixture"))]
+    Protected(crate::transport::protected::AdmittedListener),
+}
+
 impl Drop for AdmissionFence {
     fn drop(&mut self) {
         self.0.retire();
@@ -106,6 +113,35 @@ impl<B: ConsensusBackend> ConsensusDriver<B> {
         options: DriverOptions,
         factory: impl FnOnce() -> Result<(ConsensusStore<B>, super::application::Policy), DriverError>,
     ) -> Result<(Self, DriverHandle), DriverError> {
+        Self::bind_driver(identity, local, options, Binding::Ordinary, factory).await
+    }
+
+    #[cfg(any(test, feature = "protected-peer-fixture"))]
+    pub(super) async fn bind_protected(
+        identity: ConsensusIdentity,
+        local: u64,
+        options: DriverOptions,
+        listener: crate::transport::protected::AdmittedListener,
+        store: ConsensusStore<B>,
+        policy: super::application::Policy,
+    ) -> Result<(Self, DriverHandle), DriverError> {
+        Self::bind_driver(
+            identity,
+            local,
+            options,
+            Binding::Protected(listener),
+            || Ok((store, policy)),
+        )
+        .await
+    }
+
+    async fn bind_driver(
+        identity: ConsensusIdentity,
+        local: u64,
+        options: DriverOptions,
+        binding: Binding,
+        factory: impl FnOnce() -> Result<(ConsensusStore<B>, super::application::Policy), DriverError>,
+    ) -> Result<(Self, DriverHandle), DriverError> {
         let codec = options.validate(&identity, local)?;
         let shared = Shared::new(identity.clone(), local, &options);
         let (queue, input) = mpsc::channel(options.max_events);
@@ -119,9 +155,15 @@ impl<B: ConsensusBackend> ConsensusDriver<B> {
         };
         #[cfg(not(feature = "consensus-driver-testkit"))]
         let handler = handle.clone();
-        let (transport, sender) =
-            PeerTransport::bind(identity.clone(), local, options.transport.clone(), handler)
-                .await?;
+        let (transport, sender) = match binding {
+            Binding::Ordinary => {
+                PeerTransport::bind(identity, local, options.transport.clone(), handler).await?
+            }
+            #[cfg(any(test, feature = "protected-peer-fixture"))]
+            Binding::Protected(listener) => {
+                PeerTransport::attach_protected(codec.clone(), listener, handler)
+            }
+        };
         let (store, policy) = factory()?;
         let engine = Engine::new_with_policy(store, options.clone(), codec, policy)?;
         let timer = options.tick_interval.map(|d| {

@@ -121,6 +121,30 @@ This is in-process evidence for the compatibility gate, not authenticated
 production transport, quorum, or automatic reconfiguration. Ordinary TCP
 peers do not negotiate this fixture protocol.
 
+## Non-Serving Protected Raft Over Loopback
+
+The same feature exposes `consensus::driver::application::protected::bind_group`.
+It opens three exclusive protected Fjall directories at fixed loopback voter
+addresses. Before it returns any proposal handles or resumes application
+projection, all six directed connections on the bound listeners authenticate
+the group, voter identities, opened profile, and confirmed index-secret
+epoch. Every subsequent retained TCP connection repeats the challenge
+exchange and authenticates its exact Raft frame before dispatch. The complete
+set is required at each group open; after admission, connection loss follows
+normal Raft quorum behavior.
+
+The existing Ready path persists exact F2 entries and independent contexts.
+Committed application originals project to F0; domain effects, Clock and
+F1 still commit atomically through the indexed writer. This fixture admits
+ordinary queue creation and unscheduled raw-body sends on one queue
+generation. It has bounded, uncompacted retention. Reopening the group
+recovers the on-disk images and authenticates the voter set again before
+starting new writer epochs.
+
+The fixture authenticates loopback frames without encrypting them. It uses
+injected ephemeral pairwise keys and has no serving adapter or production
+startup path.
+
 ## Threat Model
 
 The protected profile protects retained bytes from a reader or modifier of the
@@ -144,10 +168,11 @@ or change proposal identity. The physical ciphertext budget includes key/record
 expansion and framing; the existing logical limits and effects/Clock/F1 atomicity
 still apply.
 
-F2 coverage here is local. The current [peer identity](../crates/cluster/src/consensus/identity.rs)
-does not bind the storage profile. Keep live protected replication closed until
-every voter verifies a common protected profile and the immutable namespace
-index-secret epoch before exchanging originals, including uncommitted ones.
+Ordinary [peer identity](../crates/cluster/src/consensus/identity.rs) does not
+bind the storage profile. Protected live replication outside the loopback
+fixture remains closed. It requires every voter to verify a common protected
+profile and immutable namespace index-secret epoch before exchanging
+originals, including uncommitted ones.
 
 Trusted nodes see plaintext during authorized processing. Hosts with access to
 keys, online access patterns, sizes and counts, deletion, and rollback of a valid

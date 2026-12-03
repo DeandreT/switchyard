@@ -1,5 +1,6 @@
 //! Opt-in persisted RawNode driver and separate committed application and
-//! primary APIs. No production startup or authenticated peers.
+//! primary APIs. Authenticated peers are available only in a non-serving
+//! loopback fixture; no production startup.
 
 pub mod application;
 mod engine;
