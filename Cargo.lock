@@ -2085,8 +2085,10 @@ name = "storage"
 version = "0.1.0"
 dependencies = [
  "fjall",
+ "ring",
  "tempfile",
  "thiserror 2.0.19",
+ "zeroize",
 ]
 
 [[package]]

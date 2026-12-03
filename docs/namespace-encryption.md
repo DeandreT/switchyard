@@ -3,6 +3,37 @@
 Design for [#45](https://github.com/DeandreT/switchyard/issues/45). Current
 stores, recovery tools and startup behavior are unchanged.
 
+## Non-Serving Envelope Fixture
+
+The storage feature `namespace-envelope-fixture` has an isolated Memory/Fjall
+owner and ephemeral wrapping keys. Only test code adapts it to local F0/F1/F2
+persistence. It cannot be opened by the ordinary stores, registered with a
+driver, or exported through the legacy snapshot path. It deliberately refuses
+anchors. It leaves physical index keys unchanged and does not qualify a
+protected serving profile or existing data. Reserved wrapped-key inventory also
+blocks ordinary Fjall open if the fixture's marker is relabeled as format 3
+or removed.
+
+Fixture profile `0x53594501`, envelope version `1`: version (one byte),
+wrapping-key version (nonzero big-endian u64), data-key ID (32 bytes), nonce
+(four zero bytes and a big-endian u64), big-endian u32 plaintext length,
+ciphertext of that length, and a 16-byte GCM tag. Record associated data starts
+with `switchyard/fixture/record/v1` plus NUL, then the big-endian profile,
+length-prefixed namespace, 32-byte logical store ID, family byte, length-prefixed
+physical key, and (for entity rows) length-prefixed target and owner, kind byte
+and big-endian u64 generation. The exact envelope header follows these fields.
+Length prefixes in associated data are big-endian u32.
+
+Each writer epoch generates a new random 256-bit data key and key ID. The
+inventory durably wraps the data key before use. HKDF-SHA-256 derives a one-use
+AES-GCM wrapping subkey with a distinct label and scope/version/ID binding.
+Verify the inventory and records before opening a writer. Per-epoch limits are
+2²⁰ seals and 1 GiB of authenticated input including tag overhead. The separate
+fixture budgets are 4 KiB per key, 4 MiB per clear value (plus 73 envelope bytes),
+4,096 rows or mutations, 32 MiB of framed records or staged mutations, and
+64 inventory rows. These are logical fixture budgets, not filesystem or
+allocator limits.
+
 ## Threat Model
 
 The protected profile protects retained bytes from a reader or modifier of the

@@ -2,15 +2,18 @@
 //! owners. Peer replication still uses the existing TCP transport.
 
 mod owner;
+mod read;
 mod request;
 
 pub(super) use owner::Pending;
+pub use read::{MAX_READY_SEQUENCES, MAX_TIMER_ENTITY_PAGE, ReadQuery, ReadValue, TimerEntityKind};
 pub(super) use request::Request;
 
 use std::sync::Arc;
 
 use domain::{
-    BrokerError, CommandKind, EntityBinding, EntityPath, NamespaceName, SequenceNumber, Timestamp,
+    AdminCatalogError, BrokerError, CommandKind, EntityBinding, EntityPath, NamespaceName,
+    Timestamp,
 };
 use storage::ConsensusBackend;
 use tokio::time::{Instant, timeout_at};
@@ -25,9 +28,7 @@ use super::{
 use crate::{consensus::ConsensusIdentity, transport::TransportReport};
 use request::{Answer, AttemptError, Intent, Work};
 
-pub const MAX_READY_SEQUENCES: usize = 256;
-
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum PrimaryError {
     #[error("replica set or ingress differs from the immutable placement")]
     PlacementMismatch,
@@ -45,10 +46,12 @@ pub enum PrimaryError {
     },
     #[error("invalid durable command: {0}")]
     InvalidCommand(#[from] domain::DurableProposalError),
-    #[error("ready sequence limit must be between 1 and {MAX_READY_SEQUENCES}")]
+    #[error("consistent read exceeds its supported bounds")]
     InvalidRead,
     #[error(transparent)]
     Read(#[from] BrokerError),
+    #[error(transparent)]
+    Catalog(#[from] AdminCatalogError),
 }
 
 /// The trusted, nonblocking local clock of one replica. A client cannot
@@ -81,18 +84,6 @@ impl PrimaryClock {
         }
         Ok(now.max(floor))
     }
-}
-
-#[derive(Clone, Debug)]
-pub enum ReadQuery {
-    BindEntity(EntityPath),
-    ReadySequences { entity: EntityPath, limit: usize },
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub enum ReadValue {
-    Binding(EntityBinding),
-    ReadySequences(Vec<SequenceNumber>),
 }
 
 #[derive(Debug)]
@@ -244,6 +235,10 @@ impl PrimaryRouter {
         })
     }
 
+    pub fn namespace(&self) -> &NamespaceName {
+        self.placement.namespace()
+    }
+
     pub async fn propose(
         &self,
         namespace: &NamespaceName,
@@ -272,11 +267,7 @@ impl PrimaryRouter {
         deadline: Instant,
     ) -> Result<ReadResult, PrimaryError> {
         self.check_namespace(namespace)?;
-        if let ReadQuery::ReadySequences { limit, .. } = &query
-            && !(1..=MAX_READY_SEQUENCES).contains(limit)
-        {
-            return Err(PrimaryError::InvalidRead);
-        }
+        query.validate()?;
         match self.route(Work::Read(query), deadline).await? {
             Answer::Read(result) => Ok(result),
             Answer::Admitted(_) => unreachable!("read request produced a mutation receipt"),

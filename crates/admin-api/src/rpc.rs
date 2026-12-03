@@ -18,6 +18,7 @@ pub enum BackendErrorKind {
     AlreadyExists,
     FailedPrecondition,
     Unavailable,
+    MutationOutcomeUnknown,
     Internal,
 }
 
@@ -218,6 +219,9 @@ impl<B: EntityBackend, C: BackendErrorClassifier<B::Error>> EntityRpc<B, C> {
                     Status::failed_precondition("entity operation refused")
                 }
                 BackendErrorKind::Unavailable => Status::unavailable("entity backend unavailable"),
+                BackendErrorKind::MutationOutcomeUnknown => Status::internal(
+                    "mutation may have committed or applied; do not automatically resubmit",
+                ),
                 BackendErrorKind::Internal => internal(),
             },
         }

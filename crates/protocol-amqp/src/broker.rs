@@ -21,8 +21,15 @@ use domain::{
 pub enum BrokerRejection {
     /// The broker considered the command and refused it.
     Refused(BrokerError),
+    /// The request could not enter the configured broker's command path.
+    InvalidRequest(String),
     /// The broker could not be reached, or failed for a reason of its own.
     Unavailable(String),
+    /// The fixed group could not admit the request. A failed link binding
+    /// should be retried by reattaching, before retaining link authority.
+    QuorumUnavailable,
+    /// The original may already have committed. It is unsafe to retry it.
+    MutationOutcomeUnknown,
     /// A presented workload certificate's nonrenewable connection lease ended.
     #[cfg(feature = "workload-tls")]
     AuthorizationExpired,
@@ -32,7 +39,13 @@ impl std::fmt::Display for BrokerRejection {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refused(error) => write!(formatter, "{error}"),
+            Self::InvalidRequest(detail) => write!(formatter, "broker request refused: {detail}"),
             Self::Unavailable(detail) => write!(formatter, "broker unavailable: {detail}"),
+            Self::QuorumUnavailable => {
+                formatter.write_str("primary or quorum unavailable before admission")
+            }
+            Self::MutationOutcomeUnknown => formatter
+                .write_str("mutation may have committed or applied; do not automatically resubmit"),
             #[cfg(feature = "workload-tls")]
             Self::AuthorizationExpired => {
                 formatter.write_str("connection authorization has expired")
@@ -48,9 +61,11 @@ impl BrokerRejection {
     pub fn condition(&self) -> &'static str {
         match self {
             Self::Refused(error) => crate::condition_for(error),
+            Self::InvalidRequest(_) => crate::INVALID_FIELD,
             // Not the client's fault and worth retrying, which is what this
             // condition tells an SDK.
-            Self::Unavailable(_) => crate::RESOURCE_LOCKED,
+            Self::Unavailable(_) | Self::QuorumUnavailable => crate::RESOURCE_LOCKED,
+            Self::MutationOutcomeUnknown => crate::INTERNAL_ERROR,
             #[cfg(feature = "workload-tls")]
             Self::AuthorizationExpired => "amqp:unauthorized-access",
         }
