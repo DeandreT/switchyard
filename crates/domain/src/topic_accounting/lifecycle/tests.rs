@@ -4,7 +4,8 @@ use super::*;
 use crate::{
     CommandKind as C, CommandOutcome as O, DEFAULT_RULE_NAME, LockToken, MAX_TOPIC_SUBSCRIPTIONS,
     MessageContent, MessageRecord, RawMessage, ReceiveMode, RuleFilter, RuleName, SequenceNumber,
-    SessionId, SqlRuleAction, SubscriptionConfig, SubscriptionName, Timestamp, TopicConfig, codec,
+    SessionHold, SessionId, SqlRuleAction, SubscriptionConfig, SubscriptionName, Timestamp,
+    TopicConfig, codec,
     topic_accounting::{ChargeId, TopicCharge},
 };
 
@@ -593,6 +594,135 @@ fn memory_missing_charge_refuses_settlement_without_a_partial_write() -> Result 
 #[test]
 fn fjall_missing_charge_refuses_settlement_without_a_partial_write() -> Result {
     failed_plan(true)
+}
+
+fn corrupt_selected_indexes(durable: bool) -> Result {
+    let (mut ledger, _directory) = ledger(durable)?;
+    topic(&mut ledger, false)?;
+    let ordinary = child(&mut ledger, "ordinary", SubscriptionConfig::default())?;
+    let session_backing = child(
+        &mut ledger,
+        "session",
+        SubscriptionConfig {
+            requires_session: true,
+            ..SubscriptionConfig::default()
+        },
+    )?;
+    let parent = ledger.owner.topic.clone();
+    let namespace = ledger.owner.namespace.clone();
+    let expiry_seq = sequence(run(&mut ledger, &parent, 3, raw("held", None, Some(100)))?);
+    let early = keys::expiry(&namespace, &ordinary, Timestamp::from_millis(4), expiry_seq);
+    seed(
+        &mut ledger,
+        WriteBatch::default().put(early.clone(), Vec::new()),
+    )?;
+    let before = ledger.snapshot()?;
+    assert!(matches!(
+        run(&mut ledger, &ordinary, 5, C::ExpireMessages),
+        Err(TopicLedgerError::Broker(BrokerError::Storage(
+            StorageError::CorruptMetadata { .. }
+        )))
+    ));
+    assert_eq!(ledger.snapshot()?, before);
+    seed(&mut ledger, WriteBatch::default().delete(early))?;
+    let clean = ledger.snapshot()?;
+    assert!(matches!(
+        run(&mut ledger, &ordinary, 5, C::ExpireMessages)?,
+        O::MessagesExpired {
+            dead_lettered: 0,
+            deleted: 0,
+            ..
+        }
+    ));
+    assert_eq!(ledger.snapshot()?, clean);
+
+    let actual = SessionId::new("actual")?;
+    let other = SessionId::new("other")?;
+    let session_seq = sequence(run(
+        &mut ledger,
+        &parent,
+        6,
+        C::PublishSessionContent {
+            messages: vec![MessageContent::Raw(RawMessage {
+                session_id: Some(actual.clone()),
+                ..RawMessage::default()
+            })],
+        },
+    )?);
+    let O::SessionAccepted(Some(accepted)) = run(
+        &mut ledger,
+        &session_backing,
+        7,
+        C::AcceptSession {
+            session_id: Some(other.clone()),
+            lock_duration_millis: None,
+        },
+    )?
+    else {
+        panic!("expected an empty named grant")
+    };
+    let foreign = keys::session_ready(&namespace, &session_backing, &other, session_seq);
+    seed(
+        &mut ledger,
+        WriteBatch::default().put(foreign.clone(), Vec::new()),
+    )?;
+    let before = ledger.snapshot()?;
+    let receive = C::Receive {
+        mode: ReceiveMode::PeekLock,
+        lock_duration_millis: None,
+        session: Some(SessionHold::new(accepted.session_id, accepted.lock.token)),
+    };
+    assert!(matches!(
+        run(&mut ledger, &session_backing, 8, receive.clone()),
+        Err(TopicLedgerError::Broker(BrokerError::Storage(
+            StorageError::CorruptMetadata { .. }
+        )))
+    ));
+    assert_eq!(ledger.snapshot()?, before);
+    seed(&mut ledger, WriteBatch::default().delete(foreign))?;
+    assert_eq!(
+        run(&mut ledger, &session_backing, 8, receive)?,
+        O::Received(None)
+    );
+    let O::SessionAccepted(Some(accepted)) = run(
+        &mut ledger,
+        &session_backing,
+        9,
+        C::AcceptSession {
+            session_id: Some(actual),
+            lock_duration_millis: None,
+        },
+    )?
+    else {
+        panic!("expected the actual session grant")
+    };
+    let count = oracle(&ledger)?.len();
+    let O::Received(Some(delivery)) = run(
+        &mut ledger,
+        &session_backing,
+        10,
+        C::Receive {
+            mode: ReceiveMode::ReceiveAndDelete,
+            lock_duration_millis: None,
+            session: Some(SessionHold::new(accepted.session_id, accepted.lock.token)),
+        },
+    )?
+    else {
+        panic!("expected the actual copy")
+    };
+    assert_eq!(delivery.sequence, session_seq);
+    assert_eq!(oracle(&ledger)?.len(), count - 1);
+    Ok(())
+}
+
+#[test]
+fn memory_corrupt_selected_expiry_and_session_indexes_refuse_atomically() -> Result {
+    corrupt_selected_indexes(false)
+}
+
+#[test]
+fn fjall_corrupt_selected_expiry_and_session_indexes_refuse_atomically() -> Result {
+    corrupt_selected_indexes(true)
 }
 
 #[test]

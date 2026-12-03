@@ -7,8 +7,8 @@ mod tests;
 use std::{num::NonZeroU64, path::Path, sync::Arc};
 
 use storage::{
-    Key, MemoryStore, StateStore, StorageError, StoreSnapshot, TopicChargeFjallStore, Value,
-    WriteBatch,
+    Key, MemoryStore, StateStore, StorageError, StoreSnapshot, TopicChargeFjallStore,
+    TopicChargeFjallWriter, Value, WriteBatch,
 };
 use thiserror::Error;
 
@@ -40,13 +40,13 @@ pub enum TopicLedgerError {
 
 enum Backend {
     Memory(MemoryStore),
-    Fjall(TopicChargeFjallStore),
+    Fjall(TopicChargeFjallWriter),
 }
 
 /// A read-only cloneable store view for the ordinary command planner. Its
 /// physical backend never leaves the ledger, and the planner cannot apply.
 #[derive(Clone)]
-struct PlannerStore(Arc<Backend>);
+struct PlannerStore(Arc<Backend>, TopicOwner);
 
 impl StateStore for PlannerStore {
     fn get(&self, key: &[u8]) -> Result<Option<Value>, StorageError> {
@@ -62,10 +62,21 @@ impl StateStore for PlannerStore {
         start: &[u8],
         limit: usize,
     ) -> Result<Vec<(Key, Value)>, StorageError> {
-        match &*self.0 {
+        let rows = match &*self.0 {
             Backend::Memory(store) => store.scan_from(prefix, start, limit),
             Backend::Fjall(store) => store.scan_from(prefix, start, limit),
+        }?;
+        for (key, value) in &rows {
+            account::validate_scanned_index(self, &self.1, key, value).map_err(
+                |error| match error {
+                    TopicLedgerError::Storage(error) => error,
+                    error => StorageError::CorruptMetadata {
+                        detail: error.to_string(),
+                    },
+                },
+            )?;
         }
+        Ok(rows)
     }
 
     fn snapshot(&self) -> Result<StoreSnapshot, StorageError> {
@@ -102,10 +113,8 @@ impl TopicLedger {
         topic: EntityPath,
     ) -> Result<Self, TopicLedgerError> {
         let owner = TopicOwner::new(namespace, topic, NonZeroU64::MIN)?;
-        let store = TopicChargeFjallStore::open(directory)?;
-        if !store.snapshot()?.entries().is_empty() {
-            return Err(TopicLedgerError::NotEmpty);
-        }
+        let store =
+            TopicChargeFjallStore::create_writer(directory)?.ok_or(TopicLedgerError::NotEmpty)?;
         Ok(Self::with_backend(Backend::Fjall(store), owner))
     }
 
@@ -122,7 +131,7 @@ impl TopicLedger {
 
     fn with_backend(backend: Backend, owner: TopicOwner) -> Self {
         Self {
-            store: PlannerStore(Arc::new(backend)),
+            store: PlannerStore(Arc::new(backend), owner.clone()),
             owner,
             usable: true,
         }

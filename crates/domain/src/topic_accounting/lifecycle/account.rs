@@ -107,6 +107,45 @@ fn endpoint(
     Ok((endpoint, Some(generation)))
 }
 
+/// The ordinary planner may materialize a correct companion key from the
+/// primary even when it encountered a different, corrupt index. Check the
+/// scanned row itself before letting it choose any expiry or delivery.
+pub(super) fn validate_scanned_index(
+    store: &impl StateStore,
+    owner: &TopicOwner,
+    key: &[u8],
+    value: &[u8],
+) -> Result<(), TopicLedgerError> {
+    if !matches!(key.first(), Some(0x04..=0x07 | 0x09 | 0x0B)) {
+        return Ok(());
+    }
+    let row = owner
+        .physical_charge_row(key, value)?
+        .ok_or(Error::InvalidIdentity)?;
+    let (_, path) = keys::entity_scope_parts(key).ok_or(Error::InvalidIdentity)?;
+    let endpoint = EntityPath::from_internal(path).map_err(|_| Error::InvalidIdentity)?;
+    let primary = keys::message(&owner.namespace, &endpoint, row.id.sequence());
+    let raw = store.get(&primary)?.ok_or(Error::CorruptRecord)?;
+    let record = canonical_message(&row.id, &raw)?;
+    if !companions(owner, &row.id, &endpoint, &record)?
+        .iter()
+        .any(|expected| expected.as_slice() == key)
+    {
+        return Err(Error::CorruptRecord.into());
+    }
+    Ok(())
+}
+
+fn canonical_message(id: &ChargeId, raw: &[u8]) -> Result<MessageRecord, Error> {
+    let record = codec::message::decode(raw).map_err(|_| Error::CorruptRecord)?;
+    if codec::message::encode(&record).map_err(|_| Error::CorruptRecord)? != raw
+        || record.sequence != id.sequence()
+    {
+        return Err(Error::CorruptRecord);
+    }
+    Ok(record)
+}
+
 fn footprint(
     store: &impl StateStore,
     owner: &TopicOwner,
@@ -126,15 +165,7 @@ fn footprint(
     let mut keys = Vec::new();
     let mut charge = 0u64;
     if let Some(raw) = raw {
-        let message = codec::message::decode(&raw).map_err(|_| Error::CorruptRecord)?;
-        if codec::message::encode(&message)
-            .map_err(|_| Error::CorruptRecord)?
-            .as_slice()
-            != raw.as_ref()
-            || message.sequence != id.sequence()
-        {
-            return Err(Error::CorruptRecord.into());
-        }
+        let message = canonical_message(id, &raw)?;
         keys = companions(owner, id, endpoint, &message)?;
         charge = encoded_row_bytes(&primary, &raw).map_err(|_| Error::Arithmetic)?;
         for key in &keys {
