@@ -6,6 +6,14 @@ use super::admin_retirement::CleanupScan;
 use super::*;
 
 pub(super) trait OwnerAdapter: Send + 'static {
+    fn native_subscription_rules(
+        &mut self,
+        _: native_rules::Scope,
+        _: native_rules::Operation,
+    ) -> Result<native_rules::Reply, native_rules::Error> {
+        Err(native_rules::Error::Unsupported)
+    }
+
     fn write_finite_topic(
         &mut self,
         _: &NamespaceName,
@@ -156,6 +164,14 @@ pub(super) trait OwnerAdapter: Send + 'static {
 pub(super) struct LocalAdapter<S, C>(pub(super) LocalProposer<S, C>);
 
 impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
+    fn native_subscription_rules(
+        &mut self,
+        scope: native_rules::Scope,
+        operation: native_rules::Operation,
+    ) -> Result<native_rules::Reply, native_rules::Error> {
+        super::subscription_rules::execute(&self.0, scope, operation)
+    }
+
     fn atom_queue_write(
         &mut self,
         namespace: &NamespaceName,
