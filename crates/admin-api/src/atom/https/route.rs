@@ -162,6 +162,8 @@ pub(super) fn profile(uri: &Uri, address: &Address, method: &Method) -> Result<P
         }
         return match name {
             Some(_) if values.len() == 2 => Ok(Profile::RuleGet),
+            // Keep the historical refusal for unpaged rule collections.
+            None if values.len() == 2 => Ok(Profile::Unsupported),
             None if values.len() == 4 => {
                 let number = |key| {
                     values
