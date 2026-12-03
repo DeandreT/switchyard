@@ -6,6 +6,12 @@
     debug_assertions
 ))]
 mod partition;
+#[cfg(all(
+    feature = "local-recovery-test-support",
+    target_os = "linux",
+    debug_assertions
+))]
+mod recovery;
 
 use std::{
     fs::File,
@@ -150,6 +156,12 @@ impl Configuration {
             debug_assertions
         ))]
         let controlled = fixture.is_some();
+        #[cfg(all(
+            feature = "local-recovery-test-support",
+            target_os = "linux",
+            debug_assertions
+        ))]
+        let disk = fixture.as_ref().and_then(partition::Pipe::disk);
         let listener = forwarding.bind(local).await.map_err(runtime_error)?;
         let samples = Arc::new(AtomicU64::new(0));
         let clock = PrimaryClock::new(
@@ -189,6 +201,12 @@ impl Configuration {
                     debug_assertions
                 ))]
                 let open = || partition::observe_store_open(controlled, open);
+                #[cfg(all(
+                    feature = "local-recovery-test-support",
+                    target_os = "linux",
+                    debug_assertions
+                ))]
+                let open = || open().map(|store| recovery::Backend::new(store, disk));
                 open()
             },
         )
@@ -220,6 +238,17 @@ impl Configuration {
             debug_assertions
         )))]
         let forwarded = listener.attach(replica.clone());
+        #[cfg(all(
+            feature = "local-recovery-test-support",
+            target_os = "linux",
+            debug_assertions
+        ))]
+        let fixture = fixture.map(|(mut pipe, control)| {
+            if let Ok((owner, _)) = &forwarded {
+                pipe.attach_forwarding(owner);
+            }
+            (pipe, control)
+        });
         let mut running = Running {
             primary: Some(OwnerTask::spawn(|stop| {
                 #[cfg(all(

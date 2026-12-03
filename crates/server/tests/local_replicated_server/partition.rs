@@ -17,23 +17,32 @@ const GROUP_TIME: Duration = Duration::from_secs(75);
 const CHILD_LOG_TAIL: u64 = 8192;
 
 #[derive(Deserialize)]
-struct Status {
-    role: String,
-    term: u64,
-    leader: u64,
-    last: u64,
-    commit: u64,
-    applied: u64,
+pub(super) struct Status {
+    pub(super) role: String,
+    pub(super) term: u64,
+    pub(super) leader: u64,
+    pub(super) last: u64,
+    pub(super) commit: u64,
+    pub(super) applied: u64,
     confirmed_reads: u64,
     tail: Option<(u64, u64)>,
     read: Option<(u64, [u8; 16])>,
     saved: Option<(u64, [u8; 16])>,
     saved_digest: Option<[u8; 32]>,
     replies_observed: u32,
+    #[cfg(feature = "local-recovery-test-support")]
+    pub(super) recovery: Option<RecoveryStatus>,
 }
 
-struct VoterProcess {
-    process: Process,
+#[cfg(feature = "local-recovery-test-support")]
+#[derive(Deserialize)]
+pub(super) struct RecoveryStatus {
+    pub(super) held_index: Option<u64>,
+    pub(super) forwards: usize,
+}
+
+pub(super) struct VoterProcess {
+    pub(super) process: Process,
     input: ChildStdin,
     next: u16,
 }
@@ -45,12 +54,16 @@ impl VoterProcess {
         endpoints: &[SocketAddr; 12],
         voters: &[Json],
     ) -> Result<Self> {
-        let mut process = Process::start_with(path, index + 1, endpoints, voters, |command| {
+        let process = Process::start_with(path, index + 1, endpoints, voters, |command| {
             command
                 .args(["--sweep-interval-millis", "120000"])
                 .env("SWITCHYARD_TEST_PARTITION_PIPE", "1")
                 .stdin(Stdio::piped());
         })?;
+        Self::with_pipe(process, index + 1, "partition")
+    }
+
+    pub(super) fn with_pipe(mut process: Process, id: usize, fixture: &str) -> Result<Self> {
         let input = process
             .child
             .stdin
@@ -68,15 +81,14 @@ impl VoterProcess {
             fs::canonicalize(env!("CARGO_BIN_EXE_switchyard"))?
         );
         println!(
-            "started partition voter {}: pid={pid} executable={} log={}",
-            index + 1,
+            "started {fixture} voter {id}: pid={pid} executable={} log={}",
             executable.display(),
             voter.process.log.display()
         );
         Ok(voter)
     }
 
-    async fn ready(&mut self) -> Result {
+    pub(super) async fn ready(&mut self) -> Result {
         let mut listening = false;
         let mut controls = false;
         self.process
@@ -93,7 +105,7 @@ impl VoterProcess {
         Ok(())
     }
 
-    async fn control(&mut self, opcode: u8, argument: [u8; 32]) -> Result<Status> {
+    pub(super) async fn control(&mut self, opcode: u8, argument: [u8; 32]) -> Result<Status> {
         let id = self.next;
         self.next += 1;
         let mut frame = [0; 35];
@@ -126,13 +138,13 @@ impl VoterProcess {
         Ok(serde_json::from_str(json)?)
     }
 
-    async fn set(&mut self, opcode: u8, value: u8) -> Result<Status> {
+    pub(super) async fn set(&mut self, opcode: u8, value: u8) -> Result<Status> {
         let mut argument = [0; 32];
         argument[0] = value;
         self.control(opcode, argument).await
     }
 
-    async fn await_status(
+    pub(super) async fn await_status(
         &mut self,
         phase: &str,
         accepts: impl Fn(&Status) -> bool,
