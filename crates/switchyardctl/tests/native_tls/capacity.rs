@@ -38,7 +38,7 @@ impl Listener {
         )?;
         let socket = TcpListener::bind("127.0.0.1:0").await?;
         let address = socket.local_addr()?;
-        let cli = Files::new(&cert.pem(), address.port())?;
+        let cli = Files::new(&cert.pem(), address.port(), NAMESPACE)?;
         let mut admin = AdminListenerService::new(
             socket,
             config,

@@ -388,8 +388,28 @@ fn entity_json(entity: wire::Entity) -> Value {
 pub(crate) struct Output {
     bytes: Vec<u8>,
     limit: usize,
+    confirmation: Option<&'static str>,
 }
 impl Output {
+    /// Keep the recognized server acknowledgement through local output errors.
+    pub(crate) fn render_mutation(
+        &mut self,
+        confirmation: Option<&'static str>,
+        render: impl FnOnce(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.confirmation = confirmation;
+        render(self).map_err(|error| self.output_error(error))
+    }
+
+    fn output_error(&self, error: String) -> String {
+        match self.confirmation {
+            Some(confirmation) => {
+                format!("{confirmation}, but local output failed: {error}")
+            }
+            None => error,
+        }
+    }
+
     pub(crate) fn append(&mut self, bytes: &[u8]) -> Result<(), String> {
         if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
             return Err("output byte budget exhausted; no complete result emitted".into());
@@ -402,6 +422,13 @@ impl Output {
             &serde_json::to_vec(&entity_json(entity))
                 .map_err(|_| "cannot encode entity output".to_owned())?,
         )
+    }
+    fn created_entity(&mut self, kind: Kind, entity: wire::Entity) -> Result<(), String> {
+        let confirmation = (entity.kind == kind.wire() as i32
+            && !entity.namespace.is_empty()
+            && !entity.path.is_empty())
+        .then_some("server confirmed the entity was created");
+        self.render_mutation(confirmation, |out| out.entity(entity))
     }
     fn operation(&mut self, result: wire::Operation) -> Result<(), String> {
         self.append(
@@ -437,13 +464,12 @@ pub fn run(connection: Connection, operation: Operation) -> Result<(), String> {
                             .unwrap_or(0),
                         ..Default::default()
                     };
-                    output.entity(
-                        client
-                            .create_entity(request(body, &authorization))
-                            .await
-                            .map_err(rpc_error)?
-                            .into_inner(),
-                    )?;
+                    let entity = client
+                        .create_entity(request(body, &authorization))
+                        .await
+                        .map_err(rpc_error)?
+                        .into_inner();
+                    output.created_entity(kind, entity)?;
                 }
                 Operation::Get(kind, address) => {
                     let body = wire::GetEntityRequest {
@@ -485,13 +511,14 @@ pub fn run(connection: Connection, operation: Operation) -> Result<(), String> {
                             .duplicate_detection_history_millis,
                         ..Default::default()
                     };
-                    output.operation(
-                        client
-                            .update_entity(request(body, &authorization))
-                            .await
-                            .map_err(rpc_error)?
-                            .into_inner(),
-                    )?;
+                    let result = client
+                        .update_entity(request(body, &authorization))
+                        .await
+                        .map_err(rpc_error)?
+                        .into_inner();
+                    let confirmation = (result.state == "updated")
+                        .then_some("server acknowledged the entity update");
+                    output.render_mutation(confirmation, |out| out.operation(result))?;
                 }
                 Operation::Generation(kind, address) => {
                     let body = wire::GetEntityGenerationRequest {
@@ -536,13 +563,14 @@ pub fn run(connection: Connection, operation: Operation) -> Result<(), String> {
                         expected_generation: Some(authority.expected_generation),
                         listener_epoch: epoch[..decoded].to_vec(),
                     };
-                    output.operation(
-                        client
-                            .delete_entity(request(body, &authorization))
-                            .await
-                            .map_err(rpc_error)?
-                            .into_inner(),
-                    )?;
+                    let result = client
+                        .delete_entity(request(body, &authorization))
+                        .await
+                        .map_err(rpc_error)?
+                        .into_inner();
+                    let confirmation = (result.state == "hidden")
+                        .then_some("server confirmed the entity was hidden");
+                    output.render_mutation(confirmation, |out| out.operation(result))?;
                 }
                 Operation::List(kind, paging) => {
                     let mut continuation = match paging.continuation {
@@ -661,21 +689,25 @@ where
                 .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(certificate)))
                 .map_err(|_| "cannot configure TLS trust; check CA file")?
                 .connect().await.map_err(|_| "TLS connection failed; check endpoint, trusted CA and certificate hostname")?;
-            let output = Output { bytes: Vec::new(), limit: connection.max_output_bytes as usize };
+            let output = Output {
+                bytes: Vec::new(),
+                limit: connection.max_output_bytes as usize,
+                confirmation: None,
+            };
             let mut output = operation(channel, namespace, authorization, output).await?;
-            output.append(b"\n")?;
-            Ok::<_, String>(output.bytes)
+            output.append(b"\n").map_err(|error| output.output_error(error))?;
+            Ok::<_, String>(output)
         }).await.map_err(|_| deadline_message.to_owned())?
     });
     // Tokio's DNS resolver can be a blocking OS call. After the operation's
     // deadline, runtime Drop must not wait indefinitely for that worker. This
     // is the CLI's final operation; process exit terminates any such worker.
     runtime.shutdown_background();
-    let bytes = result?;
+    let output = result?;
     std::io::stdout()
         .lock()
-        .write_all(&bytes)
-        .map_err(|_| "cannot write output".to_owned())
+        .write_all(&output.bytes)
+        .map_err(|_| output.output_error("cannot write output".into()))
 }
 
 pub(crate) fn check_cursor(cursor: &[u8]) -> Result<(), String> {
@@ -699,6 +731,45 @@ fn reject_textual_continuation(page: &wire::ListEntitiesResponse) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmed_create_survives_local_output_budget_failure() {
+        let topic = "t".repeat(260);
+        let name = "s".repeat(50);
+        let entity = wire::Entity {
+            namespace: "n".repeat(50),
+            path: format!("{topic}/subscriptions/{name}"),
+            kind: wire::EntityKind::Subscription as i32,
+            default_ttl_millis: Some(90_000),
+            lock_duration_millis: Some(1_000),
+            max_delivery_count: Some(7),
+            subscription_topic: Some(topic),
+            subscription_name: Some(name),
+            ..Default::default()
+        };
+        let mut output = Output {
+            bytes: Vec::new(),
+            limit: 1_024,
+            confirmation: None,
+        };
+        assert_eq!(
+            output
+                .created_entity(Kind::Subscription, entity.clone())
+                .unwrap_err(),
+            "server confirmed the entity was created, but local output failed: \
+             output byte budget exhausted; no complete result emitted"
+        );
+        assert!(output.bytes.is_empty());
+        let mut malformed = entity;
+        malformed.kind = wire::EntityKind::Unspecified as i32;
+        assert_eq!(
+            output
+                .created_entity(Kind::Subscription, malformed)
+                .unwrap_err(),
+            "output byte budget exhausted; no complete result emitted"
+        );
+        assert!(output.bytes.is_empty());
+    }
 
     #[test]
     fn token_line_endings_are_narrow_and_metadata_debug_is_redacted() {

@@ -111,7 +111,11 @@ impl Commands {
                             .await
                             .map_err(rpc_error)?
                             .into_inner();
-                        append_json(&mut output, &json!({"generation": reply.generation}))?;
+                        let confirmation = (reply.generation != 0)
+                            .then_some("server confirmed the rule was created");
+                        output.render_mutation(confirmation, |out| {
+                            append_json(out, &json!({"generation": reply.generation}))
+                        })?;
                     }
                     Command::Get { scope, name } => {
                         let body = wire::GetRuleRequest {
@@ -150,7 +154,11 @@ impl Commands {
                             .await
                             .map_err(rpc_error)?
                             .into_inner();
-                        append_json(&mut output, &json!({"generation": reply.generation}))?;
+                        let confirmation = (reply.generation != 0)
+                            .then_some("server confirmed the rule was deleted");
+                        output.render_mutation(confirmation, |out| {
+                            append_json(out, &json!({"generation": reply.generation}))
+                        })?;
                     }
                 }
                 Ok(output)
