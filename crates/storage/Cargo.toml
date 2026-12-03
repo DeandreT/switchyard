@@ -6,10 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Isolated, non-serving qualification only.
+namespace-envelope-fixture = ["dep:ring", "dep:zeroize"]
+
 [dependencies]
 fjall.workspace = true
+ring = { workspace = true, optional = true }
 thiserror.workspace = true
+zeroize = { version = "=1.9.0", optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
-

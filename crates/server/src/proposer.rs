@@ -6,6 +6,7 @@
 //! machine's contract does not change, because the timestamp is decided before
 //! replication rather than after it.
 
+use cluster::consensus::driver::primary::PrimaryError;
 use domain::{
     BoundCommand, BrokerError, Command, CommandKind, CommandOutcome, EntityBinding, EntityPath,
     NamespaceName, StateMachine, Timestamp,
@@ -138,6 +139,8 @@ pub enum ProposeError {
     UnexpectedOutcome { outcome: String },
     #[error(transparent)]
     Broker(#[from] BrokerError),
+    #[error(transparent)]
+    Primary(#[from] PrimaryError),
 }
 
 #[cfg(test)]

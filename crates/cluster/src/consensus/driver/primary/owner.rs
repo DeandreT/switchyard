@@ -153,7 +153,7 @@ impl<B: ConsensusBackend> Engine<B> {
                                 value,
                             })
                         })
-                        .map_err(|err| AttemptError::Terminal(PrimaryError::Read(err)));
+                        .map_err(AttemptError::Terminal);
                     let _ = request.reply.send(result);
                     Ok(())
                 }

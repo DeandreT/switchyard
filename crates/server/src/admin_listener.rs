@@ -374,11 +374,25 @@ impl wire::entity_service_server::EntityService for OwnedRpc {
 }
 
 fn classify(error: &SubmitError) -> BackendErrorKind {
+    use cluster::consensus::driver::primary::PrimaryError;
+
     match error {
         SubmitError::BrokerStopped => BackendErrorKind::Unavailable,
-        SubmitError::Propose(ProposeError::ClockWentBackward { .. }) => {
-            BackendErrorKind::FailedPrecondition
+        SubmitError::Propose(ProposeError::Primary(PrimaryError::Unavailable)) => {
+            BackendErrorKind::Unavailable
         }
+        SubmitError::Propose(ProposeError::Primary(PrimaryError::Unknown)) => {
+            BackendErrorKind::MutationOutcomeUnknown
+        }
+        SubmitError::Propose(
+            ProposeError::ClockWentBackward { .. }
+            | ProposeError::Primary(PrimaryError::ClockRegression { .. }),
+        ) => BackendErrorKind::FailedPrecondition,
+        SubmitError::Propose(ProposeError::Primary(
+            PrimaryError::WrongNamespace
+            | PrimaryError::InvalidCommand(_)
+            | PrimaryError::InvalidRead,
+        )) => BackendErrorKind::InvalidArgument,
         SubmitError::Propose(ProposeError::Broker(error)) => match error {
             BrokerError::QueueAlreadyExists
             | BrokerError::TopicAlreadyExists
