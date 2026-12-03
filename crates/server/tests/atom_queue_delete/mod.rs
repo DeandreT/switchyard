@@ -15,7 +15,7 @@ fn namespace() -> NamespaceName {
 
 async fn delete_fixture(broker: Broker, backend: impl QueueDeleteBackend) -> Fixture {
     let ns = namespace();
-    let definitions = QueueDefinitions::new(ns.clone(), broker.handle(), classify_admin_error);
+    let definitions = TopicDefinitions::new(ns.clone(), broker.handle(), classify_admin_error);
     Fixture::with_handler(broker, QueueDelete::new(ns, definitions, backend)).await
 }
 
@@ -117,6 +117,21 @@ async fn queue_delete_wire_scope_and_hide_survive_fjall_reopen() {
     let calls = async {
         let path = "/orders?api-version=2024-05";
         let before = store.snapshot().unwrap();
+        let topic_definition = exchange(
+            &client,
+            port,
+            "GET",
+            "/topic?api-version=2024-05&enrich=False",
+            "operator",
+            "",
+            "",
+        )
+        .await;
+        assert!(
+            topic_definition.starts_with("HTTP/1.1 200 ")
+                && topic_definition.contains("<TopicDescription "),
+            "{topic_definition}"
+        );
         for (target, who, headers, body, status) in [
             (path, "sender", "", "", 403),
             (path, "foreign", "", "", 403),

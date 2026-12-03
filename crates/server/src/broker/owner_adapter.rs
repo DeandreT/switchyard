@@ -17,6 +17,17 @@ pub(super) trait OwnerAdapter: Send + 'static {
         ))
     }
 
+    fn atom_topic_write(
+        &mut self,
+        _: &NamespaceName,
+        _: &EntityPath,
+        _: TopicWrite,
+    ) -> Result<TopicConfig, AdminError> {
+        Err(ServiceError::Unsupported(
+            UnsupportedFeature::DefinitionProfile,
+        ))
+    }
+
     fn supports_queue_transactions(&self) -> bool {
         false
     }
@@ -134,6 +145,72 @@ impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
             }
         };
         if !QueueWrite::supports_reply(config) {
+            return Err(ServiceError::Unsupported(
+                UnsupportedFeature::DefinitionProfile,
+            ));
+        }
+        let actual = self
+            .0
+            .propose(namespace, path, kind)
+            .map_err(|error| ServiceError::Backend(error.into()))?;
+        if actual != expected {
+            return Err(ServiceError::UnexpectedOutcome {
+                expected: Box::new(expected),
+                actual: Box::new(actual),
+            });
+        }
+        Ok(config)
+    }
+
+    fn atom_topic_write(
+        &mut self,
+        namespace: &NamespaceName,
+        path: &EntityPath,
+        write: TopicWrite,
+    ) -> Result<TopicConfig, AdminError> {
+        let (config, kind, expected) = match write {
+            TopicWrite::Create(config) => (
+                config,
+                CommandKind::CreateTopic { config },
+                CommandOutcome::TopicCreated,
+            ),
+            TopicWrite::Update {
+                update,
+                requires_duplicate_detection,
+                duplicate_detection_history_millis,
+            } => {
+                let current = self
+                    .0
+                    .machine()
+                    .admin_topic(namespace, path)
+                    .map_err(ServiceError::Catalog)?
+                    .ok_or_else(|| ServiceError::NotFound {
+                        target: EntityTarget::Entity(path.clone()),
+                    })?
+                    .config;
+                if current.requires_duplicate_detection != requires_duplicate_detection {
+                    return Err(ServiceError::Unsupported(
+                        UnsupportedFeature::DuplicateDetection,
+                    ));
+                }
+                if duplicate_detection_history_millis
+                    .is_some_and(|millis| millis != current.duplicate_detection_history_millis)
+                {
+                    return Err(ServiceError::Unsupported(
+                        UnsupportedFeature::DuplicateHistory,
+                    ));
+                }
+                let config = update.apply(current).map_err(|error| {
+                    ServiceError::Backend(ProposeError::from(BrokerError::from(error)).into())
+                })?;
+                (
+                    config,
+                    CommandKind::UpdateTopic { update },
+                    CommandOutcome::TopicUpdated,
+                )
+            }
+        };
+        if !TopicWrite::supports_reply(config) {
             return Err(ServiceError::Unsupported(
                 UnsupportedFeature::DefinitionProfile,
             ));

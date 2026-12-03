@@ -147,12 +147,13 @@ open; no URL, key or bearer value is a command-line argument. These options do
 not enable AMQP JWT or native h2, nor bypass the existing production guards.
 All configured sockets bind before any serving family starts.
 
-The server installs [ordinary queue definition Get/Create/Update](../../docs/atom-queue-definitions.md)
-and [ordinary subscription definition Get](../../docs/atom-subscription-get.md)
+The server installs [ordinary queue](../../docs/atom-queue-definitions.md) and
+[topic](../../docs/atom-topic-definitions.md) definition Get/Create/Update, and
+[ordinary subscription definition Get](../../docs/atom-subscription-get.md)
 over the existing namespace-bound typed owner service. GET requires explicit
-`enrich=False` and API version `2021-05` or `2024-05`. Queue PUT takes the API
-version alone in the query and a bounded `QueueDescription` body. Topic
-definitions, ambiguous collections, runtime data, Delete, and rule or
+`enrich=False` and API version `2021-05` or `2024-05`. Definition PUT takes the
+API version alone in the query and a bounded `QueueDescription` or
+`TopicDescription` body. Ambiguous collections, runtime data, Delete, and rule or
 namespace endpoints remain refused.
 
 Each request independently requires exactly one Bearer credential, validated

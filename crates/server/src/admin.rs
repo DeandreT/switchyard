@@ -5,10 +5,11 @@ mod queue_delete;
 use admin_api::{
     EntityBackend, EntityService, EntityTarget, ServiceError,
     atom::queue::{QueueBackend, QueueWrite},
+    atom::topic::{TopicBackend, TopicWrite},
 };
 use domain::{
     AdminCatalogCursor, AdminCatalogEntry, AdminCatalogKind, AdminCatalogPage, CommandKind,
-    CommandOutcome, EntityPath, NamespaceName, QueueConfig,
+    CommandOutcome, EntityPath, NamespaceName, QueueConfig, TopicConfig,
 };
 
 use crate::{BrokerHandle, SubmitError};
@@ -57,5 +58,16 @@ impl QueueBackend for BrokerHandle {
         write: QueueWrite,
     ) -> Result<QueueConfig, AdminError> {
         self.atom_queue_write(namespace, path, write).await
+    }
+}
+
+impl TopicBackend for BrokerHandle {
+    async fn write_topic(
+        &self,
+        namespace: NamespaceName,
+        path: EntityPath,
+        write: TopicWrite,
+    ) -> Result<TopicConfig, AdminError> {
+        self.atom_topic_write(namespace, path, write).await
     }
 }

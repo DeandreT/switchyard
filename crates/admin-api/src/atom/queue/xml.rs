@@ -1,77 +1,30 @@
 //! Closed input and truthful definition output for ordinary SDK queue requests.
 
-use std::{collections::BTreeSet, io};
+use std::io;
 
 use domain::{EntityPath, QueueConfig, QueueConfigUpdate, QueueTimeToLiveUpdate};
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
-use roxmltree::{Document, Node, ParsingOptions};
+use roxmltree::Node;
 
 use crate::atom::xml::{
-    ATOM, CONNECT, MAX_TTL_MILLIS, UNLIMITED, XML_BYTES, duration, scalar, writer,
+    ATOM, CONNECT, Error, MAX_TTL_MILLIS, UNLIMITED, boolean, duration, fields, number,
+    parse_duration, scalar, writer,
 };
 
 /// Pinned SDKs always serialize MaxSizeInMegabytes, including this default on
 /// non-finite queues. Treat exactly that request sentinel as no capacity setting.
 const SDK_DEFAULT_CAPACITY: &str = "1024";
-const MAX_XML_NODES: u32 = 64;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Error {
-    Invalid,
-    Unsupported,
-}
-
 pub(super) struct Input {
     patch: QueueConfigUpdate,
 }
 
 impl Input {
-    pub(super) fn parse(bytes: &[u8], replace: bool) -> Result<Self, Error> {
-        if bytes.len() > XML_BYTES {
+    pub(super) fn parse(description: Node<'_, '_>, replace: bool) -> Result<Self, Error> {
+        if description.tag_name().name() != "QueueDescription" {
             return Err(Error::Invalid);
         }
-        let xml = std::str::from_utf8(bytes).map_err(|_| Error::Invalid)?;
-        // The closed SDK request shape has no XML declaration. The parser
-        // otherwise accepts declaration values outside the XML grammar.
-        if xml.trim_start_matches('\u{feff}').starts_with("<?xml") {
-            return Err(Error::Invalid);
-        }
-        let doc = Document::parse_with_options(
-            xml,
-            ParsingOptions {
-                allow_dtd: false,
-                nodes_limit: MAX_XML_NODES,
-                ..Default::default()
-            },
-        )
-        .map_err(|_| Error::Invalid)?;
-        if doc
-            .descendants()
-            .any(|node| node.is_comment() || node.is_pi())
-        {
-            return Err(Error::Invalid);
-        }
-        let content = only_child(doc.root_element(), ATOM, "entry", None)?;
-        let description = only_child(content, ATOM, "content", Some(("type", "application/xml")))?;
-        element(description, CONNECT, "QueueDescription", None)?;
         let mut patch = QueueConfigUpdate::default();
-        let mut seen = BTreeSet::new();
-        for field in description.children() {
-            if blank(field) {
-                continue;
-            }
-            if !field.is_element() || field.tag_name().namespace() != Some(CONNECT) {
-                return Err(Error::Invalid);
-            }
-            let name = field.tag_name().name();
-            if !seen.insert(name) || field.attributes().len() != 0 {
-                return Err(Error::Invalid);
-            }
-            let mut children = field.children();
-            if children.next().is_some_and(|node| !node.is_text()) || children.next().is_some() {
-                return Err(Error::Unsupported);
-            }
-            let value = field.text().unwrap_or("");
+        for (name, value) in fields(description)? {
             match name {
                 "LockDuration" => patch.lock_duration_millis = Some(parse_duration(value)?),
                 "MaxDeliveryCount" => patch.max_delivery_count = Some(number(value)?),
@@ -255,107 +208,15 @@ pub(super) fn entry(path: &EntityPath, config: QueueConfig) -> Result<Vec<u8>, E
     Ok(w.into_inner().into_bytes())
 }
 
-fn blank(node: Node<'_, '_>) -> bool {
-    node.is_text() && node.text().is_some_and(|text| text.trim().is_empty())
-}
-
-fn element(
-    node: Node<'_, '_>,
-    namespace: &str,
-    name: &str,
-    attribute: Option<(&str, &str)>,
-) -> Result<(), Error> {
-    if !node.has_tag_name((namespace, name))
-        || node.attributes().len() != usize::from(attribute.is_some())
-        || attribute.is_some_and(|(key, value)| node.attribute(key) != Some(value))
-    {
-        return Err(Error::Invalid);
-    }
-    Ok(())
-}
-
-fn only_child<'a, 'input>(
-    node: Node<'a, 'input>,
-    namespace: &str,
-    name: &str,
-    attribute: Option<(&str, &str)>,
-) -> Result<Node<'a, 'input>, Error> {
-    element(node, namespace, name, attribute)?;
-    let mut children = node.children().filter(|child| !blank(*child));
-    let child = children.next().ok_or(Error::Invalid)?;
-    if children.next().is_some() {
-        return Err(Error::Invalid);
-    }
-    Ok(child)
-}
-
-fn boolean(value: &str) -> Result<bool, Error> {
-    match value {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => Err(Error::Invalid),
-    }
-}
-
-fn number<T: std::str::FromStr>(value: &str) -> Result<T, Error> {
-    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(Error::Invalid);
-    }
-    value.parse().map_err(|_| Error::Invalid)
-}
-
-// The selected SDK shapes use fixed lengths, never XSD month/year arithmetic.
-// Millisecond storage refuses sub-millisecond durations instead of rounding.
-fn parse_duration(value: &str) -> Result<u64, Error> {
-    let mut tail = value.strip_prefix('P').ok_or(Error::Invalid)?;
-    let mut total = 0u64;
-    let mut found = false;
-    for (suffix, scale) in [
-        ('D', 86_400_000),
-        ('H', 3_600_000),
-        ('M', 60_000),
-        ('S', 1000),
-    ] {
-        if suffix == 'H' {
-            let Some(time) = tail.strip_prefix('T') else {
-                break;
-            };
-            if time.is_empty() {
-                return Err(Error::Invalid);
-            }
-            tail = time;
-        }
-        let Some((component, rest)) = tail.split_once(suffix) else {
-            continue;
-        };
-        let (integer, fraction) = match component.split_once('.') {
-            Some((whole, digits)) if suffix == 'S' && (1..=7).contains(&digits.len()) => {
-                let ticks = number::<u64>(digits)? * 10u64.pow((7 - digits.len()) as u32);
-                if !ticks.is_multiple_of(10_000) {
-                    return Err(Error::Invalid);
-                }
-                (whole, ticks / 10_000)
-            }
-            Some(_) => return Err(Error::Invalid),
-            None => (component, 0),
-        };
-        total = number::<u64>(integer)?
-            .checked_mul(scale)
-            .and_then(|part| total.checked_add(part))
-            .and_then(|part| part.checked_add(fraction))
-            .ok_or(Error::Invalid)?;
-        tail = rest;
-        found = true;
-    }
-    if !found || !tail.is_empty() {
-        return Err(Error::Invalid);
-    }
-    Ok(total)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::atom::xml::{XML_BYTES, description, parse_definition};
+
+    fn parse(bytes: &[u8], replace: bool) -> Result<Input, Error> {
+        let doc = parse_definition(bytes)?;
+        Input::parse(description(&doc)?, replace)
+    }
 
     const BODY: &str = concat!(
         r#"<entry xmlns="http://www.w3.org/2005/Atom"><content type="application/xml">"#,
@@ -373,16 +234,13 @@ mod tests {
 
     #[test]
     fn pinned_put_shape_round_trips_supported_fields_and_unlimited_ttl() {
-        let config = Input::parse(BODY.as_bytes(), false)
-            .unwrap()
-            .create()
-            .unwrap();
+        let config = parse(BODY.as_bytes(), false).unwrap().create().unwrap();
         assert_eq!(config.lock_duration_millis, 60_001);
         assert_eq!(config.max_message_bytes, 128 * 1024);
         assert!(config.requires_duplicate_detection);
         assert!(!config.dead_lettering_on_message_expiration);
         assert!(!config.capacity.is_finite());
-        let patch = Input::parse(BODY.as_bytes(), true).unwrap().update();
+        let patch = parse(BODY.as_bytes(), true).unwrap().update();
         assert_eq!(
             patch.default_time_to_live_millis,
             Some(QueueTimeToLiveUpdate::Unlimited)
@@ -418,8 +276,8 @@ mod tests {
             capacity,
             sub_millisecond,
         ] {
-            assert!(Input::parse(input.as_bytes(), true).is_err());
+            assert!(parse(input.as_bytes(), true).is_err());
         }
-        assert!(Input::parse(&[b'x'; XML_BYTES + 1], true).is_err());
+        assert!(parse(&[b'x'; XML_BYTES + 1], true).is_err());
     }
 }
