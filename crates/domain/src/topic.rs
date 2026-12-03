@@ -77,11 +77,7 @@ impl TopicConfig {
     }
 }
 
-/// Receive-side settings for one match-all subscription.
-///
-/// Session-aware subscriptions are intentionally absent from this first topic
-/// vertical. Adding a boolean that fanout could not honor for mixed
-/// subscriptions would expose configuration without implementing its meaning.
+/// Receive-side settings for one subscription.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SubscriptionConfig {
     pub lock_duration_millis: u64,
@@ -95,6 +91,9 @@ pub struct SubscriptionConfig {
     /// one dead-lettered copy; `false` discards that copy. Independent of the
     /// expiry setting and stored only in the topic membership record.
     pub dead_lettering_on_filter_evaluation_exceptions: bool,
+    /// Creation-only: each delivered copy must belong to a held session.
+    #[serde(default)]
+    pub requires_session: bool,
 }
 
 impl Default for SubscriptionConfig {
@@ -105,6 +104,7 @@ impl Default for SubscriptionConfig {
             default_time_to_live_millis: None,
             dead_lettering_on_message_expiration: true,
             dead_lettering_on_filter_evaluation_exceptions: true,
+            requires_session: false,
         }
     }
 }
@@ -134,7 +134,7 @@ impl SubscriptionConfig {
             max_delivery_count: self.max_delivery_count,
             default_time_to_live_millis: self.default_time_to_live_millis,
             max_message_bytes: topic.max_message_bytes,
-            requires_session: false,
+            requires_session: self.requires_session,
             requires_duplicate_detection: false,
             dead_lettering_on_message_expiration: self.dead_lettering_on_message_expiration,
             capacity: QueueCapacity::NonFinite,
@@ -155,6 +155,7 @@ impl SubscriptionConfig {
             default_time_to_live_millis: backing.default_time_to_live_millis,
             dead_lettering_on_message_expiration: backing.dead_lettering_on_message_expiration,
             dead_lettering_on_filter_evaluation_exceptions,
+            requires_session: backing.requires_session,
         }
     }
 
@@ -162,6 +163,7 @@ impl SubscriptionConfig {
     pub(crate) fn is_legacy_representable(self) -> bool {
         self.dead_lettering_on_message_expiration
             && self.dead_lettering_on_filter_evaluation_exceptions
+            && !self.requires_session
     }
 }
 

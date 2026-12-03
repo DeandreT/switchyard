@@ -400,3 +400,167 @@ fn same_originals_and_index_secret_replay_in_the_same_token_order() {
     );
     assert_eq!(physical_keys(&first), physical_keys(&second));
 }
+
+#[test]
+fn mixed_version_restore_keeps_index_epoch_fifo_and_applied_identity() {
+    use std::collections::BTreeMap;
+
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let target = root.path().join("restored");
+    let keys = BTreeMap::from([
+        (1, WrappingKey::generate(1).unwrap()),
+        (2, WrappingKey::generate(2).unwrap()),
+    ]);
+    let test = Test::new(false);
+    let authority = || Authority::new(ns(), queue(), test.index.clone()).unwrap();
+    let store_id = [9; 32];
+    let mut fixture = ProtectedIndexFixture::bootstrap(
+        authority(),
+        FixtureStore::create_rotating_fjall(
+            &source,
+            authority().scope(store_id).unwrap(),
+            &keys,
+            1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    applied(
+        &mut fixture,
+        1,
+        CommandKind::CreateQueue {
+            config: QueueConfig {
+                requires_session: true,
+                ..QueueConfig::default()
+            },
+        },
+    );
+    let id = SessionId::new("retained-index-session").unwrap();
+    applied(&mut fixture, 2, test.send("first", Some(&id)));
+    applied(&mut fixture, 3, test.send("second", Some(&id)));
+    let physical = physical_keys(&fixture);
+    let digest = fixture.writer.latest_applied_digest().unwrap();
+    let ready = keys::entity_session_ready_prefix(&ns(), &queue());
+    let image = fixture
+        .view
+        .with_store(|store| {
+            store.rotate_to(&keys, 2)?;
+            let rows = store.scan_keys(&ready, 4)?;
+            assert_eq!(rows.len(), 2);
+            let before = store.ciphertext(&rows[0])?.unwrap();
+            assert!(
+                store
+                    .rewrite_page(&ready, |key| fixture.view.authority.address(key))?
+                    .rewritten
+                    >= 2
+            );
+            for key in rows {
+                assert_eq!(&store.ciphertext(&key)?.unwrap()[1..9], &2u64.to_be_bytes());
+            }
+            assert_eq!(&before[1..9], &1u64.to_be_bytes());
+            assert_eq!(
+                &store.ciphertext(&keys::clock())?.unwrap()[1..9],
+                &1u64.to_be_bytes()
+            );
+            store.capture_protected_image()
+        })
+        .unwrap();
+    let foreign =
+        Authority::new(ns(), queue(), Arc::new(IndexSecret::generate(1).unwrap())).unwrap();
+    assert!(matches!(
+        FixtureStore::restore_rotating_fjall(
+            &target,
+            foreign.scope(store_id).unwrap(),
+            &keys,
+            &image,
+            |key| foreign.address(key),
+            |store| foreign.verify_before_restore(store),
+        ),
+        Err(Error::Corrupt)
+    ));
+    assert!(!target.exists());
+
+    let expected = authority();
+    let primary = keys::message(&ns(), &queue(), crate::SequenceNumber::new(1));
+    let clear = fixture.view.get(&primary).unwrap().unwrap();
+    let orphan = fixture
+        .view
+        .with_store(|store| {
+            store.apply(WriteBatch::default().delete(primary.clone()), |key| {
+                fixture.view.authority.address(key)
+            })?;
+            store.capture_protected_image()
+        })
+        .unwrap();
+    assert!(matches!(
+        FixtureStore::restore_rotating_fjall(
+            &target,
+            expected.scope(store_id).unwrap(),
+            &keys,
+            &orphan,
+            |key| expected.address(key),
+            |store| expected.verify_before_restore(store),
+        ),
+        Err(Error::Corrupt)
+    ));
+    assert!(!target.exists());
+    let checkpoint = fixture
+        .view
+        .with_store(|store| {
+            store.apply(
+                WriteBatch::default()
+                    .put(primary, clear)
+                    .delete(b"\xf1switchyard/replay\0\x01".to_vec()),
+                |key| fixture.view.authority.address(key),
+            )?;
+            store.capture_protected_image()
+        })
+        .unwrap();
+    assert!(matches!(
+        FixtureStore::restore_rotating_fjall(
+            &target,
+            expected.scope(store_id).unwrap(),
+            &keys,
+            &checkpoint,
+            |key| expected.address(key),
+            |store| expected.verify_before_restore(store),
+        ),
+        Err(Error::Corrupt)
+    ));
+    assert!(!target.exists());
+    let store = FixtureStore::restore_rotating_fjall(
+        &target,
+        expected.scope(store_id).unwrap(),
+        &keys,
+        &image,
+        |key| expected.address(key),
+        |store| expected.verify_before_restore(store),
+    )
+    .unwrap();
+    let mut restored = ProtectedIndexFixture::recover_view(expected, store).unwrap();
+    assert_eq!(physical_keys(&restored), physical);
+    assert_eq!(restored.writer.latest_applied_digest().unwrap(), digest);
+    restored
+        .view
+        .with_store(|store| store.activate_rotation(&keys))
+        .unwrap();
+    let CommandOutcome::SessionAccepted(Some(held)) = applied(&mut restored, 4, accept(Some(id)))
+    else {
+        panic!("named session was not restored");
+    };
+    for expected in ["first", "second"] {
+        let CommandOutcome::Received(Some(delivery)) = applied(
+            &mut restored,
+            5,
+            CommandKind::Receive {
+                mode: ReceiveMode::ReceiveAndDelete,
+                lock_duration_millis: None,
+                session: Some(held.hold()),
+            },
+        ) else {
+            panic!("restored FIFO did not produce a delivery");
+        };
+        assert_eq!(delivery.message_id, expected);
+    }
+}

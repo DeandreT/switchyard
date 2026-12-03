@@ -8,6 +8,32 @@ use crate::{DEFAULT_DUPLICATE_DETECTION_HISTORY_MILLIS, TopicCapacity, TopicConf
 use super::{CodecError, VALUE_FORMAT_V1};
 
 pub const VALUE_FORMAT_V2: u8 = 2;
+const SESSION_PLACEHOLDERS_PROFILE: u8 = 3;
+
+/// Mark a topic as soon as a session-bearing placeholder can be stored there.
+/// An old activation implementation must refuse instead of routing the record
+/// with the wrong ready index. The wrapped profile retains its exact V1/V2 bytes.
+pub(crate) fn encode_profile(
+    config: &TopicConfig,
+    session_placeholders: bool,
+) -> Result<Vec<u8>, CodecError> {
+    let inner = encode(config)?;
+    if session_placeholders {
+        let mut bytes = vec![SESSION_PLACEHOLDERS_PROFILE];
+        bytes.extend(inner);
+        Ok(bytes)
+    } else {
+        Ok(inner)
+    }
+}
+
+pub(crate) fn decode_profile(bytes: &[u8]) -> Result<(TopicConfig, bool), CodecError> {
+    if let Some(inner) = bytes.strip_prefix(&[SESSION_PLACEHOLDERS_PROFILE]) {
+        Ok((decode(inner)?, true))
+    } else {
+        Ok((decode(bytes)?, false))
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct LegacyTopic {

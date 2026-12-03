@@ -55,6 +55,7 @@ fn configs() -> [(&'static str, SubscriptionConfig); 4] {
                 max_delivery_count: 17,
                 dead_lettering_on_message_expiration: false,
                 dead_lettering_on_filter_evaluation_exceptions: false,
+                requires_session: false,
             },
         ),
         (

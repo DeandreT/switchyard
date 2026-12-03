@@ -61,6 +61,32 @@ or duplicate companion before the existing handler uses it. A stale duplicate
 expiry can be removed without removing the authenticated newer lookup. All
 normal profile-3 key bytes, lookups and recovery remain unchanged.
 
+## Non-Serving Rotation And Restore Fixture
+
+The Fjall rotation fixture uses separate profiles `0x53594503` (local log and
+replay) and `0x53594504` (tokenized indexes). An injected in-process provider
+supplies ephemeral wrapping keys by exact version. The authenticated control
+record binds the active version and retained-image pins to the trusted scope.
+Selecting a higher version commits the new control and wrapped writer key in
+one synchronous batch before any new record can use that version.
+
+Recovery authenticates all retained records and loads required versions
+before a logical owner can enable a fresh writer epoch. Rewriting visits at
+most four ordered records per call; a restart can begin at the first key and
+skip authenticated rows already at the active version. The rewrite preserves
+physical keys and exact original logical bytes, so index tokens, proposal
+identities and replay frontiers do not change.
+
+An opaque local image binds its ordered ciphertext and required inventory.
+Capture durably pins the required versions before handing the image out; it
+can be released only by consuming its handle. An empty same-scope restore
+verifies the image, keys and caller-supplied logical checks before publication.
+Old-version inventory can be removed from an owner only after no live row or
+retained image pin still references it. This local gate does not revoke keys
+globally across independently owned stores. Restored writers allocate fresh
+data keys. There is no production provider, portable archive, index-secret
+replacement, or serving integration.
+
 ## Threat Model
 
 The protected profile protects retained bytes from a reader or modifier of the

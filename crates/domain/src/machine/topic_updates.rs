@@ -17,12 +17,14 @@ impl<S: StateStore> StateMachine<S> {
         batch: &mut WriteBatch,
     ) -> Result<CommandOutcome, BrokerError> {
         let children = self.subscription_topology(&command.namespace, &command.entity)?;
-        let current = self.load_topic_config(command)?;
+        let (current, session_placeholders) = self
+            .topic_profile(&command.namespace, &command.entity)?
+            .ok_or(BrokerError::TopicNotFound)?;
         let updated = update.apply(current)?;
         if updated != current {
             batch.push_put(
                 keys::topic_config(&command.namespace, &command.entity),
-                codec::topic::encode(&updated)?,
+                codec::topic::encode_profile(&updated, session_placeholders)?,
             );
         }
         // Only size is inherited. Independent child TTLs and recorded message
@@ -89,7 +91,7 @@ fn stage_profile(
     if backing != profile.backing {
         batch.push_put(
             keys::queue_config(&command.namespace, &profile.entity),
-            codec::queue::encode(&backing)?,
+            codec::queue::encode_endpoint(&profile.entity, &backing)?,
         );
     }
     if shadow != profile.shadow {

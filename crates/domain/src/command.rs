@@ -312,6 +312,12 @@ pub enum CommandKind {
     /// delivery. Persistence uses the private V13 proposal codec.
     #[serde(skip)]
     SessionDelivery(SessionDelivery),
+    /// Topic-only publication under session-aware semantics. Historic sends
+    /// still refuse SessionId on topics when replayed.
+    #[serde(skip)]
+    PublishSessionContent {
+        messages: Vec<MessageContent>,
+    },
 }
 
 /// A delivery operation and its original session grant. Only existing

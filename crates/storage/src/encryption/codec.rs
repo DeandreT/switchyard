@@ -1,4 +1,4 @@
-use ring::{aead, hkdf, rand::SecureRandom};
+use ring::{aead, hkdf, hmac, rand::SecureRandom};
 use zeroize::Zeroizing;
 
 use super::{Entity, Error, Record, Scope};
@@ -91,6 +91,22 @@ impl WrappingKey {
         Ok(Self { version, material })
     }
 
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub(super) fn control_key(&self, scope: &Scope) -> Result<hmac::Key, Error> {
+        const LABEL: &[u8] = b"switchyard/fixture/rotation-control/v1\0";
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, LABEL).extract(&*self.material);
+        let mut context = base_aad(LABEL, scope);
+        context.extend_from_slice(&self.version.to_be_bytes());
+        let fields = [context.as_slice()];
+        let output = prk
+            .expand(&fields, hmac::HMAC_SHA256)
+            .map_err(|_| Error::Corrupt)?;
+        Ok(hmac::Key::from(output))
+    }
+
     pub(super) fn new_epoch(
         &self,
         scope: &Scope,
@@ -151,6 +167,10 @@ impl WrappingKey {
             .map_err(|_| Error::Corrupt)?;
         DataKey::new(&*key)
     }
+}
+
+pub(super) fn frame_reference(frame: &[u8]) -> Result<KeyRef, Error> {
+    KeyRef::decode(frame.get(1..41).ok_or(Error::Corrupt)?)
 }
 
 pub(super) struct Epoch {

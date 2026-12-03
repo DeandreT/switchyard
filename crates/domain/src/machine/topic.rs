@@ -17,6 +17,8 @@ use super::{
     },
 };
 
+const MISSING_SESSION_REASON: &str = "Session ID is null";
+
 type SubscriptionFanoutState = (QueueConfig, CompiledRules);
 type TopicFanoutState = (Vec<EntityPath>, Vec<SubscriptionFanoutState>);
 
@@ -75,6 +77,7 @@ pub(super) struct PlannedCopy {
     lifetime: Option<u64>,
     envelope: Option<MessageEnvelope>,
     action: bool,
+    requires_session: bool,
     failure: Option<(String, &'static str)>,
 }
 
@@ -217,7 +220,15 @@ pub(super) fn plan_copies(
                 ),
                 envelope,
                 action,
-                failure,
+                requires_session: config.requires_session,
+                failure: failure.or_else(|| {
+                    (config.requires_session && record.session_id.is_none()).then(|| {
+                        (
+                            "the publication has no SessionId".to_owned(),
+                            MISSING_SESSION_REASON,
+                        )
+                    })
+                }),
             });
         }
     }
@@ -262,6 +273,11 @@ pub(super) fn stage_copies(
             )?;
             continue;
         }
+        if !planned.requires_session {
+            // Ordinary delivery does not own a session. Its original AMQP
+            // envelope continues to carry any user-provided group-id.
+            copy.session_id = None;
+        }
         populated[planned.index] = true;
         copy.expires_at = planned
             .lifetime
@@ -271,7 +287,12 @@ pub(super) fn stage_copies(
             codec::message::encode(&copy)?,
         );
         batch.push_put(
-            keys::ready(&command.namespace, subscription, copy.sequence),
+            match &copy.session_id {
+                Some(session) => {
+                    keys::session_ready(&command.namespace, subscription, session, copy.sequence)
+                }
+                None => keys::ready(&command.namespace, subscription, copy.sequence),
+            },
             Vec::new(),
         );
         if let Some(expires_at) = copy.expires_at {
@@ -299,10 +320,20 @@ impl<S: StateStore> StateMachine<S> {
         namespace: &crate::NamespaceName,
         topic: &EntityPath,
     ) -> Result<Option<TopicConfig>, BrokerError> {
+        Ok(self
+            .topic_profile(namespace, topic)?
+            .map(|(config, _)| config))
+    }
+
+    pub(super) fn topic_profile(
+        &self,
+        namespace: &crate::NamespaceName,
+        topic: &EntityPath,
+    ) -> Result<Option<(TopicConfig, bool)>, BrokerError> {
         let Some(raw) = self.store().get(&keys::topic_config(namespace, topic))? else {
             return Ok(None);
         };
-        let config = codec::topic::decode(&raw)?;
+        let (config, session_placeholders) = codec::topic::decode_profile(&raw)?;
         if config.validate().is_err()
             || topic.is_subscription()
             || topic.is_dead_letter_queue()
@@ -315,7 +346,7 @@ impl<S: StateStore> StateMachine<S> {
             return Err(BrokerError::TopicTopologyCorrupt);
         }
         self.require_live_owner(namespace, topic, Kind::Topic)?;
-        Ok(Some(config))
+        Ok(Some((config, session_placeholders)))
     }
 
     /// Validates complete bounded membership before returning the requested prefix.
@@ -537,7 +568,7 @@ impl<S: StateStore> StateMachine<S> {
         );
         batch.push_put(
             queue_key,
-            codec::queue::encode(&queue).map_err(BrokerError::from)?,
+            codec::queue::encode_endpoint(&entity, &queue).map_err(BrokerError::from)?,
         );
         batch.push_put(
             keys::queue_config(&command.namespace, &dead_letter_queue),
@@ -556,9 +587,15 @@ impl<S: StateStore> StateMachine<S> {
         if inputs.is_empty() {
             return Err(BrokerError::EmptyMessageBatch);
         }
-        let topic = self.load_topic_config(command)?;
+        let (topic, session_placeholders) = self
+            .topic_profile(&command.namespace, &command.entity)?
+            .ok_or(BrokerError::TopicNotFound)?;
+        let session_publication = matches!(
+            command.kind,
+            crate::CommandKind::PublishSessionContent { .. }
+        );
         for input in inputs {
-            validate_topic_input(&topic, input)?;
+            validate_topic_input(&topic, input, session_publication)?;
         }
         // Scheduled publications are routed only when they activate, but their
         // filter projection must be valid before accepting the placeholder. A
@@ -594,6 +631,7 @@ impl<S: StateStore> StateMachine<S> {
         let mut dead_lettered = vec![false; subscriptions.len()];
         let mut budget = ActionPlanBudget::default();
         let mut prepared = Vec::new();
+        let mut requires_placeholder_fence = session_placeholders;
         for ((input, properties), stored) in inputs.iter().zip(&properties).zip(stored) {
             let sequence = reserve_sequence(&mut counters)?;
             sequences.push(sequence);
@@ -607,6 +645,7 @@ impl<S: StateStore> StateMachine<S> {
             );
             if let Some(enqueue_at) = input.scheduled_enqueue_at {
                 let record = message_record(command, *input, sequence, topic_lifetime);
+                requires_placeholder_fence |= record.session_id.is_some();
                 prepared.push((record, Some(enqueue_at), Vec::new()));
                 continue;
             }
@@ -660,6 +699,12 @@ impl<S: StateStore> StateMachine<S> {
         // Topic sequences advance even with no subscriptions. A subscription
         // created later therefore cannot mistake a later message for history it
         // was never entitled to receive.
+        if requires_placeholder_fence && !session_placeholders {
+            batch.push_put(
+                keys::topic_config(&command.namespace, &command.entity),
+                codec::topic::encode_profile(&topic, true)?,
+            );
+        }
         batch.push_put(
             keys::queue_counters(&command.namespace, &command.entity),
             codec::encode(&counters)?,
@@ -755,8 +800,12 @@ pub(super) fn populated_entities(
     Ok(entities)
 }
 
-fn validate_topic_input(config: &TopicConfig, input: &SendInput<'_>) -> Result<(), BrokerError> {
-    if input.session_id.is_some() {
+fn validate_topic_input(
+    config: &TopicConfig,
+    input: &SendInput<'_>,
+    session_publication: bool,
+) -> Result<(), BrokerError> {
+    if input.session_id.is_some() && !session_publication {
         return Err(BrokerError::TopicSessionNotSupported);
     }
     let message_id_characters = input.message_id.chars().count();

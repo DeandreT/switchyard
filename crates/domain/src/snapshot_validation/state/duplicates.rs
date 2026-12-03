@@ -169,7 +169,7 @@ fn require_owner(
         .ok_or_else(|| inconsistent(row, "duplicate history has no catalog endpoint"))?;
     let enabled = match &owner.value.profile {
         Profile::Queue(config) => config.requires_duplicate_detection,
-        Profile::Topic(config) => config.requires_duplicate_detection,
+        Profile::Topic(config, _) => config.requires_duplicate_detection,
     };
     if !enabled || owner.value.shadow || owner.value.subscription {
         return Err(inconsistent(
