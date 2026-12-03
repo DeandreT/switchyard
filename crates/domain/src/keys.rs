@@ -46,6 +46,7 @@ const TAG_TOPIC_CONFIG: u8 = 0x0E;
 const TAG_TOPIC_SUBSCRIPTION: u8 = 0x0F;
 const TAG_SUBSCRIPTION_RULE: u8 = 0x10;
 const TAG_ENTITY_METADATA: u8 = 0x11;
+pub(crate) const TAG_ENTITY_RETIREMENT: u8 = 0x14;
 
 const SEPARATOR: u8 = 0x00;
 
@@ -90,6 +91,46 @@ pub fn queue_config(namespace: &NamespaceName, entity: &EntityPath) -> Vec<u8> {
 /// Private owner metadata. Dead-letter queues use their parent's owner key.
 pub fn entity_metadata(namespace: &NamespaceName, owner: &EntityPath) -> Vec<u8> {
     entity_scope(TAG_ENTITY_METADATA, namespace, owner)
+}
+
+pub(crate) fn entity_retirement(namespace: &NamespaceName, owner: &EntityPath) -> Vec<u8> {
+    entity_scope(TAG_ENTITY_RETIREMENT, namespace, owner)
+}
+
+/// Only the retirement records of exact subscription paths under this topic.
+pub(crate) fn child_retirement_prefix(namespace: &NamespaceName, topic: &EntityPath) -> Vec<u8> {
+    let mut prefix = entity_retirement(namespace, topic);
+    prefix.pop();
+    prefix.extend_from_slice(crate::identifier::SUBSCRIPTION_PATH_SEGMENT.as_bytes());
+    prefix
+}
+
+pub(crate) fn retirement_key_parts(key: &[u8]) -> Option<(NamespaceName, EntityPath)> {
+    let (namespace, owner, suffix) = catalog_scope_parts(key)?;
+    (suffix.is_empty() && entity_retirement(&namespace, &owner) == key)
+        .then_some((namespace, owner))
+}
+
+/// Mutable runtime, excluding profiles, owner heads and allocation frontiers.
+pub(crate) fn retirement_runtime<'a>(
+    namespace: &'a NamespaceName,
+    entity: &'a EntityPath,
+) -> impl Iterator<Item = Vec<u8>> + 'a {
+    (TAG_MESSAGE..=TAG_DUPLICATE_EXPIRY).map(move |tag| entity_scope(tag, namespace, entity))
+}
+
+/// Runtime evidence of a sequence or token allocation. Session records can
+/// exist without a message; shadow copies can exist without a local lock.
+pub(crate) fn missing_retirement_frontier(
+    prefix: &[u8],
+    source_present: bool,
+    local_present: bool,
+) -> bool {
+    match prefix[0] {
+        TAG_SESSION | TAG_SESSION_LOCK => !local_present,
+        TAG_LOCK => !source_present || !local_present,
+        _ => !source_present,
+    }
 }
 
 /// Every queue configuration in the store, across every namespace. Walking it is

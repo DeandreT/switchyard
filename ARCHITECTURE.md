@@ -287,6 +287,8 @@ OIDC and mTLS/SPIFFE mappings will supplement SAS. Per-namespace AES-256-GCM key
 will protect bodies, properties, session state, credentials, and sensitive IDs;
 keyed digests protect equality indexes. Routing/sequencing may remain plaintext.
 External KMS must retain wrapped versions for reads, rotation, backup, and restore.
+The [namespace encryption contract](docs/namespace-encryption.md) defines the
+planned persisted record, index and recovery boundaries.
 
 Audit will exclude sensitive content, form per-group hash chains, and export
 signed batches to configured WORM storage/telemetry. Compliance mode will require

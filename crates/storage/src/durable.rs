@@ -352,6 +352,19 @@ impl StateStore for FjallStore {
         }
         Ok(entries)
     }
+
+    fn scan_keys(&self, prefix: &[u8], limit: usize) -> Result<Vec<Key>, StorageError> {
+        self.records
+            .prefix(prefix)
+            .take(limit)
+            .map(|guard| {
+                guard
+                    .key()
+                    .map(|key| key.to_vec())
+                    .map_err(|error| StorageError::backend("read a record key", &error))
+            })
+            .collect()
+    }
 }
 
 /// Rejects a store this build cannot read, rather than misreading it.
