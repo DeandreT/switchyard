@@ -1,7 +1,10 @@
 use super::*;
 use crate::consensus::driver::application::composition::F2View;
 use std::collections::{BTreeMap, BTreeSet};
-use storage::encryption::{Error as EnvelopeError, ROTATING_APPLICATION_PROFILE};
+use storage::encryption::{
+    Error as EnvelopeError, FixtureKeyOperations, ROTATING_APPLICATION_PROFILE, RotationContext,
+    RotationOperations, RotationTag, WrappedDataKey, WrappingContext, WrappingFailure,
+};
 
 fn stores<'a>(
     fixture: &'a Fixture,
@@ -96,9 +99,16 @@ fn install_pending(
     )
     .unwrap();
     let claim = prepared.claim;
+    let StoreWrapping::Rotating(wrapping) = &prepared.wrapping else {
+        panic!("expected rotating store");
+    };
     prepared
-        .wrapping
-        .activate(&mut prepared.physical.lock().unwrap())
+        .physical
+        .lock()
+        .unwrap()
+        .prepare_rotation_activation(wrapping.operations())
+        .unwrap()
+        .publish()
         .unwrap();
     let (mut store, hub, applied_raft, _) = prepared.validated.consume();
     assert_eq!(applied_raft, applied.raft_index);
@@ -243,7 +253,7 @@ async fn rotating_group_reopens_mixed_versions_and_rejects_missing_or_mismatched
     .unwrap()
     .claim;
     assert_ne!(current.epoch, stale.epoch);
-    let reopened = group(&fixture, &keys, [2; 3], false).await.unwrap();
+    let reopened = retry_operation_only_restart(&fixture, &keys, &before).await;
     for (peer, handle) in &reopened {
         let retained = open_f2(&fixture, peer);
         assert_original(peer, &retained, &created, &create, first_context);
@@ -303,6 +313,130 @@ async fn rotating_group_reopens_mixed_versions_and_rejects_missing_or_mismatched
         assert_eq!(&frame[1..9], &2u64.to_be_bytes());
     }
     refuse_full_inventory(&fixture, &mut keys).await;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Operation {
+    Verify(usize),
+    Wrap(usize),
+}
+
+struct RestartOperations<'a> {
+    keys: FixtureKeyOperations<'a, BTreeMap<u64, WrappingKey>>,
+    voter: usize,
+    store_id: [u8; 32],
+    events: &'a Mutex<Vec<Operation>>,
+    refuse_wrap: bool,
+}
+
+impl WrappingOperations for RestartOperations<'_> {
+    fn wrap(
+        &self,
+        context: &WrappingContext<'_>,
+        data_key: &[u8; 32],
+    ) -> Result<WrappedDataKey, WrappingFailure> {
+        assert_eq!(context.store_id(), &self.store_id);
+        assert_eq!(context.version(), 2);
+        self.events
+            .lock()
+            .unwrap()
+            .push(Operation::Wrap(self.voter));
+        if self.refuse_wrap {
+            return Err(WrappingFailure::Unavailable);
+        }
+        self.keys.wrap(context, data_key)
+    }
+
+    fn unwrap(
+        &self,
+        context: &WrappingContext<'_>,
+        wrapped: &WrappedDataKey,
+        data_key: &mut [u8; 32],
+    ) -> Result<(), WrappingFailure> {
+        assert_eq!(context.store_id(), &self.store_id);
+        self.keys.unwrap(context, wrapped, data_key)
+    }
+}
+
+impl RotationOperations for RestartOperations<'_> {
+    fn sign_rotation(
+        &self,
+        _: &RotationContext<'_>,
+        _: &[u8],
+    ) -> Result<RotationTag, WrappingFailure> {
+        panic!("restart must publish the verified retained control tag")
+    }
+
+    fn verify_rotation(
+        &self,
+        context: &RotationContext<'_>,
+        bytes: &[u8],
+        tag: &RotationTag,
+    ) -> Result<(), WrappingFailure> {
+        assert_eq!(context.store_id(), &self.store_id);
+        assert_eq!(context.version(), 2);
+        self.events
+            .lock()
+            .unwrap()
+            .push(Operation::Verify(self.voter));
+        self.keys.verify_rotation(context, bytes, tag)
+    }
+}
+
+async fn retry_operation_only_restart(
+    fixture: &Fixture,
+    keys: &[BTreeMap<u64, WrappingKey>; 3],
+    before: &[Image; 3],
+) -> [(ProtectedRaftPeer, ApplicationHandle); 3] {
+    let events = Mutex::new(Vec::new());
+    let expected = [
+        Operation::Verify(0),
+        Operation::Verify(1),
+        Operation::Verify(2),
+        Operation::Verify(0),
+        Operation::Wrap(0),
+        Operation::Verify(1),
+        Operation::Wrap(1),
+        Operation::Verify(2),
+        Operation::Wrap(2),
+    ];
+    for refuse in [true, false] {
+        let operations: [_; 3] = array::from_fn(|i| RestartOperations {
+            keys: FixtureKeyOperations(&keys[i]),
+            voter: i,
+            store_id: scope_id(
+                &fixture.identity.fingerprint(),
+                fixture.identity.voters()[i].id,
+            ),
+            events: &events,
+            refuse_wrap: refuse && i == 2,
+        });
+        let stores = array::from_fn(|i| RotatingProviderVoterStore {
+            path: &fixture.paths[i],
+            active: 2,
+            operations: &operations[i],
+            index: fixture.index.clone(),
+        });
+        let result = reopen_rotating_group_with_provider(
+            fixture.identity.clone(),
+            fixture.entity.clone(),
+            stores,
+            fixture.keys.clone(),
+        )
+        .await;
+        assert_eq!(std::mem::take(&mut *events.lock().unwrap()), expected);
+        if !refuse {
+            return result.unwrap();
+        }
+        assert!(matches!(
+            result,
+            Err(DriverError::Application(ApplicationError::Protected(
+                FixtureError::Envelope(EnvelopeError::KeyUnavailable)
+            )))
+        ));
+        assert_eq!(*before, array::from_fn(|i| image(&fixture.paths[i])));
+    }
+    unreachable!("second attempt returns the reopened group")
 }
 
 async fn refuse_full_inventory(fixture: &Fixture, keys: &mut [BTreeMap<u64, WrappingKey>; 3]) {

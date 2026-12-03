@@ -210,6 +210,13 @@ persisted active wrapping version for this profile. Unequal versions or
 profiles refuse admission. Existing nonrotating peers and stores keep
 their original profile and compatibility field.
 
+On retained restart the group accepts per-voter rotation operations without
+taking custody of a wrapping key. After validating every store and authenticating
+the group, it verifies each retained control tag and stages every new wrapped
+writer key before publishing any writer epoch or replaying committed work.
+A refused operation leaves every store unchanged. Each writer epoch is
+published atomically in its own directory; a disk failure can interrupt the set.
+
 ## Threat Model
 
 The protected profile protects retained bytes from a reader or modifier of the

@@ -33,7 +33,10 @@ use crate::{
 
 mod rotating;
 pub use crate::transport::protected::GroupKeys;
-pub use rotating::{RotatingVoterStore, StoppedRotatingVoter, bind_rotating_group};
+pub use rotating::{
+    RotatingProviderVoterStore, RotatingVoterStore, StoppedRotatingVoter, bind_rotating_group,
+    reopen_rotating_group_with_provider,
+};
 
 /// One exclusive directory and the independently injected fixture keys for it.
 pub struct VoterStore<'a> {
@@ -169,6 +172,9 @@ async fn bind(
         profile,
     )
     .await?;
+    if !fresh && matches!(profile, StoreProfile::Rotating) {
+        activate_rotating_group(&prepared)?;
+    }
     let mut peers = Vec::with_capacity(3);
     for (opened, listener) in prepared.into_iter().zip(listeners) {
         let Prepared {
@@ -177,12 +183,17 @@ async fn bind(
             wrapping,
             claim,
         } = opened;
-        if !fresh {
+        if !fresh
+            && let StoreWrapping::Fixed {
+                version,
+                operations,
+            } = wrapping
+        {
             let mut store = physical
                 .lock()
                 .map_err(|_| storage::StorageError::LockPoisoned)?;
-            wrapping
-                .activate(&mut store)
+            store
+                .start_epoch_with_provider(version, operations)
                 .map_err(FixtureError::from)
                 .map_err(ApplicationError::from)?;
         }
@@ -222,6 +233,35 @@ async fn bind(
     Ok(array::from_fn(|_| {
         peers.next().expect("three protected owners")
     }))
+}
+
+fn activate_rotating_group(prepared: &[Prepared<'_>]) -> Result<(), ApplicationError> {
+    let mut stores = prepared
+        .iter()
+        .map(|voter| {
+            voter
+                .physical
+                .lock()
+                .map_err(|_| storage::StorageError::LockPoisoned)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut activations = Vec::with_capacity(prepared.len());
+    for (voter, store) in prepared.iter().zip(&mut stores) {
+        let StoreWrapping::Rotating(wrapping) = &voter.wrapping else {
+            return Err(ApplicationError::Corrupt("expected rotating store"));
+        };
+        activations.push(
+            store
+                .prepare_rotation_activation(wrapping.operations())
+                .map_err(FixtureError::from)?,
+        );
+    }
+    // No control or wrapped key has been published yet. Each publication is
+    // atomic in its own directory; disk failures can still interrupt the set.
+    for activation in activations {
+        activation.publish().map_err(FixtureError::from)?;
+    }
+    Ok(())
 }
 
 fn options() -> DriverOptions {
@@ -294,19 +334,7 @@ enum StoreWrapping<'a> {
         version: u64,
         operations: &'a (dyn WrappingOperations + Sync),
     },
-    Rotating(rotating::KeyRegistry<'a>),
-}
-
-impl StoreWrapping<'_> {
-    fn activate(&self, store: &mut FixtureStore) -> Result<(), storage::encryption::Error> {
-        match self {
-            Self::Fixed {
-                version,
-                operations,
-            } => store.start_epoch_with_provider(*version, *operations),
-            Self::Rotating(keys) => store.activate_rotation(keys),
-        }
-    }
+    Rotating(rotating::RotatingWrapping<'a>),
 }
 
 impl<'a> Prepared<'a> {
@@ -351,23 +379,31 @@ impl<'a> Prepared<'a> {
                 *operations,
                 |key| authority.address(key),
             ),
-            (StoreWrapping::Rotating(keys), true) => {
-                FixtureStore::create_rotating_fjall(path, scope, keys, keys.active)
+            (StoreWrapping::Rotating(wrapping), true) => {
+                FixtureStore::create_rotating_fjall_with_provider(
+                    path,
+                    scope,
+                    wrapping.operations(),
+                    wrapping.active,
+                )
             }
-            (StoreWrapping::Rotating(keys), false) => {
-                FixtureStore::recover_rotating_fjall(path, scope, keys, |key| {
-                    authority.address(key)
-                })
+            (StoreWrapping::Rotating(wrapping), false) => {
+                FixtureStore::recover_rotating_fjall_with_provider(
+                    path,
+                    scope,
+                    wrapping.operations(),
+                    |key| authority.address(key),
+                )
             }
         }
         .map_err(FixtureError::from)?;
         let active = match &wrapping {
             StoreWrapping::Fixed { .. } => None,
-            StoreWrapping::Rotating(keys) => {
+            StoreWrapping::Rotating(wrapping) => {
                 let active = physical
                     .active_wrapping_version()
                     .map_err(FixtureError::from)?;
-                if active != keys.active {
+                if active != wrapping.active {
                     return Err(ApplicationError::Corrupt(
                         "unexpected active wrapping version",
                     ));

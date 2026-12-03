@@ -76,9 +76,18 @@ fn persist_quorum_commit_on_stopped_follower(
     hard_state.term = due.term;
     hard_state.vote = 0;
     hard_state.commit = due.raft_index;
+    let StoreWrapping::Fixed {
+        version,
+        operations,
+    } = follower.wrapping
+    else {
+        panic!("expected fixed store");
+    };
     follower
-        .wrapping
-        .activate(&mut follower.physical.lock().unwrap())
+        .physical
+        .lock()
+        .unwrap()
+        .start_epoch_with_provider(version, operations)
         .unwrap();
     store.persist(&suffix, Some(&hard_state)).unwrap();
     assert_eq!(store.hard_state().unwrap().commit, due.raft_index);
