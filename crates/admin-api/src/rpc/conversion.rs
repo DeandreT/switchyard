@@ -127,6 +127,22 @@ impl TryFrom<wire::DeleteEntityRequest> for EntityLifecycleRequest {
     }
 }
 
+impl TryFrom<wire::GetEntityGenerationRequest> for EntityLifecycleRequest {
+    type Error = Status;
+
+    fn try_from(value: wire::GetEntityGenerationRequest) -> Result<Self, Status> {
+        Ok(Self {
+            namespace: value.namespace,
+            kind: kind(value.kind)?,
+            address: address(
+                value.path,
+                value.subscription_topic,
+                value.subscription_name,
+            )?,
+        })
+    }
+}
+
 impl TryFrom<wire::GetEntityRequest> for GetEntityRequest {
     type Error = Status;
 

@@ -43,9 +43,12 @@ empty continuing pages. They are not durable cursors or cross-page snapshots.
 
 The explicitly selected ordinary local lifecycle profile supports partial
 Update and bounded Delete. Update requires an exact kind and distinguishes
-omitted TTL, finite TTL, and unlimited TTL. Delete captures one owner binding
-and returns `hidden` after the catalog hide, before cleanup necessarily ends.
-Other owner profiles refuse both lifecycle RPCs.
+omitted TTL, finite TTL, and unlimited TTL. Read a generation with
+`GetEntityGeneration`; Delete requires that generation and the same exact
+entity address and kind. Keep the original generation on retry. Delete
+passes a retained binding to the owner and returns `hidden` after the
+catalog hide, before cleanup necessarily ends. Other owner profiles refuse
+these lifecycle RPCs.
 
 Runtime codec is `tonic-prost`; build generation is `tonic-prost-build`. Tonic's
 explicit transport/router/codegen and ring TLS features use the workspace's

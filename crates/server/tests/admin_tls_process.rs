@@ -165,7 +165,7 @@ async fn opted_in_tls_lifecycle_checks_scope_and_persists_the_update_and_hide() 
     let mut create_subscription = create("", EntityKind::Subscription);
     create_subscription.subscription_topic = Some("events".into());
     create_subscription.subscription_name = Some("workers".into());
-    rpc.create_entity(request(create_subscription, &token))
+    rpc.create_entity(request(create_subscription.clone(), &token))
         .await?;
 
     let queue = wire::UpdateEntityRequest {
@@ -173,7 +173,12 @@ async fn opted_in_tls_lifecycle_checks_scope_and_persists_the_update_and_hide() 
         path: "orders".into(),
         kind: EntityKind::Queue.into(),
         default_ttl: Some(DefaultTtl::DefaultTtlMillis(55_000)),
+        lock_duration_millis: Some(3_000),
         max_delivery_count: Some(7),
+        max_message_bytes: Some(8 * 1024),
+        requires_session: Some(false),
+        requires_duplicate_detection: Some(false),
+        duplicate_detection_history_millis: Some(120_000),
         ..Default::default()
     };
     let before = rpc
@@ -233,7 +238,12 @@ async fn opted_in_tls_lifecycle_checks_scope_and_persists_the_update_and_hide() 
         .await?
         .into_inner();
     assert_eq!(queue_after.default_ttl_millis, Some(55_000));
+    assert_eq!(queue_after.lock_duration_millis, Some(3_000));
     assert_eq!(queue_after.max_delivery_count, Some(7));
+    assert_eq!(queue_after.max_message_bytes, Some(8 * 1024));
+    assert_eq!(queue_after.requires_session, Some(false));
+    assert!(!queue_after.requires_duplicate_detection);
+    assert_eq!(queue_after.duplicate_detection_history_millis, 120_000);
 
     let topic = wire::UpdateEntityRequest {
         namespace: "tenant".into(),
@@ -249,6 +259,7 @@ async fn opted_in_tls_lifecycle_checks_scope_and_persists_the_update_and_hide() 
         subscription_topic: Some("events".into()),
         subscription_name: Some("workers".into()),
         lock_duration_millis: Some(4_000),
+        max_delivery_count: Some(9),
         ..Default::default()
     };
     rpc.update_entity(request(subscription, &token)).await?;
@@ -258,19 +269,38 @@ async fn opted_in_tls_lifecycle_checks_scope_and_persists_the_update_and_hide() 
         subscription_name: Some("workers".into()),
         ..Default::default()
     };
-    assert_eq!(
-        rpc.get_entity(request(get_subscription.clone(), &token))
-            .await?
-            .into_inner()
-            .lock_duration_millis,
-        Some(4_000)
-    );
+    let updated_subscription = rpc
+        .get_entity(request(get_subscription.clone(), &token))
+        .await?
+        .into_inner();
+    assert_eq!(updated_subscription.lock_duration_millis, Some(4_000));
+    assert_eq!(updated_subscription.max_delivery_count, Some(9));
 
+    let generation = wire::GetEntityGenerationRequest {
+        namespace: "tenant".into(),
+        kind: EntityKind::Subscription.into(),
+        subscription_topic: Some("events".into()),
+        subscription_name: Some("workers".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        rpc.get_entity_generation(request(generation.clone(), &denied))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied,
+    );
+    let current = rpc
+        .get_entity_generation(request(generation.clone(), &token))
+        .await?
+        .into_inner()
+        .generation;
     let delete = wire::DeleteEntityRequest {
         namespace: "tenant".into(),
         kind: EntityKind::Subscription.into(),
         subscription_topic: Some("events".into()),
         subscription_name: Some("workers".into()),
+        expected_generation: Some(current),
         ..Default::default()
     };
     assert_eq!(
@@ -291,10 +321,22 @@ async fn opted_in_tls_lifecycle_checks_scope_and_persists_the_update_and_hide() 
             .code(),
         Code::PermissionDenied
     );
+    let unmarked = wire::DeleteEntityRequest {
+        expected_generation: None,
+        ..delete.clone()
+    };
+    assert_eq!(
+        rpc.delete_entity(request(unmarked, &token))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument,
+    );
     let wrong_kind = wire::DeleteEntityRequest {
         namespace: "tenant".into(),
         path: "events".into(),
         kind: EntityKind::Queue.into(),
+        expected_generation: Some(current),
         ..Default::default()
     };
     assert_eq!(
@@ -305,13 +347,20 @@ async fn opted_in_tls_lifecycle_checks_scope_and_persists_the_update_and_hide() 
         Code::NotFound
     );
     let hidden = rpc
-        .delete_entity(request(delete, &token))
+        .delete_entity(request(delete.clone(), &token))
         .await?
         .into_inner();
     assert_eq!(hidden.state, "hidden");
     assert!(hidden.operation_id.is_empty());
     assert_eq!(
         rpc.get_entity(request(get_subscription.clone(), &token))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+    assert_eq!(
+        rpc.delete_entity(request(delete.clone(), &token))
             .await
             .unwrap_err()
             .code(),
@@ -336,11 +385,46 @@ async fn opted_in_tls_lifecycle_checks_scope_and_persists_the_update_and_hide() 
         Some(64 * 1024)
     );
     assert_eq!(
-        rpc.get_entity(request(get_subscription, &token))
+        rpc.get_entity(request(get_subscription.clone(), &token))
             .await
             .unwrap_err()
             .code(),
         Code::NotFound
+    );
+    let recreated = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rpc
+                .create_entity(request(create_subscription.clone(), &token))
+                .await
+            {
+                Ok(response) => break Ok(response.into_inner()),
+                Err(status) if status.code() == Code::AlreadyExists => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(status) => break Err(status),
+            }
+        }
+    })
+    .await??;
+    assert_eq!(
+        rpc.get_entity_generation(request(generation, &token))
+            .await?
+            .into_inner()
+            .generation,
+        current + 1,
+    );
+    assert_eq!(
+        rpc.delete_entity(request(delete, &token))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition,
+    );
+    assert_eq!(
+        rpc.get_entity(request(get_subscription, &token))
+            .await?
+            .into_inner(),
+        recreated,
     );
     reopened.signal(Signal::TERM)?;
     assert_eq!(reopened.wait().await?, 0);
@@ -480,6 +564,21 @@ async fn trusted_tls_crud_statuses_paging_and_durable_reopen() -> Result {
                 path: "orders".into(),
                 kind: EntityKind::Queue.into(),
                 max_delivery_count: Some(7),
+                ..Default::default()
+            },
+            &token
+        ))
+        .await
+        .unwrap_err()
+        .code(),
+        Code::Unimplemented
+    );
+    assert_eq!(
+        rpc.get_entity_generation(request(
+            wire::GetEntityGenerationRequest {
+                namespace: "tenant".into(),
+                path: "orders".into(),
+                kind: EntityKind::Queue.into(),
                 ..Default::default()
             },
             &token

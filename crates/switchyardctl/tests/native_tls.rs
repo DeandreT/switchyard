@@ -44,6 +44,7 @@ fn compatibility_and_argument_boundaries_need_no_connection_setup() -> Result {
         .output()?;
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("HTTPS Create/Get/List"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("generation-bound Delete"));
     for args in [
         vec!["queue", "list"],
         vec!["queue", "list", "--page-size", "0"],
@@ -206,6 +207,9 @@ async fn spawned_lifecycle_updates_and_hides_the_exact_kind_over_tls() -> Result
     let namespace = NamespaceName::new("tenant")?;
     let path = EntityPath::new("orders")?;
     let binding = handle.bind_entity(namespace.clone(), path.clone()).await?;
+    let generation = cli.ok(&["queue", "generation", "orders"]).await?;
+    assert_eq!(generation["generation"], binding.generation());
+    let generation = binding.generation().to_string();
     let CommandOutcome::Sent { sequence } = handle
         .submit(
             namespace.clone(),
@@ -241,11 +245,32 @@ async fn spawned_lifecycle_updates_and_hides_the_exact_kind_over_tls() -> Result
     assert!(definition["default_ttl_millis"].is_null());
     assert_eq!(definition["max_delivery_count"], 7);
     assert_eq!(real.store.get(&key)?, Some(prior));
-    cli.fail(&["topic", "delete", "orders"], "not found")
-        .await?;
-    let hidden = cli.ok(&["queue", "delete", "orders"]).await?;
+    cli.fail(
+        &[
+            "topic",
+            "delete",
+            "orders",
+            "--expected-generation",
+            &generation,
+        ],
+        "not found",
+    )
+    .await?;
+    let delete = [
+        "queue",
+        "delete",
+        "orders",
+        "--expected-generation",
+        &generation,
+    ];
+    let hidden = cli.ok(&delete).await?;
     assert_eq!(hidden["state"], "hidden");
     cli.fail(&["queue", "get", "orders"], "not found").await?;
+    cli.fail(
+        &["queue", "update", "orders", "--max-delivery-count", "8"],
+        "not found",
+    )
+    .await?;
     let machine = StateMachine::new(real.store.clone());
     tokio::time::timeout(WAIT, async {
         while !machine.retirement_complete(&binding)? {
@@ -257,6 +282,7 @@ async fn spawned_lifecycle_updates_and_hides_the_exact_kind_over_tls() -> Result
     let recreated = cli.ok(&["queue", "create", "orders"]).await?;
     let new_binding = handle.bind_entity(namespace, path).await?;
     assert_eq!(new_binding.generation(), binding.generation() + 1);
+    cli.fail(&delete, "server precondition refused").await?;
     assert!(matches!(
         admin_api::EntityBackend::retire(&handle, binding).await,
         Err(admin_api::ServiceError::Backend(
@@ -488,8 +514,15 @@ impl EntityService for Script {
     async fn update_entity(
         &self,
         _: Request<wire::UpdateEntityRequest>,
-    ) -> Result<Response<wire::Operation>, Status> {
+    ) -> std::result::Result<Response<wire::Operation>, Status> {
         Err(Status::unimplemented("unused scripted update"))
+    }
+
+    async fn get_entity_generation(
+        &self,
+        _: Request<wire::GetEntityGenerationRequest>,
+    ) -> std::result::Result<Response<wire::EntityGeneration>, Status> {
+        Err(Status::unimplemented("unused scripted generation"))
     }
 
     async fn delete_entity(

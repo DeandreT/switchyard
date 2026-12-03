@@ -379,6 +379,14 @@ impl wire::entity_service_server::EntityService for OwnedRpc {
         self.call(async move { rpc.delete_entity(request).await })
             .await
     }
+    async fn get_entity_generation(
+        &self,
+        request: Request<wire::GetEntityGenerationRequest>,
+    ) -> Result<Response<wire::EntityGeneration>, Status> {
+        let rpc = self.rpc.clone();
+        self.call(async move { rpc.get_entity_generation(request).await })
+            .await
+    }
 }
 
 pub fn classify(error: &SubmitError) -> BackendErrorKind {

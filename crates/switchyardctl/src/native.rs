@@ -67,8 +67,14 @@ enum EntityCommand {
         #[command(flatten)]
         options: PatchOptions,
     },
+    /// Read the current generation for a subsequent Delete.
+    Generation {
+        path: String,
+    },
     Delete {
         path: String,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        expected_generation: u64,
     },
 }
 #[derive(Debug, Args)]
@@ -96,9 +102,16 @@ enum SubscriptionCommand {
         #[command(flatten)]
         options: PatchOptions,
     },
+    /// Read the current generation for a subsequent Delete.
+    Generation {
+        topic: String,
+        name: String,
+    },
     Delete {
         topic: String,
         name: String,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        expected_generation: u64,
     },
 }
 
@@ -181,7 +194,8 @@ pub enum Operation {
     Get(Kind, Address),
     List(Kind, Paging),
     Update(Kind, Address, PatchOptions),
-    Delete(Kind, Address),
+    Generation(Kind, Address),
+    Delete(Kind, Address, u64),
 }
 pub struct Address {
     path: String,
@@ -215,7 +229,13 @@ impl EntityCommands {
             EntityCommand::Update { path, options } => {
                 Operation::Update(kind, Address::entity(path), options)
             }
-            EntityCommand::Delete { path } => Operation::Delete(kind, Address::entity(path)),
+            EntityCommand::Generation { path } => {
+                Operation::Generation(kind, Address::entity(path))
+            }
+            EntityCommand::Delete {
+                path,
+                expected_generation,
+            } => Operation::Delete(kind, Address::entity(path), expected_generation),
         }
     }
 }
@@ -244,9 +264,18 @@ impl SubscriptionCommands {
                 Address::subscription(topic, name),
                 options,
             ),
-            SubscriptionCommand::Delete { topic, name } => {
-                Operation::Delete(Kind::Subscription, Address::subscription(topic, name))
+            SubscriptionCommand::Generation { topic, name } => {
+                Operation::Generation(Kind::Subscription, Address::subscription(topic, name))
             }
+            SubscriptionCommand::Delete {
+                topic,
+                name,
+                expected_generation,
+            } => Operation::Delete(
+                Kind::Subscription,
+                Address::subscription(topic, name),
+                expected_generation,
+            ),
         }
     }
 }
@@ -450,10 +479,20 @@ pub fn run(connection: Connection, operation: Operation) -> Result<(), String> {
                     };
                     output.operation(client.update_entity(request(body, &authorization)).await.map_err(rpc_error)?.into_inner())?;
                 }
-                Operation::Delete(kind, address) => {
+                Operation::Generation(kind, address) => {
+                    let body = wire::GetEntityGenerationRequest {
+                        namespace, path: address.path, kind: kind.wire() as i32,
+                        subscription_topic: address.topic, subscription_name: address.name,
+                    };
+                    let result = client.get_entity_generation(request(body, &authorization)).await.map_err(rpc_error)?.into_inner();
+                    output.append(&serde_json::to_vec(&json!({"generation": result.generation}))
+                        .map_err(|_| "cannot encode entity generation".to_owned())?)?;
+                }
+                Operation::Delete(kind, address, generation) => {
                     let body = wire::DeleteEntityRequest {
                         namespace, path: address.path, kind: kind.wire() as i32,
                         subscription_topic: address.topic, subscription_name: address.name,
+                        expected_generation: Some(generation),
                     };
                     output.operation(client.delete_entity(request(body, &authorization)).await.map_err(rpc_error)?.into_inner())?;
                 }

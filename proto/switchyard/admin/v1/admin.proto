@@ -20,6 +20,7 @@ service EntityService {
   rpc ListEntities(ListEntitiesRequest) returns (ListEntitiesResponse);
   // Exposed only by the explicitly selected ordinary local lifecycle owner.
   rpc UpdateEntity(UpdateEntityRequest) returns (Operation);
+  rpc GetEntityGeneration(GetEntityGenerationRequest) returns (EntityGeneration);
   rpc DeleteEntity(DeleteEntityRequest) returns (Operation);
 }
 
@@ -173,6 +174,18 @@ message UpdateEntityRequest {
   optional string placement_group_id = 16;
 }
 
+message GetEntityGenerationRequest {
+  string namespace = 1;
+  string path = 2;
+  EntityKind kind = 3;
+  optional string subscription_topic = 4;
+  optional string subscription_name = 5;
+}
+
+message EntityGeneration {
+  uint64 generation = 1;
+}
+
 message DeleteEntityRequest {
   string namespace = 1;
   string path = 2;
@@ -180,6 +193,9 @@ message DeleteEntityRequest {
   EntityKind kind = 3;
   optional string subscription_topic = 4;
   optional string subscription_name = 5;
+  // Required generation obtained from GetEntityGeneration. A retry must keep
+  // the same generation to avoid deleting a replacement at the same path.
+  optional uint64 expected_generation = 6;
 }
 
 message Entity {

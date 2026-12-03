@@ -2,7 +2,10 @@
 
 mod conversion;
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    num::NonZeroU64,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use auth::{JwtError, JwtPolicy, Permission, ResourceScope};
 use domain::AdminCatalogError;
@@ -316,14 +319,22 @@ where
         if !self.service.supports_lifecycle() {
             return Err(Status::unimplemented("entity deletion unsupported"));
         }
+        let request = request.into_inner();
+        let generation = request
+            .expected_generation
+            .and_then(NonZeroU64::new)
+            .ok_or_else(invalid)?;
         match self
             .service
-            .delete(request.into_inner().try_into()?)
+            .delete(request.try_into()?, generation)
             .await
             .map_err(|e| self.status(e))?
         {
             // A successful reply proves the hide, not eventual cleanup completion.
             EntityRetirementOutcome::Hidden => Ok(Response::new(operation("hidden"))),
+            EntityRetirementOutcome::StaleGeneration => Err(Status::failed_precondition(
+                "entity generation no longer matches",
+            )),
             EntityRetirementOutcome::WaitingForSubscription => Err(Status::failed_precondition(
                 "a subscription retirement is still in progress",
             )),
@@ -331,6 +342,22 @@ where
                 "retirement may have committed; do not automatically resubmit",
             )),
         }
+    }
+
+    async fn get_entity_generation(
+        &self,
+        request: Request<wire::GetEntityGenerationRequest>,
+    ) -> Result<Response<wire::EntityGeneration>, Status> {
+        self.authorize(request.metadata())?;
+        if !self.service.supports_lifecycle() {
+            return Err(Status::unimplemented("entity generation unavailable"));
+        }
+        let generation = self
+            .service
+            .generation(request.into_inner().try_into()?)
+            .await
+            .map_err(|error| self.status(error))?;
+        Ok(Response::new(wire::EntityGeneration { generation }))
     }
 }
 

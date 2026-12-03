@@ -13,9 +13,9 @@ use admin_api::{
     atom::topic::{TopicBackend, TopicWrite},
 };
 use domain::{
-    AdminCatalogCursor, AdminCatalogEntry, AdminCatalogKind, AdminCatalogPage, CommandKind,
-    CommandOutcome, EntityBinding, EntityPath, NamespaceName, QueueConfig, SubscriptionConfig,
-    SubscriptionName, TopicConfig,
+    AdminCatalogCursor, AdminCatalogEntry, AdminCatalogKind, AdminCatalogPage, BrokerError,
+    CommandKind, CommandOutcome, EntityBinding, EntityPath, NamespaceName, QueueConfig,
+    SubscriptionConfig, SubscriptionName, TopicConfig,
 };
 
 use crate::{BrokerHandle, ProposeError, RetirementError, RetirementStart, SubmitError};
@@ -71,9 +71,24 @@ impl EntityBackend for BrokerHandle {
         command: CommandKind,
     ) -> Result<CommandOutcome, AdminError> {
         require_lifecycle_scope(self, &namespace)?;
-        self.submit(namespace, path, command)
-            .await
-            .map_err(lifecycle_error)
+        let updating_queue = matches!(command, CommandKind::UpdateQueue { .. });
+        let result = self.submit(namespace.clone(), path.clone(), command).await;
+        if updating_queue
+            && matches!(
+                result,
+                Err(SubmitError::Propose(ProposeError::Broker(
+                    BrokerError::EntityMetadataCorrupt
+                )))
+            )
+        {
+            // A hidden queue has an owner head but no live profile. Require
+            // the catalog's healthy-absence check before returning NotFound.
+            let target = EntityTarget::Entity(path);
+            if matches!(self.admin_get(namespace, target.clone()).await, Ok(None)) {
+                return Err(ServiceError::NotFound { target });
+            }
+        }
+        result.map_err(lifecycle_error)
     }
 
     async fn bind_retirement(
@@ -124,9 +139,9 @@ fn require_lifecycle_scope(
 
 fn lifecycle_error(error: SubmitError) -> AdminError {
     match error {
-        SubmitError::Propose(ProposeError::Broker(
-            domain::BrokerError::CapacityStateUnsupported,
-        )) => ServiceError::Unsupported(UnsupportedFeature::Capacity),
+        SubmitError::Propose(ProposeError::Broker(BrokerError::CapacityStateUnsupported)) => {
+            ServiceError::Unsupported(UnsupportedFeature::Capacity)
+        }
         error => ServiceError::Backend(error),
     }
 }

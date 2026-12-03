@@ -1,6 +1,8 @@
+use std::num::NonZeroU64;
+
 use domain::{
-    CommandKind, CommandOutcome, EntityBindingKind, QueueConfigUpdate, QueueTimeToLiveUpdate,
-    SubscriptionConfigUpdate, TopicConfigUpdate,
+    CommandKind, CommandOutcome, EntityBinding, EntityBindingKind, QueueConfigUpdate,
+    QueueTimeToLiveUpdate, SubscriptionConfigUpdate, TopicConfigUpdate,
 };
 
 use super::{
@@ -18,6 +20,7 @@ pub struct EntityLifecycleRequest {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EntityRetirementOutcome {
     Hidden,
+    StaleGeneration,
     WaitingForSubscription,
     Unknown,
 }
@@ -91,7 +94,28 @@ impl<B: EntityBackend> EntityService<B> {
     pub async fn delete(
         &self,
         request: EntityLifecycleRequest,
+        expected_generation: NonZeroU64,
     ) -> Result<EntityRetirementOutcome, ServiceError<B::Error>> {
+        let binding = self.lifecycle_binding(request).await?;
+        if binding.generation() != expected_generation.get() {
+            return Ok(EntityRetirementOutcome::StaleGeneration);
+        }
+        #[cfg(feature = "workload-tls")]
+        self.admit()?;
+        self.backend.retire(binding).await
+    }
+
+    pub async fn generation(
+        &self,
+        request: EntityLifecycleRequest,
+    ) -> Result<u64, ServiceError<B::Error>> {
+        Ok(self.lifecycle_binding(request).await?.generation())
+    }
+
+    async fn lifecycle_binding(
+        &self,
+        request: EntityLifecycleRequest,
+    ) -> Result<EntityBinding, ServiceError<B::Error>> {
         self.check_namespace(request.namespace)?;
         let target = lifecycle_address(request.address, request.kind)?;
         let expected = match request.kind {
@@ -112,9 +136,7 @@ impl<B: EntityBackend> EntityService<B> {
         {
             return Err(ServiceError::NotFound { target });
         }
-        #[cfg(feature = "workload-tls")]
-        self.admit()?;
-        self.backend.retire(binding).await
+        Ok(binding)
     }
 }
 
