@@ -24,6 +24,8 @@ mod durable_proposal;
 mod entity_binding;
 mod error;
 mod identifier;
+#[cfg(any(test, feature = "protected-index-fixture"))]
+pub mod index_encoding;
 mod indexed;
 #[cfg(feature = "local-primary-replies")]
 mod local_primary_reply;
@@ -42,7 +44,8 @@ pub use command::{
 };
 pub use content::{CONTENT_LIMITS, MessageContentError, PROPERTY_PATCH_HEADROOM_BYTES};
 pub use durable_proposal::{
-    DurableProposal, DurableProposalAuthority, DurableProposalError, MAX_DURABLE_PROPOSAL_BYTES,
+    DurableProposal, DurableProposalAuthority, DurableProposalError, IndexedRetirementProposal,
+    MAX_DURABLE_PROPOSAL_BYTES,
 };
 pub use entity_binding::{BoundCommand, EntityBinding, EntityBindingKind};
 pub use error::BrokerError;
