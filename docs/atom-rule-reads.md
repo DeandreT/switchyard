@@ -11,6 +11,9 @@ dispatching; all catalog reads go through the broker owner.
   parameters plus `$skip` and `$top`. Each page returns up to 100 rules
   in canonical-name order. Each request reads current state independently.
   The pinned clients request the next offset when a page has 100 entries.
+  The paged `2021-05` rule collection also accepts an omitted `enrich`, as in
+  stock Sift. A rule feed has no runtime counts. This exception does not apply
+  to named Rule Get, unpaged Rule List, or entity reads.
 
 Responses project the stored name, creation time, true/false, correlation
 or SQL filter, and optional SQL action. Correlation values without a

@@ -155,16 +155,12 @@ pub(super) fn profile(uri: &Uri, address: &Address, method: &Method) -> Result<P
             return Err(Refusal::Invalid);
         }
     }
-    if !matches!(
-        values.get("api-version").map(String::as_str),
-        Some("2021-05" | "2024-05")
-    ) {
+    let api_version = values.get("api-version").map(String::as_str);
+    if !matches!(api_version, Some("2021-05" | "2024-05")) {
         return Err(Refusal::Invalid);
     }
-    if !matches!(
-        values.get("enrich").map(String::as_str),
-        None | Some("True" | "False")
-    ) {
+    let enrich = values.get("enrich").map(String::as_str);
+    if !matches!(enrich, None | Some("True" | "False")) {
         return Err(Refusal::Invalid);
     }
     if let Address::Rule { name, .. } = address {
@@ -175,14 +171,16 @@ pub(super) fn profile(uri: &Uri, address: &Address, method: &Method) -> Result<P
                 _ => {}
             }
         }
-        if method != Method::GET || values.get("enrich").map(String::as_str) != Some("False") {
+        if method != Method::GET {
             return Err(Refusal::Invalid);
         }
-        return match name {
-            Some(_) if values.len() == 2 => Ok(Profile::RuleGet),
+        return match (name, enrich, api_version, values.len()) {
+            (Some(_), Some("False"), _, 2) => Ok(Profile::RuleGet),
             // Keep the historical refusal for unpaged rule collections.
-            None if values.len() == 2 => Ok(Profile::Unsupported),
-            None if values.len() == 4 => {
+            (None, Some("False"), _, 2) => Ok(Profile::Unsupported),
+            // Sift's 2021-05 rule collection is definition-only by address:
+            // its stock pager omits enrich and never asks for entity counts.
+            (None, Some("False"), _, 4) | (None, None, Some("2021-05"), 3) => {
                 let number = |key| {
                     values
                         .get(key)
@@ -249,10 +247,47 @@ pub(super) fn profile(uri: &Uri, address: &Address, method: &Method) -> Result<P
     {
         return Ok(Profile::DefinitionWrite);
     }
-    if collection || values.get("enrich").map(String::as_str) != Some("False") {
+    if collection || enrich != Some("False") {
         return Ok(Profile::RuntimeUnavailable);
     }
     Ok(Profile::DefinitionSingleton)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn get(target: &str) -> Result<Profile, Refusal> {
+        let uri: Uri = target.parse().unwrap();
+        profile(&uri, &address(&uri).unwrap(), &Method::GET)
+    }
+
+    #[test]
+    fn only_the_paged_2021_rule_collection_allows_omitted_enrich() {
+        let rule = "/topic/subscriptions/member/rules";
+        let sdk = format!("{rule}?api-version=2024-05&enrich=False&$skip=100&$top=100");
+        let sift = format!("{rule}?api-version=2021-05&%24skip=100&%24top=100");
+        let page = Profile::RuleList {
+            skip: 100,
+            limit: 100,
+        };
+        assert_eq!(get(&sdk), Ok(page));
+        assert_eq!(get(&sift), Ok(page));
+        for target in [
+            format!("{rule}?api-version=2024-05&$skip=100&$top=100"),
+            format!("{rule}?api-version=2021-05"),
+            format!("{rule}?api-version=2021-05&$top=100"),
+            format!("{rule}?api-version=2021-05&$skip=0&$top=101"),
+            format!("{rule}?api-version=2021-05&enrich=True&$skip=0&$top=100"),
+            format!("{rule}/selected?api-version=2021-05"),
+        ] {
+            assert_eq!(get(&target), Err(Refusal::Invalid), "{target}");
+        }
+        assert_eq!(
+            get("/$Resources/topics?api-version=2021-05&%24skip=0&%24top=100"),
+            Ok(Profile::RuntimeUnavailable)
+        );
+    }
 }
 
 fn decode(value: &str) -> Result<String, Refusal> {
