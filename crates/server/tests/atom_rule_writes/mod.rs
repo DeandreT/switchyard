@@ -122,6 +122,7 @@ async fn real_https_rule_create_delete_is_scoped_atomic_and_survives_reopen() {
         let bad_name = NAMED.replace("<Name>Selected", "<Name>Other");
         let generic_xml = NAMED.replace("</RuleDescription>", "<Extension /></RuleDescription>");
         let bad_action = NAMED.replace("SET user.tag = 'a&amp;b'", "SET sys.Subject = 'no'");
+        let alternate_separator = SUB_MILLISECOND_PROPERTY.replace("01T00:", "01.00:");
         for (target, principal, header, body, status) in [
             (selected.as_str(), "sender", ATOM_XML, NAMED, 403),
             (selected.as_str(), "foreign", ATOM_XML, NAMED, 403),
@@ -161,6 +162,13 @@ async fn real_https_rule_create_delete_is_scoped_atomic_and_survives_reopen() {
                 ATOM_XML,
                 SUB_MILLISECOND_PROPERTY,
                 501,
+            ),
+            (
+                selected.as_str(),
+                "member",
+                ATOM_XML,
+                alternate_separator.as_str(),
+                400,
             ),
             (
                 selected.as_str(),

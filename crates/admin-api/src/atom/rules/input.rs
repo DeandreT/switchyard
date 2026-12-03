@@ -148,7 +148,11 @@ fn property_value(node: Node<'_, '_>) -> Result<CorrelationValue> {
             Value::Double(number.to_bits())
         }
         "dateTime" => {
-            if input.split_once('.').is_some_and(|(_, tail)| {
+            let clock = input
+                .get(10..)
+                .and_then(|time| time.strip_prefix('T'))
+                .ok_or(Refusal::Invalid)?;
+            if clock.split_once('.').is_some_and(|(_, tail)| {
                 tail.bytes()
                     .take_while(u8::is_ascii_digit)
                     .skip(3)
