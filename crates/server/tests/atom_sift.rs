@@ -324,6 +324,7 @@ async fn exercise_sift(create_only: bool) {
     );
     assert_eq!(observation["pinned_create_xml_declaration"], true);
     assert_eq!(observation["pinned_create_empty_rule_action"], true);
+    assert_eq!(observation["create_reached_rule_decoder"], true);
     let mut expected_requests = if create_only {
         Vec::new()
     } else {

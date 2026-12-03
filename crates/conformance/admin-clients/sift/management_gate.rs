@@ -263,12 +263,15 @@ async fn exercise(create_only: bool) {
     // Use the pinned serializer only to identify the stock request shape.
     // The public method below independently constructs and sends the PUT.
     let pinned_body = crate::write::rule_body(&new_rule);
-    observe!(
-        &mut mismatches,
-        "create-rule",
-        member.create_rule(&new_rule),
-        Err(MgmtError::BadRequest { .. })
+    let create = member.create_rule(&new_rule).await;
+    // The rule adapter emits this XML error; earlier route and header
+    // validation use the generic HTTPS response, also with status 400.
+    let reached_rule_decoder = matches!(
+        &create,
+        Err(MgmtError::BadRequest { detail })
+            if detail == "<Error><Code>400</Code><Detail>invalid rule request</Detail></Error>"
     );
+    check("create-rule", create, reached_rule_decoder, &mut mismatches);
 
     let trace = trace.0.lock().unwrap();
     let responses = RESPONSES.with_borrow_mut(|responses| responses.take().unwrap());
@@ -299,6 +302,7 @@ async fn exercise(create_only: bool) {
             "pinned_create_content_type": super::ATOM_CONTENT_TYPE,
             "pinned_create_xml_declaration": pinned_body.starts_with("<?xml version=\"1.0\" encoding=\"utf-8\"?>"),
             "pinned_create_empty_rule_action": pinned_body.contains("i:type=\"EmptyRuleAction\""),
+            "create_reached_rule_decoder": reached_rule_decoder,
         })
     );
     assert!(

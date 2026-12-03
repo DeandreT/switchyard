@@ -327,6 +327,7 @@ async fn rule_create_entry_media_type_stores_only_the_supported_named_rule() {
         .into_iter()
         .find(|rule| rule.name == name)
         .unwrap();
+    assert_eq!(rule.name.display_name(), "Selected");
     assert_eq!(
         rule.filter,
         RuleFilter::Sql(domain::SqlRuleFilter::new("score < 7"))
