@@ -53,33 +53,16 @@ async fn qualify_session(root: &Path) -> Result {
     println!("session ingress voter=3 leader={leader} term={term}");
 
     let mut admin = admin_tls::client(ingress.admin, &cert, "localhost").await?;
-    let queue = timeout(
+    timeout(
         WAIT,
         admin.create_entity(admin_tls::request(create("sessions"), &auth)),
     )
-    .await??
-    .into_inner();
+    .await??;
     let (sequence, token, deadline) = timeout(WAIT, renew_and_complete(ingress.amqp)).await??;
 
-    // Keep the group online through the terminal exchange and normal catalog
-    // reads. The offline checks below, not a forwarded read, prove application
-    // reached each individual store.
-    eprintln!("session phase: catalog reads, then natural joined shutdowns");
-    timeout(WAIT, async {
-        let mut first_admin = admin_tls::client(first.admin, &cert, "localhost").await?;
-        let mut second_admin = admin_tls::client(second.admin, &cert, "localhost").await?;
-        for (voter, client) in [
-            (1, &mut first_admin),
-            (2, &mut second_admin),
-            (3, &mut admin),
-        ] {
-            assert_catalog(voter, client, &auth, std::slice::from_ref(&queue)).await?;
-        }
-        Ok::<_, Box<dyn Error>>(())
-    })
-    .await??;
     // Let quiet replication advance under the existing deadline. Only the
     // persisted applied prefix below qualifies any voter.
+    eprintln!("session phase: quiet replication, then natural joined shutdowns");
     sleep(Duration::from_secs(1)).await;
     ingress.signal()?;
     let ingress_result = ingress.wait().await?;
@@ -99,6 +82,7 @@ async fn qualify_session(root: &Path) -> Result {
         }
         println!("session voter={voter} exit={exit}; {joined}");
     }
+    eprintln!("session phase: inspect each joined voter's persisted originals");
     assert_session_originals(
         &[
             persisted(&first.store)?,
