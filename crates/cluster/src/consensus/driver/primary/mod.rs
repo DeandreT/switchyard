@@ -1,10 +1,13 @@
-//! Isolated, process-local routing to a fixed group's real Raft/application
-//! owners. Peer replication still uses the existing TCP transport.
+//! Fixed-group routing to the real Raft/application owners. The default
+//! library constructor takes process-local handles; a separate explicit
+//! owner provides private loopback forwarding. Raft transport is independent.
 
+mod loopback;
 mod owner;
 mod read;
 mod request;
 
+pub use loopback::{ForwardError, ForwardOwner, ForwardPlacement, ForwardReport};
 pub(super) use owner::Pending;
 pub use read::{MAX_READY_SEQUENCES, MAX_TIMER_ENTITY_PAGE, ReadQuery, ReadValue, TimerEntityKind};
 pub(super) use request::Request;
@@ -28,7 +31,7 @@ use super::{
 use crate::{consensus::ConsensusIdentity, transport::TransportReport};
 use request::{Answer, AttemptError, Intent, Work};
 
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, thiserror::Error)]
 pub enum PrimaryError {
     #[error("replica set or ingress differs from the immutable placement")]
     PlacementMismatch,
@@ -46,6 +49,10 @@ pub enum PrimaryError {
     },
     #[error("invalid durable command: {0}")]
     InvalidCommand(#[from] domain::DurableProposalError),
+    #[error(
+        "the loopback profile requires a staged peek-lock and completion for receive-and-delete"
+    )]
+    UnstagedReceiveDelete,
     #[error("consistent read exceeds its supported bounds")]
     InvalidRead,
     #[error(transparent)]
@@ -198,13 +205,26 @@ impl ClosedPrimaryOwner {
     }
 }
 
-/// One immutable namespace/group and exactly its three bound replicas. A
+/// One immutable namespace/group and exactly its three configured voters. A
 /// router never discovers, updates or provisions placement.
 #[derive(Clone)]
 pub struct PrimaryRouter {
     placement: ConsensusIdentity,
-    replicas: [PrimaryReplica; 3],
-    ingress: usize,
+    target: Target,
+}
+
+#[derive(Clone)]
+enum Target {
+    InProcess {
+        replicas: [PrimaryReplica; 3],
+        ingress: usize,
+    },
+    Loopback(loopback::ForwardRouter),
+}
+
+enum Reply {
+    Read(ReadResult),
+    Mutation(ApplicationResult),
 }
 
 impl PrimaryRouter {
@@ -230,8 +250,7 @@ impl PrimaryRouter {
             .ok_or(PrimaryError::PlacementMismatch)?;
         Ok(Self {
             placement,
-            replicas,
-            ingress,
+            target: Target::InProcess { replicas, ingress },
         })
     }
 
@@ -269,8 +288,8 @@ impl PrimaryRouter {
         self.check_namespace(namespace)?;
         query.validate()?;
         match self.route(Work::Read(query), deadline).await? {
-            Answer::Read(result) => Ok(result),
-            Answer::Admitted(_) => unreachable!("read request produced a mutation receipt"),
+            Reply::Read(result) => Ok(result),
+            Reply::Mutation(_) => Err(PrimaryError::InvalidRead),
         }
     }
 
@@ -289,21 +308,25 @@ impl PrimaryRouter {
         if Instant::now() >= deadline {
             return Err(PrimaryError::Unavailable);
         }
+        if matches!(&self.target, Target::Loopback(_)) {
+            loopback::check_command(intent.kind())?;
+        }
         let work = Work::Mutate(intent.encode(self.placement.namespace())?);
-        let Answer::Admitted(mut receipt) = self.route(work, deadline).await? else {
-            unreachable!("mutation request produced a read result");
-        };
-        timeout_at(deadline, receipt.wait())
-            .await
-            .map_err(|_| PrimaryError::Unknown)?
-            .map_err(|_| PrimaryError::Unknown)
+        match self.route(work, deadline).await? {
+            Reply::Mutation(result) => Ok(result),
+            Reply::Read(_) => Err(PrimaryError::Unknown),
+        }
     }
 
-    async fn route(&self, work: Work, deadline: Instant) -> Result<Answer, PrimaryError> {
-        let ingress = self.replicas[self.ingress].driver_status();
+    async fn route(&self, work: Work, deadline: Instant) -> Result<Reply, PrimaryError> {
+        let (replicas, ingress) = match &self.target {
+            Target::InProcess { replicas, ingress } => (replicas, *ingress),
+            Target::Loopback(router) => return router.route(work, deadline).await,
+        };
+        let ingress_status = replicas[ingress].driver_status();
         let mut route = [0, 1, 2];
         route.sort_by_cached_key(|&i| {
-            let replica = &self.replicas[i];
+            let replica = &replicas[i];
             let status = replica.driver_status();
             // Diagnostics order bounded attempts ONLY. The destination checks
             // its actual role/term and runs the owner-side quorum barrier.
@@ -311,25 +334,38 @@ impl PrimaryRouter {
                 status.retired,
                 status.role != Role::Leader,
                 std::cmp::Reverse(status.term),
-                replica.0.local() != ingress.leader_id,
-                i != self.ingress,
+                replica.0.local() != ingress_status.leader_id,
+                i != ingress,
             )
         });
         for i in route {
             if Instant::now() >= deadline {
                 break;
             }
-            let replica = &self.replicas[i];
-            let status = replica.driver_status();
-            if status.retired {
-                continue;
-            }
-            match request::attempt(&replica.0, work.clone(), status.term, deadline).await {
+            match attempt_local(&replicas[i], work.clone(), deadline).await {
                 Ok(answer) => return Ok(answer),
                 Err(AttemptError::Reroute) => {}
                 Err(AttemptError::Terminal(error)) => return Err(error),
             }
         }
         Err(PrimaryError::Unavailable)
+    }
+}
+
+async fn attempt_local(
+    replica: &PrimaryReplica,
+    work: Work,
+    deadline: Instant,
+) -> Result<Reply, AttemptError> {
+    let status = replica.driver_status();
+    if status.retired {
+        return Err(AttemptError::Reroute);
+    }
+    match request::attempt(&replica.0, work, status.term, deadline).await? {
+        Answer::Read(result) => Ok(Reply::Read(result)),
+        Answer::Admitted(mut receipt) => match timeout_at(deadline, receipt.wait()).await {
+            Ok(Ok(result)) => Ok(Reply::Mutation(result)),
+            _ => Err(AttemptError::Terminal(PrimaryError::Unknown)),
+        },
     }
 }

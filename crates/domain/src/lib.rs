@@ -27,6 +27,8 @@ mod identifier;
 #[cfg(any(test, feature = "protected-index-fixture"))]
 pub mod index_encoding;
 mod indexed;
+#[cfg(feature = "local-primary-replies")]
+mod local_primary_reply;
 mod machine;
 mod message;
 mod queue;

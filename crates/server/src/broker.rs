@@ -688,6 +688,7 @@ fn protocol_rejection(error: SubmitError) -> protocol_amqp::BrokerRejection {
         SubmitError::Propose(ProposeError::Primary(
             refused @ (PrimaryError::WrongNamespace
             | PrimaryError::InvalidCommand(_)
+            | PrimaryError::UnstagedReceiveDelete
             | PrimaryError::InvalidRead),
         )) => protocol_amqp::BrokerRejection::InvalidRequest(refused.to_string()),
         other => protocol_amqp::BrokerRejection::Unavailable(other.to_string()),

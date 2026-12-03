@@ -1,0 +1,554 @@
+//! Private, same-host request forwarding. Raft TCP and the primary's applied
+//! owner remain independent of this typed, loopback-only transport.
+
+mod wire;
+
+use std::{collections::BTreeSet, io, net::SocketAddr, sync::Arc, time::Duration};
+
+use domain::{CommandKind, ReceiveMode};
+use sha2::{Digest, Sha256};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::Semaphore,
+    task::JoinSet,
+    time::{Instant, timeout_at},
+};
+
+use super::{
+    AttemptError, PrimaryError, PrimaryReplica, PrimaryRouter, Reply, Role, Target, Work,
+    attempt_local,
+};
+use crate::consensus::ConsensusIdentity;
+
+const MAGIC: &[u8; 8] = b"SWLOCAL1";
+const MAX_EXCHANGES: usize = 4;
+const MAX_BUDGET: Duration = Duration::from_secs(5);
+const READY: u8 = 1;
+const REFUSE: u8 = 2;
+const HELLO_BYTES: usize = 8 + 32 + 2 * 8;
+
+#[cfg(feature = "consensus-driver-testkit")]
+pub(super) fn trace(voter: u64, event: &str, detail: impl std::fmt::Display) {
+    if std::env::var_os("SWITCHYARD_TRACE_FORWARDING").is_some() {
+        eprintln!(
+            "forwarding voter={voter} {:?} {event}: {detail}",
+            Instant::now()
+        );
+    }
+}
+
+#[cfg(feature = "consensus-driver-testkit")]
+fn trace_link(voter: u64, stream: &TcpStream, event: &str, detail: impl std::fmt::Display) {
+    if std::env::var_os("SWITCHYARD_TRACE_FORWARDING").is_some() {
+        trace(
+            voter,
+            event,
+            format_args!(
+                "{:?} -> {:?}; {detail}",
+                stream.local_addr(),
+                stream.peer_addr()
+            ),
+        );
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ForwardError {
+    #[error(
+        "forwarding requires the same fixed placement and three distinct IPv4 loopback endpoints"
+    )]
+    Placement,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+/// The addresses are in the immutable placement's sorted voter-ID order.
+/// They are separate from the Raft endpoints and bound to the request fingerprint.
+/// This is a local fixture trust boundary, without peer authentication.
+#[derive(Clone)]
+pub struct ForwardPlacement {
+    identity: ConsensusIdentity,
+    addresses: [SocketAddr; 3],
+    fingerprint: [u8; 32],
+}
+
+impl ForwardPlacement {
+    pub fn new(
+        identity: ConsensusIdentity,
+        addresses: [SocketAddr; 3],
+    ) -> Result<Self, ForwardError> {
+        let mut distinct = BTreeSet::new();
+        if addresses.iter().any(|address| {
+            !loopback(address)
+                || address.port() == 0
+                || !distinct.insert(*address)
+                || identity
+                    .voters()
+                    .iter()
+                    .any(|voter| voter.endpoint == *address)
+        }) || identity
+            .voters()
+            .iter()
+            .any(|voter| !loopback(&voter.endpoint))
+        {
+            return Err(ForwardError::Placement);
+        }
+        let mut hash = Sha256::new();
+        hash.update(MAGIC);
+        hash.update(identity.fingerprint());
+        for address in addresses {
+            // Validated IPv4; the explicit bytes avoid address-string ambiguity.
+            let SocketAddr::V4(address) = address else {
+                return Err(ForwardError::Placement);
+            };
+            hash.update(address.ip().octets());
+            hash.update(address.port().to_be_bytes());
+        }
+        Ok(Self {
+            identity,
+            addresses,
+            fingerprint: hash.finalize().into(),
+        })
+    }
+
+    fn hello(&self, source: u64, target: u64) -> [u8; HELLO_BYTES] {
+        let mut hello = [0; HELLO_BYTES];
+        hello[..8].copy_from_slice(MAGIC);
+        hello[8..40].copy_from_slice(&self.fingerprint);
+        hello[40..48].copy_from_slice(&source.to_be_bytes());
+        hello[48..].copy_from_slice(&target.to_be_bytes());
+        hello
+    }
+
+    fn accepts(&self, hello: &[u8; HELLO_BYTES], target: u64) -> bool {
+        self.identity
+            .voters()
+            .iter()
+            .any(|source| source.id != target && self.hello(source.id, target) == *hello)
+    }
+}
+
+fn loopback(address: &SocketAddr) -> bool {
+    matches!(address, SocketAddr::V4(address) if address.ip().is_loopback())
+}
+
+pub(super) fn check_command(kind: &CommandKind) -> Result<(), PrimaryError> {
+    match kind {
+        // A delivery response can exceed the bounded reply frame. Direct
+        // deletion would then lose the messages even on a healthy connection.
+        CommandKind::Receive {
+            mode: ReceiveMode::ReceiveAndDelete,
+            ..
+        }
+        | CommandKind::ReceiveDeferred {
+            mode: ReceiveMode::ReceiveAndDelete,
+            ..
+        } => Err(PrimaryError::UnstagedReceiveDelete),
+        _ => Ok(()),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ForwardReport {
+    pub joined: usize,
+    pub failed: usize,
+    pub panicked: usize,
+}
+
+/// Owns the original listener and all admitted tasks. Canceling `serve` or
+/// `finish` preserves task custody. Drain it before retiring the local primary.
+#[must_use = "retain and finish the original forwarding owner"]
+pub struct ForwardOwner {
+    listener: Option<TcpListener>,
+    replica: PrimaryReplica,
+    placement: ForwardPlacement,
+    tasks: JoinSet<io::Result<()>>,
+    outbound: Arc<Semaphore>,
+    report: ForwardReport,
+    #[cfg(feature = "consensus-driver-testkit")]
+    lose_mutation_reply: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(feature = "consensus-driver-testkit")]
+    mutation_forwards: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ForwardOwner {
+    pub async fn bind(
+        placement: ForwardPlacement,
+        replica: PrimaryReplica,
+    ) -> Result<(Self, PrimaryRouter), ForwardError> {
+        let id = replica.0.local();
+        let slot = placement
+            .identity
+            .voters()
+            .iter()
+            .position(|voter| voter.id == id && replica.0.identity() == &placement.identity)
+            .ok_or(ForwardError::Placement)?;
+        let listener = TcpListener::bind(placement.addresses[slot]).await?;
+        let outbound = Arc::new(Semaphore::new(MAX_EXCHANGES));
+        #[cfg(feature = "consensus-driver-testkit")]
+        let mutation_forwards = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let router = PrimaryRouter {
+            placement: placement.identity.clone(),
+            target: Target::Loopback(ForwardRouter {
+                placement: placement.clone(),
+                replica: replica.clone(),
+                slots: outbound.clone(),
+                #[cfg(feature = "consensus-driver-testkit")]
+                mutation_forwards: mutation_forwards.clone(),
+            }),
+        };
+        Ok((
+            Self {
+                listener: Some(listener),
+                replica,
+                placement,
+                tasks: JoinSet::new(),
+                outbound,
+                report: ForwardReport::default(),
+                #[cfg(feature = "consensus-driver-testkit")]
+                lose_mutation_reply: Arc::default(),
+                #[cfg(feature = "consensus-driver-testkit")]
+                mutation_forwards,
+            },
+            router,
+        ))
+    }
+
+    /// Fault fixture only: close the socket after the next live mutation
+    /// receipt, leaving the committed operation entirely untouched.
+    #[cfg(feature = "consensus-driver-testkit")]
+    pub fn mutation_reply_loss(&self) -> impl Fn() + use<> {
+        let flag = self.lose_mutation_reply.clone();
+        move || flag.store(true, std::sync::atomic::Ordering::Release)
+    }
+
+    /// Fixture witness: actual outbound mutation handoffs, not applied entries.
+    #[cfg(feature = "consensus-driver-testkit")]
+    pub fn mutation_forward_count(&self) -> impl Fn() -> usize + use<> {
+        let count = self.mutation_forwards.clone();
+        move || count.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub async fn serve(&mut self) -> io::Result<()> {
+        while let Some(listener) = &self.listener {
+            tokio::select! {
+                joined = self.tasks.join_next(), if !self.tasks.is_empty() => {
+                    if let Some(joined) = joined {
+                        self.joined(joined);
+                    }
+                }
+                accepted = listener.accept(), if self.tasks.len() < MAX_EXCHANGES => {
+                    let (stream, peer) = accepted?;
+                    if loopback(&peer) {
+                        let placement = self.placement.clone();
+                        let replica = self.replica.clone();
+                        #[cfg(feature = "consensus-driver-testkit")]
+                        let lose_mutation_reply = self.lose_mutation_reply.clone();
+                        self.tasks.spawn(async move {
+                            incoming(
+                                stream, placement, replica,
+                                #[cfg(feature = "consensus-driver-testkit")]
+                                lose_mutation_reply,
+                            ).await
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn finish(&mut self) -> ForwardReport {
+        self.listener.take();
+        self.outbound.close();
+        while let Some(joined) = self.tasks.join_next().await {
+            self.joined(joined);
+        }
+        self.report
+    }
+
+    fn joined(&mut self, result: Result<io::Result<()>, tokio::task::JoinError>) {
+        self.report.joined += 1;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => self.report.failed += 1,
+            Err(_) => self.report.panicked += 1,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ForwardRouter {
+    placement: ForwardPlacement,
+    replica: PrimaryReplica,
+    slots: Arc<Semaphore>,
+    #[cfg(feature = "consensus-driver-testkit")]
+    mutation_forwards: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ForwardRouter {
+    pub(super) async fn route(&self, work: Work, deadline: Instant) -> Result<Reply, PrimaryError> {
+        let _slot = self
+            .slots
+            .try_acquire()
+            .map_err(|_| PrimaryError::Unavailable)?;
+        let now = Instant::now();
+        let deadline = deadline.min(now + MAX_BUDGET);
+        if deadline <= now {
+            return Err(PrimaryError::Unavailable);
+        }
+        let ingress = self.replica.0.local();
+        let status = self.replica.driver_status();
+        let mut order = [0, 1, 2];
+        order.sort_by_key(|&slot| {
+            let id = self.placement.identity.voters()[slot].id;
+            (
+                id != ingress || status.role != Role::Leader,
+                id != status.leader_id,
+                id != ingress,
+            )
+        });
+        let bytes = wire::encode(&wire::Request::from_work(&work), wire::REQUEST_BYTES)
+            .map_err(|_| PrimaryError::InvalidRead)?;
+        for slot in order {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let id = self.placement.identity.voters()[slot].id;
+            let outcome = if id == ingress {
+                attempt_local(&self.replica, work.clone(), deadline).await
+            } else {
+                self.forward(&work, &bytes, slot, deadline).await
+            };
+            match outcome {
+                Ok(reply) => return Ok(reply),
+                Err(AttemptError::Reroute) => {}
+                Err(AttemptError::Terminal(error)) => return Err(error),
+            }
+        }
+        Err(PrimaryError::Unavailable)
+    }
+
+    async fn forward(
+        &self,
+        work: &Work,
+        bytes: &[u8],
+        slot: usize,
+        deadline: Instant,
+    ) -> Result<Reply, AttemptError> {
+        let hello = self.placement.hello(
+            self.replica.0.local(),
+            self.placement.identity.voters()[slot].id,
+        );
+        let mut stream = timeout_at(deadline, async {
+            let mut stream = TcpStream::connect(self.placement.addresses[slot]).await?;
+            stream.write_all(&hello).await?;
+            match stream.read_u8().await? {
+                READY => Ok(stream),
+                _ => Err(io::Error::from(io::ErrorKind::ConnectionRefused)),
+            }
+        })
+        .await
+        .map_err(|_| AttemptError::Reroute)?
+        .map_err(|_| AttemptError::Reroute)?;
+
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .as_nanos() as u64;
+        if remaining == 0 {
+            return Err(AttemptError::Terminal(PrimaryError::Unavailable));
+        }
+        #[cfg(feature = "consensus-driver-testkit")]
+        trace_link(
+            self.replica.0.local(),
+            &stream,
+            "READY received",
+            format_args!("{remaining} ns left"),
+        );
+        // Bytes after READY may enter the authoritative owner. From here only
+        // an intact explicit pre-admission reply can allow another attempt.
+        let ambiguous = || {
+            AttemptError::Terminal(match work {
+                Work::Read(_) => PrimaryError::Unavailable,
+                Work::Mutate(_) => PrimaryError::Unknown,
+            })
+        };
+        let response: wire::Response = timeout_at(deadline, async {
+            #[cfg(feature = "consensus-driver-testkit")]
+            if matches!(work, Work::Mutate(_)) {
+                self.mutation_forwards
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+            stream.write_u64(remaining).await?;
+            wire::send(&mut stream, bytes).await?;
+            #[cfg(feature = "consensus-driver-testkit")]
+            trace_link(
+                self.replica.0.local(),
+                &stream,
+                "request frame written",
+                bytes.len(),
+            );
+            wire::receive(&mut stream, wire::REPLY_BYTES).await
+        })
+        .await
+        .map_err(|_error| {
+            #[cfg(feature = "consensus-driver-testkit")]
+            trace_link(self.replica.0.local(), &stream, "exchange deadline", _error);
+            ambiguous()
+        })?
+        .map_err(|_error| {
+            #[cfg(feature = "consensus-driver-testkit")]
+            trace_link(
+                self.replica.0.local(),
+                &stream,
+                "exchange IO or reply decode failure",
+                _error,
+            );
+            ambiguous()
+        })?;
+        #[cfg(feature = "consensus-driver-testkit")]
+        trace_link(
+            self.replica.0.local(),
+            &stream,
+            "typed reply received",
+            response.kind(),
+        );
+        response.into_result(work, self.placement.identity.namespace())
+    }
+}
+
+async fn incoming(
+    mut stream: TcpStream,
+    placement: ForwardPlacement,
+    replica: PrimaryReplica,
+    #[cfg(feature = "consensus-driver-testkit")] lose_mutation_reply: Arc<
+        std::sync::atomic::AtomicBool,
+    >,
+) -> io::Result<()> {
+    let arrival = Instant::now();
+    let read_deadline = arrival + MAX_BUDGET;
+    let Some((request, deadline)) = bounded(read_deadline, async {
+        let mut hello = [0; HELLO_BYTES];
+        stream.read_exact(&mut hello).await?;
+        if !placement.accepts(&hello, replica.0.local()) {
+            stream.write_u8(REFUSE).await?;
+            return Ok(None);
+        }
+        // Capture the receiver's monotonic instant *before* telling ingress to
+        // sample what remains. Adding that budget here can only shorten the
+        // original deadline, never reset it or require cross-process clock epochs.
+        let sent = Instant::now();
+        stream.write_u8(READY).await?;
+        #[cfg(feature = "consensus-driver-testkit")]
+        trace_link(replica.0.local(), &stream, "READY written", "");
+        let budget = Duration::from_nanos(stream.read_u64().await?);
+        if budget.is_zero() || budget > MAX_BUDGET {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        let deadline = (sent + budget).min(read_deadline);
+        let request = bounded(deadline, wire::receive(&mut stream, wire::REQUEST_BYTES)).await?;
+        #[cfg(feature = "consensus-driver-testkit")]
+        trace_link(
+            replica.0.local(),
+            &stream,
+            "request frame decoded",
+            format_args!(
+                "remaining {:?}",
+                deadline.saturating_duration_since(Instant::now())
+            ),
+        );
+        Ok(Some((request, deadline)))
+    })
+    .await
+    .inspect_err(|_error| {
+        #[cfg(feature = "consensus-driver-testkit")]
+        trace_link(replica.0.local(), &stream, "inbound frame failure", _error);
+    })?
+    else {
+        return Ok(());
+    };
+    let namespace = placement.identity.namespace();
+    let (result, failed) = match wire::Request::into_work(request, namespace) {
+        Ok(work) => {
+            let failed = match work {
+                Work::Read(_) => PrimaryError::Unavailable,
+                Work::Mutate(_) => PrimaryError::Unknown,
+            };
+            let result = tokio::select! {
+                biased;
+                // FIN/extra bytes cancel the borrower, never an original
+                // already protected by the primary's admission gate.
+                _ = stream.read_u8() => {
+                    #[cfg(feature = "consensus-driver-testkit")]
+                    trace_link(replica.0.local(), &stream, "borrower disconnected before reply", "");
+                    return Ok(());
+                }
+                result = attempt_local(&replica, work, deadline) => result,
+            };
+            (result, failed)
+        }
+        Err(error) => (
+            Err(AttemptError::Terminal(error)),
+            PrimaryError::InvalidRead,
+        ),
+    };
+    #[cfg(feature = "consensus-driver-testkit")]
+    if matches!(result, Ok(Reply::Mutation(_)))
+        && lose_mutation_reply.swap(false, std::sync::atomic::Ordering::AcqRel)
+    {
+        trace_link(
+            replica.0.local(),
+            &stream,
+            "fixture drops applied reply",
+            "",
+        );
+        return Ok(());
+    }
+    let encoded = wire::Response::from_result(result)
+        .ok()
+        .and_then(|response| {
+            #[cfg(feature = "consensus-driver-testkit")]
+            trace_link(
+                replica.0.local(),
+                &stream,
+                "owner response",
+                response.kind(),
+            );
+            wire::encode(&response, wire::REPLY_BYTES).ok()
+        });
+    let bytes = match encoded {
+        Some(bytes) => bytes,
+        None => {
+            #[cfg(feature = "consensus-driver-testkit")]
+            trace_link(
+                replica.0.local(),
+                &stream,
+                "response encoding refused",
+                &failed,
+            );
+            wire::encode(&wire::Response::Error(failed), wire::REPLY_BYTES)?
+        }
+    };
+    bounded(deadline, wire::send(&mut stream, &bytes))
+        .await
+        .inspect(|()| {
+            #[cfg(feature = "consensus-driver-testkit")]
+            trace_link(
+                replica.0.local(),
+                &stream,
+                "response frame written",
+                bytes.len(),
+            );
+        })
+        .inspect_err(|_error| {
+            #[cfg(feature = "consensus-driver-testkit")]
+            trace_link(replica.0.local(), &stream, "response write failed", _error);
+        })
+}
+
+async fn bounded<T>(deadline: Instant, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    timeout_at(deadline, work)
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}

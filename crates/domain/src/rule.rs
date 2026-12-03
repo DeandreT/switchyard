@@ -354,6 +354,10 @@ impl RuleDefinition {
 }
 
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum RuleConfigError {
     #[error("SQL action fanout exceeds its bounded command plan")]
     SqlActionPlanLimit,

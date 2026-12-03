@@ -35,6 +35,10 @@ const SCHEDULED_ENQUEUE_TIME_ANNOTATION: &str = "x-opt-scheduled-enqueue-time";
 
 /// Why original content cannot become a message. Decided from the bytes alone.
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum MessageContentError {
     #[error("AMQP message content is invalid: {0}")]
     Amqp(message_content::Error),

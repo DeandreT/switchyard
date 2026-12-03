@@ -254,6 +254,10 @@ impl Default for QueueCounters {
 }
 
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum QueueConfigError {
     #[error("lock duration must be at least one millisecond")]
     LockDurationTooShort,
