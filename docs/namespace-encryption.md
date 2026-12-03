@@ -115,6 +115,19 @@ An interrupted projection can resume from F2 or F0; domain effects, Clock and
 F1 still commit in one batch. The owner rejects unsupported profiles, scope,
 keys, anchors and inconsistent frontiers. No transport or server uses it.
 
+### Offline Rotation Of Retained Application State
+
+`RotatingProtectedApplication` uses the separate rotating form of the
+application fixture profile (`0x53594507`). It authenticates the required
+wrapping versions and validates retained F2/F0/F1 and indexes before activating
+a new writer epoch. Interrupted re-encryption can leave a readable mix of
+versions. After reopen, restart the bounded scan from the beginning; rows
+already on the active version are skipped. Rewriting preserves F2 originals
+and context, F0 payloads, F1 identity, and the index epoch. Missing historical
+or active keys refuse recovery without publishing an epoch or applying pending
+work. The owner stays exclusive and offline; no existing profile is migrated
+or admitted to a new peer mode.
+
 ## Non-Serving Protected Peer Admission
 
 The `protected-peer-fixture` cluster feature models authenticated connections
