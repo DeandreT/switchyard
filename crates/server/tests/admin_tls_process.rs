@@ -149,6 +149,328 @@ fn get(path: &str) -> wire::GetEntityRequest {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn opted_in_tls_lifecycle_checks_scope_and_persists_the_update_and_hide() -> Result {
+    use wire::update_entity_request::DefaultTtl;
+
+    let (root, cert) = fixture()?;
+    let flags = ["--admin-entity-lifecycle"];
+    let (mut process, mut rpc) = Process::start(root.path(), &cert, &flags, &[]).await?;
+    let token = sign(claims("operator"));
+    let denied = sign(claims("entity"));
+    for (path, kind) in [("orders", EntityKind::Queue), ("events", EntityKind::Topic)] {
+        rpc.create_entity(request(create(path, kind), &token))
+            .await?;
+    }
+    let mut create_subscription = create("", EntityKind::Subscription);
+    create_subscription.subscription_topic = Some("events".into());
+    create_subscription.subscription_name = Some("workers".into());
+    rpc.create_entity(request(create_subscription.clone(), &token))
+        .await?;
+
+    let queue = wire::UpdateEntityRequest {
+        namespace: "tenant".into(),
+        path: "orders".into(),
+        kind: EntityKind::Queue.into(),
+        default_ttl: Some(DefaultTtl::DefaultTtlMillis(55_000)),
+        lock_duration_millis: Some(3_000),
+        max_delivery_count: Some(7),
+        max_message_bytes: Some(8 * 1024),
+        requires_session: Some(false),
+        requires_duplicate_detection: Some(false),
+        duplicate_detection_history_millis: Some(120_000),
+        ..Default::default()
+    };
+    let before = rpc
+        .get_entity(request(get("orders"), &token))
+        .await?
+        .into_inner();
+    for (patch, bearer, code) in [
+        (queue.clone(), &denied, Code::PermissionDenied),
+        (
+            wire::UpdateEntityRequest {
+                namespace: "other".into(),
+                ..queue.clone()
+            },
+            &token,
+            Code::PermissionDenied,
+        ),
+        (
+            wire::UpdateEntityRequest {
+                max_size_bytes: Some(0),
+                ..queue.clone()
+            },
+            &token,
+            Code::Unimplemented,
+        ),
+        (
+            wire::UpdateEntityRequest {
+                max_delivery_count: Some(0),
+                ..queue.clone()
+            },
+            &token,
+            Code::InvalidArgument,
+        ),
+    ] {
+        assert_eq!(
+            rpc.update_entity(request(patch, bearer))
+                .await
+                .unwrap_err()
+                .code(),
+            code
+        );
+        assert_eq!(
+            rpc.get_entity(request(get("orders"), &token))
+                .await?
+                .into_inner(),
+            before
+        );
+    }
+    assert_eq!(
+        rpc.update_entity(request(queue, &token))
+            .await?
+            .into_inner()
+            .state,
+        "updated"
+    );
+    let queue_after = rpc
+        .get_entity(request(get("orders"), &token))
+        .await?
+        .into_inner();
+    assert_eq!(queue_after.default_ttl_millis, Some(55_000));
+    assert_eq!(queue_after.lock_duration_millis, Some(3_000));
+    assert_eq!(queue_after.max_delivery_count, Some(7));
+    assert_eq!(queue_after.max_message_bytes, Some(8 * 1024));
+    assert_eq!(queue_after.requires_session, Some(false));
+    assert!(!queue_after.requires_duplicate_detection);
+    assert_eq!(queue_after.duplicate_detection_history_millis, 120_000);
+
+    let topic = wire::UpdateEntityRequest {
+        namespace: "tenant".into(),
+        path: "events".into(),
+        kind: EntityKind::Topic.into(),
+        max_message_bytes: Some(64 * 1024),
+        ..Default::default()
+    };
+    rpc.update_entity(request(topic, &token)).await?;
+    let subscription = wire::UpdateEntityRequest {
+        namespace: "tenant".into(),
+        kind: EntityKind::Subscription.into(),
+        subscription_topic: Some("events".into()),
+        subscription_name: Some("workers".into()),
+        lock_duration_millis: Some(4_000),
+        max_delivery_count: Some(9),
+        ..Default::default()
+    };
+    rpc.update_entity(request(subscription, &token)).await?;
+    let get_subscription = wire::GetEntityRequest {
+        namespace: "tenant".into(),
+        subscription_topic: Some("events".into()),
+        subscription_name: Some("workers".into()),
+        ..Default::default()
+    };
+    let updated_subscription = rpc
+        .get_entity(request(get_subscription.clone(), &token))
+        .await?
+        .into_inner();
+    assert_eq!(updated_subscription.lock_duration_millis, Some(4_000));
+    assert_eq!(updated_subscription.max_delivery_count, Some(9));
+
+    let generation = wire::GetEntityGenerationRequest {
+        namespace: "tenant".into(),
+        kind: EntityKind::Subscription.into(),
+        subscription_topic: Some("events".into()),
+        subscription_name: Some("workers".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        rpc.get_entity_generation(request(generation.clone(), &denied))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied,
+    );
+    let foreign_generation = wire::GetEntityGenerationRequest {
+        namespace: "other".into(),
+        ..generation.clone()
+    };
+    assert_eq!(
+        rpc.get_entity_generation(request(foreign_generation, &token))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied,
+    );
+    let current = rpc
+        .get_entity_generation(request(generation.clone(), &token))
+        .await?
+        .into_inner();
+    assert_eq!(
+        current.listener_epoch.len(),
+        admin_api::LIFECYCLE_EPOCH_BYTES
+    );
+    let delete = wire::DeleteEntityRequest {
+        namespace: "tenant".into(),
+        path: String::new(),
+        kind: EntityKind::Subscription.into(),
+        subscription_topic: Some("events".into()),
+        subscription_name: Some("workers".into()),
+        expected_generation: Some(current.generation),
+        listener_epoch: current.listener_epoch.clone(),
+    };
+    assert_eq!(
+        rpc.delete_entity(request(delete.clone(), &denied))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    let foreign_delete = wire::DeleteEntityRequest {
+        namespace: "other".into(),
+        ..delete.clone()
+    };
+    assert_eq!(
+        rpc.delete_entity(request(foreign_delete, &token))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    let unmarked = wire::DeleteEntityRequest {
+        expected_generation: None,
+        ..delete.clone()
+    };
+    assert_eq!(
+        rpc.delete_entity(request(unmarked, &token))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument,
+    );
+    assert_eq!(
+        rpc.delete_entity(request(
+            wire::DeleteEntityRequest {
+                listener_epoch: Vec::new(),
+                ..delete.clone()
+            },
+            &token,
+        ))
+        .await
+        .unwrap_err()
+        .code(),
+        Code::InvalidArgument,
+    );
+    let wrong_kind = wire::DeleteEntityRequest {
+        namespace: "tenant".into(),
+        path: "events".into(),
+        kind: EntityKind::Queue.into(),
+        expected_generation: Some(current.generation),
+        listener_epoch: current.listener_epoch.clone(),
+        ..Default::default()
+    };
+    assert_eq!(
+        rpc.delete_entity(request(wrong_kind, &token))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+    let hidden = rpc
+        .delete_entity(request(delete.clone(), &token))
+        .await?
+        .into_inner();
+    assert_eq!(hidden.state, "hidden");
+    assert!(hidden.operation_id.is_empty());
+    assert_eq!(
+        rpc.get_entity(request(get_subscription.clone(), &token))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+    assert_eq!(
+        rpc.delete_entity(request(delete.clone(), &token))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+    process.signal(Signal::TERM)?;
+    assert_eq!(process.wait().await?, 0);
+    drop(rpc);
+
+    let (mut reopened, mut rpc) = Process::start(root.path(), &cert, &flags, &[]).await?;
+    assert_eq!(
+        rpc.get_entity(request(get("orders"), &token))
+            .await?
+            .into_inner(),
+        queue_after
+    );
+    assert_eq!(
+        rpc.get_entity(request(get("events"), &token))
+            .await?
+            .into_inner()
+            .max_message_bytes,
+        Some(64 * 1024)
+    );
+    assert_eq!(
+        rpc.get_entity(request(get_subscription.clone(), &token))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+    let recreated = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rpc
+                .create_entity(request(create_subscription.clone(), &token))
+                .await
+            {
+                Ok(response) => break Ok(response.into_inner()),
+                Err(status) if status.code() == Code::AlreadyExists => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(status) => break Err(status),
+            }
+        }
+    })
+    .await??;
+    let replacement = rpc
+        .get_entity_generation(request(generation, &token))
+        .await?
+        .into_inner();
+    assert_eq!(replacement.generation, current.generation + 1);
+    assert_ne!(replacement.listener_epoch, current.listener_epoch);
+    assert_eq!(
+        rpc.delete_entity(request(delete.clone(), &token))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition,
+    );
+    assert_eq!(
+        rpc.get_entity(request(get_subscription, &token))
+            .await?
+            .into_inner(),
+        recreated,
+    );
+    let fresh_delete = wire::DeleteEntityRequest {
+        expected_generation: Some(replacement.generation),
+        listener_epoch: replacement.listener_epoch,
+        ..delete
+    };
+    assert_eq!(
+        rpc.delete_entity(request(fresh_delete, &token))
+            .await?
+            .into_inner()
+            .state,
+        "hidden"
+    );
+    reopened.signal(Signal::TERM)?;
+    assert_eq!(reopened.wait().await?, 0);
+    Ok(())
+}
+
 /// A startup-regression must fail within a bound, not leave a serving process
 /// behind and hang the whole qualification run.
 fn bounded_output(command: &mut Command) -> Result<Output> {
@@ -265,7 +587,39 @@ async fn trusted_tls_crud_statuses_paging_and_durable_reopen() -> Result {
         rpc.delete_entity(request(
             wire::DeleteEntityRequest {
                 namespace: "tenant".into(),
-                path: "orders".into()
+                path: "orders".into(),
+                ..Default::default()
+            },
+            &token
+        ))
+        .await
+        .unwrap_err()
+        .code(),
+        Code::Unimplemented
+    );
+    assert_eq!(
+        rpc.update_entity(request(
+            wire::UpdateEntityRequest {
+                namespace: "tenant".into(),
+                path: "orders".into(),
+                kind: EntityKind::Queue.into(),
+                max_delivery_count: Some(7),
+                ..Default::default()
+            },
+            &token
+        ))
+        .await
+        .unwrap_err()
+        .code(),
+        Code::Unimplemented
+    );
+    assert_eq!(
+        rpc.get_entity_generation(request(
+            wire::GetEntityGenerationRequest {
+                namespace: "tenant".into(),
+                path: "orders".into(),
+                kind: EntityKind::Queue.into(),
+                ..Default::default()
             },
             &token
         ))
@@ -404,7 +758,8 @@ async fn credentials_are_per_rpc_and_bad_credentials_cannot_dispatch() -> Result
             rpc.delete_entity(request(
                 wire::DeleteEntityRequest {
                     namespace: "tenant".into(),
-                    path: "unauthorized".into()
+                    path: "unauthorized".into(),
+                    ..Default::default()
                 },
                 &token
             ))
