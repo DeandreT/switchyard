@@ -607,7 +607,7 @@ async fn actual_pump_adopts_cached_pending_with_ready_accepted_before_session_cl
                     assert_eq!(log.len(), 6);
                     assert!(matches!(&log[0].kind, CommandKind::Receive { session: Some(session), .. } if *session == hold));
                     assert!(!log[0].returned && log[1].returned);
-                    assert!(matches!(&log[2].kind, CommandKind::Complete { sequence: settled, lock_token } if *settled == sequence && *lock_token == token));
+                    assert!(matches!(delivery_operation(&log[2].kind), CommandKind::Complete { sequence: settled, lock_token } if *settled == sequence && *lock_token == token));
                     assert!(!log[2].returned && log[3].returned);
                     assert!(matches!(&log[4].kind, CommandKind::ReleaseSession { session } if *session == hold));
                     assert!(!log[4].returned && log[5].returned);

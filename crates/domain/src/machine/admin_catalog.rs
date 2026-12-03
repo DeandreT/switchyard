@@ -303,7 +303,7 @@ impl<S: StateStore> StateMachine<S> {
         self.admin_missing(&keys::topic_config(namespace, &shadow))?;
         if !self
             .store()
-            .scan_prefix(&keys::topic_subscription_prefix(namespace, path), 1)?
+            .scan_keys(&keys::topic_subscription_prefix(namespace, path), 1)?
             .is_empty()
         {
             return Err(AdminCatalogError::CorruptCatalog);
@@ -527,7 +527,7 @@ impl<S: StateStore> StateMachine<S> {
         })
     }
 
-    fn admin_absent(
+    pub(super) fn admin_absent(
         &self,
         namespace: &NamespaceName,
         path: &EntityPath,
@@ -535,14 +535,21 @@ impl<S: StateStore> StateMachine<S> {
         let shadow = path
             .dead_letter_queue()
             .map_err(|_| AdminCatalogError::CorruptCatalog)?;
+        if let Some(head) = self
+            .owner_head(namespace, path)
+            .map_err(admin_owner_error)?
+            && (!head.retired || !super::incarnations::owner_kind_matches(path, head.kind))
+        {
+            return Err(AdminCatalogError::CorruptCatalog);
+        }
+        self.admin_missing(&keys::entity_metadata(namespace, &shadow))?;
         for path in [path, &shadow] {
-            self.admin_missing(&keys::entity_metadata(namespace, path))?;
             self.admin_missing(&keys::queue_config(namespace, path))?;
             self.admin_missing(&keys::topic_config(namespace, path))?;
         }
         if !self
             .store()
-            .scan_prefix(&keys::topic_subscription_prefix(namespace, path), 1)?
+            .scan_keys(&keys::topic_subscription_prefix(namespace, path), 1)?
             .is_empty()
         {
             return Err(AdminCatalogError::CorruptCatalog);
@@ -573,9 +580,13 @@ impl<S: StateStore> StateMachine<S> {
         kind: Kind,
     ) -> Result<(), AdminCatalogError> {
         self.require_live_owner(namespace, path, kind)
-            .map_err(|error| match error {
-                BrokerError::Storage(error) => AdminCatalogError::Storage(error),
-                _ => AdminCatalogError::CorruptCatalog,
-            })
+            .map_err(admin_owner_error)
+    }
+}
+
+fn admin_owner_error(error: BrokerError) -> AdminCatalogError {
+    match error {
+        BrokerError::Storage(error) => AdminCatalogError::Storage(error),
+        _ => AdminCatalogError::CorruptCatalog,
     }
 }

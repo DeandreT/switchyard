@@ -882,9 +882,7 @@ async fn natural_pump_joins_commit_before_releasing_its_held_session() {
                 let log = actor.log.lock().unwrap();
                 let committed = log
                     .iter()
-                    .position(|entry| {
-                        entry.returned && matches!(entry.kind, CommandKind::Complete { .. })
-                    })
+                    .position(|entry| entry.returned && is_complete(&entry.kind))
                     .unwrap();
                 let release = log
                     .iter()

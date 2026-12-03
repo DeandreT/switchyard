@@ -330,7 +330,7 @@ async fn actual_session_processed_end_joins_complete_before_one_captured_release
                         0
                     );
                     actor.gate.release_all();
-                    returned(&actor, |kind| matches!(kind, CommandKind::Complete { .. })).await;
+                    returned(&actor, is_complete).await;
                     // The same retained ReleaseSession proxy waits before its
                     // unchanged ActualBroker delegate can reach a store apply.
                     release_broker.barrier.reached().await;
@@ -406,9 +406,7 @@ async fn actual_session_processed_end_joins_complete_before_one_captured_release
                         let log = actor.log.lock().unwrap();
                         let complete = log
                             .iter()
-                            .position(|entry| {
-                                entry.returned && matches!(entry.kind, CommandKind::Complete { .. })
-                            })
+                            .position(|entry| entry.returned && is_complete(&entry.kind))
                             .unwrap();
                         let release = log
                             .iter()

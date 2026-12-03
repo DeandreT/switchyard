@@ -35,7 +35,9 @@ mod time;
 mod topic;
 
 pub use codec::CodecError;
-pub use command::{Command, CommandKind, CommandOutcome, MessageContent, MessageInput, RawMessage};
+pub use command::{
+    Command, CommandKind, CommandOutcome, MessageContent, MessageInput, RawMessage, SessionDelivery,
+};
 pub use content::{CONTENT_LIMITS, MessageContentError, PROPERTY_PATCH_HEADROOM_BYTES};
 pub use durable_proposal::{
     DurableProposal, DurableProposalAuthority, DurableProposalError, MAX_DURABLE_PROPOSAL_BYTES,
@@ -52,7 +54,8 @@ pub use indexed::{IndexedApplyError, IndexedApplyOutcome, IndexedWriter};
 pub use machine::{
     AdminCatalogCursor, AdminCatalogEntry, AdminCatalogError, AdminCatalogKind, AdminCatalogPage,
     AdminQueue, AdminSubscription, AdminTopic, MAX_ADMIN_CATALOG_PAGE, MAX_ADMIN_CATALOG_SCAN,
-    MAX_DEFERRED_RECEIVE_BATCH, MAX_PEEK_BATCH, MAX_PEEK_SCAN, StateMachine, TIMER_SCAN_LIMIT,
+    MAX_DEFERRED_RECEIVE_BATCH, MAX_PEEK_BATCH, MAX_PEEK_SCAN, MAX_RETIREMENT_KEYS, StateMachine,
+    TIMER_SCAN_LIMIT,
 };
 pub use message::{
     DeadLetterInfo, DeadLetterReason, Delivery, DeliveryGuarantee, DeliveryLock, DeliveryOrigin,
