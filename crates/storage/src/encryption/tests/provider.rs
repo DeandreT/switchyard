@@ -3,6 +3,7 @@ use std::{cell::RefCell, path::Path};
 
 const VERSION: u64 = 7;
 const ADDRESS: &[u8] = b"protected-data";
+const SECOND_ADDRESS: &[u8] = b"second-protected-data";
 const ORIGINAL: &[u8] = b"existing original";
 const NEW: &[u8] = b"new writer original";
 
@@ -15,6 +16,7 @@ enum Operation {
 struct Provider<'a> {
     key: &'a WrappingKey,
     refusal: Option<(Operation, WrappingFailure)>,
+    refused_unwrap_id: Option<[u8; 32]>,
     substitute_unwrapped_key: bool,
     calls: RefCell<Vec<(Operation, [u8; 32])>>,
 }
@@ -24,6 +26,7 @@ impl<'a> Provider<'a> {
         Self {
             key,
             refusal: None,
+            refused_unwrap_id: None,
             substitute_unwrapped_key: false,
             calls: RefCell::default(),
         }
@@ -74,6 +77,9 @@ impl WrappingOperations for Provider<'_> {
         data_key: &mut [u8; 32],
     ) -> Result<(), WrappingFailure> {
         self.check(Operation::Unwrap, context)?;
+        if self.refused_unwrap_id.as_ref() == Some(context.data_key_id()) {
+            return Err(WrappingFailure::Unavailable);
+        }
         WrappingOperations::unwrap(self.key, context, wrapped, data_key)?;
         if self.substitute_unwrapped_key {
             data_key[0] ^= 1;
@@ -186,7 +192,18 @@ fn provider_refusals_preserve_existing_ciphertext_and_inventory() {
     let mut legacy = FixtureStore::create_fjall(&path, scope(), &wrapping).unwrap();
     write(&mut legacy, ORIGINAL).unwrap();
     drop(legacy);
+    let mut legacy =
+        FixtureStore::recover_fjall(&path, scope(), Some(&wrapping), |_| Ok(Record::Journal))
+            .unwrap();
+    legacy.start_epoch(&wrapping).unwrap();
+    legacy
+        .apply(WriteBatch::default().put(SECOND_ADDRESS, NEW), |_| {
+            Ok(Record::Journal)
+        })
+        .unwrap();
+    drop(legacy);
     let before = read_image(&path);
+    assert_eq!(before.inventory.len(), 2);
     assert!(matches!(
         FixtureStore::recover_fjall_with_provider(&path, scope(), VERSION + 1, &good, |_| {
             Ok(Record::Journal)
@@ -222,6 +239,32 @@ fn provider_refusals_preserve_existing_ciphertext_and_inventory() {
             Err(Error::Corrupt)
         ));
     }
+    let mut verified = recover(&path, scope(), &good).unwrap();
+    let [first, second] = std::array::from_fn(|i| {
+        let key = &before.inventory[i].0;
+        KeyRef::decode(key.strip_prefix(PROTECTED_FIXTURE_KEY_PREFIX).unwrap())
+            .unwrap()
+            .id
+    });
+    let partial = Provider {
+        refused_unwrap_id: Some(second),
+        ..Provider::new(&wrapping)
+    };
+    assert!(matches!(
+        verified.start_epoch_with_provider(VERSION, &partial),
+        Err(Error::KeyUnavailable)
+    ));
+    assert_eq!(
+        partial.calls.take(),
+        [(Operation::Unwrap, first), (Operation::Unwrap, second)]
+    );
+    assert!(matches!(
+        write(&mut verified, NEW),
+        Err(Error::KeyUnavailable)
+    ));
+    drop(verified);
+    assert_eq!(read_image(&path), before);
+
     let mut verified = recover(&path, scope(), &good).unwrap();
     assert!(matches!(
         verified.start_epoch_with_provider(VERSION, &no_write),

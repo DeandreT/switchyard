@@ -318,14 +318,19 @@ impl FixtureStore {
             return Err(Error::Limit);
         }
         if let Backend::Fjall(native) = &self.backend {
-            // Recheck key ownership before publishing the new inventory row.
-            if let Some((address, wrapped)) = native.fixture_inventory()?.first() {
+            // Activation may use a different provider from recovery. Verify
+            // the complete retained inventory before publishing a writer.
+            let inventory = native.fixture_inventory()?;
+            if inventory.len() != self.historical.len() {
+                return Err(Error::Corrupt);
+            }
+            for (address, wrapped) in inventory {
                 let reference = KeyRef::decode(
                     address
                         .strip_prefix(PROTECTED_FIXTURE_KEY_PREFIX)
                         .ok_or(Error::Corrupt)?,
                 )?;
-                let verified = unwrap_key(provider, &self.scope, version, reference, wrapped)?;
+                let verified = unwrap_key(provider, &self.scope, version, reference, &wrapped)?;
                 if !self
                     .historical
                     .get(&reference)
