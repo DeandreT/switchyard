@@ -8,7 +8,9 @@
 //!    sessions, links and settlement work they own, are joined.
 //! 3. Timer: the sweep loop is told to stop and its thread is joined.
 //! 4. Broker: the owner thread stops after the requests queued ahead of it and
-//!    is joined, which drops the state machine and closes the store.
+//!    is joined, which closes the standalone store if it owns one.
+//! 5. Local replication, when enabled: drain forwarding before retiring the
+//!    replica and joining its peer transport and store.
 //!
 //! The order is what keeps accepted work intact. The broker outlives protocol
 //! cleanup and the timer, so a command they began still commits and answers
@@ -50,20 +52,26 @@ pub const SHUTDOWN_EXPIRED_EXIT_CODE: u8 = 3;
 /// One step of the shutdown sequence, in the order they run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShutdownStage {
+    ReplicaStartup,
     ListenerAdmission,
     ProtocolCleanup,
     Timer,
     Broker,
+    Forwarding,
+    Replica,
 }
 
 impl ShutdownStage {
     /// The name logged for this stage.
     pub const fn name(self) -> &'static str {
         match self {
+            Self::ReplicaStartup => "replica-startup",
             Self::ListenerAdmission => "listener-admission",
             Self::ProtocolCleanup => "protocol-cleanup",
             Self::Timer => "timer",
             Self::Broker => "broker",
+            Self::Forwarding => "forwarding",
+            Self::Replica => "replica",
         }
     }
 }
@@ -164,6 +172,11 @@ impl TimerThread {
     /// Takes custody of a thread that returns once `latch` is signalled.
     pub fn new(latch: Arc<Shutdown>, thread: JoinHandle<()>) -> Self {
         Self { latch, thread }
+    }
+
+    /// Clone the admission signal without transferring the timer's join handle.
+    pub fn retirement_handle(&self) -> Arc<Shutdown> {
+        Arc::clone(&self.latch)
     }
 
     /// Signals the thread and waits for it on a blocking thread, so a sweep
