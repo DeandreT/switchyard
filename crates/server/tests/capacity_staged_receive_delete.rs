@@ -457,27 +457,29 @@ async fn quota_refusal<P: StoreProvider>(provider: P) -> Result {
     drop(short);
 
     let handle = node.broker.as_ref().unwrap().handle();
-    let wake = handle.wait_until_deliverable(node.owner.namespace(), node.owner.parent());
-    tokio::pin!(wake);
-    assert!(poll_fn(|cx| Poll::Ready(wake.as_mut().poll(cx).is_pending())).await);
-    let before = node.snapshot()?;
-    let Outcome::Rejected(rejected) = quota_batch(&mut sender, 150_000).await? else {
-        panic!("whole transfer must reject for retained capacity");
-    };
-    assert_eq!(
-        rejected.error.unwrap().condition.as_symbol().as_str(),
-        protocol_amqp::RESOURCE_LIMIT_EXCEEDED
-    );
-    assert_eq!(node.snapshot()?, before);
-    assert!(poll_fn(|cx| Poll::Ready(wake.as_mut().poll(cx).is_pending())).await);
+    {
+        let wake = handle.wait_until_deliverable(node.owner.namespace(), node.owner.parent());
+        tokio::pin!(wake);
+        assert!(poll_fn(|cx| Poll::Ready(wake.as_mut().poll(cx).is_pending())).await);
+        let before = node.snapshot()?;
+        let Outcome::Rejected(rejected) = quota_batch(&mut sender, 150_000).await? else {
+            panic!("whole transfer must reject for retained capacity");
+        };
+        assert_eq!(
+            rejected.error.unwrap().condition.as_symbol().as_str(),
+            protocol_amqp::RESOURCE_LIMIT_EXCEEDED
+        );
+        assert_eq!(node.snapshot()?, before);
+        assert!(poll_fn(|cx| Poll::Ready(wake.as_mut().poll(cx).is_pending())).await);
 
-    // Use the same attached sender and identifiers with a smaller second
-    // member. Only this successful attempt publishes the wake and sequences.
-    assert!(matches!(
-        quota_batch(&mut sender, 50_000).await?,
-        Outcome::Accepted(_)
-    ));
-    tokio::time::timeout(WAIT, &mut wake).await?;
+        // Use the same attached sender and identifiers with a smaller second
+        // member. Only this successful attempt publishes the wake and sequences.
+        assert!(matches!(
+            quota_batch(&mut sender, 50_000).await?,
+            Outcome::Accepted(_)
+        ));
+        tokio::time::timeout(WAIT, &mut wake).await?;
+    }
     let after = node.observation();
     for (sequence, expected) in [(5, "fifth"), (6, "sixth")] {
         assert_eq!(
