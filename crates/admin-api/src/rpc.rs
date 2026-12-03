@@ -13,6 +13,13 @@ use crate::{
     EntityBackend, EntityGeneration, EntityRetirementOutcome, EntityService, ServiceError, wire,
 };
 
+/// Native `Internal` message for a mutation whose outcome is unknown.
+pub const MUTATION_OUTCOME_UNKNOWN: &str =
+    "mutation may have committed or applied; do not automatically resubmit";
+/// Native `Internal` message for a retirement whose outcome is unknown.
+pub const RETIREMENT_OUTCOME_UNKNOWN: &str =
+    "retirement may have committed; do not automatically resubmit";
+
 /// A deliberately small, public-safe classification, never a backend's message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BackendErrorKind {
@@ -223,9 +230,9 @@ impl<B: EntityBackend, C: BackendErrorClassifier<B::Error>> EntityRpc<B, C> {
                     Status::failed_precondition("entity operation refused")
                 }
                 BackendErrorKind::Unavailable => Status::unavailable("entity backend unavailable"),
-                BackendErrorKind::MutationOutcomeUnknown => Status::internal(
-                    "mutation may have committed or applied; do not automatically resubmit",
-                ),
+                BackendErrorKind::MutationOutcomeUnknown => {
+                    Status::internal(MUTATION_OUTCOME_UNKNOWN)
+                }
                 BackendErrorKind::Internal => internal(),
             },
         }
@@ -350,9 +357,7 @@ where
             EntityRetirementOutcome::WaitingForSubscription => Err(Status::failed_precondition(
                 "a subscription retirement is still in progress",
             )),
-            EntityRetirementOutcome::Unknown => Err(Status::internal(
-                "retirement may have committed; do not automatically resubmit",
-            )),
+            EntityRetirementOutcome::Unknown => Err(Status::internal(RETIREMENT_OUTCOME_UNKNOWN)),
         }
     }
 
