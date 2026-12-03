@@ -187,6 +187,18 @@ pub trait StateStore: Clone + Send + Sync + 'static {
     fn scan_prefix(&self, prefix: &[u8], limit: usize) -> Result<Vec<(Key, Value)>, StorageError> {
         self.scan_from(prefix, prefix, limit)
     }
+
+    /// Ordered keys in exactly this prefix, without requesting their values.
+    ///
+    /// Backends that support key-only iteration should avoid fetching values;
+    /// the fallback keeps the contract for lightweight store adapters.
+    fn scan_keys(&self, prefix: &[u8], limit: usize) -> Result<Vec<Key>, StorageError> {
+        Ok(self
+            .scan_prefix(prefix, limit)?
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect())
+    }
 }
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]

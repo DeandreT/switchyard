@@ -1,5 +1,5 @@
-//! Explicit committed application mode. No primary routing, server activation,
-//! consistent reads, transparent retry or historical-outcome recovery.
+//! Explicit committed application mode. No server activation, transparent
+//! retry or historical-outcome recovery.
 mod composition;
 mod original;
 mod projection;
@@ -9,6 +9,7 @@ mod validation;
 
 use super::{
     AdmissionError, ConsensusDriver, DriverError, DriverHandle, DriverOptions, DriverStatus,
+    primary::{PrimaryClock, Request},
 };
 use crate::consensus::{
     ConsensusIdentity, MAX_CONSENSUS_CONTEXT_BYTES, MAX_CONSENSUS_ENTRY_BYTES,
@@ -16,7 +17,7 @@ use crate::consensus::{
 };
 use composition::{F2View, Hub};
 pub use original::ApplicationReceipt;
-pub(super) use original::Original;
+pub(super) use original::{Credit, Original};
 pub(super) use projection::Policy;
 use std::sync::Arc;
 use storage::ConsensusBackend;
@@ -177,6 +178,23 @@ pub struct ApplicationHandle {
     limits: ApplicationLimits,
 }
 impl ApplicationHandle {
+    pub(super) fn identity(&self) -> &ConsensusIdentity {
+        &self.driver.shared.identity
+    }
+    pub(super) fn local(&self) -> u64 {
+        self.driver.shared.local
+    }
+    pub(super) fn reserve_original(&self) -> Result<Credit, ApplicationError> {
+        self.shared.pool.reserve(
+            self.limits
+                .original_charge()
+                .ok_or(ApplicationError::Limits)?,
+        )
+    }
+    pub(super) fn enqueue_primary(&self, request: Request) -> Result<(), AdmissionError> {
+        self.driver.primary(request)
+    }
+
     /// Queue one exact original. Success here means queue admission ONLY; wait
     /// on its receipt for the actual leader decision. A receipt's `Unknown`
     /// must not trigger an automatic mutation retry. Malformed input, Busy and
@@ -198,11 +216,7 @@ impl ApplicationHandle {
         if &p.command().namespace != self.driver.shared.identity.namespace() {
             return Err(ApplicationError::InvalidProposal);
         }
-        let credit = self.shared.pool.reserve(
-            self.limits
-                .original_charge()
-                .ok_or(ApplicationError::Limits)?,
-        )?;
+        let credit = self.reserve_original()?;
         let (original, receipt) = Original::new(data, context, expected_term, credit);
         self.driver.application(original).map_err(|e| match e {
             AdmissionError::Busy => ApplicationError::Busy,
@@ -332,6 +346,11 @@ impl ApplicationOwner {
         )
         .await
     }
+
+    pub(super) fn set_primary_clock(&mut self, clock: PrimaryClock) {
+        self.driver.set_primary_clock(clock);
+    }
+
     async fn bind_boxed(
         identity: ConsensusIdentity,
         local: u64,

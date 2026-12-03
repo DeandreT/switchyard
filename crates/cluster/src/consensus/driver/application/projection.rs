@@ -7,10 +7,15 @@ use crate::{
     Journal,
     consensus::{ConsensusStore, EntryKind, entry_kind},
 };
-use domain::{DurableProposal, IndexedApplyOutcome, IndexedWriter};
+use domain::{
+    BrokerError, DurableProposal, IndexedApplyOutcome, IndexedWriter, NamespaceName, StateMachine,
+    Timestamp,
+};
 use raft::eraftpb::Entry;
 use std::sync::Arc;
 use storage::StateStore;
+
+use crate::consensus::driver::primary::{ReadQuery, ReadValue};
 
 enum Stage {
     Append(Entry, u64),
@@ -40,13 +45,14 @@ pub(in crate::consensus::driver) struct Projection {
     stage: Option<Stage>,
     pub(super) a: u64,
     pub(super) r: u64,
+    max_applied_time: Timestamp,
 }
 impl Projection {
     pub(super) fn new(
         validated: super::validation::Validated,
         shared: Arc<Shared>,
     ) -> Result<(ConsensusStore<F2View>, Self), ApplicationError> {
-        let (store, hub, r) = validated.consume();
+        let (store, hub, r, max_applied_time) = validated.consume();
         let journal = Journal::open(hub.journal())?;
         let writer = IndexedWriter::open(hub.indexed())?;
         let a = writer.applied_index()?;
@@ -58,6 +64,7 @@ impl Projection {
             stage: None,
             a,
             r,
+            max_applied_time,
         };
         projection.publish(store.hard_state()?.commit)?;
         Ok((store, projection))
@@ -129,6 +136,7 @@ impl Projection {
                 }
                 self.a = *n;
                 self.r = entry.index;
+                self.max_applied_time = self.max_applied_time.max(proposal.command().issued_at);
                 // Same serialized owner, no core mutation/yield between the
                 // actual atomic result and its term-fenced publication.
                 let proof = AppliedPrefix {
@@ -173,6 +181,36 @@ impl Projection {
     }
 }
 impl Policy {
+    pub fn max_applied_time(&self) -> Timestamp {
+        match self {
+            Self::Committed(p) => p.max_applied_time,
+            Self::NoApplication => Timestamp::UNIX_EPOCH,
+        }
+    }
+
+    pub fn read(
+        &self,
+        namespace: &NamespaceName,
+        query: ReadQuery,
+    ) -> Result<Result<ReadValue, BrokerError>, ApplicationError> {
+        let Self::Committed(p) = self else {
+            return Err(ApplicationError::Corrupt("read without application owner"));
+        };
+        let machine = StateMachine::new(p.hub.readonly());
+        let result = match query {
+            ReadQuery::BindEntity(entity) => machine
+                .bind_entity(namespace, &entity)
+                .map(ReadValue::Binding),
+            ReadQuery::ReadySequences { entity, limit } => machine
+                .ready_sequences(namespace, &entity, limit)
+                .map(ReadValue::ReadySequences),
+        };
+        match result {
+            Err(BrokerError::Storage(error)) => Err(error.into()),
+            _ => Ok(result),
+        }
+    }
+
     pub fn publish(&self, proof: AppliedPrefix, term: u64, leader: bool) {
         if let Self::Committed(p) = self {
             if let Some((entry, n, outcome)) = proof.completion {

@@ -12,11 +12,13 @@ use storage::ConsensusBackend;
 use super::{
     AdmissionError, DriverError, DriverOptions, DriverStatus, Failure, ProposalAdmission,
     input::{Event, Operation},
+    primary::Pending,
 };
 use crate::{consensus::ConsensusStore, transport::FrameCodec};
 
 pub(super) struct Engine<B: ConsensusBackend> {
     pub application: super::application::Policy,
+    pub primary: Pending,
     pub core: RawNode<ConsensusStore<B>>,
     pub ready: Option<Ready>,
     pub light: Option<LightReady>,
@@ -57,6 +59,7 @@ impl<B: ConsensusBackend> Engine<B> {
         )?;
         let mut engine = Self {
             application,
+            primary: Pending::default(),
             core,
             ready: None,
             light: None,
@@ -126,6 +129,9 @@ impl<B: ConsensusBackend> Engine<B> {
         // The original caller's cancellation cannot interrupt an atomic apply.
         let _credit = event._credit;
         match event.op {
+            Operation::Primary(request) => {
+                let _ = self.guarded(|e| e.queue_primary(request));
+            }
             Operation::Application(original) => {
                 let result = self.guarded(|e| {
                     if e.core.raft.state != StateRole::Leader || e.core.raft.term != original.term {
@@ -240,14 +246,15 @@ impl<B: ConsensusBackend> Engine<B> {
         while self.core.has_ready() {
             self.ready = Some(self.core.ready());
             let ready = self.ready.as_ref().expect("original Ready");
-            if !ready.snapshot().is_empty() || !ready.read_states().is_empty() {
-                return Err(DriverError::Bound("snapshot/read states unsupported"));
+            if !ready.snapshot().is_empty() {
+                return Err(DriverError::Bound("snapshot unsupported"));
             }
             // Even leader messages permitted before fsync are held here. The
             // store performs its real atomic SyncAll, irrespective of must_sync.
             self.core.mut_store().persist(ready.entries(), ready.hs())?;
             self.status.ready_persisted = self.status.ready_persisted.saturating_add(1);
             let ready = self.ready.as_mut().expect("persisted Ready");
+            let read_states = ready.take_read_states();
             let mut messages = ready.take_messages();
             messages.extend(ready.take_persisted_messages());
             self.stage(messages)?;
@@ -271,13 +278,33 @@ impl<B: ConsensusBackend> Engine<B> {
                 .take_messages();
             self.stage(messages)?;
             self.light = None;
+            #[cfg(feature = "consensus-driver-testkit")]
+            let confirmed = read_states.len() as u64;
+            self.primary
+                .observe(read_states, self.core.store().hard_state()?.commit)?;
+            #[cfg(feature = "consensus-driver-testkit")]
+            {
+                self.status.read_indexes_confirmed =
+                    self.status.read_indexes_confirmed.saturating_add(confirmed);
+            }
             self.observe()?;
         }
         self.application.fence(
             self.core.raft.term,
             self.core.raft.state == StateRole::Leader,
         );
+        self.primary.fence(
+            self.core.raft.term,
+            self.core.raft.state == StateRole::Leader,
+        );
         self.observe()
+    }
+    pub fn primary_read_limit(&self) -> usize {
+        self.options.max_events
+    }
+    pub fn primary_work(&self) -> bool {
+        self.primary
+            .ready(self.core.raft.raft_log.applied, self.status.observed_commit)
     }
     pub fn application_work(&self) -> bool {
         !self.status.retired && self.application.work(self.status.observed_commit)

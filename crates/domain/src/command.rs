@@ -300,6 +300,14 @@ pub enum CommandKind {
         filter: RuleFilter,
         action: crate::SqlRuleAction,
     },
+    /// Hides the exact retained owner and creates its cleanup job. Requires
+    /// primary-owner binding; a binding to the dead-letter endpoint is insufficient.
+    BeginEntityRetirement,
+    /// Removes a bounded page from an already hidden owner. The original
+    /// generation must match the persisted job; this cannot retire a live owner.
+    ContinueEntityRetirement {
+        generation: u64,
+    },
     /// Settlement or message-lock renewal under the grant that acquired the
     /// delivery. Persistence uses the private V13 proposal codec.
     #[serde(skip)]
@@ -445,4 +453,15 @@ pub enum CommandOutcome {
     QueueUpdated,
     TopicUpdated,
     SubscriptionUpdated,
+    EntityRetirementStarted {
+        generation: u64,
+    },
+    /// A direct child retirement must finish before its topic can be retired.
+    EntityRetirementWaitingForSubscription {
+        entity: EntityPath,
+    },
+    EntityRetirementProgress {
+        deleted: u32,
+        complete: bool,
+    },
 }

@@ -52,6 +52,19 @@ flowchart TD
     Runtime --> Gates; Semantics --> Gates
 ```
 
+## Namespace Encryption
+
+[#45](https://github.com/DeandreT/switchyard/issues/45) follows the merged #36
+replay foundation. The [contract](namespace-encryption.md) defines the protected
+profile and observable index fields. Implementation proceeds in order:
+
+- [ ] [#399](https://github.com/DeandreT/switchyard/issues/399): authenticated
+  storage envelope and durable copies.
+- [ ] [#400](https://github.com/DeandreT/switchyard/issues/400): protected
+  equality and bounded ordered indexes.
+- [ ] [#401](https://github.com/DeandreT/switchyard/issues/401): key rotation,
+  restart and local protected-image restore.
+
 ## Snapshot Recovery
 
 #36 local replay and #37 offline install, anchors and compaction are merged. Live

@@ -18,10 +18,11 @@ pub(super) struct Validated {
     store: ConsensusStore<F2View>,
     hub: Hub,
     actual: u64,
+    max_applied_time: domain::Timestamp,
 }
 impl Validated {
-    pub fn consume(self) -> (ConsensusStore<F2View>, Hub, u64) {
-        (self.store, self.hub, self.actual)
+    pub fn consume(self) -> (ConsensusStore<F2View>, Hub, u64, domain::Timestamp) {
+        (self.store, self.hub, self.actual, self.max_applied_time)
     }
 }
 pub(super) fn open(
@@ -42,6 +43,7 @@ pub(super) fn open(
             store: ConsensusStore::bootstrap(hub.f2(), identity, local, retained)?,
             hub: hub.clone(),
             actual: 0,
+            max_applied_time: domain::Timestamp::UNIX_EPOCH,
         });
     }
     for (k, _) in &rows {
@@ -147,5 +149,6 @@ pub(super) fn open(
         store,
         hub: hub.clone(),
         actual,
+        max_applied_time,
     })
 }
