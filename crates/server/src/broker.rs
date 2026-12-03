@@ -25,7 +25,7 @@ use admin_api::{EntityTarget, ServiceError};
 use cluster::consensus::driver::primary::{PrimaryError, PrimaryRouter};
 use domain::{
     AdminCatalogCursor, AdminCatalogEntry, AdminCatalogKind, AdminCatalogPage, CommandKind,
-    CommandOutcome, EntityBinding, EntityPath, NamespaceName, Timestamp,
+    CommandOutcome, EntityBinding, EntityBindingKind, EntityPath, NamespaceName, Timestamp,
 };
 use storage::StateStore;
 use thiserror::Error;
@@ -34,6 +34,9 @@ use tracing::debug;
 
 use crate::{AdminError, Clock, LocalProposer, ProposeError};
 
+mod admin_retirement;
+use admin_retirement::Cleanup;
+pub use admin_retirement::{RetirementError, RetirementReceipt, RetirementStart, RetirementStatus};
 mod owner_adapter;
 use owner_adapter::{LocalAdapter, OwnerAdapter};
 #[cfg(feature = "capacity-conservation-test-support")]
@@ -60,6 +63,15 @@ enum Request {
         after: Option<AdminCatalogCursor>,
         limit: usize,
         reply: flume::Sender<Result<AdminCatalogPage, AdminError>>,
+    },
+    AdminRetire {
+        expected_kind: EntityBindingKind,
+        binding: EntityBinding,
+        reply: flume::Sender<Result<RetirementStart, RetirementError>>,
+    },
+    AdminRetirementStatus {
+        receipt: RetirementReceipt,
+        reply: flume::Sender<Result<RetirementStatus, RetirementError>>,
     },
     Bind {
         namespace: NamespaceName,
@@ -486,13 +498,22 @@ pub struct Broker {
 impl Broker {
     /// Starts the owner thread for `proposer`.
     pub fn spawn<S: StateStore, C: Clock>(proposer: LocalProposer<S, C>) -> Self {
-        Self::spawn_core(LocalAdapter(proposer))
+        Self::spawn_core(LocalAdapter(proposer), None)
+    }
+
+    /// Explicit local owner mode for transport-free administration. This owner
+    /// resumes persisted retirement jobs only in the supplied namespace.
+    pub fn spawn_with_admin_retirement<S: StateStore, C: Clock>(
+        proposer: LocalProposer<S, C>,
+        namespace: NamespaceName,
+    ) -> Self {
+        Self::spawn_core(LocalAdapter(proposer), Some(Cleanup::new(namespace)))
     }
 
     /// Explicit local replication path. The replica owners and their runtime
     /// must outlive the broker; clones retain only the common request sender.
     pub fn spawn_replicated(router: PrimaryRouter, runtime: tokio::runtime::Handle) -> Self {
-        Self::spawn_core(ReplicatedAdapter::new(router, runtime))
+        Self::spawn_core(ReplicatedAdapter::new(router, runtime), None)
     }
 
     /// Explicit nondefault-feature test path. Normal spawn always selects the
@@ -501,17 +522,31 @@ impl Broker {
     pub fn spawn_capacity_test<S: StateStore, C: Clock>(
         proposer: capacity_test_adapter::CapacityTestProposer<S, C>,
     ) -> Self {
-        Self::spawn_core(proposer)
+        Self::spawn_core(proposer, None)
     }
 
-    fn spawn_core(mut proposer: impl OwnerAdapter) -> Self {
+    fn spawn_core(mut proposer: impl OwnerAdapter, mut cleanup: Option<Cleanup>) -> Self {
         let (requests, incoming) = flume::bounded::<Request>(COMMAND_QUEUE_DEPTH);
         let watchers = Arc::new(Watchers::default());
         let watching = Arc::clone(&watchers);
         let owner = thread::Builder::new()
             .name(String::from("switchyard-broker"))
             .spawn(move || {
-                while let Ok(request) = incoming.recv() {
+                loop {
+                    let request = match cleanup.as_mut() {
+                        Some(cleanup) => match cleanup.receive(&incoming) {
+                            Ok(Some(request)) => request,
+                            Ok(None) => {
+                                cleanup.run_due(&mut proposer);
+                                continue;
+                            }
+                            Err(_) => break,
+                        },
+                        None => match incoming.recv() {
+                            Ok(request) => request,
+                            Err(_) => break,
+                        },
+                    };
                     match request {
                         Request::AdminGet {
                             namespace,
@@ -532,6 +567,25 @@ impl Broker {
                         } => {
                             let page = proposer.admin_list(&namespace, kind, after.as_ref(), limit);
                             let _ = reply.send(page);
+                        }
+                        Request::AdminRetire {
+                            expected_kind,
+                            binding,
+                            reply,
+                        } => {
+                            let result =
+                                Cleanup::authorize(cleanup.as_ref(), expected_kind, &binding)
+                                    .and_then(|()| proposer.admin_retire(binding));
+                            let _ = reply.send(result);
+                        }
+                        Request::AdminRetirementStatus { receipt, reply } => {
+                            let result = Cleanup::authorize(
+                                cleanup.as_ref(),
+                                receipt.binding().kind(),
+                                receipt.binding(),
+                            )
+                            .and_then(|()| proposer.admin_retirement_status(receipt));
+                            let _ = reply.send(result);
                         }
                         Request::Bind {
                             namespace,
@@ -587,6 +641,9 @@ impl Broker {
                             let _ = reply.send(proposer.last_applied_time());
                         }
                         Request::Stop => break,
+                    }
+                    if let Some(cleanup) = cleanup.as_mut() {
+                        cleanup.run_due(&mut proposer);
                     }
                 }
                 debug!("broker owner thread stopped");

@@ -70,6 +70,25 @@ image, even if the previous binary can physically open the same layout.
 There is no administrative wire endpoint or active cluster route for these
 commands.
 
+## Local administration owner
+
+`Broker::spawn_with_admin_retirement` explicitly grants the local broker owner
+cleanup custody in one namespace. The caller supplies the expected entity kind
+and an existing exact binding to `BrokerHandle::admin_retire`. The owner checks
+the scope, kind, non-DLQ target, and current binding before committing a hide.
+A `Hidden` receipt proves the definition is no longer live and identifies its
+generation. `WaitingForSubscription` means the topic is still live. The
+receipt's status reports `Cleaning` until the exact retired generation has no
+remaining cleanup, and `Complete` only after verifying that state. A
+recreated name invalidates the old binding and receipt.
+
+The same owner handles at most one cleanup page per scheduled turn. It reads
+the persisted job index in its namespace and resumes remaining pages after
+reopen. Dropping a request's response does not cancel a committed job.
+Stopping the broker joins its current turn and leaves incomplete jobs on disk
+for the next explicitly enabled owner. Ordinary broker startup and replicated
+adapters do not own retirement or expose this service through a listener.
+
 ## Standalone indexed application
 
 The `IndexedRetirementProposal` codec reserves `SWDP` V12 for standalone
