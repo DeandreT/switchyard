@@ -37,6 +37,10 @@ const RECORDS_KEYSPACE: &str = "records";
 const META_KEYSPACE: &str = "meta";
 pub(crate) const FORMAT_VERSION_KEY: &[u8] = b"format_version";
 
+#[cfg(feature = "namespace-envelope-fixture")]
+#[path = "encryption/native.rs"]
+pub(crate) mod protected_fixture;
+
 pub struct FjallStore {
     database: Database,
     records: Keyspace,

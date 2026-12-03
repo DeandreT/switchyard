@@ -28,5 +28,6 @@ fjall.workspace = true
 futures-util = { workspace = true, features = ["std", "async-await"] }
 serde_json.workspace = true
 slog = "2.8"
+storage = { workspace = true, features = ["namespace-envelope-fixture"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-std", "process"] }
