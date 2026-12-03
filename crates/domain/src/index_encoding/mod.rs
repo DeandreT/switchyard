@@ -2,6 +2,7 @@
 //! only the selected domain consumers can observe its token order.
 
 mod codec;
+mod composition;
 mod store;
 
 use std::{path::Path, sync::Arc};
@@ -15,6 +16,7 @@ use crate::{
 };
 use codec::CHECK;
 pub use codec::IndexSecret;
+pub use composition::{LocalLogView, LogFamily};
 use store::{Authority, IndexStore};
 
 #[derive(Debug, Error)]
@@ -124,6 +126,11 @@ impl ProtectedIndexFixture {
         ordinal: u64,
         original: &DurableProposal,
     ) -> Result<IndexedApplyOutcome, FixtureError> {
+        self.check_original(original)?;
+        Ok(self.writer.apply(ordinal, original)?)
+    }
+
+    pub fn check_original(&self, original: &DurableProposal) -> Result<(), FixtureError> {
         let command = original.command();
         if command.namespace != self.view.authority.namespace
             || command.entity != self.view.authority.entity
@@ -143,7 +150,7 @@ impl ProtectedIndexFixture {
         {
             return Err(FixtureError::Unsupported);
         }
-        Ok(self.writer.apply(ordinal, original)?)
+        Ok(())
     }
 
     pub fn applied_index(&self) -> Result<u64, FixtureError> {

@@ -87,6 +87,22 @@ globally across independently owned stores. Restored writers allocate fresh
 data keys. There is no production provider, portable archive, index-secret
 replacement, or serving integration.
 
+## Non-Serving Local Application Composition
+
+The `protected-application-fixture` cluster feature uses profile `0x53594505`.
+One exclusive Fjall owner holds the protected queue indexes and the existing
+F2 local commitment, F0 original/frontier, and F1 applied checkpoint. Admission
+is limited to supported operations on one fresh queue generation. It accepts
+at most one outstanding exact original and keeps its independent F2 context.
+The local commitment receipt is separate from an indexed application outcome.
+
+Recovery authenticates the bounded image, verifies index companions and
+domain state, and compares every retained F0 original to its committed F2
+bytes. It checks the F1 original digest before starting a fresh writer epoch.
+An interrupted projection can resume from F2 or F0; domain effects, Clock and
+F1 still commit in one batch. The owner rejects unsupported profiles, scope,
+keys, anchors and inconsistent frontiers. No transport or server uses it.
+
 ## Threat Model
 
 The protected profile protects retained bytes from a reader or modifier of the

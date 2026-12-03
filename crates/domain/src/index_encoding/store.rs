@@ -14,13 +14,16 @@ use crate::{
 
 use super::codec::{CHECK, Family, IndexScope, IndexSecret};
 
+pub(super) const F0: &[u8] = b"\xf0switchyard/journal\0";
 const F1: &[u8] = b"\xf1switchyard/replay\0";
+pub(super) const F2: &[u8] = b"\xf2switchyard/consensus\0";
 
 pub(super) struct Authority {
     pub namespace: NamespaceName,
     pub entity: EntityPath,
     dlq: EntityPath,
     secret: Arc<IndexSecret>,
+    composed: bool,
 }
 
 impl Authority {
@@ -35,11 +38,22 @@ impl Authority {
             entity,
             dlq,
             secret,
+            composed: false,
         })
     }
 
     pub fn scope(&self, store_id: [u8; 32]) -> Result<Scope, Error> {
-        Ok(Scope::new(self.namespace.as_str().into(), store_id)?.with_protected_indexes())
+        let scope = Scope::new(self.namespace.as_str().into(), store_id)?;
+        Ok(if self.composed {
+            scope.with_protected_application()
+        } else {
+            scope.with_protected_indexes()
+        })
+    }
+
+    pub fn with_local_logs(mut self) -> Self {
+        self.composed = true;
+        self
     }
 
     pub fn confirmation(&self) -> Value {
@@ -57,7 +71,7 @@ impl Authority {
         self.inspect_index_image(store, |_, _| {})
     }
 
-    fn inspect_index_image(
+    pub fn inspect_index_image(
         &self,
         store: &FixtureStore,
         mut inspect: impl FnMut(Key, Value),
@@ -90,6 +104,17 @@ impl Authority {
         }
         if matches!(key.strip_prefix(F1), Some([0 | 1])) {
             return Ok(Record::Checkpoint);
+        }
+        if self.composed {
+            for (prefix, record) in [(F0, Record::Journal), (F2, Record::Consensus)] {
+                if let Some(suffix) = key.strip_prefix(prefix) {
+                    return match suffix {
+                        [0 | 1] => Ok(record),
+                        [2, index @ ..] if index.len() == 8 => Ok(record),
+                        _ => Err(Error::Address),
+                    };
+                }
+            }
         }
         if !matches!(key.first(), Some(1..=13)) {
             return Err(Error::Address);
@@ -322,7 +347,7 @@ impl IndexStore {
             Ok(store
                 .scan_keys(b"", 1)?
                 .first()
-                .is_some_and(|key| key.as_slice() < F1))
+                .is_some_and(|key| key.first().is_some_and(|tag| *tag <= 0x11)))
         })
     }
 }

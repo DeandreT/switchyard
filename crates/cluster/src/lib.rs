@@ -4,6 +4,8 @@ pub mod consensus;
 #[cfg(test)]
 mod encryption_fixture;
 mod journal;
+#[cfg(any(test, feature = "protected-application-fixture"))]
+pub mod protected_application;
 mod replay;
 mod snapshot;
 mod store_upgrade;
