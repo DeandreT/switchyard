@@ -89,30 +89,14 @@ impl<S: StateStore> StateMachine<S> {
             return Err(PreparationFailure::HealthyRuleCapacity);
         }
         if action.is_some() || !filter.is_legacy_representable() {
-            let count = self.topic_sql_rules(&command.namespace, &command.entity)?;
-            if count > MAX_TOPIC_SQL_RULES {
-                // Overfull is already established without compiling stored
-                // sources. It is an ordinary fail-stop, never a healthy origin.
-                return Err(BrokerError::SqlRuleLimitExceeded {
-                    maximum: MAX_TOPIC_SQL_RULES,
-                }
-                .into());
-            }
-            if count == MAX_TOPIC_SQL_RULES {
-                // Version counting alone is not a health proof. Only a complete
-                // canonical/compiled exact-full catalog can checkpoint a refusal.
-                // Keep below-quota creation's existing unselected-reader boundary.
-                return Err(
-                    match self.checked_topic_sql_rules(&command.namespace, &command.entity)? {
-                        MAX_TOPIC_SQL_RULES => PreparationFailure::HealthySqlRuleCapacity,
-                        count if count > MAX_TOPIC_SQL_RULES => BrokerError::SqlRuleLimitExceeded {
-                            maximum: MAX_TOPIC_SQL_RULES,
-                        }
-                        .into(),
-                        _ => BrokerError::EntityMetadataCorrupt.into(),
-                    },
-                );
-            }
+            let (topic, _) = command
+                .entity
+                .as_str()
+                .split_once(SUBSCRIPTION_PATH_SEGMENT)
+                .ok_or(BrokerError::SubscriptionNotFound)?;
+            let topic = EntityPath::from_internal(topic.to_owned()).map_err(BrokerError::from)?;
+            let siblings = self.subscriptions(&command.namespace, &topic, usize::MAX)?;
+            self.require_topic_sql_slot(&command.namespace, &siblings)?;
         }
 
         let definition = RuleDefinition {
@@ -154,17 +138,39 @@ impl<S: StateStore> StateMachine<S> {
         })
     }
 
-    pub(super) fn stage_default_rule(
-        &self,
-        command: &Command,
+    pub(super) fn stage_initial_rule(
+        namespace: &NamespaceName,
         subscription: &EntityPath,
+        definition: &RuleDefinition,
         batch: &mut WriteBatch,
     ) -> Result<(), BrokerError> {
-        let definition = RuleDefinition::default_at(command.issued_at);
         batch.push_put(
-            keys::subscription_rule(&command.namespace, subscription, &definition.name),
-            codec::rule::encode(&definition)?,
+            keys::subscription_rule(namespace, subscription, &definition.name),
+            codec::rule::encode(definition)?,
         );
+        Ok(())
+    }
+
+    pub(super) fn require_topic_sql_slot(
+        &self,
+        namespace: &NamespaceName,
+        siblings: &[EntityPath],
+    ) -> Result<(), PreparationFailure> {
+        let count = self.topic_sql_rules(namespace, siblings)?;
+        if count > MAX_TOPIC_SQL_RULES {
+            return Err(BrokerError::SqlRuleLimitExceeded {
+                maximum: MAX_TOPIC_SQL_RULES,
+            }
+            .into());
+        }
+        if count == MAX_TOPIC_SQL_RULES {
+            // Only a canonical, compiled exact-full catalog may checkpoint a
+            // refusal. Below quota, do not compile unrelated rules.
+            return Err(match self.checked_topic_sql_rules(namespace, siblings)? {
+                MAX_TOPIC_SQL_RULES => PreparationFailure::HealthySqlRuleCapacity,
+                _ => BrokerError::EntityMetadataCorrupt.into(),
+            });
+        }
         Ok(())
     }
 
@@ -187,19 +193,14 @@ impl<S: StateStore> StateMachine<S> {
     fn topic_sql_rules(
         &self,
         namespace: &NamespaceName,
-        subscription: &EntityPath,
+        siblings: &[EntityPath],
     ) -> Result<usize, BrokerError> {
-        let (topic, _) = subscription
-            .as_str()
-            .split_once(SUBSCRIPTION_PATH_SEGMENT)
-            .ok_or(BrokerError::SubscriptionNotFound)?;
-        let topic = EntityPath::from_internal(topic.to_owned())?;
         let mut count = 0_usize;
-        for sibling in self.subscriptions(namespace, &topic, usize::MAX)? {
+        for sibling in siblings {
             count = count.saturating_add(
                 self.store()
                     .scan_prefix(
-                        &keys::subscription_rule_prefix(namespace, &sibling),
+                        &keys::subscription_rule_prefix(namespace, sibling),
                         MAX_SUBSCRIPTION_RULES + 1,
                     )?
                     .iter()
@@ -219,18 +220,13 @@ impl<S: StateStore> StateMachine<S> {
     fn checked_topic_sql_rules(
         &self,
         namespace: &NamespaceName,
-        subscription: &EntityPath,
+        siblings: &[EntityPath],
     ) -> Result<usize, BrokerError> {
-        let (topic, _) = subscription
-            .as_str()
-            .split_once(SUBSCRIPTION_PATH_SEGMENT)
-            .ok_or(BrokerError::SubscriptionNotFound)?;
-        let topic = EntityPath::from_internal(topic.to_owned())?;
         let mut cache = ProgramCache::default();
         let mut count = 0usize;
-        for sibling in self.subscriptions(namespace, &topic, usize::MAX)? {
+        for sibling in siblings {
             count = count.saturating_add(
-                self.checked_rules(namespace, &sibling, &mut cache)?
+                self.checked_rules(namespace, sibling, &mut cache)?
                     .iter()
                     .filter(|(definition, _, _)| {
                         definition.action.is_some()

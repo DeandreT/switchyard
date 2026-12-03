@@ -37,9 +37,9 @@
     "test": "subscription_definitions::pinned_subscription_clients_create_get_and_update_on_real_loopback_https",
     "env": "SWITCHYARD_ATOM_SUBSCRIPTION_SDK_ARGS",
     "observation": "SUBSCRIPTION",
-    "reopened": "Subscription, backing and shadow settings plus unchanged parent and siblings.",
+    "reopened": "Subscription, backing and shadow settings, the sole stored SQL default on the filtered subscription, and unchanged parent and siblings.",
     "wire": [
-      ["CreateSubscriptionAsync (custom default)", "PUT start", "/sdk-subscriptions-{pin}/subscriptions/selected", "", 400],
+      ["CreateSubscriptionAsync (false default)", "PUT start", "/sdk-subscriptions-{pin}/subscriptions/selected", "", 400],
       ["CreateSubscriptionAsync", "PUT start", "/sdk-subscriptions-{pin}/subscriptions/selected", "", 201],
       ["GetSubscriptionAsync", "GET read", "/sdk-subscriptions-{pin}/subscriptions/selected", "&enrich=False", 200],
       ["UpdateSubscriptionAsync (change session mode)", "PUT replace", "/sdk-subscriptions-{pin}/subscriptions/selected", "", 400],
@@ -48,7 +48,10 @@
       ["GetSubscriptionAsync", "GET read", "/sdk-subscriptions-{pin}/subscriptions/selected", "&enrich=False", 200],
       ["GetSubscriptionRuntimePropertiesAsync", "GET read", "/sdk-subscriptions-{pin}/subscriptions/selected", "&enrich=True", 400],
       ["GetSubscriptionsAsync (stock)", "GET read", "/sdk-subscriptions-{pin}/subscriptions", "&enrich=False&$skip=0&$top=100", 400],
-      ["GetSubscriptionsRuntimePropertiesAsync (stock)", "GET read", "/sdk-subscriptions-{pin}/subscriptions", "&enrich=False&$skip=0&$top=100", 400]
+      ["GetSubscriptionsRuntimePropertiesAsync (stock)", "GET read", "/sdk-subscriptions-{pin}/subscriptions", "&enrich=False&$skip=0&$top=100", 400],
+      ["CreateSubscriptionAsync (invalid SQL)", "PUT start", "/sdk-subscriptions-{pin}/subscriptions/filtered", "", 400],
+      ["SubscriptionExistsAsync (invalid create left no subscription)", "GET read", "/sdk-subscriptions-{pin}/subscriptions/filtered", "&enrich=False", 404],
+      ["CreateSubscriptionAsync (SQL default)", "PUT start", "/sdk-subscriptions-{pin}/subscriptions/filtered", "", 201]
     ]
   },
   "topic-delete": {

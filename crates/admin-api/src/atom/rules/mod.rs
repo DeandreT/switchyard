@@ -1,5 +1,5 @@
 //! Explicitly installed subscription rule administration.
-mod input;
+pub(super) mod input;
 mod writes;
 mod xml;
 

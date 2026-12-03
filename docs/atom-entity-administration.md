@@ -73,15 +73,21 @@ explicit finite topic owner.
 The subscription profile sets lock duration, delivery count, default TTL, and
 both dead-letter settings. Session requirement is creation-only; Update can
 restate it. Both approved clients include the same built-in `$Default`
-match-all rule on Create. The adapter accepts that exact representation as a
-request for the domain's standard default rule. A different filter,
-parameters, actions, forwarding, or metadata is refused. The definition
-adapter does not expose rule operations or accept custom SQL.
+match-all rule on Create without explicit rule options. Omitting
+`DefaultRuleDescription` or supplying that exact match-all form keeps the
+standard default. An ordinary local Create may instead embed one `$Default`
+`SqlFilter` using the [supported SQL grammar](sql-predicates.md) and topic SQL
+rule quota. Other initial filters, parameter bindings, actions, forwarding,
+metadata, and a rule on Update are refused. The definition adapter does not
+expose named rule operations.
 
 The local owner selects the exact parent and child and applies the
-subscription profile, backing queue, and dead-letter shadow together,
-preserving the parent, siblings, rules, and existing messages. The reply
-contains only the actual stored definition.
+subscription profile, backing queue, dead-letter shadow and initial rule in
+one write. With a SQL default, a publication never sees a temporary match-all
+rule. An invalid filter leaves no child or rule; a duplicate Create does not
+replace either. Updates preserve existing rules and messages. The reply
+contains only the actual stored definition. The filtered Create uses the
+existing SQL rule record and does not extend native or replicated writes.
 
 ### Ordinary subscription definition Get
 

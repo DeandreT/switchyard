@@ -296,8 +296,11 @@ impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
         name: SubscriptionName,
         write: SubscriptionWrite,
     ) -> Result<SubscriptionConfig, AdminError> {
-        let (config, kind, expected) = match write {
-            SubscriptionWrite::Create(config) => {
+        let (config, kind, expected, initial_sql) = match write {
+            SubscriptionWrite::Create {
+                config,
+                initial_sql,
+            } => {
                 let entity = topic
                     .subscription(&name)
                     .map_err(ServiceError::Identifier)?;
@@ -305,6 +308,7 @@ impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
                     config,
                     CommandKind::CreateSubscription { name, config },
                     CommandOutcome::SubscriptionCreated { entity },
+                    initial_sql,
                 )
             }
             SubscriptionWrite::Update {
@@ -330,6 +334,7 @@ impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
                     config,
                     CommandKind::UpdateSubscription { name, update },
                     CommandOutcome::SubscriptionUpdated,
+                    None,
                 )
             }
         };
@@ -338,10 +343,13 @@ impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
                 UnsupportedFeature::DefinitionProfile,
             ));
         }
-        let actual = self
-            .0
-            .propose(namespace, topic, kind)
-            .map_err(|error| ServiceError::Backend(error.into()))?;
+        let actual = match (kind, initial_sql) {
+            (CommandKind::CreateSubscription { name, .. }, Some(filter)) => self
+                .0
+                .create_subscription_with_sql(namespace, topic, &name, config, filter),
+            (kind, _) => self.0.propose(namespace, topic, kind),
+        }
+        .map_err(|error| ServiceError::Backend(error.into()))?;
         if actual != expected {
             return Err(ServiceError::UnexpectedOutcome {
                 expected: Box::new(expected),

@@ -9,7 +9,8 @@
 use cluster::consensus::driver::primary::PrimaryError;
 use domain::{
     BoundCommand, BrokerError, Command, CommandKind, CommandOutcome, EntityBinding, EntityPath,
-    NamespaceName, QueueTransaction, StateMachine, Timestamp, TransactionError,
+    NamespaceName, QueueTransaction, SqlRuleFilter, StateMachine, SubscriptionConfig,
+    SubscriptionName, Timestamp, TransactionError,
 };
 use storage::StateStore;
 use thiserror::Error;
@@ -58,6 +59,21 @@ impl<S: StateStore, C: Clock> LocalProposer<S, C> {
         let issued_at = self.stamp()?;
         let command = Command::new(namespace.clone(), entity.clone(), issued_at, kind);
         Ok(self.machine.apply(&command)?)
+    }
+
+    pub(crate) fn create_subscription_with_sql(
+        &self,
+        namespace: &NamespaceName,
+        topic: &EntityPath,
+        name: &SubscriptionName,
+        config: SubscriptionConfig,
+        filter: SqlRuleFilter,
+    ) -> Result<CommandOutcome, ProposeError> {
+        domain::capacity_fence::check_command(self.machine.store(), namespace, topic)?;
+        let issued_at = self.stamp()?;
+        Ok(self.machine.create_local_subscription_with_sql(
+            namespace, topic, name, config, filter, issued_at,
+        )?)
     }
 
     pub fn bind_entity(

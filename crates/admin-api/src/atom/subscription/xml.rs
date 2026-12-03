@@ -1,7 +1,11 @@
-use domain::{QueueTimeToLiveUpdate, SubscriptionConfig, SubscriptionConfigUpdate};
+use domain::{
+    DEFAULT_RULE_NAME, QueueTimeToLiveUpdate, SqlRuleFilter, SubscriptionConfig,
+    SubscriptionConfigUpdate,
+};
 use roxmltree::Node;
 
 use super::SubscriptionWrite;
+use crate::atom::rules::input;
 use crate::atom::xml::{
     CONNECT, Error, MAX_TTL_MILLIS, UNLIMITED, blank, boolean, description, number,
     parse_definition, parse_duration, scalar_fields,
@@ -20,9 +24,10 @@ pub(super) fn write(bytes: &[u8], replace: bool) -> Result<SubscriptionWrite, Er
         .children()
         .filter(|node| node.has_tag_name((CONNECT, DEFAULT_RULE)));
     let rule = rules.next();
-    if rules.next().is_some() || rule.is_some_and(|rule| replace || !sdk_default_rule(rule)) {
+    if rules.next().is_some() || (replace && rule.is_some()) {
         return Err(Error::Invalid);
     }
+    let initial_sql = rule.map(initial_filter).transpose()?.flatten();
     let mut fields = scalar_fields(node.children().filter(|node| Some(*node) != rule))?;
     let mut take = |key| fields.remove(key).ok_or(Error::Invalid);
     let lock_duration_millis = parse_duration(take("LockDuration")?)?;
@@ -64,42 +69,49 @@ pub(super) fn write(bytes: &[u8], replace: bool) -> Result<SubscriptionWrite, Er
             requires_session,
         })
     } else {
-        Ok(SubscriptionWrite::Create(SubscriptionConfig {
-            lock_duration_millis,
-            max_delivery_count,
-            default_time_to_live_millis: ttl,
-            dead_lettering_on_message_expiration,
-            dead_lettering_on_filter_evaluation_exceptions,
-            requires_session,
-        }))
+        Ok(SubscriptionWrite::Create {
+            config: SubscriptionConfig {
+                lock_duration_millis,
+                max_delivery_count,
+                default_time_to_live_millis: ttl,
+                dead_lettering_on_message_expiration,
+                dead_lettering_on_filter_evaluation_exceptions,
+                requires_session,
+            },
+            initial_sql,
+        })
     }
 }
 
-fn sdk_default_rule(rule: Node<'_, '_>) -> bool {
-    // SDK Create emits its built-in match-all rule. This sentinel requests
-    // the domain's existing implicit default, never dynamic SQL or an action.
+fn initial_filter(rule: Node<'_, '_>) -> Result<Option<SqlRuleFilter>, Error> {
     if rule.attributes().len() != 0 {
-        return false;
+        return Err(Error::Invalid);
     }
     let mut children = rule.children().filter(|node| !blank(*node));
     let (Some(filter), Some(name), None) = (children.next(), children.next(), children.next())
     else {
-        return false;
+        return Err(Error::Invalid);
     };
     if !filter.has_tag_name((CONNECT, "Filter"))
         || filter.attributes().len() != 1
-        || filter.attribute((XSI, "type")) != Some("TrueFilter")
         || !name.has_tag_name((CONNECT, "Name"))
         || name.attributes().len() != 0
         || !name.children().all(|node| node.is_text())
-        || name.text() != Some("$Default")
+        || name.text() != Some(DEFAULT_RULE_NAME)
     {
-        return false;
+        return Err(Error::Invalid);
     }
-    let Ok(fields) = scalar_fields(filter.children()) else {
-        return false;
-    };
-    fields.len() == 2
-        && fields.get("SqlExpression") == Some(&"1=1")
-        && fields.get("Parameters") == Some(&"")
+    if filter.attribute((XSI, "type")) == Some("TrueFilter") {
+        let fields = scalar_fields(filter.children())?;
+        if fields.len() == 2
+            && fields.get("SqlExpression") == Some(&"1=1")
+            && fields.get("Parameters") == Some(&"")
+        {
+            return Ok(None);
+        }
+    } else if input::xml_type(filter, CONNECT) == Ok("SqlFilter") {
+        let expression = input::sql(filter).map_err(|_| Error::Invalid)?;
+        return Ok(Some(SqlRuleFilter::new(expression)));
+    }
+    Err(Error::Invalid)
 }

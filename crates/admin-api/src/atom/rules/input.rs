@@ -62,7 +62,7 @@ fn action(node: Node<'_, '_>) -> Result<SqlRuleAction> {
     Ok(SqlRuleAction::new(sql(node)?))
 }
 
-fn sql<'a>(node: Node<'a, '_>) -> Result<&'a str> {
+pub(in crate::atom) fn sql<'a>(node: Node<'a, '_>) -> Result<&'a str> {
     let mut fields = scalar_fields(node.children()).map_err(|_| Refusal::Unsupported)?;
     if fields
         .remove("Parameters")
@@ -193,7 +193,7 @@ fn take<'a, 'input>(
     fields.remove(key).ok_or(Refusal::Invalid)
 }
 
-fn xml_type<'a>(node: Node<'a, '_>, namespace: &str) -> Result<&'a str> {
+pub(in crate::atom) fn xml_type<'a>(node: Node<'a, '_>, namespace: &str) -> Result<&'a str> {
     if node.attributes().len() != 1 {
         return Err(Refusal::Invalid);
     }
