@@ -127,7 +127,7 @@ async fn cloned_consumers_use_only_the_quorum_owner() {
         })
         .await
         .unwrap();
-    assert_eq!(page.entities, vec![definition]);
+    assert_eq!(page.entities.as_slice(), std::slice::from_ref(&definition));
 
     let binding = receiver
         .bind_entity(namespace.clone(), queue.clone())
