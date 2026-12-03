@@ -1,7 +1,7 @@
 //! The separate rotating retained profile uses the same application owner
 //! and listeners. A stopped voter can rewrite ciphertext without a live driver.
 
-use storage::encryption::RewritePage;
+use storage::encryption::{FixtureKeyOperations, RewritePage, RotationOperations};
 
 use super::*;
 
@@ -14,14 +14,30 @@ pub struct RotatingVoterStore<'a> {
     pub index: Arc<IndexSecret>,
 }
 
-pub(super) struct KeyRegistry<'a> {
-    pub(super) active: u64,
-    keys: &'a (dyn FixtureKeyProvider + Sync),
+/// One retained rotating directory, authorized active version and operations.
+pub struct RotatingProviderVoterStore<'a> {
+    pub path: &'a Path,
+    pub active: u64,
+    pub operations: &'a (dyn RotationOperations + Sync),
+    pub index: Arc<IndexSecret>,
 }
 
-impl FixtureKeyProvider for KeyRegistry<'_> {
-    fn key(&self, version: u64) -> Option<&WrappingKey> {
-        self.keys.key(version)
+pub(super) struct RotatingWrapping<'a> {
+    pub(super) active: u64,
+    provider: RotationProvider<'a>,
+}
+
+enum RotationProvider<'a> {
+    Local(FixtureKeyOperations<'a, dyn FixtureKeyProvider + Sync + 'a>),
+    Injected(&'a (dyn RotationOperations + Sync)),
+}
+
+impl RotatingWrapping<'_> {
+    pub(super) fn operations(&self) -> &dyn RotationOperations {
+        match &self.provider {
+            RotationProvider::Local(adapter) => adapter,
+            RotationProvider::Injected(operations) => *operations,
+        }
     }
 }
 
@@ -30,12 +46,45 @@ impl<'a> From<RotatingVoterStore<'a>> for StoreInput<'a> {
         Self {
             path: input.path,
             index: input.index,
-            wrapping: StoreWrapping::Rotating(KeyRegistry {
+            wrapping: StoreWrapping::Rotating(RotatingWrapping {
                 active: input.active,
-                keys: input.keys,
+                provider: RotationProvider::Local(FixtureKeyOperations(input.keys)),
             }),
         }
     }
+}
+
+impl<'a> From<RotatingProviderVoterStore<'a>> for StoreInput<'a> {
+    fn from(input: RotatingProviderVoterStore<'a>) -> Self {
+        Self {
+            path: input.path,
+            index: input.index,
+            wrapping: StoreWrapping::Rotating(RotatingWrapping {
+                active: input.active,
+                provider: RotationProvider::Injected(input.operations),
+            }),
+        }
+    }
+}
+
+/// Reopen the existing rotating fixture through operations only. The group
+/// authenticates all voters before staging new writer epochs, and publishes
+/// none if any voter cannot prepare its epoch.
+pub async fn reopen_rotating_group_with_provider(
+    identity: ConsensusIdentity,
+    entity: EntityPath,
+    stores: [RotatingProviderVoterStore<'_>; 3],
+    keys: GroupKeys,
+) -> Result<[(ProtectedRaftPeer, ApplicationHandle); 3], DriverError> {
+    bind(
+        identity,
+        entity,
+        stores.map(Into::into),
+        keys,
+        false,
+        StoreProfile::Rotating,
+    )
+    .await
 }
 
 /// Open the rotating loopback profile. `fresh` bootstraps empty stores only.
@@ -68,7 +117,7 @@ pub async fn bind_rotating_group(
 pub struct StoppedRotatingVoter<'a> {
     storage: Arc<Mutex<FixtureStore>>,
     authority: LocalApplicationIndex,
-    keys: KeyRegistry<'a>,
+    wrapping: RotatingWrapping<'a>,
     _other_voters: Vec<Arc<Mutex<FixtureStore>>>,
 }
 
@@ -97,20 +146,21 @@ impl<'a> StoppedRotatingVoter<'a> {
             false,
         )?;
         let target = prepared.remove(selected);
-        let StoreWrapping::Rotating(keys) = target.wrapping else {
+        let StoreWrapping::Rotating(wrapping) = target.wrapping else {
             return Err(ApplicationError::Corrupt("expected rotating store"));
         };
         let owner = Self {
             storage: target.physical,
             authority,
-            keys,
+            wrapping,
             _other_voters: prepared.into_iter().map(|voter| voter.physical).collect(),
         };
         owner
             .storage
             .lock()
             .map_err(|_| storage::StorageError::LockPoisoned)?
-            .activate_rotation(&owner.keys)
+            .prepare_rotation_activation(owner.wrapping.operations())
+            .and_then(|activation| activation.publish())
             .map_err(FixtureError::from)?;
         Ok(owner)
     }
@@ -119,7 +169,7 @@ impl<'a> StoppedRotatingVoter<'a> {
         self.storage
             .lock()
             .map_err(|_| storage::StorageError::LockPoisoned)?
-            .rotate_to(&self.keys, active)
+            .rotate_to_with_provider(self.wrapping.operations(), active)
             .map_err(FixtureError::from)?;
         Ok(())
     }
