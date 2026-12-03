@@ -6,4 +6,5 @@ pub mod subscription;
 pub mod subscription_delete;
 pub mod subscription_get;
 pub mod topic;
+pub mod topic_delete;
 mod xml;

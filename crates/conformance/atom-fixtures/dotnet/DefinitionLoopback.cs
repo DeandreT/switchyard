@@ -11,7 +11,11 @@ internal sealed class DefinitionLoopback : IDisposable
     internal List<string> Requests { get; } = [];
     internal List<string> Paths { get; } = [];
 
-    internal DefinitionLoopback(int requestLimit, params string[] paths)
+    internal DefinitionLoopback(int requestLimit, params string[] paths) : this(requestLimit, false, paths)
+    {
+    }
+
+    internal DefinitionLoopback(int requestLimit, bool useDefaultRetries, params string[] paths)
     {
         var endpoint = new Uri(Required("SWITCHYARD_ATOM_QUEUE_ENDPOINT"), UriKind.Absolute);
         Require(endpoint.Scheme == "https" && endpoint.Host == "127.0.0.1" && !endpoint.IsDefaultPort
@@ -30,8 +34,12 @@ internal sealed class DefinitionLoopback : IDisposable
                 && cert is not null && CryptographicOperations.FixedTimeEquals(SHA256.HashData(cert.RawData), pin),
         });
         var transport = new LoopbackTransport(endpoint, new HttpClientTransport(client), paths, requestLimit, Requests, Paths);
-        Admin = new ServiceBusAdministrationClient("fixture.invalid", new Token(token),
-            new ServiceBusAdministrationClientOptions { Transport = transport, Retry = { MaxRetries = 0 } });
+        var options = new ServiceBusAdministrationClientOptions { Transport = transport };
+        if (!useDefaultRetries)
+        {
+            options.Retry.MaxRetries = 0;
+        }
+        Admin = new ServiceBusAdministrationClient("fixture.invalid", new Token(token), options);
     }
 
     public void Dispose() => client.Dispose();

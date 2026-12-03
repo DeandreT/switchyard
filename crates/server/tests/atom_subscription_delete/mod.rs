@@ -2,6 +2,7 @@ use admin_api::atom::{
     https::Refusal,
     queue_delete::QueueDelete,
     subscription_delete::{SubscriptionDelete, SubscriptionDeleteBackend},
+    topic_delete::{TopicDelete, TopicDeleteBackend},
 };
 use domain::{EntityBinding, EntityBindingKind, MessageInput};
 use server::{Clock, RetirementStart, RetirementStatus};
@@ -22,11 +23,20 @@ pub(super) fn owner(store: impl StateStore, clock: impl Clock) -> Broker {
 }
 
 pub(super) async fn fixture(broker: Broker, backend: impl SubscriptionDeleteBackend) -> Fixture {
+    let topics = broker.handle();
+    fixture_with_topics(broker, backend, topics).await
+}
+
+pub(super) async fn fixture_with_topics(
+    broker: Broker,
+    backend: impl SubscriptionDeleteBackend,
+    topics: impl TopicDeleteBackend,
+) -> Fixture {
     let ns = namespace();
     let definitions =
         SubscriptionDefinitions::new(ns.clone(), broker.handle(), classify_admin_error);
     let queues = QueueDelete::new(ns.clone(), definitions, broker.handle());
-    let handler = SubscriptionDelete::new(ns, queues, backend);
+    let handler = SubscriptionDelete::new(ns, TopicDelete::new(queues, topics), backend);
     let mut policy = admin_tls::policy();
     policy["bindings"]
         .as_array_mut()
@@ -212,7 +222,7 @@ async fn subscription_delete_hides_only_the_authorized_child_and_reopens_cleanup
                 403,
             ),
             ("/orders?api-version=2024-05", "member", "", "", 403),
-            ("/orders?api-version=2024-05", "operator", "", "", 404),
+            ("/missing?api-version=2024-05", "operator", "", "", 404),
             (
                 "/orders/subscriptions?api-version=2024-05",
                 "operator",

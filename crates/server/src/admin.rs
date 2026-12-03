@@ -2,6 +2,7 @@
 
 mod queue_delete;
 mod subscription_delete;
+mod topic_delete;
 
 use admin_api::{
     EntityBackend, EntityService, EntityTarget, ServiceError,
