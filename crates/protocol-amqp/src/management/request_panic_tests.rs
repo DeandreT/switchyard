@@ -346,7 +346,7 @@ async fn request_owner_retains_actual_raw_result_and_registry_work_across_cancel
         let held = management.request_response_deliveries.write().await;
         actor.result_gate.release();
         for _ in 0..2 {
-            pending_once(Box::pin(custody.finish(std::future::pending())).as_mut()).await;
+            pending_once(std::pin::pin!(custody.finish(std::future::pending()))).await;
             assert!(custody.request.is_some() && custody.request_packet.is_none());
             assert_eq!(
                 actor.submissions.lock().unwrap()[0].result,

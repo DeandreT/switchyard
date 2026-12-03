@@ -89,8 +89,10 @@ impl Control {
             }
             let (items, tail) = tail.split_at_checked(size * 8).ok_or(Error::Corrupt)?;
             let versions = items
-                .chunks_exact(8)
-                .map(version)
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|item| version(item))
                 .collect::<Result<BTreeSet<_>, _>>()?;
             let id = header[..16].try_into().map_err(|_| Error::Corrupt)?;
             control.pins.insert(id, versions);

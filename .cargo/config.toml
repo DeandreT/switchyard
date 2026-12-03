@@ -1,0 +1,3 @@
+# Matching target rustflags compose with platform-specific flags, including linker flags.
+[target.'cfg(all())']
+rustflags = ["-Zunstable-options", "--jobs-frontend=2"]

@@ -421,7 +421,7 @@ async fn cancelled_send_custody_finish_keeps_exact_actual_result_and_native_pack
                 }}).await.unwrap();
                 drop(observed);
                 for _ in 0..2 {
-                    pending_once(Box::pin(custody.finish()).as_mut()).await;
+                    pending_once(std::pin::pin!(custody.finish())).await;
                     assert!(custody.packet.is_none());
                 }
                 actor.gate.release_all();
@@ -462,7 +462,7 @@ async fn cancelled_send_custody_finish_keeps_exact_actual_result_and_native_pack
                     () = writes.reached() => {},
                 }}).await.unwrap();
                 drop(observe);
-                for _ in 0..2 { pending_once(Box::pin(custody.finish()).as_mut()).await; }
+                for _ in 0..2 { pending_once(std::pin::pin!(custody.finish())).await; }
                 wire.stop().await;
                 timeout(WAIT, custody.finish()).await.unwrap();
                 let packet = if close { custody.close_packet.as_ref() } else { custody.native_packet.as_ref() }.unwrap();
@@ -561,20 +561,14 @@ async fn poisoned_original_send_and_native_polls_are_terminal_without_repoll_or_
             }));
         }
         if native {
-            pending_once(
-                Box::pin(tokio::task::unconstrained(
-                    custody.native.as_mut().unwrap().observe(),
-                ))
-                .as_mut(),
-            )
+            pending_once(std::pin::pin!(tokio::task::unconstrained(
+                custody.native.as_mut().unwrap().observe(),
+            )))
             .await;
         } else {
-            pending_once(
-                Box::pin(tokio::task::unconstrained(
-                    custody.original.as_mut().unwrap().observe(),
-                ))
-                .as_mut(),
-            )
+            pending_once(std::pin::pin!(tokio::task::unconstrained(
+                custody.original.as_mut().unwrap().observe(),
+            )))
             .await;
         }
         assert_eq!(polls.load(Ordering::SeqCst), 1);

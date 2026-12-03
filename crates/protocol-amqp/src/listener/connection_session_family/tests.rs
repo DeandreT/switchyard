@@ -240,7 +240,7 @@ async fn qualified_connection_family_cancelled_next_and_late_receipt_keep_same_o
     let pending_id = pending.id;
     family.adopt(pending);
     for _ in 0..2 {
-        let mut next = Box::pin(family.next());
+        let mut next = std::pin::pin!(family.next());
         pending_once(next.as_mut()).await;
     }
     assert_eq!(family.pending_ids(), vec![pending_id]);
@@ -256,7 +256,7 @@ async fn qualified_connection_family_cancelled_next_and_late_receipt_keep_same_o
     assert!(!family.next().await);
     assert_eq!(family.adopt(late), late_id);
     for _ in 0..2 {
-        let mut finish = Box::pin(family.finish());
+        let mut finish = std::pin::pin!(family.finish());
         pending_once(finish.as_mut()).await;
     }
     assert_eq!(family.finished()[0].id, late_id);

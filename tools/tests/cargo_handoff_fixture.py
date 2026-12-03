@@ -85,12 +85,15 @@ def integration_corpus(stdout, root, target):
     counts = tuple(map(int, summary.groups()[1:]))
     guard.require((status, summary.group(1), counts) in (("ok", "ok", (1, 0, 0, 0, 0)), ("FAILED", "FAILED", (0, 1, 0, 0, 0))), "integration status/summary mismatch")
     library, executable = libraries[0], executables[0]
-    guard.require(guard.canonical(library).parent == target / "debug/deps" and guard.canonical(executable).parent == target / "debug/deps", "integration artifacts escaped the owned target")
     library_hash = re.fullmatch(r"libfixture_api-([0-9a-f]+)\.rlib", library.name)
     executable_hash = re.fullmatch(r"current-([0-9a-f]+)", executable.name)
     guard.require(library_hash and executable_hash, "unexpected pinned fixture artifact layout")
-    library_directory = target / "debug/.fingerprint" / ("fixture-api-" + library_hash[1])
-    test_directory = target / "debug/.fingerprint" / ("fixture-consumer-" + executable_hash[1])
+    build = target / "debug/build"
+    library_unit = build / "fixture-api" / library_hash[1]
+    test_unit = build / "fixture-consumer" / executable_hash[1]
+    guard.require(guard.canonical(library).parent == library_unit / "out" and guard.canonical(executable).parent == test_unit / "out", "integration artifacts escaped their owned build units")
+    library_directory = library_unit / "fingerprint"
+    test_directory = test_unit / "fingerprint"
     fingerprint = guard.read_file(library_directory / "lib-fixture_api").decode("ascii").strip()
     guard.require(re.fullmatch(r"[0-9a-f]{16}", fingerprint), "invalid library fingerprint")
     test_metadata = guard.read_json(test_directory / "test-integration-test-current.json")
@@ -186,9 +189,12 @@ def write_phase(root, identity, value, previous=None, age_all=False):
 def prepare(root, identity, value):
     (root / "api/src").mkdir(parents=True)
     (root / "consumer/src").mkdir(parents=True)
+    (root / ".cargo").mkdir()
+    repository = Path(__file__).resolve().parents[2]
+    for name in ("rust-toolchain.toml", ".cargo/config.toml"):
+        (root / name).write_bytes((repository / name).read_bytes())
     (root / "consumer/tests").mkdir()
     (root / "Cargo.toml").write_text('[workspace]\nresolver="3"\nmembers=["api","consumer"]\n')
-    (root / "rust-toolchain.toml").write_text('[toolchain]\nchannel="1.97.1"\nprofile="minimal"\n')
     (root / "Cargo.lock").write_text('version = 4\n\n[[package]]\nname = "fixture-api"\nversion = "0.1.0"\n\n[[package]]\nname = "fixture-consumer"\nversion = "0.1.0"\ndependencies = ["fixture-api"]\n')
     (root / "api/Cargo.toml").write_text('[package]\nname="fixture-api"\nversion="0.1.0"\nedition="2024"\n[lib]\ndoctest=false\n')
     (root / "consumer/Cargo.toml").write_text('[package]\nname="fixture-consumer"\nversion="0.1.0"\nedition="2024"\n[lib]\ndoctest=false\n[dependencies]\nfixture-api={path="../api"}\n')
