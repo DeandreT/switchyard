@@ -22,6 +22,7 @@ use tokio::{
     time::timeout,
 };
 
+mod provider;
 mod session;
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -103,7 +104,7 @@ impl Fixture {
             &self.identity,
             &self.entity,
             self.identity.voters()[i].id,
-            self.store(i, index),
+            self.store(i, index).into(),
             &options(),
             ApplicationLimits::default(),
             true,
