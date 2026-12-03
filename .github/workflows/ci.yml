@@ -32,7 +32,9 @@ jobs:
       - name: Guarded Cargo handoff fixture
         run: |
           cpus=$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:2])))')
-          taskset -c "$cpus" python3 -B tools/tests/cargo_handoff_fixture.py "$RUNNER_TEMP/cargo-handoff-fixture"
+          # The guard refuses targets under the runner's home, including RUNNER_TEMP.
+          fixture_parent=$(mktemp -d /tmp/switchyard-cargo-handoff.XXXXXXXX)
+          taskset -c "$cpus" python3 -B tools/tests/cargo_handoff_fixture.py "$fixture_parent/run"
       - uses: Swatinem/rust-cache@v2
       - name: Install protobuf compiler
         run: sudo apt-get update && sudo apt-get install --yes protobuf-compiler
