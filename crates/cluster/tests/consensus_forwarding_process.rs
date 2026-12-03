@@ -212,6 +212,7 @@ async fn consumers(router: &PrimaryRouter) -> Result<Value> {
         CommandKind::Defer {
             sequence,
             lock_token: delivery.lock.unwrap().token,
+            replacement_envelope: None,
         },
     )
     .unwrap();
