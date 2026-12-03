@@ -22,7 +22,10 @@ A socket still handshaking when the budget expires is closed.
 The server can explicitly enable the existing tonic 0.14 EntityService over
 rustls TLS and HTTP/2. It uses the real single-owner broker and the same
 memory/Fjall state as AMQP. Queue, topic and named-subscription Create/Get/List
-are supported; Delete returns Unimplemented, and other native services are not registered.
+are supported. Add `--admin-entity-lifecycle` to the configured native listener
+to select ordinary local Update and bounded Delete. Keep the flag on when
+reopening that namespace so the broker resumes any unfinished cleanup. Other
+native services are not registered.
 This does not enable Atom, OAuth discovery or production use. The native CLI is
 configured separately.
 
@@ -110,8 +113,16 @@ counters, capacity or placement.
 Missing/malformed/expired credentials are Unauthenticated; verified insufficient
 rights/scope or a foreign request namespace is PermissionDenied. Invalid entity
 requests/configuration are InvalidArgument, duplicates AlreadyExists, missing
-entities NotFound, and unsupported settings/Delete Unimplemented. A stopped
-broker is Unavailable; clock-order refusal is FailedPrecondition. Unexpected
+entities NotFound, and unsupported settings or profiles Unimplemented. Read
+the exact entity generation and opaque listener epoch using
+`GetEntityGeneration`; both are required for Delete. Each new listener,
+including after durable reopen, issues a fresh epoch. The broker also
+rechecks its retained binding before committing.
+`hidden` acknowledges that the definition was removed from the live catalog;
+cleanup can still be running. A generation mismatch, stale binding, or a
+topic waiting for an existing subscription retirement
+returns FailedPrecondition. A stopped broker is Unavailable before binding;
+a lost retirement result is indeterminate. Unexpected
 backend failures remain Internal without exposing backend text.
 
 Retained RPC originals are bounded to 1024 across the entire listener,
