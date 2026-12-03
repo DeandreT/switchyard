@@ -4,6 +4,7 @@
 extern crate self as admin_api;
 
 pub mod atom;
+pub mod native_rules;
 pub mod rpc;
 mod service;
 pub mod transport;

@@ -38,6 +38,8 @@ use tower::ServiceExt;
 
 use crate::{AdminService, BrokerHandle, ProposeError, SubmitError};
 
+mod subscription_rules;
+
 // Match the broker's bounded command channel. This bounds retained RPC originals,
 // from admission through actual join, across the ENTIRE listener.
 const DEFAULT_MAX_IN_FLIGHT_RPCS: usize = 1_024;
@@ -614,9 +616,15 @@ where
         std::future::pending::<()>().await;
     };
     tokio::pin!(expiry);
-    let service = wire::entity_service_server::EntityServiceServer::new(service).map_request(
-        |request: hyper::Request<hyper::body::Incoming>| request.map(tonic::body::Body::new),
-    );
+    let rules = subscription_rules::service(service.clone());
+    let service = tonic::service::Routes::new(
+        wire::entity_service_server::EntityServiceServer::new(service),
+    )
+    .add_service(rules)
+    .prepare()
+    .map_request(|request: hyper::Request<hyper::body::Incoming>| {
+        request.map(tonic::body::Body::new)
+    });
     let mut builder = http2::Builder::new(streams);
     builder.timer(TokioTimer::new());
     let connection = builder.serve_connection(TokioIo::new(tls), TowerToHyperService::new(service));

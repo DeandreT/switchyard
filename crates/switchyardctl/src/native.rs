@@ -3,6 +3,7 @@
 use std::{
     collections::HashSet,
     fs::File,
+    future::Future,
     io::{Read, Write},
     path::{Path, PathBuf},
     time::Duration,
@@ -16,12 +17,12 @@ use sha2::{Digest, Sha256};
 use tonic::{
     Request,
     metadata::{Ascii, MetadataValue},
-    transport::{Certificate, ClientTlsConfig, Endpoint},
+    transport::{Certificate, Channel, ClientTlsConfig, Endpoint},
 };
 
 const MAX_TOKEN: usize = 16 * 1024;
 const MAX_CA: usize = 1024 * 1024;
-const MAX_CURSOR: usize = 64 * 1024;
+pub(crate) const MAX_CURSOR: usize = 64 * 1024;
 const MAX_RESPONSE: usize = 1024 * 1024;
 
 #[derive(Debug, Default, Args)]
@@ -106,13 +107,13 @@ pub struct Options {
 #[derive(Debug, Args)]
 pub struct Paging {
     #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=100))]
-    page_size: u32,
+    pub(crate) page_size: u32,
     /// Maximum RPC pages, including empty continuing pages; exhaustion fails.
     #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=10000))]
-    max_pages: u32,
+    pub(crate) max_pages: u32,
     /// Optional base64-encoded opaque native continuation bytes.
     #[arg(long)]
-    continuation: Option<String>,
+    pub(crate) continuation: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -194,7 +195,7 @@ impl SubscriptionCommands {
     }
 }
 
-fn read_bounded(path: &Path, limit: usize, label: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn read_bounded(path: &Path, limit: usize, label: &str) -> Result<Vec<u8>, String> {
     // Nonblocking open prevents a substituted FIFO from hanging before the
     // regular-file check. No device/pipe input or unbounded read is supported.
     #[cfg(unix)]
@@ -249,7 +250,7 @@ fn authorization(bytes: &[u8]) -> Result<MetadataValue<Ascii>, String> {
     Ok(value)
 }
 
-fn request<T>(body: T, authorization: &MetadataValue<Ascii>) -> Request<T> {
+pub(crate) fn request<T>(body: T, authorization: &MetadataValue<Ascii>) -> Request<T> {
     let mut request = Request::new(body);
     request
         .metadata_mut()
@@ -287,12 +288,12 @@ fn entity_json(entity: wire::Entity) -> Value {
 
 /// A complete JSON result is buffered within this byte cap; stdout is untouched
 /// on any RPC, cursor, deadline or budget failure.
-struct Output {
+pub(crate) struct Output {
     bytes: Vec<u8>,
     limit: usize,
 }
 impl Output {
-    fn append(&mut self, bytes: &[u8]) -> Result<(), String> {
+    pub(crate) fn append(&mut self, bytes: &[u8]) -> Result<(), String> {
         if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
             return Err("output byte budget exhausted; no complete result emitted".into());
         }
@@ -308,49 +309,11 @@ impl Output {
 }
 
 pub fn run(connection: Connection, operation: Operation) -> Result<(), String> {
-    let endpoint = connection
-        .endpoint
-        .ok_or("--endpoint is required for native commands")?;
-    let namespace = connection
-        .namespace
-        .ok_or("--namespace is required for native commands")?;
-    let ca = connection
-        .ca_file
-        .ok_or("--ca-file is required for native commands")?;
-    let token = connection
-        .token_file
-        .ok_or("--token-file is required for native commands")?;
-    let url = url::Url::parse(&endpoint).map_err(|_| "invalid HTTPS endpoint")?;
-    if url.scheme() != "https"
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url.path() != "/"
-    {
-        return Err(
-            "--endpoint must be an HTTPS origin without user information, path, query or fragment"
-                .into(),
-        );
-    }
-    let authorization = authorization(&read_bounded(&token, MAX_TOKEN, "token")?)?;
-    let certificate = read_bounded(&ca, MAX_CA, "CA")?;
-    let timeout = Duration::from_secs(connection.timeout_secs);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .map_err(|_| "cannot start client runtime")?;
-    let result = runtime.block_on(async {
-        tokio::time::timeout(timeout, async {
-            let channel = Endpoint::from_shared(url.to_string()).map_err(|_| "invalid HTTPS endpoint")?
-                .connect_timeout(timeout).timeout(timeout)
-                .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(certificate)))
-                .map_err(|_| "cannot configure TLS trust; check CA file")?
-                .connect().await.map_err(|_| "TLS connection failed; check endpoint, trusted CA and certificate hostname")?;
+    run_authenticated(
+        connection,
+        "command deadline exceeded; a submitted create may have completed",
+        |channel, namespace, authorization, mut output| async move {
             let mut client = EntityServiceClient::new(channel).max_decoding_message_size(MAX_RESPONSE);
-            let mut output = Output { bytes: Vec::new(), limit: connection.max_output_bytes as usize };
             match operation {
                 Operation::Create(kind, address, options) => {
                     let body = wire::CreateEntityRequest {
@@ -399,9 +362,65 @@ pub fn run(connection: Connection, operation: Operation) -> Result<(), String> {
                     output.append(b"],\"continuation\":null}")?;
                 }
             }
+            Ok(output)
+        },
+    )
+}
+
+pub(crate) fn run_authenticated<F>(
+    connection: Connection,
+    deadline_message: &'static str,
+    operation: impl FnOnce(Channel, String, MetadataValue<Ascii>, Output) -> F,
+) -> Result<(), String>
+where
+    F: Future<Output = Result<Output, String>>,
+{
+    let endpoint = connection
+        .endpoint
+        .ok_or("--endpoint is required for native commands")?;
+    let namespace = connection
+        .namespace
+        .ok_or("--namespace is required for native commands")?;
+    let ca = connection
+        .ca_file
+        .ok_or("--ca-file is required for native commands")?;
+    let token = connection
+        .token_file
+        .ok_or("--token-file is required for native commands")?;
+    let url = url::Url::parse(&endpoint).map_err(|_| "invalid HTTPS endpoint")?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return Err(
+            "--endpoint must be an HTTPS origin without user information, path, query or fragment"
+                .into(),
+        );
+    }
+    let authorization = authorization(&read_bounded(&token, MAX_TOKEN, "token")?)?;
+    let certificate = read_bounded(&ca, MAX_CA, "CA")?;
+    let timeout = Duration::from_secs(connection.timeout_secs);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|_| "cannot start client runtime")?;
+    let result = runtime.block_on(async {
+        tokio::time::timeout(timeout, async {
+            let channel = Endpoint::from_shared(url.to_string()).map_err(|_| "invalid HTTPS endpoint")?
+                .connect_timeout(timeout).timeout(timeout)
+                .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(certificate)))
+                .map_err(|_| "cannot configure TLS trust; check CA file")?
+                .connect().await.map_err(|_| "TLS connection failed; check endpoint, trusted CA and certificate hostname")?;
+            let output = Output { bytes: Vec::new(), limit: connection.max_output_bytes as usize };
+            let mut output = operation(channel, namespace, authorization, output).await?;
             output.append(b"\n")?;
             Ok::<_, String>(output.bytes)
-        }).await.map_err(|_| "command deadline exceeded; a submitted create may have completed".to_owned())?
+        }).await.map_err(|_| deadline_message.to_owned())?
     });
     // Tokio's DNS resolver can be a blocking OS call. After the operation's
     // deadline, runtime Drop must not wait indefinitely for that worker. This
@@ -414,7 +433,7 @@ pub fn run(connection: Connection, operation: Operation) -> Result<(), String> {
         .map_err(|_| "cannot write output".to_owned())
 }
 
-fn check_cursor(cursor: &[u8]) -> Result<(), String> {
+pub(crate) fn check_cursor(cursor: &[u8]) -> Result<(), String> {
     if cursor.len() > MAX_CURSOR {
         return Err("server continuation exceeds byte limit".into());
     }

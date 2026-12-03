@@ -218,3 +218,103 @@ message AuditRecord {
   bytes previous_hash = 8;
   bytes record_hash = 9;
 }
+
+// Authenticated native administration of one ordinary subscription's rules.
+service SubscriptionRuleService {
+  rpc CreateRule(CreateRuleRequest) returns (RuleMutation);
+  rpc GetRule(GetRuleRequest) returns (SubscriptionRule);
+  rpc ListRules(ListRulesRequest) returns (ListRulesResponse);
+  rpc DeleteRule(DeleteRuleRequest) returns (RuleMutation);
+}
+
+message RuleScope {
+  string namespace = 1;
+  string topic = 2;
+  string subscription = 3;
+  // Optional compare with the owner incarnation returned by a previous call.
+  optional uint64 expected_generation = 4;
+}
+
+message CorrelationOperand {
+  oneof value {
+    bool bool_value = 1;
+    sint32 int_value = 2;
+    sint64 long_value = 3;
+    uint32 uint_value = 4;
+    uint64 ulong_value = 5;
+    string string_value = 6;
+    bytes binary_value = 7;
+    // Exactly one canonical non-null AMQP scalar; preserves every other type.
+    bytes amqp_scalar = 8;
+  }
+}
+
+message RuleApplicationProperty {
+  string name = 1;
+  CorrelationOperand operand = 2;
+}
+
+message RuleCorrelation {
+  optional string correlation_id = 1;
+  optional string message_id = 2;
+  optional string to = 3;
+  optional string reply_to = 4;
+  optional string subject = 5;
+  optional string session_id = 6;
+  optional string reply_to_session_id = 7;
+  optional string content_type = 8;
+  // Repeated so duplicate property names can be rejected rather than overwritten.
+  repeated RuleApplicationProperty application_properties = 9;
+}
+
+message SubscriptionRuleFilter {
+  oneof filter {
+    // true selects match-all; false selects match-none.
+    bool match_all = 1;
+    RuleCorrelation correlation = 2;
+    string sql = 3;
+  }
+}
+
+message CreateRuleRequest {
+  RuleScope scope = 1;
+  string name = 2;
+  SubscriptionRuleFilter filter = 3;
+  optional string sql_action = 4;
+}
+
+message GetRuleRequest {
+  RuleScope scope = 1;
+  string name = 2;
+}
+
+message ListRulesRequest {
+  RuleScope scope = 1;
+  // 1..100; the response can be shorter where the encoded byte budget requires.
+  uint32 page_size = 2;
+  // Opaque; scoped to the canonical subscription and its bound generation.
+  optional bytes continuation = 3;
+}
+
+message DeleteRuleRequest {
+  RuleScope scope = 1;
+  string name = 2;
+}
+
+message RuleMutation {
+  uint64 generation = 1;
+}
+
+message SubscriptionRule {
+  string name = 1;
+  SubscriptionRuleFilter filter = 2;
+  optional string sql_action = 3;
+  uint64 created_at_millis = 4;
+  uint64 generation = 5;
+}
+
+message ListRulesResponse {
+  repeated SubscriptionRule rules = 1;
+  optional bytes continuation = 2;
+  uint64 generation = 3;
+}

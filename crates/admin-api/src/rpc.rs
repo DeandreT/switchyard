@@ -1,6 +1,7 @@
 //! Library-only authenticated native entity handlers. No listener is started here.
 
 mod conversion;
+mod native_rules;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

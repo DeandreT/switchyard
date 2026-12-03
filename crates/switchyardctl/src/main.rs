@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod native;
+mod native_rules;
 
 use std::{path::PathBuf, process::ExitCode};
 
@@ -26,6 +27,8 @@ enum Command {
     Topic(native::EntityCommands),
     /// Native TLS explicit subscription Create/Get/List.
     Subscription(native::SubscriptionCommands),
+    /// Native TLS subscription rule Create/Get/List/Delete.
+    Rule(native_rules::Commands),
     /// Print the native API package and implementation status.
     Compatibility,
     /// Offline maintenance of a durable store directory.
@@ -70,6 +73,12 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
+        Command::Rule(command) => {
+            if let Err(error) = command.run(arguments.connection) {
+                eprintln!("switchyardctl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
         remote => {
             let operation = match remote {
                 Command::Queue(command) => command.operation(native::Kind::Queue),

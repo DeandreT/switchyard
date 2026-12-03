@@ -247,6 +247,10 @@ impl<B: EntityBackend> EntityService<B> {
         &self.namespace
     }
 
+    pub(crate) fn backend(&self) -> &B {
+        &self.backend
+    }
+
     fn check_namespace(&self, value: String) -> Result<(), ServiceError<B::Error>> {
         let actual = NamespaceName::new(value).map_err(ServiceError::Identifier)?;
         if actual != self.namespace {
