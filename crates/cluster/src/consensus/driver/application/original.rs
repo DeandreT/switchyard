@@ -104,7 +104,10 @@ impl Original {
                     domain::IndexedApplyOutcome::Applied(domain::CommandOutcome::Received(
                         None,
                     )) => "empty",
-                    domain::IndexedApplyOutcome::Applied(_) => "unexpected applied outcome",
+                    domain::IndexedApplyOutcome::Applied(domain::CommandOutcome::QueueCreated) => {
+                        "queue created"
+                    }
+                    domain::IndexedApplyOutcome::Applied(_) => "applied",
                     domain::IndexedApplyOutcome::Refused(_) => "indexed refusal",
                     domain::IndexedApplyOutcome::AlreadyApplied => "already applied",
                 },
@@ -119,6 +122,7 @@ impl Original {
         }
     }
 }
+
 /// Live original completion only. Dropping/canceling a borrower cannot cancel
 /// admitted work. Credit survives active work AND an unobserved completion.
 pub struct ApplicationReceipt {
@@ -248,3 +252,6 @@ impl Shared {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

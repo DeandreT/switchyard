@@ -38,3 +38,4 @@ slog = "2.8"
 storage = { workspace = true, features = ["namespace-envelope-fixture"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-std", "process"] }
+tracing-subscriber.workspace = true
