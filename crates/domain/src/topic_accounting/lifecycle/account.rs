@@ -26,6 +26,7 @@ pub(super) fn stage(
     usage: TopicUsage,
     initial: bool,
     retiring: bool,
+    limit: Option<NonZeroU64>,
     batch: &mut WriteBatch,
 ) -> Result<TopicUsage, TopicLedgerError> {
     let mut effects: BTreeMap<ChargeId, Planned<'_>> = BTreeMap::new();
@@ -69,6 +70,14 @@ pub(super) fn stage(
         }
     }
     let updated = usage.checked_replace(removed, added)?;
+    if let Some(limit) = limit
+        && updated.bytes() > limit.get()
+    {
+        return Err(TopicLedgerError::QuotaExceeded {
+            limit_bytes: limit.get(),
+            required_bytes: updated.bytes(),
+        });
+    }
     for mutation in ledger.into_mutations() {
         match mutation {
             Mutation::Put { key, value } => batch.push_put(key, value),
@@ -76,7 +85,7 @@ pub(super) fn stage(
         }
     }
     if initial || updated != usage {
-        batch.push_put(owner.usage_key(), updated.encode(owner));
+        batch.push_put(owner.usage_key(), updated.encode_profile(owner, limit));
     }
     Ok(updated)
 }

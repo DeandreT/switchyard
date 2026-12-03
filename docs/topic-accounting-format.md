@@ -3,7 +3,8 @@
 The standalone topic-accounting format tracks the physical encoded
 message and index bytes of parent schedules and subscription copies. It does
 not count its own ledger rows or promise a limit on Fjall, journal, or disk
-usage. It neither reserves future space nor admits public finite topics.
+usage. The isolated writer supports an exact finite limit; public finite
+topics are separate.
 
 ## Ownership and keys
 
@@ -31,6 +32,11 @@ It detects accidental corruption and cross-key substitution. It is not an
 authentication mechanism. Arithmetic removes complete prior contributions,
 validates the remainder, and adds the final contributions with checked sums.
 
+Finite usage uses `SYTU` version 2 and adds a fourth `u64`, the immutable
+nonzero limit in bytes, before the digest. Non-finite usage and all charge
+encodings keep their version 1 bytes. Older domain writers refuse version 2
+usage before applying any mutations.
+
 ## Durable fence
 
 `TopicChargeFjallStore` creates format **5** (`00 00 00 05`) only in an absent
@@ -45,7 +51,7 @@ There is no ordinary `StateStore` handle on the format opener.
 ## Explicit writer
 
 `TopicLedger` starts on an empty Memory or isolated format-5 Fjall store.
-It creates and accounts for one non-finite topic and its subscriptions,
+It creates and accounts for one topic and its subscriptions,
 using the same planner as ordinary commands. The prepared batch identifies
 the affected schedule, backing or DLQ rows. The planner checks the index
 of each selected message against the primary it loaded. Future timers and
@@ -55,6 +61,14 @@ charge and generation, and commits the domain and ledger changes in one batch.
 This measures actual copies and indexes, including session-ready keys and SQL action overlays;
 unmatched or suppressed siblings produce no charge. Session grants/state
 and duplicate history are not charged message indexes.
+
+The finite owner checks the fully prepared, exact net usage before commit.
+A batch that would exceed the limit fails without updating Clock, counters,
+the schedule, copies, or the ledger. This includes due activation and any
+other transition that would grow the retained set. A refused activation
+leaves the charged placeholder available for retry or cancellation. This
+strict cap does not reserve future space or guarantee that a growth
+transition can run while the ledger is full.
 
 ## Bounded retirement and reopen
 

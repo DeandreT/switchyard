@@ -5,8 +5,7 @@ use std::sync::{
 
 use admin_api::atom::{
     https::Refusal,
-    queue_delete::QueueDelete,
-    topic_delete::{TopicDelete, TopicDeleteBackend, TopicDeleteOutcome},
+    topic_delete::{TopicDeleteBackend, TopicDeleteOutcome},
 };
 use domain::{EntityBinding, MessageInput};
 use server::{RetirementReceipt, RetirementStart, RetirementStatus};
@@ -27,12 +26,8 @@ fn owner(store: impl StateStore) -> Broker {
 }
 
 async fn listener(broker: Broker, backend: impl TopicDeleteBackend) -> Fixture {
-    let ns = namespace();
     let handle = broker.handle();
-    let definitions =
-        SubscriptionDefinitions::new(ns.clone(), handle.clone(), classify_admin_error);
-    let singleton = QueueDelete::new(ns, definitions, handle);
-    Fixture::with_handler(broker, TopicDelete::new(singleton, backend)).await
+    subscription_delete::fixture_with_topics(broker, handle, backend).await
 }
 
 async fn create_topic(handle: &BrokerHandle, path: &EntityPath) -> EntityBinding {

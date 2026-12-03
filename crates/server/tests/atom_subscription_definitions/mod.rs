@@ -166,8 +166,9 @@ async fn real_https_subscription_definitions_preserve_siblings_on_memory_and_reo
 #[ignore = "requires the two approved .NET pin builds and custody arguments"]
 async fn pinned_subscription_clients_create_get_and_update_on_real_loopback_https() {
     let provider = DurableProvider::temporary().unwrap().preserving_failures();
-    let fixture = Fixture::open(provider.open().unwrap()).await;
-    let broker = fixture.broker.handle();
+    let owner = subscription_delete::owner(provider.open().unwrap(), ManualClock::at(1_000));
+    let broker = owner.handle();
+    let fixture = subscription_delete::fixture(owner, broker.clone()).await;
     let ns = NamespaceName::new("tenant").unwrap();
     let topics = ["declared-current", "previous"]
         .map(|selector| EntityPath::new(format!("sdk-subscriptions-{selector}")).unwrap());

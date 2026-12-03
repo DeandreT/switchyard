@@ -20,7 +20,7 @@ use super::{ChargeLocation, TopicLedgerError, TopicOwner, TopicUsage, account};
 pub(super) fn reopen_fjall(
     directory: &Path,
     owner: TopicOwner,
-) -> Result<(ResumedFjall, TopicOwner), TopicLedgerError> {
+) -> Result<(ResumedFjall, RecoveredOwner), TopicLedgerError> {
     // Pinned Fjall's recover opens an existing directory without creating it.
     // Keep its exclusive native handle private through validation and commit.
     let database = fjall::Database::recover(fjall::Database::builder(directory).into_config())
@@ -79,10 +79,16 @@ impl ResumedFjall {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct RecoveredOwner {
+    pub(super) owner: TopicOwner,
+    pub(super) limit: Option<NonZeroU64>,
+}
+
 pub(super) fn validate(
     snapshot: StoreSnapshot,
     mut owner: TopicOwner,
-) -> Result<TopicOwner, TopicLedgerError> {
+) -> Result<RecoveredOwner, TopicLedgerError> {
     let image = Image(Arc::new(snapshot));
     let rows = image.0.entries();
     let key = keys::entity_metadata(&owner.namespace, &owner.topic);
@@ -92,7 +98,7 @@ pub(super) fn validate(
         return Err(Error::InvalidIdentity.into());
     }
     owner.generation = NonZeroU64::new(generation).ok_or(Error::WrongGeneration)?;
-    let usage = TopicUsage::decode(
+    let (usage, limit) = TopicUsage::decode_profile(
         &owner,
         image
             .row(&owner.usage_key())
@@ -135,7 +141,7 @@ pub(super) fn validate(
         keep
     });
     validate_complete_state(&live)?;
-    Ok(owner)
+    Ok(RecoveredOwner { owner, limit })
 }
 
 fn validate_row(
