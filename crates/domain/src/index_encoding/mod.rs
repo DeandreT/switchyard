@@ -93,7 +93,9 @@ impl ProtectedIndexFixture {
         let view = IndexStore::new(authority, storage);
         view.validate_recovery()?;
         let fixture = Self::open(view)?;
-        if fixture.writer.applied_index()? != 0 {
+        // An indexed bootstrap refusal or no-op can checkpoint before any
+        // domain effects. Only a populated domain image requires a live owner.
+        if fixture.view.has_domain_rows()? {
             let binding = StateMachine::new(fixture.view.clone())
                 .bind_entity(
                     &fixture.view.authority.namespace,

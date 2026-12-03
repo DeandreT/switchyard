@@ -285,33 +285,40 @@ fn authenticated_alias_and_orphan_candidate_fail_without_clock_or_checkpoint() {
             .view
             .with_store(|s| Ok(s.scan_keys(&prefix, 1)?.remove(0)))
             .unwrap();
-        for candidate in [
-            super::codec::Parts {
-                order: b"",
-                id: b"other-session",
-                tail: b"",
-            }
-            .seal_input(b""),
-            super::codec::Parts {
-                order: b"",
-                id: id.as_str().as_bytes(),
-                tail: b"",
-            }
-            .seal_input(b""),
+        let message_key = keys::message(&ns(), &queue(), crate::SequenceNumber::new(1));
+        let mut primary =
+            crate::MessageRecord::decode(&fixture.view.get(&message_key).unwrap().unwrap())
+                .unwrap();
+        primary.session_id = Some(SessionId::new("other-session").unwrap());
+        for (candidate, primary) in [
+            (
+                super::codec::Parts {
+                    order: b"",
+                    id: b"other-session",
+                    tail: b"",
+                }
+                .seal_input(b""),
+                Some(crate::codec::message::encode(&primary).unwrap()),
+            ),
+            (
+                super::codec::Parts {
+                    order: b"",
+                    id: id.as_str().as_bytes(),
+                    tail: b"",
+                }
+                .seal_input(b""),
+                None,
+            ),
         ] {
             fixture
                 .view
                 .with_store(|store| {
-                    store.apply(
-                        WriteBatch::default()
-                            .put(physical.clone(), candidate)
-                            .delete(keys::message(
-                                &ns(),
-                                &queue(),
-                                crate::SequenceNumber::new(1),
-                            )),
-                        |key| fixture.view.authority.address(key),
-                    )
+                    let batch = WriteBatch::default().put(physical.clone(), candidate);
+                    let batch = match primary {
+                        Some(value) => batch.put(message_key.clone(), value),
+                        None => batch.delete(message_key.clone()),
+                    };
+                    store.apply(batch, |key| fixture.view.authority.address(key))
                 })
                 .unwrap();
             assert!(fixture.view.get(&ready).is_err());
@@ -327,4 +334,69 @@ fn authenticated_alias_and_orphan_candidate_fail_without_clock_or_checkpoint() {
             );
         }
     }
+}
+
+#[test]
+fn checkpoint_only_bootstrap_reopens_and_can_create() {
+    let test = Test::new(true);
+    let mut fixture = test.create();
+    let noop = original(1, CommandKind::ExpireSessionLocks);
+    assert!(matches!(
+        fixture.apply(1, &noop).unwrap(),
+        IndexedApplyOutcome::Applied(CommandOutcome::SessionLocksExpired { released: 0 })
+    ));
+    assert!(!fixture.view.has_domain_rows().unwrap());
+    let mut fixture = test.reopen(fixture);
+    assert_eq!(
+        fixture.apply(1, &noop).unwrap(),
+        IndexedApplyOutcome::AlreadyApplied
+    );
+    assert_eq!(
+        applied(
+            &mut fixture,
+            2,
+            CommandKind::CreateQueue {
+                config: QueueConfig::default()
+            }
+        ),
+        CommandOutcome::QueueCreated
+    );
+    assert!(fixture.view.has_domain_rows().unwrap());
+}
+
+#[test]
+fn same_originals_and_index_secret_replay_in_the_same_token_order() {
+    let memory = Test::new(false);
+    let mut fjall = Test::new(true);
+    fjall.index = memory.index.clone();
+    let mut first = memory.create();
+    let mut second = fjall.create();
+    let a = SessionId::new("replay-a").unwrap();
+    let b = SessionId::new("replay-b").unwrap();
+    let commands = [
+        CommandKind::CreateQueue {
+            config: QueueConfig {
+                requires_session: true,
+                ..QueueConfig::default()
+            },
+        },
+        memory.send("a", Some(&a)),
+        memory.send("b", Some(&b)),
+        accept(None),
+        accept(None),
+    ];
+    for (i, kind) in commands.into_iter().enumerate() {
+        let index = (i + 1) as u64;
+        let original = DurableProposal::decode(&original(index, kind).encode().unwrap()).unwrap();
+        assert_eq!(
+            first.apply(index, &original).unwrap(),
+            second.apply(index, &original).unwrap()
+        );
+    }
+    let second = fjall.reopen(second);
+    assert_eq!(
+        first.writer.latest_applied_digest().unwrap(),
+        second.writer.latest_applied_digest().unwrap()
+    );
+    assert_eq!(physical_keys(&first), physical_keys(&second));
 }

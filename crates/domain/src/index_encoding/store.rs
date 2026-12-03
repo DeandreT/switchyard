@@ -290,6 +290,15 @@ impl IndexStore {
             Ok(())
         })
     }
+
+    pub fn has_domain_rows(&self) -> Result<bool, Error> {
+        self.with_store(|store| {
+            Ok(store
+                .scan_keys(b"", 1)?
+                .first()
+                .is_some_and(|key| key.as_slice() < F1))
+        })
+    }
 }
 
 fn storage_error(error: Error) -> StorageError {
