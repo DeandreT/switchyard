@@ -69,3 +69,27 @@ image, even if the previous binary can physically open the same layout.
 
 There is no administrative wire endpoint or active cluster route for these
 commands.
+
+## Standalone indexed application
+
+The `IndexedRetirementProposal` codec reserves `SWDP` V12 for standalone
+retirement. Its bounded canonical payload records the namespace, exact owner
+path, applied timestamp, and either a start with the original binding kind
+and generation or a continuation with the pending generation. It is distinct
+from the ordinary `DurableProposal` type and from the capacity intent at V11.
+
+`IndexedWriter::apply_retirement` applies one V12 proposal at the next index,
+committing the original's digest with the same atomic state batch. Restating
+the latest index and exact original reports `AlreadyApplied`; a different
+original at that index conflicts. Clock regression and stale generations
+record deterministic refusals without cleanup effects. Corrupt job state
+does not record a checkpoint; an ambiguous commit error retires the writer
+until reopened. An external standalone caller must keep the original V12
+bytes if it needs to replay or verify the latest index after reopen.
+
+Ordinary proposal admission, retained consensus replay and snapshot journal
+attachment still refuse V12. A pending `14` row is outside the retained
+consensus physical image boundary. A completed `11` tombstone has no live
+profile and provides no consensus-history authority on its own. This does
+not enable consensus deletion, production routing, snapshot installation
+of pending bytes, or rollback to a reader that lacks retirement support.

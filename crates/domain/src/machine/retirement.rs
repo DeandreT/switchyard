@@ -11,7 +11,7 @@ use crate::{
 
 use super::{
     AdminCatalogError, StateMachine,
-    incarnations::{Kind, Record, owner_kind_matches},
+    incarnations::{Kind, Record, owner_kind_matches, queue_owner},
 };
 
 /// Maximum opaque runtime and rule keys deleted by one continuation.
@@ -24,6 +24,10 @@ const MAX_CLEANUP_KEY_BYTES: usize = 1024;
 // name length and up to ten generation bytes per child.
 const MAX_JOB_BYTES: usize =
     24 + (1 + MAX_SUBSCRIPTION_NAME_CHARACTERS + 10) * MAX_TOPIC_SUBSCRIPTIONS;
+
+pub(crate) fn is_retirement_path(path: &EntityPath) -> bool {
+    queue_owner(path).is_ok_and(|(_, _, shadow)| !shadow)
+}
 
 /// Tag 14, V1. Only a topic job owns children, in membership key order.
 #[derive(Deserialize, Serialize)]

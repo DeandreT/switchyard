@@ -38,7 +38,8 @@ pub use codec::CodecError;
 pub use command::{Command, CommandKind, CommandOutcome, MessageContent, MessageInput, RawMessage};
 pub use content::{CONTENT_LIMITS, MessageContentError, PROPERTY_PATCH_HEADROOM_BYTES};
 pub use durable_proposal::{
-    DurableProposal, DurableProposalAuthority, DurableProposalError, MAX_DURABLE_PROPOSAL_BYTES,
+    DurableProposal, DurableProposalAuthority, DurableProposalError, IndexedRetirementProposal,
+    MAX_DURABLE_PROPOSAL_BYTES,
 };
 pub use entity_binding::{BoundCommand, EntityBinding, EntityBindingKind};
 pub use error::BrokerError;

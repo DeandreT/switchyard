@@ -52,6 +52,7 @@ pub use self::admin_catalog::{
 pub(crate) use self::incarnations::{decode_catalog_head, decode_catalog_owner};
 pub use self::peek::{MAX_PEEK_BATCH, MAX_PEEK_SCAN};
 pub use self::retirement::MAX_RETIREMENT_KEYS;
+pub(crate) use self::retirement::is_retirement_path;
 
 /// Ready entries a single receive may walk past while discarding expired
 /// messages. Bounds the work one command performs so a large backlog of

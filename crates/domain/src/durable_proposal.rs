@@ -12,6 +12,7 @@ use crate::{BoundCommand, Command, CommandKind, EntityBinding};
 
 mod v1;
 mod v10;
+mod v12;
 mod v2;
 mod v3;
 mod v4;
@@ -24,6 +25,8 @@ mod v9;
 pub const MAX_DURABLE_PROPOSAL_BYTES: usize = 1024 * 1024;
 const HEADER_BYTES: usize = 12;
 const MAGIC: &[u8; 4] = b"SWDP";
+
+pub use v12::IndexedRetirementProposal;
 
 /// One original instruction and its explicitly retained authority mode.
 ///
@@ -188,7 +191,15 @@ fn encode_version<T: serde::Serialize>(
     value: &T,
     version: u32,
 ) -> Result<Vec<u8>, DurableProposalError> {
-    let mut output = vec![0; MAX_DURABLE_PROPOSAL_BYTES];
+    encode_version_bounded(value, version, MAX_DURABLE_PROPOSAL_BYTES)
+}
+
+fn encode_version_bounded<T: serde::Serialize>(
+    value: &T,
+    version: u32,
+    max_bytes: usize,
+) -> Result<Vec<u8>, DurableProposalError> {
+    let mut output = vec![0; max_bytes];
     let length = postcard::to_slice(value, &mut output[HEADER_BYTES..])
         .map_err(|_| DurableProposalError::TooLarge)?
         .len();
