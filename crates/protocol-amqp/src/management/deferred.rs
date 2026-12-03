@@ -2,8 +2,8 @@
 
 use amqp::{Body, Fields, Message, MessageId, encode_message};
 use domain::{
-    CommandKind, CommandOutcome, Delivery, EntityPath, LockToken, NamespaceName, ReceiveMode,
-    SequenceNumber, SessionHold,
+    CommandKind, CommandOutcome, Delivery, DeliveryLock, EntityBinding, EntityPath, LockToken,
+    NamespaceName, ReceiveMode, SequenceNumber, SessionHold,
 };
 use serde_amqp::{
     Value,
@@ -73,14 +73,20 @@ pub(super) async fn receive_by_sequence_number<B: Broker>(
     // before anything changes. Peek-lock needs no link: its locks expire.
     let reply_limit = match reply_route {
         super::ReplyRoute::Attached { limit } => limit,
-        super::ReplyRoute::Pending { address } if mode == ReceiveMode::ReceiveAndDelete => {
+        super::ReplyRoute::Pending { address }
+            if mode == ReceiveMode::ReceiveAndDelete || session.is_some() =>
+        {
             match management.await_reply_limit(&address).await {
                 Some(limit) => limit,
                 None => {
                     return ManagementResponse::bad_request(
                         message_id,
                         tracking_id,
-                        "attach the management reply link before receive-and-delete",
+                        if mode == ReceiveMode::ReceiveAndDelete {
+                            "attach the management reply link before receive-and-delete"
+                        } else {
+                            "attach the management reply link before receiving a deferred session delivery"
+                        },
                     );
                 }
             }
@@ -137,6 +143,14 @@ pub(super) async fn receive_by_sequence_number<B: Broker>(
     let entries = match encode_deliveries(&deliveries) {
         Ok(entries) => entries,
         Err(error) => {
+            abandon_unpublished_session_deliveries(
+                broker,
+                &binding,
+                hold.as_ref(),
+                &deliveries,
+                &staged_locks,
+            )
+            .await;
             return ManagementResponse::internal(
                 message_id,
                 tracking_id,
@@ -153,10 +167,16 @@ pub(super) async fn receive_by_sequence_number<B: Broker>(
         let size = super::response_size(&response);
         if size > limit {
             // All or nothing: the client named these messages, and a partial
-            // answer would hide the rest behind locks it never received. The
-            // locks are not registered; nothing was deleted. Each lock still
-            // counted a delivery, so on expiry a message at the queue's
-            // max-delivery-count dead-letters instead of returning.
+            // answer would hide the rest behind locks it never received.
+            // Session renewal could otherwise keep them hidden indefinitely.
+            abandon_unpublished_session_deliveries(
+                broker,
+                &binding,
+                hold.as_ref(),
+                &deliveries,
+                &staged_locks,
+            )
+            .await;
             return ManagementResponse::message_size_exceeded(message_id, tracking_id, size, limit);
         }
     }
@@ -197,6 +217,40 @@ pub(super) async fn receive_by_sequence_number<B: Broker>(
     }
 
     response
+}
+
+async fn abandon_unpublished_session_deliveries<B: Broker>(
+    broker: &B,
+    binding: &EntityBinding,
+    session: Option<&SessionHold>,
+    deliveries: &[Delivery],
+    staged_locks: &[Option<DeliveryLock>],
+) {
+    let Some(session) = session else {
+        return;
+    };
+    for (index, delivery) in deliveries.iter().enumerate() {
+        let Some(lock) = delivery
+            .lock
+            .or_else(|| staged_locks.get(index).copied().flatten())
+        else {
+            continue;
+        };
+        let result = crate::broker::submit_delivery(
+            broker,
+            binding,
+            CommandKind::Abandon {
+                sequence: delivery.sequence,
+                lock_token: lock.token,
+                replacement_envelope: None,
+            },
+            Some(session),
+        )
+        .await;
+        if !matches!(result, Ok(CommandOutcome::Abandoned { .. })) {
+            tracing::debug!(sequence = %delivery.sequence, ?result, "unpublished deferred delivery abandon did not complete");
+        }
+    }
 }
 
 /// Deletes measured, locked deliveries of a staged receive-and-delete.
@@ -1181,14 +1235,16 @@ mod tests {
         let management = ConnectionManagement::new();
         let entity = EntityPath::new("orders").unwrap();
         let hold = SessionHold::new(domain::SessionId::new("cart").unwrap(), LockToken::new(2));
+        let started = tokio::time::Instant::now();
+        let session_horizon =
+            started + std::time::Duration::from_millis(domain::MAX_LOCK_DURATION_MILLIS);
         let registration = super::super::SessionRegistration {
             link_name: "receiver".into(),
             entity: entity.clone(),
             hold: hold.clone(),
             binding: fixture_binding(&entity),
-            identity: std::sync::Arc::new(()),
+            identity: Arc::new(Mutex::new(session_horizon)),
         };
-        let started = tokio::time::Instant::now();
         management
             .register_deferred_delivery(
                 entity.clone(),
@@ -1205,10 +1261,9 @@ mod tests {
             .expect("the live grant remains the broker's authority");
         assert_eq!(selected.session, Some(hold));
 
-        drop(registration);
         assert_eq!(
             management
-                .request_response_delivery_at(&entity, LockToken::new(9), after_initial_deadline)
+                .request_response_delivery_at(&entity, LockToken::new(9), session_horizon)
                 .await,
             None
         );

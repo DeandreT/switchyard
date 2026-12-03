@@ -157,7 +157,7 @@ struct RequestResponseDelivery {
     expires_at: Instant,
     /// Session-owned tokens follow the original grant's lifetime. Settlement
     /// checks that grant at the broker, so renewal need not visit this map.
-    session_registration: Option<Weak<()>>,
+    session_registration: Option<Weak<StdMutex<Instant>>>,
 }
 
 impl PartialEq for RequestResponseDelivery {
@@ -188,7 +188,12 @@ fn purge_request_response_deliveries(
     now: Instant,
 ) {
     deliveries.retain(|_, delivery| match &delivery.session_registration {
-        Some(registration) => registration.strong_count() != 0,
+        Some(registration) => registration.upgrade().is_some_and(|deadline| {
+            *deadline
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                > now
+        }),
         None => delivery.expires_at > now,
     });
 }
@@ -236,7 +241,9 @@ pub(crate) struct SessionRegistration {
     entity: EntityPath,
     hold: SessionHold,
     binding: domain::EntityBinding,
-    identity: Arc<()>,
+    // Also carries the conservative local retention horizon for deferred
+    // tokens; absolute broker timestamps need not use the process clock.
+    identity: Arc<StdMutex<Instant>>,
 }
 
 impl PartialEq for SessionRegistration {
@@ -608,7 +615,10 @@ impl ConnectionManagement {
             entity: claim.entity.clone(),
             hold,
             binding,
-            identity: Arc::clone(&claim.identity),
+            identity: Arc::new(StdMutex::new(request_response_deadline(
+                Instant::now(),
+                domain::MAX_LOCK_DURATION_MILLIS,
+            ))),
         };
         sessions.insert(claim.link_name.clone(), registration.clone());
         claims.remove(&claim.link_name);
@@ -1594,11 +1604,18 @@ async fn renew_session_lock<B: Broker>(
         )
         .await
     {
-        Ok(CommandOutcome::SessionLockRenewed { locked_until }) => ManagementResponse::accepted(
-            message_id,
-            tracking_id,
-            map_body(EXPIRATION, timestamp_value(locked_until)),
-        ),
+        Ok(CommandOutcome::SessionLockRenewed { locked_until }) => {
+            *session
+                .identity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                request_response_deadline(Instant::now(), domain::MAX_LOCK_DURATION_MILLIS);
+            ManagementResponse::accepted(
+                message_id,
+                tracking_id,
+                map_body(EXPIRATION, timestamp_value(locked_until)),
+            )
+        }
         Ok(other) => ManagementResponse::internal(
             message_id,
             tracking_id,

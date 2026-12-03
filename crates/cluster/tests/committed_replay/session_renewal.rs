@@ -168,6 +168,17 @@ fn session_owned_locks_replay_and_reopen_alongside_legacy_deliveries() -> TestRe
         bound_intent(92_000, guarded(&latest, complete(1, 7))),
         make(151_000, CommandKind::ExpireLocks),
     ]);
+    let expired = originals.len() as u64;
+    originals.extend([
+        bound_intent(151_000, session_receive(latest.clone())),
+        bound_intent(
+            151_000,
+            CommandKind::ReceiveUnderSessionLock {
+                session: latest,
+                deferred_sequences: Some(vec![sequence(3)]),
+            },
+        ),
+    ]);
     let total = originals.len() as u64;
     let payloads = originals
         .iter()
@@ -258,12 +269,34 @@ fn session_owned_locks_replay_and_reopen_alongside_legacy_deliveries() -> TestRe
         matches!(retired_delivery.as_ref().unwrap().state, MessageState::SessionLocked { token, session_token, .. }
         if token == LockToken::new(7) && session_token == replacement.token)
     );
-    assert_eq!(replay.replay_batch(2)?, progress(total - 1, total, 2));
+    assert_eq!(replay.replay_batch(2)?, progress(expired - 1, total, 2));
     assert_eq!(message(&fixture, &entity, 1)?, retired_delivery);
-    assert_eq!(replay.replay_batch(1)?, progress(total, total, 1));
+    assert_eq!(replay.replay_batch(1)?, progress(expired, total, 1));
     assert_eq!(
         message(&fixture, &entity, 1)?.unwrap().state,
         MessageState::Ready
+    );
+    drop(replay);
+    // Reach the exhaustion boundary without replaying 2^64 allocations.
+    // Only this test's closed replay owner is absent during the raw seed.
+    let counters_key = keys::queue_counters(&ns(), &entity);
+    let mut counters: domain::QueueCounters =
+        codec::decode(&fixture.store().get(&counters_key)?.unwrap())?;
+    counters.next_lock_token = u64::MAX;
+    fixture.raw(WriteBatch::default().put(counters_key, codec::encode(&counters)?));
+    let before_exhaustion = fixture.snapshot();
+    fixture.reopen()?;
+    let mut replay = fixture.open()?;
+    assert_eq!(replay.replay_batch(2)?, progress(total, total, 2));
+    let without_checkpoint = |rows: &[(Key, Value)]| {
+        rows.iter()
+            .filter(|(key, _)| !key.starts_with(F1))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        without_checkpoint(&before_exhaustion),
+        without_checkpoint(&fixture.snapshot())
     );
     frozen_f0(&fixture, &frozen);
     let complete_image = fixture.snapshot();
