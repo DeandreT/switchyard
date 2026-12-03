@@ -52,13 +52,29 @@ of each selected message against the primary it loaded. Future timers and
 rows after a successful receive do not trigger primary reads. The ledger
 then measures exact before and final primary/index rows, verifies the stored
 charge and generation, and commits the domain and ledger changes in one batch.
-This measures actual
-copies and indexes, including session-ready keys and SQL action overlays;
+This measures actual copies and indexes, including session-ready keys and SQL action overlays;
 unmatched or suppressed siblings produce no charge. Session grants/state
 and duplicate history are not charged message indexes.
 
-The writer's empty-image check reads one key at most. The writer cannot
-adopt an existing image or retire an entity. The read-only format opener
-can inspect exact persisted bytes; resumable accounting
-ownership and bounded retirement require the next increment. Generic
+## Bounded retirement and reopen
+
+The explicitly bound retirement command hides the ordinary catalog before
+continuations remove runtime records. A continuation keeps a message and
+its exact indexes on the same page, including its charge removal and the
+aggregate adjustment. Pages still use the ordinary retirement job, cursor,
+owner limit and 64-row cleanup budget. A page can leave unused room when the
+next group would not fit. The completion check requires no remaining charge
+for the retired subscription or topic; topic completion also proves zero
+usage. A recreated topic gets a new generation and a new encoded zero-usage
+row in the same creation batch.
+
+Fresh Fjall custody checks emptiness with one key at most. A populated store
+can resume through `TopicLedger::reopen_fjall` after validating the catalog,
+pending job authority, exact remaining message/index groups, each charge
+and stored usage against the locked image. Uncharged session and duplicate
+indexes can outlast their primaries during ordinary retirement. Retained
+primaries must still have their exact companions, and retained message and
+session lock tokens must be below the endpoint's frontier. Reopen never
+fills in missing accounting. Only the domain recovery path can resume this
+writer. The separate format opener is read-only; generic
 snapshot, indexed and replay recovery remain closed.
