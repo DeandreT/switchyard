@@ -1,41 +1,12 @@
 use super::*;
-use domain::{BoundCommand, BrokerError, EntityBinding, StateMachine};
+use domain::{BrokerError, StateMachine};
 use storage::MemoryStore;
-
-fn bound(fixture: &Fixture, binding: &EntityBinding, time: u64, kind: CommandKind) -> Vec<u8> {
-    DurableProposal::bound(BoundCommand::new(
-        binding.clone(),
-        fixture.command(time, kind),
-    ))
-    .unwrap()
-    .encode()
-    .unwrap()
-}
-
-async fn elect(leader: &ApplicationHandle) {
-    let before = leader.driver_status().observed_last;
-    timeout(WAIT, leader.campaign().unwrap().wait())
-        .await
-        .unwrap()
-        .unwrap();
-    eventually(|| {
-        leader.driver_status().role == Role::Leader && leader.status().applied_raft > before
-    })
-    .await;
-}
 
 #[tokio::test]
 async fn named_session_hold_survives_protected_reopen_and_requires_original_token() {
     let fixture = Fixture::new();
     let namespace = fixture.identity.namespace();
     let entity = &fixture.entity;
-    let open = |fresh| {
-        fixture.group(
-            fresh,
-            array::from_fn(|_| fixture.index.clone()),
-            fixture.keys.clone(),
-        )
-    };
     let session = SessionId::new(SESSION).unwrap();
     let accept = |session_id| CommandKind::AcceptSession {
         session_id,
@@ -50,7 +21,7 @@ async fn named_session_hold_survives_protected_reopen_and_requires_original_toke
     let binding = authority.bind_entity(namespace, entity).unwrap();
     let acquire = bound(&fixture, &binding, 2, accept(Some(session.clone())));
 
-    let (tasks, handles) = launch(open(true).await.unwrap());
+    let (tasks, handles) = launch(fixture.open(true).await);
     let leader = &handles[0];
     elect(leader).await;
     refuse_before_persist(leader, acquire.clone()).await;
@@ -115,7 +86,7 @@ async fn named_session_hold_survives_protected_reopen_and_requires_original_toke
             );
         }
     }
-    let reopened = open(false).await.unwrap();
+    let reopened = fixture.open(false).await;
     for (peer, _) in &reopened {
         let view = peer.0.hub.readonly();
         assert_eq!(view.get(&lock_key).unwrap().as_deref(), Some(&[][..]));
@@ -162,7 +133,7 @@ async fn named_session_hold_survives_protected_reopen_and_requires_original_toke
     );
     drop(finish(tasks, &handles).await);
 
-    for (mut peer, handle) in open(false).await.unwrap() {
+    for (mut peer, handle) in fixture.open(false).await {
         let view = peer.0.hub.readonly();
         assert_eq!(handle.status().applied_ordinal, stale.application_ordinal);
         assert_eq!(view.get(&lock_key).unwrap(), None);
@@ -173,20 +144,4 @@ async fn named_session_hold_survives_protected_reopen_and_requires_original_toke
         assert_eq!(record.lock, Some(current.lock));
         peer.finish().await;
     }
-}
-
-async fn refuse_before_persist(leader: &ApplicationHandle, proposal: Vec<u8>) {
-    let before = leader.driver_status();
-    let mut receipt = leader.submit(proposal, Vec::new(), before.term).unwrap();
-    assert!(matches!(
-        timeout(WAIT, receipt.wait()).await.unwrap(),
-        Err(ApplicationError::InvalidProposal)
-    ));
-    // A subsequent driver event fences publication of the rejected proposal's
-    // storage status; reading immediately after the receipt could see old data.
-    timeout(WAIT, leader.tick().unwrap().wait())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(leader.driver_status().observed_last, before.observed_last);
 }

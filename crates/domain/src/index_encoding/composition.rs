@@ -2,12 +2,55 @@ use std::sync::{Arc, Mutex};
 use storage::encryption::{Error, FixtureStore, Record, Scope};
 use storage::{Key, Mutation, StateStore, StorageError, StoreSnapshot, Value, WriteBatch};
 
-use crate::{EntityBinding, EntityPath, IndexedWriter, NamespaceName, StateMachine, keys};
+use crate::{
+    BrokerError, CommandKind, DurableProposal, DurableProposalAuthority, EntityBinding,
+    EntityBindingKind, EntityPath, IndexedWriter, NamespaceName, ReceiveMode, StateMachine, keys,
+};
 
 use super::{
     Authority, FixtureError, IndexSecret, IndexStore, ProtectedIndexFixture,
     store::{F0, F1, F2},
 };
+
+/// Recognizes the two ordinary delivery originals supported by the composed
+/// fixture. A matching original still needs its exact live queue verified.
+pub fn ordinary_delivery_binding(original: &DurableProposal) -> Option<&EntityBinding> {
+    let DurableProposalAuthority::Bound(binding) = original.authority() else {
+        return None;
+    };
+    (binding.kind() == EntityBindingKind::Queue
+        && binding.owner() == binding.target()
+        && binding.generation() == 1
+        && matches!(
+            original.command().kind,
+            CommandKind::Receive {
+                mode: ReceiveMode::PeekLock,
+                session: None,
+                ..
+            } | CommandKind::Complete { .. }
+        ))
+    .then_some(binding)
+}
+
+/// Read-only queue/profile proof shared by proposal admission and apply. Do
+/// not inspect the message token here: its failure is an indexed refusal.
+pub fn admits_ordinary_delivery<S: StateStore>(
+    machine: &StateMachine<S>,
+    binding: &EntityBinding,
+) -> Result<bool, StorageError> {
+    let namespace = binding.namespace();
+    let target = binding.target();
+    match machine.bind_entity(namespace, target) {
+        Ok(actual) if &actual == binding => {}
+        Err(BrokerError::Storage(error)) => return Err(error),
+        _ => return Ok(false),
+    }
+    match machine.queue_config(namespace, target) {
+        Ok(Some(config)) => Ok(!config.requires_session && !config.capacity.is_finite()),
+        Err(BrokerError::Storage(error)) => Err(error),
+        _ => Ok(false),
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum LogFamily {

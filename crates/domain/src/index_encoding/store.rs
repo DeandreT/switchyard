@@ -56,6 +56,10 @@ impl Authority {
         self
     }
 
+    pub(super) fn is_composed(&self) -> bool {
+        self.composed
+    }
+
     pub fn confirmation(&self) -> Value {
         self.secret.confirmation(&self.namespace, &self.entity)
     }

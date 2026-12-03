@@ -10,12 +10,17 @@ internal sealed class DefinitionLoopback : IDisposable
     internal ServiceBusAdministrationClient Admin { get; }
     internal List<string> Requests { get; } = [];
     internal List<string> Paths { get; } = [];
+    internal List<int> Statuses { get; } = [];
 
     internal DefinitionLoopback(int requestLimit, params string[] paths) : this(requestLimit, false, paths)
     {
     }
 
     internal DefinitionLoopback(int requestLimit, bool useDefaultRetries, params string[] paths)
+        : this(requestLimit, useDefaultRetries, null, paths) { }
+
+    internal DefinitionLoopback(int requestLimit, bool useDefaultRetries,
+        HttpPipelinePolicy? policy, params string[] paths)
     {
         var endpoint = new Uri(Required("SWITCHYARD_ATOM_QUEUE_ENDPOINT"), UriKind.Absolute);
         Require(endpoint.Scheme == "https" && endpoint.Host == "127.0.0.1" && !endpoint.IsDefaultPort
@@ -33,8 +38,13 @@ internal sealed class DefinitionLoopback : IDisposable
                 request.RequestUri is not null && endpoint.IsBaseOf(request.RequestUri)
                 && cert is not null && CryptographicOperations.FixedTimeEquals(SHA256.HashData(cert.RawData), pin),
         });
-        var transport = new LoopbackTransport(endpoint, new HttpClientTransport(client), paths, requestLimit, Requests, Paths);
+        var transport = new LoopbackTransport(endpoint, new HttpClientTransport(client), paths, requestLimit,
+            Requests, Paths, Statuses);
         var options = new ServiceBusAdministrationClientOptions { Transport = transport };
+        if (policy is not null)
+        {
+            options.AddPolicy(policy, HttpPipelinePosition.PerCall);
+        }
         if (!useDefaultRetries)
         {
             options.Retry.MaxRetries = 0;
@@ -61,18 +71,20 @@ internal sealed class DefinitionLoopback : IDisposable
 
     private sealed class LoopbackTransport(
         Uri endpoint, HttpClientTransport wire, string[] paths, int requestLimit,
-        List<string> requests, List<string> requestedPaths) : HttpPipelineTransport
+        List<string> requests, List<string> requestedPaths, List<int> statuses) : HttpPipelineTransport
     {
         public override Request CreateRequest() => wire.CreateRequest();
         public override void Process(HttpMessage message)
         {
             Route(message);
             wire.Process(message);
+            statuses.Add(message.Response.Status);
         }
-        public override ValueTask ProcessAsync(HttpMessage message)
+        public override async ValueTask ProcessAsync(HttpMessage message)
         {
             Route(message);
-            return wire.ProcessAsync(message);
+            await wire.ProcessAsync(message);
+            statuses.Add(message.Response.Status);
         }
 
         private void Route(HttpMessage message)

@@ -115,6 +115,19 @@ An interrupted projection can resume from F2 or F0; domain effects, Clock and
 F1 still commit in one batch. The owner rejects unsupported profiles, scope,
 keys, anchors and inconsistent frontiers. No transport or server uses it.
 
+### Offline Rotation Of Retained Application State
+
+`RotatingProtectedApplication` uses the separate rotating form of the
+application fixture profile (`0x53594507`). It authenticates the required
+wrapping versions and validates retained F2/F0/F1 and indexes before activating
+a new writer epoch. Interrupted re-encryption can leave a readable mix of
+versions. After reopen, restart the bounded scan from the beginning; rows
+already on the active version are skipped. Rewriting preserves F2 originals
+and context, F0 payloads, F1 identity, and the index epoch. Missing historical
+or active keys refuse recovery without publishing an epoch or applying pending
+work. The owner stays exclusive and offline; no existing profile is migrated
+or admitted to a new peer mode.
+
 ## Non-Serving Protected Peer Admission
 
 The `protected-peer-fixture` cluster feature models authenticated connections
@@ -150,6 +163,12 @@ F1 still commit atomically through the indexed writer. This fixture admits
 ordinary queue creation, unscheduled raw-body sends, and named session
 acquire and release on one queue generation. Session commands need an
 original bound to the live queue; release also checks the original hold.
+On an ordinary, non-session queue, the fixture also accepts bound peek-lock
+receive and completion of the exact sequence and lock token. Wrong or
+missing queue authority and unsupported session delivery operations are
+refused before proposal. A wrong token or expired lock on an otherwise
+valid completion is an indexed refusal.
+
 It has bounded, uncompacted retention. Reopening the group
 recovers the on-disk images and authenticates the voter set again before
 starting new writer epochs.

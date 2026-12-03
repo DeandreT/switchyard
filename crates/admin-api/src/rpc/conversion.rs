@@ -109,10 +109,11 @@ impl TryFrom<EntityDefinition> for wire::Entity {
         let mut entity = Self {
             namespace: value.namespace.as_str().into(),
             path: value.path.as_str().into(),
-            // The local service has no placement/capacity/usage authority.
+            // Placement is unsupported. Selected-owner reads supply capacity
+            // and usage together; absent fields stay absent.
             placement_group_id: None,
-            max_size_bytes: None,
-            used_logical_bytes: None,
+            max_size_bytes: value.max_size_bytes,
+            used_logical_bytes: value.used_logical_bytes,
             ..Self::default()
         };
         match value.profile {
