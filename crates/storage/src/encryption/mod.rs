@@ -21,7 +21,7 @@ pub use rotation::{FixtureKeyProvider, ProtectedImage, RewritePage};
 // Reserved for this non-serving fixture only, not a production profile number.
 pub const PROFILE: u32 = 0x5359_4501;
 const INDEXED_PROFILE: u32 = 0x5359_4502;
-const APPLICATION_PROFILE: u32 = 0x5359_4505;
+pub const APPLICATION_PROFILE: u32 = 0x5359_4505;
 pub(super) const MAX_EPOCHS: usize = 64;
 const MAX_ROWS: usize = 4096;
 const MAX_PHYSICAL_BYTES: usize = 32 * 1024 * 1024;
@@ -341,6 +341,11 @@ impl FixtureStore {
     pub fn ciphertext(&self, key: &[u8]) -> Result<Option<Value>, Error> {
         self.check_usable()?;
         self.backend.read(key).map_err(Error::from)
+    }
+
+    pub fn fixture_profile(&self) -> Result<u32, Error> {
+        self.check_usable()?;
+        Ok(self.scope.profile)
     }
 
     /// Candidate enumeration only. Results are untrusted until authenticated

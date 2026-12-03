@@ -6,6 +6,8 @@ mod encryption_fixture;
 mod journal;
 #[cfg(any(test, feature = "protected-application-fixture"))]
 pub mod protected_application;
+#[cfg(any(test, feature = "protected-peer-fixture"))]
+pub mod protected_peer;
 mod replay;
 mod snapshot;
 mod store_upgrade;
