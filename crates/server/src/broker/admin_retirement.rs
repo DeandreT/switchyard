@@ -51,6 +51,17 @@ pub enum RetirementError {
 }
 
 impl BrokerHandle {
+    pub(crate) fn require_admin_retirement_scope(
+        &self,
+        namespace: &NamespaceName,
+    ) -> Result<(), RetirementError> {
+        match self.retirement_namespace.as_ref() {
+            None => Err(RetirementError::Unsupported),
+            Some(scope) if scope != namespace => Err(RetirementError::ForeignNamespace),
+            Some(_) => Ok(()),
+        }
+    }
+
     /// Hides an exact, previously bound owner. The broker rechecks the binding
     /// under the serialized owner; it never reattaches a stale request by name.
     /// Losing the response does not cancel an enqueued request or the cleanup
@@ -119,6 +130,10 @@ enum CleanupPosition {
 }
 
 impl Cleanup {
+    pub(super) fn namespace(&self) -> &NamespaceName {
+        &self.namespace
+    }
+
     pub(super) fn new(namespace: NamespaceName) -> Self {
         Self {
             namespace,

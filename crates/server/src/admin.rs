@@ -1,5 +1,7 @@
 //! Real owner adapter for the transport-free administration service.
 
+mod queue_delete;
+
 use admin_api::{
     EntityBackend, EntityService, EntityTarget, ServiceError,
     atom::queue::{QueueBackend, QueueWrite},
