@@ -42,7 +42,7 @@ impl Clock for HideOnlyClock {
         // until the store reopens with a healthy clock.
         let phase = self
             .0
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |phase| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |phase| {
                 (phase == 1).then_some(2)
             })
             .unwrap_or_else(|phase| phase);
