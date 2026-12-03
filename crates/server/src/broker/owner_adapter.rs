@@ -2,7 +2,7 @@
 
 use domain::BrokerError;
 
-use super::admin_retirement::CleanupPosition;
+use super::admin_retirement::CleanupScan;
 use super::*;
 
 pub(super) trait OwnerAdapter: Send + 'static {
@@ -60,7 +60,7 @@ pub(super) trait OwnerAdapter: Send + 'static {
     fn cleanup_retirement_page(
         &mut self,
         _namespace: &NamespaceName,
-        _position: &mut CleanupPosition,
+        _scan: &mut CleanupScan,
     ) -> Result<bool, RetirementError> {
         Err(RetirementError::Unsupported)
     }
@@ -165,9 +165,9 @@ impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
     fn cleanup_retirement_page(
         &mut self,
         namespace: &NamespaceName,
-        position: &mut CleanupPosition,
+        scan: &mut CleanupScan,
     ) -> Result<bool, RetirementError> {
-        admin_retirement::page(&self.0, namespace, position)
+        admin_retirement::page(&self.0, namespace, scan)
     }
 }
 

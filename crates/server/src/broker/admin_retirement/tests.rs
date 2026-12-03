@@ -229,7 +229,7 @@ async fn fjall_owner_keeps_custody_after_request_loss_and_reopen() {
 }
 
 #[test]
-fn selected_cleanup_finishes_while_newer_jobs_keep_arriving() {
+fn cleanup_completes_selected_and_pre_cursor_jobs_during_new_arrivals() {
     let ns = NamespaceName::new("tenant").unwrap();
     let original = EntityPath::new("orders").unwrap();
     let proposer = LocalProposer::new(
@@ -267,39 +267,51 @@ fn selected_cleanup_finishes_while_newer_jobs_keep_arriving() {
         begin(&proposer, binding.clone()),
         Ok(RetirementStart::Hidden(_)),
     ));
-    let mut position = CleanupPosition::Start;
-    assert!(page(&proposer, &ns, &mut position).unwrap());
-    assert!(!proposer.machine().retirement_complete(&binding).unwrap());
+    let machine = proposer.machine();
+    let mut scan = CleanupScan::default();
+    assert!(page(&proposer, &ns, &mut scan).unwrap());
+    assert!(!machine.retirement_complete(&binding).unwrap());
 
-    // Add an exact persisted job between each bounded turn. The `z` jobs
-    // keep the forward scan open; the `a` job probes insertion behind it.
-    for name in ["z-1", "a-1", "z-2"] {
-        let path = EntityPath::new(name).unwrap();
+    // The first turn already selected `orders`; `a-1` now sorts behind it.
+    let behind = EntityPath::new("a-1").unwrap();
+    let behind_binding = create(&behind);
+    proposer
+        .propose(
+            &ns,
+            &behind,
+            CommandKind::SendBatch {
+                messages: vec![MessageInput {
+                    message_id: "behind".into(),
+                    ..Default::default()
+                }],
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        begin(&proposer, behind_binding.clone()),
+        Ok(RetirementStart::Hidden(_)),
+    ));
+    for index in 0..FORWARD_JOBS_PER_REVISIT + 3 {
+        let path = EntityPath::new(format!("z-{index:03}")).unwrap();
         assert!(matches!(
             begin(&proposer, create(&path)),
             Ok(RetirementStart::Hidden(_)),
         ));
-        assert!(page(&proposer, &ns, &mut position).unwrap());
-        assert!(
-            proposer
-                .machine()
-                .retirement_generation(&ns, &path)
-                .unwrap()
-                .is_some()
-        );
+        assert!(page(&proposer, &ns, &mut scan).unwrap());
+        // New work keeps the suffix nonempty, including on the revisit turn.
+        assert!(machine.retirement_generation(&ns, &path).unwrap().is_some());
+        if index == 2 {
+            assert!(machine.retirement_complete(&binding).unwrap());
+            assert!(!machine.retirement_complete(&behind_binding).unwrap());
+        }
     }
-    assert!(proposer.machine().retirement_complete(&binding).unwrap());
+    assert!(machine.retirement_complete(&behind_binding).unwrap());
 
-    // Completing the selected job also releases the cursor to its peers.
-    assert!(page(&proposer, &ns, &mut position).unwrap());
-    let first_later = EntityPath::new("z-1").unwrap();
-    assert_eq!(
-        proposer
-            .machine()
-            .retirement_generation(&ns, &first_later)
-            .unwrap(),
-        None
-    );
+    // Crossing the fixed revisit endpoint returns to the forward sweep.
+    assert!(page(&proposer, &ns, &mut scan).unwrap());
+    assert!(page(&proposer, &ns, &mut scan).unwrap());
+    let resumed = EntityPath::new(format!("z-{:03}", FORWARD_JOBS_PER_REVISIT - 1)).unwrap();
+    assert_eq!(machine.retirement_generation(&ns, &resumed).unwrap(), None);
 }
 
 #[tokio::test]

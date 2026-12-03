@@ -8,6 +8,7 @@ use super::*;
 
 const ACTIVE_INTERVAL: Duration = Duration::from_millis(50);
 const IDLE_INTERVAL: Duration = Duration::from_millis(250);
+const FORWARD_JOBS_PER_REVISIT: usize = 8;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RetirementStart {
@@ -92,12 +93,19 @@ impl BrokerHandle {
 
 pub(super) struct Cleanup {
     namespace: NamespaceName,
-    position: CleanupPosition,
+    scan: CleanupScan,
     due: Instant,
 }
 
 #[derive(Default)]
-pub(super) enum CleanupPosition {
+pub(super) struct CleanupScan {
+    position: CleanupPosition,
+    revisit_end: Option<RetirementCursor>,
+    forward_jobs: usize,
+}
+
+#[derive(Default)]
+enum CleanupPosition {
     #[default]
     Start,
     Resume(RetirementCursor),
@@ -108,7 +116,7 @@ impl Cleanup {
     pub(super) fn new(namespace: NamespaceName) -> Self {
         Self {
             namespace,
-            position: CleanupPosition::Start,
+            scan: CleanupScan::default(),
             due: Instant::now() + ACTIVE_INTERVAL,
         }
     }
@@ -148,7 +156,7 @@ impl Cleanup {
         }
         // One page per owner turn, even when requests are continuously queued.
         // Shutdown does not drain this backlog: the persisted jobs are custody.
-        let interval = match proposer.cleanup_retirement_page(&self.namespace, &mut self.position) {
+        let interval = match proposer.cleanup_retirement_page(&self.namespace, &mut self.scan) {
             Ok(true) => ACTIVE_INTERVAL,
             Ok(false) => IDLE_INTERVAL,
             Err(error) => {
@@ -195,21 +203,41 @@ pub(super) fn status<S: StateStore, C: Clock>(
 pub(super) fn page<S: StateStore, C: Clock>(
     proposer: &LocalProposer<S, C>,
     namespace: &NamespaceName,
-    position: &mut CleanupPosition,
+    scan: &mut CleanupScan,
 ) -> Result<bool, RetirementError> {
     let machine = proposer.machine();
-    let cursor = match std::mem::take(position) {
+    let cursor = match std::mem::take(&mut scan.position) {
         CleanupPosition::Resume(cursor) => cursor,
         position => {
-            let after = match &position {
+            let mut after = match position {
                 CleanupPosition::After(cursor) => Some(cursor),
                 _ => None,
             };
-            let Some(cursor) = machine
-                .next_retirement(namespace, after)
-                .map_err(ProposeError::from)?
-            else {
-                // Wrap after the final key; idle only after an empty scan from the start.
+            // Periodically revisit the prefix behind the forward cursor. Its
+            // saved endpoint keeps later arrivals from extending the revisit,
+            // and lets the next forward turn keep moving past that endpoint.
+            if scan.forward_jobs == FORWARD_JOBS_PER_REVISIT {
+                scan.revisit_end = after.take();
+                scan.forward_jobs = 0;
+            }
+            let next = match machine.next_retirement(namespace, after.as_ref()) {
+                Ok(next) => next,
+                Err(error) => {
+                    scan.position = after.map_or(CleanupPosition::Start, CleanupPosition::After);
+                    return Err(ProposeError::from(error).into());
+                }
+            };
+            if let Some(end) = scan.revisit_end.take() {
+                if next.as_ref().is_none_or(|cursor| cursor > &end) {
+                    scan.position = CleanupPosition::After(end);
+                    return Ok(true);
+                }
+                scan.revisit_end = Some(end);
+            } else if next.is_some() {
+                scan.forward_jobs += 1;
+            }
+            let Some(cursor) = next else {
+                scan.forward_jobs = 0;
                 return Ok(after.is_some());
             };
             cursor
@@ -232,7 +260,7 @@ pub(super) fn page<S: StateStore, C: Clock>(
     })();
     // Once selected, a hidden owner has a fixed backlog. Finish it one page
     // per turn so new keys cannot displace it. Failure still advances the scan.
-    *position = match progress {
+    scan.position = match progress {
         Ok(false) => CleanupPosition::Resume(cursor),
         _ => CleanupPosition::After(cursor),
     };
