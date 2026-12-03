@@ -131,26 +131,26 @@ pub(super) async fn create_restart_queue(
     token: &str,
     deadline: Instant,
 ) -> Result<wire::Entity> {
-    let result: Result<_> = timeout_at(deadline, async {
-        let began = Instant::now();
-        eprintln!("fresh mutation: voter {voter} CreateEntity tenant/orders (once)");
-        let reply = admin
-            .create_entity(admin_tls::request(create("orders"), token))
-            .await;
-        eprintln!(
-            "fresh mutation: voter {voter} CreateEntity returned {:?} after {:?}",
-            reply
-                .as_ref()
-                .map(|_| Code::Ok)
-                .unwrap_or_else(|status| status.code()),
-            began.elapsed(),
-        );
-        Ok(reply?.into_inner())
-    })
-    .await
-    .unwrap_or_else(|error| Err(error.into()));
+    let began = Instant::now();
+    eprintln!("fresh mutation: voter {voter} CreateEntity tenant/orders (once)");
+    let attempt = timeout_at(
+        deadline,
+        admin.create_entity(admin_tls::request(create("orders"), token)),
+    )
+    .await;
+    let elapsed = began.elapsed();
+    let result: Result<_> = match attempt {
+        Ok(Ok(reply)) => {
+            eprintln!("fresh mutation: voter {voter} CreateEntity returned OK after {elapsed:?}");
+            Ok(reply.into_inner())
+        }
+        Ok(Err(status)) => Err(status.into()),
+        Err(deadline) => Err(deadline.into()),
+    };
     if let Err(error) = &result {
-        eprintln!("fresh setup failed: {error:?}; retiring original group");
+        eprintln!(
+            "fresh mutation: voter {voter} CreateEntity failed after {elapsed:?}: {error:?}; retiring original group"
+        );
         finish_failed_restart_group(nodes).await;
     }
     result
@@ -221,11 +221,13 @@ pub(super) async fn held_replica_open() -> Result {
         root.path().display()
     );
     let (mut process, hold, signal_at) = signal_while_replica_open_is_held(root.path()).await?;
-    let (status, log) = process.wait().await?;
+    let (status, log) = timeout_at(signal_at + WAIT, process.wait()).await??;
     drop(hold);
-    println!(
-        "held startup original: {status} after {:?}\n{log}",
-        signal_at.elapsed()
+    let elapsed = signal_at.elapsed();
+    println!("held startup original: {status} after {elapsed:?}\n{log}");
+    assert!(
+        (Duration::from_secs(super::SHUTDOWN_SECONDS)..=WAIT).contains(&elapsed),
+        "held original exit observed outside the shutdown window: {elapsed:?}\n{log}"
     );
     assert_eq!(
         status.code(),
