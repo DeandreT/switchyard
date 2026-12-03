@@ -23,9 +23,10 @@ use tokio::{
 };
 
 mod provider;
-mod rotating;
 mod session;
 mod settlement;
+
+mod rotating;
 
 const WAIT: Duration = Duration::from_secs(30);
 const MESSAGE_ID: &str = "protected-message-id";
