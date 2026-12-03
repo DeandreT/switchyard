@@ -105,10 +105,11 @@ connection. Scope-disposal rollback requires the pinned SDK's correlated
 discharge acknowledgment. Cross-queue operations and AMQP batch envelopes
 must return the expected broker refusal through the client. The native
 inspection checks original AMQP envelopes and the exact remaining messages
-before the broker is joined;
-Fjall also compares logical records after reopening. This is an opt-in
-qualification, not a claim that either pin passes. It does not exercise WSS,
-distributed transactions, or transaction API calls on topics or sessions.
+before the broker is joined; Fjall also compares logical records after
+reopening. Both pins passed this profile on Memory and Fjall with the
+loopback TLS TCP listener. This covers the SDK workflow after the first
+ordinary peek-lock receive establishes its CBS grant. It does not exercise
+WSS, distributed transactions, or transaction API calls on topics or sessions.
 
 ## Bounded Diagnosis
 
