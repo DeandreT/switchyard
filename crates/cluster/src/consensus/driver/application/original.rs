@@ -35,7 +35,7 @@ impl Pool {
         })
     }
 }
-pub(super) struct Credit {
+pub(in crate::consensus::driver) struct Credit {
     pool: Arc<Pool>,
     bytes: usize,
 }
@@ -55,7 +55,7 @@ pub(in crate::consensus::driver) struct Original {
     _credit: Credit,
 }
 impl Original {
-    pub(super) fn new(
+    pub(in crate::consensus::driver) fn new(
         data: Vec<u8>,
         context: Vec<u8>,
         term: u64,

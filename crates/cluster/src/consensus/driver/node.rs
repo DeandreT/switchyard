@@ -9,13 +9,14 @@ use std::{
 use storage::ConsensusBackend;
 use tokio::{
     sync::mpsc,
-    time::{Interval, MissedTickBehavior},
+    time::{Instant, Interval, MissedTickBehavior},
 };
 
 use super::{
     DriverError, DriverHandle, DriverOptions, DriverStatus,
     engine::Engine,
     input::{Event, Shared},
+    primary::PrimaryClock,
 };
 use crate::{
     consensus::{ConsensusIdentity, ConsensusStore},
@@ -151,6 +152,9 @@ impl<B: ConsensusBackend> ConsensusDriver<B> {
     pub fn status(&self) -> DriverStatus {
         self.handle.status()
     }
+    pub(super) fn set_primary_clock(&mut self, clock: PrimaryClock) {
+        self.engine.primary.clock = Some(clock);
+    }
     #[cfg(feature = "consensus-driver-testkit")]
     pub(super) fn observed_store(&self) -> &ConsensusStore<B> {
         self.engine.core.store()
@@ -267,6 +271,10 @@ impl<B: ConsensusBackend> ConsensusDriver<B> {
                 self.engine.application_turn();
                 self.publish();
             }
+            if self.handle.shared.begin() && self.engine.primary_work() {
+                self.engine.primary_turn();
+                self.flush();
+            }
             if self.engine.status.retired {
                 continue;
             }
@@ -278,6 +286,7 @@ impl<B: ConsensusBackend> ConsensusDriver<B> {
                 Receipt(usize, Result<(), crate::transport::TransportError>),
                 Control,
                 Application,
+                Primary,
             }
             let wake = tokio::select! {
                 event=self.input.recv()=>Wake::Event(event),
@@ -286,6 +295,8 @@ impl<B: ConsensusBackend> ConsensusDriver<B> {
                 _=self.transport.serve()=>Wake::Transport,
                 (index,result)=poll_sending(&mut self.sending)=>Wake::Receipt(index,result),
                 _=async {}, if self.application_ready()=>Wake::Application,
+                _=async {}, if self.engine.primary_work()=>Wake::Primary,
+                _=primary_deadline(self.engine.primary.deadline())=>Wake::Primary,
                 _=async {
                     #[cfg(feature="consensus-driver-testkit")]
                     self.controls.changed().await;
@@ -294,7 +305,7 @@ impl<B: ConsensusBackend> ConsensusDriver<B> {
                 }=>Wake::Control,
             };
             match wake {
-                Wake::Application => {}
+                Wake::Application | Wake::Primary => {}
                 Wake::Event(Some(event)) => {
                     if self.handle.shared.begin() {
                         self.engine.status.processing = true;
@@ -346,6 +357,7 @@ impl<B: ConsensusBackend> ConsensusDriver<B> {
         // timeout success: actual original transport joins determine completion.
         self.retire();
         self.engine.application.stop();
+        self.engine.primary.stop();
         self.input.close();
         self.engine.status.retired = true;
         self.engine.status.accepting_proposals = false;
@@ -381,6 +393,13 @@ impl<B: ConsensusBackend> ConsensusDriver<B> {
 async fn tick(timer: &mut Option<Interval>) {
     if let Some(timer) = timer {
         timer.tick().await;
+    } else {
+        pending::<()>().await;
+    }
+}
+async fn primary_deadline(deadline: Option<Instant>) {
+    if let Some(deadline) = deadline {
+        tokio::time::sleep_until(deadline).await;
     } else {
         pending::<()>().await;
     }

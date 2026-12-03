@@ -7,8 +7,9 @@ exclusive physical `ConsensusBackend` holds F2 consensus, F0 journal and ordinar
 domain/F1 state. Private capability views share that owner; no public backend,
 StateStore, writer, generic reader, callback or applied-index setter escapes.
 
-This library does not provide primary routing, client authentication, automatic
-mutation retry, consumers, consistent reads or production activation. Ordinary
+The separate [primary API](consensus-primary.md) adds isolated routing and
+quorum-fenced reads over this owner. There is no client authentication,
+automatic mutation retry, consumer wiring or production activation. Ordinary
 `ConsensusDriver` still reports actual applied zero and its proposal receipts
 still mean local admission only. Ordinary `ConsensusStore::open` still refuses
 mixed images.
