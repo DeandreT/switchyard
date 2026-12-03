@@ -20,11 +20,11 @@ struct Arguments {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Native TLS queue Create/Get/List.
+    /// Native TLS queue administration.
     Queue(native::EntityCommands),
-    /// Native TLS topic Create/Get/List.
+    /// Native TLS topic administration.
     Topic(native::EntityCommands),
-    /// Native TLS explicit subscription Create/Get/List.
+    /// Native TLS named subscription administration.
     Subscription(native::SubscriptionCommands),
     /// Print the native API package and implementation status.
     Compatibility,
@@ -51,7 +51,7 @@ fn main() -> ExitCode {
     match arguments.command {
         Command::Compatibility => {
             println!(
-                "{PROTOBUF_PACKAGE}: HTTPS Create/Get/List queues, topics and explicit subscriptions; namespace-root Manage JWT required (not AMQP CBS); offline store upgrade 2 to 3; no Delete/Update or other native services"
+                "{PROTOBUF_PACKAGE}: HTTPS Create/Get/List queues, topics and explicit subscriptions; opted-in ordinary local Update and generation-bound Delete; namespace-root Manage JWT required (not AMQP CBS); offline store upgrade 2 to 3"
             );
         }
         Command::Store {

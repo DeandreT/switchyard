@@ -114,6 +114,12 @@ enum Request {
         limit: usize,
         reply: flume::Sender<Result<AdminCatalogPage, AdminError>>,
     },
+    NativeEntityUpdate {
+        namespace: NamespaceName,
+        path: EntityPath,
+        command: Box<CommandKind>,
+        reply: flume::Sender<Result<CommandOutcome, AdminError>>,
+    },
     AdminRetire {
         expected_kind: EntityBindingKind,
         binding: EntityBinding,
@@ -814,6 +820,16 @@ impl Broker {
                         } => {
                             let page = proposer.admin_list(&namespace, kind, after.as_ref(), limit);
                             let _ = reply.send(page);
+                        }
+                        Request::NativeEntityUpdate {
+                            namespace,
+                            path,
+                            command,
+                            reply,
+                        } => {
+                            let result =
+                                admin_retirement::update(&mut proposer, &namespace, path, *command);
+                            let _ = reply.send(result);
                         }
                         Request::AdminRetire {
                             expected_kind,

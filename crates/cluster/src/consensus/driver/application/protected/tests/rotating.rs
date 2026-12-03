@@ -3,30 +3,6 @@ use crate::consensus::driver::application::composition::F2View;
 use std::collections::{BTreeMap, BTreeSet};
 use storage::encryption::{Error as EnvelopeError, ROTATING_APPLICATION_PROFILE};
 
-#[derive(Debug, Eq, PartialEq)]
-struct Image {
-    metadata: Vec<(Key, Value)>,
-    records: Vec<(Key, Value)>,
-}
-
-fn image(path: &Path) -> Image {
-    let db = fjall::Database::builder(path).open().unwrap();
-    let rows = |name| {
-        db.keyspace(name, fjall::KeyspaceCreateOptions::default)
-            .unwrap()
-            .iter()
-            .map(|guard| {
-                let (key, value) = guard.into_inner().unwrap();
-                (key.to_vec(), value.to_vec())
-            })
-            .collect()
-    };
-    Image {
-        metadata: rows("meta"),
-        records: rows("records"),
-    }
-}
-
 fn stores<'a>(
     fixture: &'a Fixture,
     keys: &'a [BTreeMap<u64, WrappingKey>; 3],
