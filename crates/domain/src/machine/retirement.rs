@@ -199,9 +199,10 @@ impl<S: StateStore> StateMachine<S> {
     ) -> Result<CommandOutcome, BrokerError> {
         let namespace = &command.namespace;
         let owner = &command.entity;
-        let (mut job, kind) = self
-            .retirement_job(namespace, owner)?
-            .ok_or(BrokerError::StaleEntityBinding)?;
+        let Some((mut job, kind)) = self.retirement_job(namespace, owner)? else {
+            self.prove_no_lost_job(namespace, owner, generation)?;
+            return Err(BrokerError::StaleEntityBinding);
+        };
         if generation != job.generation {
             return Err(BrokerError::StaleEntityBinding);
         }
@@ -240,6 +241,31 @@ impl<S: StateStore> StateMachine<S> {
             );
         }
         Ok(CommandOutcome::EntityRetirementProgress { deleted, complete })
+    }
+
+    fn prove_no_lost_job(
+        &self,
+        namespace: &NamespaceName,
+        owner: &EntityPath,
+        generation: u64,
+    ) -> Result<(), BrokerError> {
+        let Some(head) = self.owner_head(namespace, owner)? else {
+            return Ok(());
+        };
+        if !head.retired || head.generation != generation {
+            return Ok(());
+        }
+        if head.kind == Kind::Subscription {
+            let (topic, name) = parent_and_name(owner)?;
+            if let Some((job, Kind::Topic)) = self.retirement_job(namespace, &topic)?
+                && let Ok(index) = job.children.binary_search_by(|child| child.name.cmp(&name))
+                && job.children[index].generation == generation
+            {
+                // The parent job, rather than a missing direct job, owns these rows.
+                return Ok(());
+            }
+        }
+        self.require_retirement_empty(namespace, owner, head.kind)
     }
 
     fn retirement_job(
@@ -330,6 +356,13 @@ impl<S: StateStore> StateMachine<S> {
         for prefix in cleanup_prefixes(namespace, owner, previous_kind)? {
             if !self.store.scan_keys(&prefix, 1)?.is_empty() {
                 return Err(BrokerError::EntityMetadataCorrupt);
+            }
+        }
+        if previous_kind == Kind::Topic {
+            for prefix in keys::retired_topic_child_data(namespace, owner) {
+                if !self.store.scan_keys(&prefix, 1)?.is_empty() {
+                    return Err(BrokerError::EntityMetadataCorrupt);
+                }
             }
         }
         self.counter_exists(namespace, owner)?;

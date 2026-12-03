@@ -288,6 +288,14 @@ impl<S: StateStore> StateMachine<S> {
 
     /// Rechecks retained authority before an ordinary command can read Clock.
     pub fn validate_binding(&self, binding: &EntityBinding) -> Result<(), BrokerError> {
+        self.validate_binding_for(binding, BrokerError::StaleEntityBinding)
+    }
+
+    fn validate_binding_for(
+        &self,
+        binding: &EntityBinding,
+        missing_profile: BrokerError,
+    ) -> Result<(), BrokerError> {
         let namespace = binding.namespace();
         let owner = binding.owner();
         let record = self
@@ -320,7 +328,7 @@ impl<S: StateStore> StateMachine<S> {
                 .is_some(),
         };
         if !present {
-            return Err(BrokerError::StaleEntityBinding);
+            return Err(missing_profile);
         }
         Ok(())
     }
@@ -358,8 +366,10 @@ impl<S: StateStore> StateMachine<S> {
             &command.namespace,
             &command.entity,
         )?;
-        self.validate_binding(binding)?;
         if matches!(command.kind, crate::CommandKind::BeginEntityRetirement) {
+            // A matching live head with no exact profile is a broken catalog,
+            // not an expected stale start that indexed apply can checkpoint.
+            self.validate_binding_for(binding, BrokerError::EntityMetadataCorrupt)?;
             crate::capacity_fence::check_command(
                 self.store(),
                 &command.namespace,
@@ -367,6 +377,7 @@ impl<S: StateStore> StateMachine<S> {
             )?;
             return self.prepare_command(command, Some(binding));
         }
+        self.validate_binding(binding)?;
         self.prepare(command)
     }
 }

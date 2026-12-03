@@ -81,10 +81,14 @@ from the ordinary `DurableProposal` type and from the capacity intent at V11.
 `IndexedWriter::apply_retirement` applies one V12 proposal at the next index,
 committing the original's digest with the same atomic state batch. Restating
 the latest index and exact original reports `AlreadyApplied`; a different
-original at that index conflicts. Clock regression and stale generations
-record deterministic refusals without cleanup effects. Corrupt job state
-does not record a checkpoint; an ambiguous commit error retires the writer
-until reopened. An external standalone caller must keep the original V12
+original at that index conflicts. Stale generations record deterministic
+refusals without cleanup effects. Clock, storage, and metadata preparation
+errors do not record a checkpoint; an ambiguous commit error retires the
+writer until reopened. A matching retired owner with residual owned rows
+but no job is inconsistent. The writer does not reconstruct jobs. If no
+owned cleanup rows remain, an absent job is indistinguishable from a
+completed cleanup and continuation is stale. An external standalone caller
+must keep the original V12
 bytes if it needs to replay or verify the latest index after reopen.
 
 Ordinary proposal admission, retained consensus replay and snapshot journal

@@ -99,7 +99,22 @@ pub(crate) fn entity_retirement(namespace: &NamespaceName, owner: &EntityPath) -
 
 /// Only the retirement records of exact subscription paths under this topic.
 pub(crate) fn child_retirement_prefix(namespace: &NamespaceName, topic: &EntityPath) -> Vec<u8> {
-    let mut prefix = entity_retirement(namespace, topic);
+    child_path_prefix(TAG_ENTITY_RETIREMENT, namespace, topic)
+}
+
+/// Probe whether a retired topic still has descendant data when no job can
+/// account for it. These broader prefixes are never used for deletion.
+pub(crate) fn retired_topic_child_data<'a>(
+    namespace: &'a NamespaceName,
+    topic: &'a EntityPath,
+) -> impl Iterator<Item = Vec<u8>> + 'a {
+    (TAG_MESSAGE..=TAG_DUPLICATE_EXPIRY)
+        .chain([TAG_SUBSCRIPTION_RULE, TAG_ENTITY_RETIREMENT])
+        .map(|tag| child_path_prefix(tag, namespace, topic))
+}
+
+fn child_path_prefix(tag: u8, namespace: &NamespaceName, topic: &EntityPath) -> Vec<u8> {
+    let mut prefix = entity_scope(tag, namespace, topic);
     prefix.pop();
     prefix.extend_from_slice(crate::identifier::SUBSCRIPTION_PATH_SEGMENT.as_bytes());
     prefix

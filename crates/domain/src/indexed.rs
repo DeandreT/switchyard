@@ -367,6 +367,15 @@ impl<S: StateStore> IndexedWriter<S> {
 }
 
 fn deterministic_refusal(kind: &CommandKind, failure: &PreparationFailure) -> bool {
+    if matches!(
+        kind,
+        CommandKind::BeginEntityRetirement | CommandKind::ContinueEntityRetirement { .. }
+    ) {
+        return matches!(
+            failure,
+            PreparationFailure::Ordinary(BrokerError::StaleEntityBinding)
+        );
+    }
     match failure {
         #[cfg(feature = "capacity-conservation-test-support")]
         PreparationFailure::HealthyRetainedCapacity { .. } => true,
