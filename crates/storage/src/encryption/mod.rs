@@ -17,7 +17,7 @@ pub use codec::WrappingKey;
 
 // Reserved for this non-serving fixture only, not a production profile number.
 pub const PROFILE: u32 = 0x5359_4501;
-const MAX_EPOCHS: usize = 64;
+pub(super) const MAX_EPOCHS: usize = 64;
 const MAX_ROWS: usize = 4096;
 const MAX_PHYSICAL_BYTES: usize = 32 * 1024 * 1024;
 const PAGE: usize = 32;
