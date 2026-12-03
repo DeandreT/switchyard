@@ -82,6 +82,7 @@ fn config(identity: &Identity, limits: Limits) -> Configuration {
 
 #[derive(Default)]
 struct Recording {
+    allow_rule_create: bool,
     selections: AtomicUsize,
     backend: AtomicUsize,
     entered: Notify,
@@ -94,6 +95,14 @@ impl Handler for Recording {
     fn select(&self, head: &AuthorizedHead) -> Result<BodyMode, Refusal> {
         self.selections.fetch_add(1, Ordering::SeqCst);
         assert_eq!(head.namespace().as_str(), "tenant");
+        if self.allow_rule_create
+            && matches!(
+                head.profile(),
+                Profile::RuleCreate | Profile::DefinitionWrite
+            )
+        {
+            return Ok(BodyMode::Bytes);
+        }
         if head.profile() != Profile::DefinitionSingleton {
             return Err(Refusal::RuntimeUnavailable);
         }
@@ -522,6 +531,94 @@ async fn authorized_input_reply_and_encoding_bounds_fail_closed() -> TestResult 
             .err(),
         Some(Refusal::Internal)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rule_entry_media_type_is_checked_after_rights_and_before_body_poll() -> TestResult {
+    const RULE: &str = "/topic/Subscriptions/workers/Rules/named?api-version=2021-05";
+    const ENTRY: &str = "application/atom+xml;type=entry;charset=utf-8";
+    let identity = identity()?;
+    let handler = Arc::new(Recording {
+        allow_rule_create: true,
+        ..Recording::default()
+    });
+    let boundary = boundary(
+        &identity,
+        handler.clone(),
+        Limits {
+            body_bytes: 4,
+            ..Limits::default()
+        },
+    );
+    let operator = fixture::sign(fixture::claims("operator"));
+    let sender = fixture::sign(fixture::claims("sender"));
+    let bad_media = [
+        "application/atom+xml;type=feed",
+        "application/atom+xml;type=entry;type=entry",
+        "application/atom+xml;type=entry;type=feed",
+        "application/atom+xml;type=entry;charset=utf-16",
+        "application/atom+xml;type=entry;charset=utf-8;charset=utf-16",
+        "application/atom+xml;type=entry;extra=ignored",
+        "application/atom+xml;type=\"entry",
+        "application/atom+xml;type=entry,",
+    ];
+    let refuses = [
+        (RULE, sender.as_str(), "malformed", "5", Refusal::Forbidden),
+        (RULE, operator.as_str(), ENTRY, "5", Refusal::TooLarge),
+        (
+            "/orders?api-version=2021-05",
+            operator.as_str(),
+            ENTRY,
+            "4",
+            Refusal::Encoding,
+        ),
+    ];
+    for (target, token, media, length, expected) in refuses
+        .into_iter()
+        .chain(bad_media.map(|media| (RULE, operator.as_str(), media, "4", Refusal::Encoding)))
+    {
+        let (mut request, polls) = counted(Some(token), target, Method::PUT, b"body");
+        request.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static(media),
+        );
+        request.headers_mut().insert(
+            header::CONTENT_LENGTH,
+            header::HeaderValue::from_static(length),
+        );
+        assert_eq!(
+            boundary
+                .dispatch(request, Instant::now() + WAIT)
+                .await
+                .err(),
+            Some(expected),
+            "{media}"
+        );
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+        assert_eq!(handler.backend.load(Ordering::SeqCst), 0);
+    }
+
+    for media in [
+        ENTRY,
+        "application/atom+xml;type=entry",
+        "Application/Atom+XML; CHARSET=\"UTF-8\"; TYPE=\"ENTRY\"",
+    ] {
+        let (mut request, polls) = counted(Some(&operator), RULE, Method::PUT, b"body");
+        request.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static(media),
+        );
+        assert!(
+            boundary
+                .dispatch(request, Instant::now() + WAIT)
+                .await
+                .is_ok(),
+            "{media}"
+        );
+        assert!(polls.load(Ordering::SeqCst) > 0);
+    }
+    assert_eq!(handler.backend.load(Ordering::SeqCst), 3);
     Ok(())
 }
 

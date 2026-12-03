@@ -22,6 +22,17 @@ denial and the missing-rule result. The transcript joins Sift's request
 method and target with the exact received status, including Delete's 200;
 the deletion is also checked against the reopened store.
 
+Use `rule-create` as the fourth `qualify.sh` argument to select only the
+stock Sift named Rule Create PUT. Sift declares
+`application/atom+xml;type=entry;charset=utf-8`. That media type reaches
+the XML decoder, whose closed subset still rejects the stock XML
+declaration. The test expects HTTP 400, `MgmtError::BadRequest`, and the
+whole reopened catalog unchanged. The same pinned serializer also emits
+`EmptyRuleAction` when no action is specified; a SQL action still has the
+XML declaration. The separate `rule_create_entry_media_type_stores_only_the_supported_named_rule`
+test sends supported XML with the same media type and verifies HTTP 201
+and the exact stored rule. It does not exercise Sift.
+
 The private outputs include the executable path and SHA-256, build artifact
 inventory, tool exits, nonce-linked client request targets and results, and
 the durable-state witness. A separate Rust TLS control checks the same

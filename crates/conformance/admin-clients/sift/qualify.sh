@@ -5,8 +5,19 @@ set -euo pipefail
 head=${1:?exact Switchyard head}
 sift=${2:?absolute pinned Sift source repository}
 lane=${3:?fresh absolute private build directory on Wayfarer}
+mode=${4:-management}
 source_pin=5ee62ada4ac8901d5756c73c551dd42243a07c32
-selector=client::switchyard_management_gate::actual_management_client
+case "$mode" in
+    management)
+        selector=client::switchyard_management_gate::actual_management_client
+        server_selector=pinned_sift_management_uses_real_https_routes
+        ;;
+    rule-create)
+        selector=client::switchyard_management_gate::actual_rule_create_media_type
+        server_selector=pinned_sift_rule_create_checks_media_then_refuses_unsupported_xml
+        ;;
+    *) exit 2 ;;
+esac
 root=$(git rev-parse --show-toplevel)
 fixture="$root/crates/conformance/admin-clients/sift"
 manifest="$root/crates/conformance/atom-fixtures/manifest.json"
@@ -25,7 +36,7 @@ receipt="$lane/qualification.log"
 
 perform() {
     set -euo pipefail
-    printf 'switchyard=%s\nsift=%s\nsift_tree=%s\n' "$head" "$source_pin" \
+    printf 'mode=%s\nswitchyard=%s\nsift=%s\nsift_tree=%s\n' "$mode" "$head" "$source_pin" \
         "$(git -C "$sift" rev-parse "$source_pin^{tree}")"
     date --utc +started=%FT%T.%NZ
     mkdir "$lane/source" "$lane/fixtures"
@@ -92,7 +103,7 @@ PY
         timeout --kill-after=20s 16m cargo "+$switchyard_toolchain" test --locked --offline -j2 \
         --target-dir "$lane/switchyard-target" --config profile.dev.debug=0 \
         --config "target.x86_64-unknown-linux-gnu.runner=$runner" \
-        -p server --test atom_sift -- pinned_sift_management_uses_real_https_routes \
+        -p server --test atom_sift -- "$server_selector" \
         --exact --ignored --nocapture > "$lane/sift-https.log" 2>&1 || status=$?
     printf 'gate=switchyard-sift-https exit=%s\n' "$status"
     test "$status" = 0 || exit "$status"
