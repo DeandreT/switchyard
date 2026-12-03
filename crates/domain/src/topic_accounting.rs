@@ -29,7 +29,7 @@ pub enum TopicAccountingError {
     UnsupportedVersion,
     #[error("corrupt topic accounting record")]
     CorruptRecord,
-    #[error("topic accounting record belongs to a different topic generation")]
+    #[error("topic accounting record belongs to a different topic or subscription generation")]
     WrongGeneration,
     #[error("topic accounting totals overflowed or underflowed")]
     Arithmetic,
@@ -181,15 +181,19 @@ impl TopicUsage {
 
     /// Coalesced before/final totals, not an ordered or saturating mutation sum.
     pub fn checked_replace(self, removed: Self, added: Self) -> Result<Self, TopicAccountingError> {
-        let replace = |current: u64, remove, add| {
-            current
-                .checked_sub(remove)
-                .and_then(|value| value.checked_add(add))
-                .ok_or(TopicAccountingError::Arithmetic)
-        };
+        let arithmetic = TopicAccountingError::Arithmetic;
+        let remaining = Self::new(
+            self.bytes.checked_sub(removed.bytes).ok_or(arithmetic)?,
+            self.charges
+                .checked_sub(removed.charges)
+                .ok_or(arithmetic)?,
+        )?;
         Self::new(
-            replace(self.bytes, removed.bytes, added.bytes)?,
-            replace(self.charges, removed.charges, added.charges)?,
+            remaining.bytes.checked_add(added.bytes).ok_or(arithmetic)?,
+            remaining
+                .charges
+                .checked_add(added.charges)
+                .ok_or(arithmetic)?,
         )
     }
 
@@ -252,6 +256,7 @@ impl TopicCharge {
     pub fn decode(
         owner: &TopicOwner,
         id: &ChargeId,
+        expected_child_generation: Option<NonZeroU64>,
         input: &[u8],
     ) -> Result<Self, TopicAccountingError> {
         let [generation, child_generation, bytes] =
@@ -260,6 +265,9 @@ impl TopicCharge {
         let bytes = NonZeroU64::new(bytes).ok_or(TopicAccountingError::CorruptRecord)?;
         let charge = Self::new(bytes, NonZeroU64::new(child_generation));
         charge.check_location(id)?;
+        if charge.child_generation != expected_child_generation {
+            return Err(TopicAccountingError::WrongGeneration);
+        }
         Ok(charge)
     }
 

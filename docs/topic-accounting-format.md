@@ -8,10 +8,11 @@ usage. It neither reserves future space nor admits public finite topics.
 ## Ownership and keys
 
 The topic generation is recorded in each value and verified against the
-selected owner. Copies in a subscription or its exact dead-letter shadow
-also carry the subscription generation; a scheduled placeholder has no
-child generation. The record types do not authorize lookup or mutation of
-a live topic or child. An owner must validate those catalog relationships.
+selected owner. For a subscription copy or its exact dead-letter shadow,
+the decoder also verifies the caller's expected subscription generation; a
+scheduled placeholder must have no child generation. The record types do
+not authorize lookup or mutation of a live topic or child. An owner must
+validate those catalog relationships.
 
 - `15 || namespace || 00 || topic || 00` holds aggregate `TopicUsage`.
 - `16 || namespace || 00 || topic || 00 || location || sequence:u64be`
@@ -27,8 +28,8 @@ precedes the topic generation, subscription generation (zero for a
 schedule), and current encoded byte count. The digest covers
 `switchyard topic ledger v1\0`, the exact key, and the preceding value bytes.
 It detects accidental corruption and cross-key substitution. It is not an
-authentication mechanism. Arithmetic uses checked replacement of complete
-before/final contributions, never saturation.
+authentication mechanism. Arithmetic removes complete prior contributions,
+validates the remainder, and adds the final contributions with checked sums.
 
 ## Durable fence
 

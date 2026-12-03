@@ -54,7 +54,10 @@ fn exact_keys_distinguish_same_sequence_at_each_physical_endpoint() {
         let bytes = charge.encode(&owner, &id).unwrap();
         assert_eq!(&bytes[..6], b"SYTC\0\x01");
         assert_eq!(bytes.len(), 62);
-        assert_eq!(TopicCharge::decode(&owner, &id, &bytes), Ok(charge));
+        assert_eq!(
+            TopicCharge::decode(&owner, &id, generation, &bytes),
+            Ok(charge)
+        );
     }
     assert_eq!(owner.usage_key(), b"\x15tenant\0orders\0");
     let usage = TopicUsage::new(1_368, 3).unwrap();
@@ -94,13 +97,22 @@ fn stale_owner_bad_location_and_tampered_rows_are_distinct_refusals() {
         .encode(&original, &copy)
         .unwrap();
     assert_eq!(
-        TopicCharge::decode(&successor, &copy, &bytes),
+        TopicCharge::decode(&successor, &copy, Some(nonzero(5)), &bytes),
         Err(Error::WrongGeneration)
     );
     assert_eq!(
-        TopicCharge::decode(&original, &shadow, &bytes),
+        TopicCharge::decode(&original, &shadow, Some(nonzero(5)), &bytes),
         Err(Error::CorruptRecord)
     );
+    for id in [&copy, &shadow] {
+        let bytes = TopicCharge::new(nonzero(200), Some(nonzero(5)))
+            .encode(&original, id)
+            .unwrap();
+        assert_eq!(
+            TopicCharge::decode(&original, id, Some(nonzero(6)), &bytes),
+            Err(Error::WrongGeneration)
+        );
+    }
     assert_eq!(
         TopicCharge::new(nonzero(200), None).encode(&original, &copy),
         Err(Error::CorruptRecord)
@@ -129,6 +141,13 @@ fn checked_replacement_cannot_fabricate_totals() {
     let bigger = TopicUsage::new(205, 1).unwrap();
     assert_eq!(usage.checked_replace(usage, bigger), Ok(bigger));
     assert_eq!(usage.checked_replace(bigger, usage), Err(Error::Arithmetic));
+    assert_eq!(
+        usage.checked_replace(
+            TopicUsage::new(150, 1).unwrap(),
+            TopicUsage::new(175, 1).unwrap()
+        ),
+        Err(Error::CorruptRecord)
+    );
     assert_eq!(
         TopicUsage::new(u64::MAX, 1)
             .unwrap()
