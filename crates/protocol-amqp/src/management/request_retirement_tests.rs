@@ -2073,6 +2073,14 @@ async fn deferred_reply_handoff(lose_route: bool) {
         .await
         .expect("the original V15 lock and original-grant abandon both committed");
     }
+    let amqp::Performative::Disposition(acknowledgement) = wire.control(1).await else {
+        panic!("the original AMQP request was acknowledged");
+    };
+    assert_eq!(acknowledgement.first, 1);
+    assert_eq!(
+        acknowledgement.state,
+        Some(amqp::DeliveryState::Accepted(amqp::Accepted))
+    );
     wire.detach().await;
     timeout(WAIT, serving.as_mut()).await.unwrap().unwrap();
     drop(serving);

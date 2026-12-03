@@ -155,8 +155,9 @@ struct RequestResponseDelivery {
     /// A protocol-local deadline. Domain timestamps may come from a replay or
     /// test clock, so they are never compared with this process's wall clock.
     expires_at: Instant,
-    /// Session-owned tokens follow the original grant's lifetime. Settlement
-    /// checks that grant at the broker, so renewal need not visit this map.
+    /// One retained horizon per original session grant. A replaced grant's
+    /// metadata can still reach the broker for its exact stale-hold refusal;
+    /// it cannot change that grant's authority or the replacement's horizon.
     session_registration: Option<Arc<StdMutex<SessionTokenHorizon>>>,
 }
 
