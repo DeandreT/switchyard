@@ -52,8 +52,8 @@ pub use self::admin_catalog::{
 };
 pub(crate) use self::incarnations::{decode_catalog_head, decode_catalog_owner};
 pub use self::peek::{MAX_PEEK_BATCH, MAX_PEEK_SCAN};
-pub use self::retirement::MAX_RETIREMENT_KEYS;
 pub(crate) use self::retirement::is_retirement_path;
+pub use self::retirement::{MAX_RETIREMENT_KEYS, RetirementCursor};
 pub use self::transaction::{
     MAX_TRANSACTION_OPERATIONS, MAX_TRANSACTION_SEND_BYTES, QueueTransaction, TransactionError,
     TransactionOperation,

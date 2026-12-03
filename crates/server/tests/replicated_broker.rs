@@ -16,10 +16,13 @@ use cluster::consensus::{
     },
 };
 use domain::{
-    AdminCatalogKind, CommandKind, CommandOutcome, EntityPath, NamespaceName, ReceiveMode,
-    SequenceNumber, Timestamp,
+    AdminCatalogKind, CommandKind, CommandOutcome, EntityBindingKind, EntityPath, NamespaceName,
+    ReceiveMode, SequenceNumber, Timestamp,
 };
-use server::{AdminService, Broker, Clock, ManualClock, ProposeError, SubmitError, TimerWorker};
+use server::{
+    AdminService, Broker, Clock, ManualClock, ProposeError, RetirementError, SubmitError,
+    TimerWorker,
+};
 use storage::ConsensusFjallStore;
 use tokio::{runtime::Handle, task::JoinSet, time::timeout};
 
@@ -130,6 +133,21 @@ async fn cloned_consumers_use_only_the_quorum_owner() {
         .bind_entity(namespace.clone(), queue.clone())
         .await
         .unwrap();
+    assert_eq!(
+        sender
+            .admin_retire(EntityBindingKind::Queue, binding.clone())
+            .await,
+        Err(RetirementError::Unsupported),
+    );
+    assert!(matches!(
+        sender
+            .submit_bound(binding.clone(), CommandKind::BeginEntityRetirement)
+            .await,
+        Err(SubmitError::Propose(ProposeError::Primary(
+            PrimaryError::InvalidCommand(_),
+        ))),
+    ));
+    assert_eq!(admin.get(get()).await.unwrap(), definition);
     assert_eq!(
         sender
             .submit_bound(

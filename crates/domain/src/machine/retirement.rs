@@ -29,6 +29,18 @@ pub(crate) fn is_retirement_path(path: &EntityPath) -> bool {
     queue_owner(path).is_ok_and(|(_, _, shadow)| !shadow)
 }
 
+/// An exclusive bookmark in the persisted retirement job index.
+#[derive(Debug)]
+pub struct RetirementCursor(Vec<u8>);
+
+impl RetirementCursor {
+    pub fn owner(&self) -> Result<EntityPath, BrokerError> {
+        keys::retirement_key_parts(&self.0)
+            .map(|(_, owner)| owner)
+            .ok_or(BrokerError::EntityMetadataCorrupt)
+    }
+}
+
 /// Tag 14, V1. Only a topic job owns children, in membership key order.
 #[derive(Deserialize, Serialize)]
 struct Job {
@@ -44,6 +56,63 @@ struct Child {
 }
 
 impl<S: StateStore> StateMachine<S> {
+    /// Reads at most one pending job key in this namespace. The cursor can
+    /// advance past a corrupt job without losing the durable row or blocking
+    /// the other owners; each continuation still validates its job and head.
+    pub fn next_retirement(
+        &self,
+        namespace: &NamespaceName,
+        after: Option<&RetirementCursor>,
+    ) -> Result<Option<RetirementCursor>, BrokerError> {
+        let mut prefix = vec![keys::TAG_ENTITY_RETIREMENT];
+        prefix.extend_from_slice(namespace.as_str().as_bytes());
+        prefix.push(0);
+        let start = if let Some(after) = after {
+            if !after.0.starts_with(&prefix) {
+                return Err(BrokerError::InvalidEntityBinding);
+            }
+            let mut start = after.0.clone();
+            start.push(0);
+            start
+        } else {
+            prefix.clone()
+        };
+        Ok(self
+            .store
+            .scan_from(&prefix, &start, 1)?
+            .into_iter()
+            .next()
+            .map(|(key, _)| RetirementCursor(key)))
+    }
+
+    /// Proves cleanup for the exact hidden incarnation without observing Clock.
+    /// A live/recreated owner is stale; an absent job alone is not completion.
+    pub fn retirement_complete(&self, binding: &EntityBinding) -> Result<bool, BrokerError> {
+        let namespace = binding.namespace();
+        let owner = binding.owner();
+        let generation = binding.generation();
+        if binding.target() != owner {
+            return Err(BrokerError::InvalidEntityBinding);
+        }
+        let Some(head) = self.owner_head(namespace, owner)? else {
+            return Err(BrokerError::StaleEntityBinding);
+        };
+        if !head.retired || head.generation != generation {
+            return Err(BrokerError::StaleEntityBinding);
+        }
+        if head.kind != binding.kind().into() {
+            return Err(BrokerError::EntityMetadataCorrupt);
+        }
+        self.hidden_head(namespace, owner, generation)?;
+        if self.retirement_job(namespace, owner)?.is_some()
+            || self.parent_owns_retirement(namespace, owner, head)?
+        {
+            return Ok(false);
+        }
+        self.require_retirement_empty(namespace, owner, head.kind)?;
+        Ok(true)
+    }
+
     /// Recovers the generation of an exact in-progress job, without Clock.
     /// The state machine's usual external writer exclusion applies.
     pub fn retirement_generation(
@@ -255,17 +324,29 @@ impl<S: StateStore> StateMachine<S> {
         if !head.retired || head.generation != generation {
             return Ok(());
         }
-        if head.kind == Kind::Subscription {
-            let (topic, name) = parent_and_name(owner)?;
-            if let Some((job, Kind::Topic)) = self.retirement_job(namespace, &topic)?
-                && let Ok(index) = job.children.binary_search_by(|child| child.name.cmp(&name))
-                && job.children[index].generation == generation
-            {
-                // The parent job, rather than a missing direct job, owns these rows.
-                return Ok(());
-            }
+        if self.parent_owns_retirement(namespace, owner, head)? {
+            return Ok(());
         }
         self.require_retirement_empty(namespace, owner, head.kind)
+    }
+
+    fn parent_owns_retirement(
+        &self,
+        namespace: &NamespaceName,
+        owner: &EntityPath,
+        head: Record,
+    ) -> Result<bool, BrokerError> {
+        if head.kind != Kind::Subscription {
+            return Ok(false);
+        }
+        let (topic, name) = parent_and_name(owner)?;
+        let Some((job, Kind::Topic)) = self.retirement_job(namespace, &topic)? else {
+            return Ok(false);
+        };
+        Ok(job
+            .children
+            .binary_search_by(|child| child.name.cmp(&name))
+            .is_ok_and(|index| job.children[index].generation == head.generation))
     }
 
     fn retirement_job(

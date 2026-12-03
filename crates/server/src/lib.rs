@@ -29,7 +29,10 @@ use thiserror::Error;
 pub use crate::{
     admin::{AdminError, AdminService},
     admin_listener::{AdminListenerService, AdminRetirement, AdminTlsConfig},
-    broker::{Broker, BrokerHandle, SubmitError},
+    broker::{
+        Broker, BrokerHandle, RetirementError, RetirementReceipt, RetirementStart,
+        RetirementStatus, SubmitError,
+    },
     clock::{Clock, ManualClock, SystemClock},
     proposer::{DEFAULT_MAX_CLOCK_REGRESSION_MILLIS, LocalProposer, ProposeError},
     shutdown::{
