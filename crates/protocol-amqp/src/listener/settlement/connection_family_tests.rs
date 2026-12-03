@@ -162,7 +162,7 @@ async fn actual_connection_family_ready_acceptance_survives_context_and_parent_p
         assert_eq!(custody.acceptance_preparations(), 1);
         assert_eq!(calls.load(Ordering::SeqCst), usize::from(!checkpoint_fault));
         assert!(custody.pending_receipt_id().is_none());
-        let mut ended = Box::pin(custody.accepted_end_observer().unwrap());
+        let mut ended = std::pin::pin!(custody.accepted_end_observer().unwrap());
         custody.record_primary(primary);
         assert!(!notice.is_requested());
         wire.begin_answer(1).await;

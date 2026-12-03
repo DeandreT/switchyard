@@ -232,7 +232,7 @@ impl<B: ConsensusBackend> ConsensusBackend for Observed<B> {
         let fault = if self
             .control
             .skip
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
             .is_ok()
         {
             0

@@ -18,6 +18,142 @@ pub(in crate::server) struct SendingCredit {
     edge: i64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct DrainTarget(i64);
+
+pub(super) struct DrainStep {
+    pub(super) progress: SendingCredit,
+    pub(super) delivery_count: u32,
+    pub(super) remaining: u32,
+}
+
+impl SendingCredit {
+    pub(in crate::server) fn new(initial: u32) -> Self {
+        Self {
+            initial_wire: initial,
+            peer_wire: initial,
+            peer_still_initial: true,
+            count_wire: initial,
+            started: 0,
+            published: 0,
+            edge: 0,
+        }
+    }
+
+    fn validate(&self, reservations: usize) -> Result<(), &'static str> {
+        let reserved =
+            u64::try_from(reservations).map_err(|_| "unrepresentable reservation count")?;
+        if self
+            .started
+            .checked_add(reserved)
+            .is_none_or(|sum| sum > MAX_SPAN)
+            || self.published > self.started
+            || !(-(MAX_SPAN as i64)..=MAX_SPAN as i64).contains(&self.edge)
+            || self.count_wire != self.peer_wire.wrapping_add(self.started as u32)
+            || (self.peer_still_initial && self.peer_wire != self.initial_wire)
+        {
+            return Err("invalid bounded sending-credit state");
+        }
+        Ok(())
+    }
+
+    /// Propose all link changes before mutating the actor or its drain state.
+    pub(super) fn update(
+        &self,
+        delivery_count: Option<u32>,
+        credit: Option<u32>,
+        reservations: usize,
+    ) -> Result<Self, &'static str> {
+        self.validate(reservations)?;
+        let peer_wire = match delivery_count {
+            Some(count) => count,
+            None if self.peer_still_initial => self.initial_wire,
+            None => return Err("omitted delivery count would roll back confirmed progress"),
+        };
+        let delta = u64::from(peer_wire.wrapping_sub(self.peer_wire));
+        if delta > self.published {
+            return Err("receiver delivery count is outside published sender progress");
+        }
+        let mut next = *self;
+        next.peer_wire = peer_wire;
+        next.peer_still_initial &= delta == 0;
+        next.started -= delta;
+        next.published -= delta;
+        next.edge = match credit {
+            Some(credit) => i64::from(credit),
+            None => self
+                .edge
+                .checked_sub(delta as i64)
+                .ok_or("unrepresentable credit edge")?,
+        };
+        next.validate(reservations)?;
+        Ok(next)
+    }
+
+    pub(super) fn count(&self) -> u32 {
+        self.count_wire
+    }
+
+    pub(super) fn available(&self) -> u32 {
+        let remaining = self.edge - self.started as i64;
+        if remaining > 0 { remaining as u32 } else { 0 }
+    }
+
+    pub(super) fn can_reserve(&self, reservations: usize) -> bool {
+        u64::try_from(reservations).is_ok_and(|reserved| u64::from(self.available()) > reserved)
+    }
+
+    /// Caller checks ordinary admission or consumes an existing valid guard.
+    pub(super) fn start_delivery(&mut self, reservations_after: usize) -> Result<(), &'static str> {
+        let mut next = *self;
+        next.started = next
+            .started
+            .checked_add(1)
+            .ok_or("unrepresentable sender progress")?;
+        next.count_wire = next.count_wire.wrapping_add(1);
+        next.validate(reservations_after)?;
+        *self = next;
+        Ok(())
+    }
+
+    pub(super) fn first_transfer_written(&mut self) {
+        self.published = self.started;
+    }
+
+    pub(super) fn drain_target(&self) -> DrainTarget {
+        DrainTarget(self.edge)
+    }
+
+    pub(super) fn unused(&self, target: DrainTarget) -> u32 {
+        let remaining = target.0 - self.started as i64;
+        if remaining > 0 { remaining as u32 } else { 0 }
+    }
+
+    /// A proposed, observable RFC-1982 step. Commit only after its Flow write.
+    /// Up to three such steps return a full uint of unused permission.
+    pub(super) fn drain_step(&self, target: DrainTarget) -> Result<DrainStep, &'static str> {
+        self.validate(0)?;
+        if target != self.drain_target() || self.published != self.started {
+            return Err("drain target or publication frontier is not current");
+        }
+        let unused = self.unused(target);
+        let advance = unused.min(MAX_SERIAL_STEP);
+        let mut next = *self;
+        next.started = next
+            .started
+            .checked_add(u64::from(advance))
+            .ok_or("unrepresentable drain progress")?;
+        next.published = next.started;
+        next.count_wire = next.count_wire.wrapping_add(advance);
+        next.validate(0)?;
+        Ok(DrainStep {
+            progress: next,
+            delivery_count: next.count_wire,
+            remaining: unused - advance,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,141 +336,5 @@ mod tests {
         let step = revoked.drain_step(revoked.drain_target()).unwrap();
         assert_eq!((step.delivery_count, step.remaining), (0, 0));
         assert_eq!(step.progress.edge, 0);
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct DrainTarget(i64);
-
-pub(super) struct DrainStep {
-    pub(super) progress: SendingCredit,
-    pub(super) delivery_count: u32,
-    pub(super) remaining: u32,
-}
-
-impl SendingCredit {
-    pub(in crate::server) fn new(initial: u32) -> Self {
-        Self {
-            initial_wire: initial,
-            peer_wire: initial,
-            peer_still_initial: true,
-            count_wire: initial,
-            started: 0,
-            published: 0,
-            edge: 0,
-        }
-    }
-
-    fn validate(&self, reservations: usize) -> Result<(), &'static str> {
-        let reserved =
-            u64::try_from(reservations).map_err(|_| "unrepresentable reservation count")?;
-        if self
-            .started
-            .checked_add(reserved)
-            .is_none_or(|sum| sum > MAX_SPAN)
-            || self.published > self.started
-            || !(-(MAX_SPAN as i64)..=MAX_SPAN as i64).contains(&self.edge)
-            || self.count_wire != self.peer_wire.wrapping_add(self.started as u32)
-            || (self.peer_still_initial && self.peer_wire != self.initial_wire)
-        {
-            return Err("invalid bounded sending-credit state");
-        }
-        Ok(())
-    }
-
-    /// Propose all link changes before mutating the actor or its drain state.
-    pub(super) fn update(
-        &self,
-        delivery_count: Option<u32>,
-        credit: Option<u32>,
-        reservations: usize,
-    ) -> Result<Self, &'static str> {
-        self.validate(reservations)?;
-        let peer_wire = match delivery_count {
-            Some(count) => count,
-            None if self.peer_still_initial => self.initial_wire,
-            None => return Err("omitted delivery count would roll back confirmed progress"),
-        };
-        let delta = u64::from(peer_wire.wrapping_sub(self.peer_wire));
-        if delta > self.published {
-            return Err("receiver delivery count is outside published sender progress");
-        }
-        let mut next = *self;
-        next.peer_wire = peer_wire;
-        next.peer_still_initial &= delta == 0;
-        next.started -= delta;
-        next.published -= delta;
-        next.edge = match credit {
-            Some(credit) => i64::from(credit),
-            None => self
-                .edge
-                .checked_sub(delta as i64)
-                .ok_or("unrepresentable credit edge")?,
-        };
-        next.validate(reservations)?;
-        Ok(next)
-    }
-
-    pub(super) fn count(&self) -> u32 {
-        self.count_wire
-    }
-
-    pub(super) fn available(&self) -> u32 {
-        let remaining = self.edge - self.started as i64;
-        if remaining > 0 { remaining as u32 } else { 0 }
-    }
-
-    pub(super) fn can_reserve(&self, reservations: usize) -> bool {
-        u64::try_from(reservations).is_ok_and(|reserved| u64::from(self.available()) > reserved)
-    }
-
-    /// Caller checks ordinary admission or consumes an existing valid guard.
-    pub(super) fn start_delivery(&mut self, reservations_after: usize) -> Result<(), &'static str> {
-        let mut next = *self;
-        next.started = next
-            .started
-            .checked_add(1)
-            .ok_or("unrepresentable sender progress")?;
-        next.count_wire = next.count_wire.wrapping_add(1);
-        next.validate(reservations_after)?;
-        *self = next;
-        Ok(())
-    }
-
-    pub(super) fn first_transfer_written(&mut self) {
-        self.published = self.started;
-    }
-
-    pub(super) fn drain_target(&self) -> DrainTarget {
-        DrainTarget(self.edge)
-    }
-
-    pub(super) fn unused(&self, target: DrainTarget) -> u32 {
-        let remaining = target.0 - self.started as i64;
-        if remaining > 0 { remaining as u32 } else { 0 }
-    }
-
-    /// A proposed, observable RFC-1982 step. Commit only after its Flow write.
-    /// Up to three such steps return a full uint of unused permission.
-    pub(super) fn drain_step(&self, target: DrainTarget) -> Result<DrainStep, &'static str> {
-        self.validate(0)?;
-        if target != self.drain_target() || self.published != self.started {
-            return Err("drain target or publication frontier is not current");
-        }
-        let unused = self.unused(target);
-        let advance = unused.min(MAX_SERIAL_STEP);
-        let mut next = *self;
-        next.started = next
-            .started
-            .checked_add(u64::from(advance))
-            .ok_or("unrepresentable drain progress")?;
-        next.published = next.started;
-        next.count_wire = next.count_wire.wrapping_add(advance);
-        next.validate(0)?;
-        Ok(DrainStep {
-            progress: next,
-            delivery_count: next.count_wire,
-            remaining: unused - advance,
-        })
     }
 }

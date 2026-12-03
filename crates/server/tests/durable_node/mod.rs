@@ -221,77 +221,6 @@ impl Drop for DurableNode {
     }
 }
 
-#[cfg(test)]
-mod custody_tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-
-    use super::*;
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn canceled_reopen_keeps_the_original_listener_join_before_store_open() -> TestResult {
-        let mut node = DurableNode::create(Vec::new()).await?;
-        let (release, gate) = tokio::sync::oneshot::channel();
-        let running = node.running.as_mut().expect("running");
-        let original = running.listener.take().expect("original listener");
-        // This retained wrapper cannot publish completion before its original
-        // listener has actually joined, even after the reopen waiter is canceled.
-        running.listener = Some(tokio::spawn(async move {
-            let result = original.await.map_err(|error| error.to_string())?;
-            let _ = gate.await;
-            result
-        }));
-        let inspected = Arc::new(AtomicBool::new(false));
-        {
-            let inspected = inspected.clone();
-            let reopen = node.reopen(move |_| {
-                inspected.store(true, Ordering::SeqCst);
-                Ok(())
-            });
-            tokio::pin!(reopen);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(50), &mut reopen)
-                    .await
-                    .is_err()
-            );
-        }
-        assert!(
-            !inspected.load(Ordering::SeqCst),
-            "unjoined owners cannot authorize reopen"
-        );
-        release
-            .send(())
-            .expect("original waiter retained after cancellation");
-        node.reopen(|_| {
-            inspected.store(true, Ordering::SeqCst);
-            Ok(())
-        })
-        .await?;
-        assert!(inspected.load(Ordering::SeqCst));
-        node.shutdown().await
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn stalled_protocol_header_is_retired_before_reopen() -> TestResult {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let mut node = DurableNode::create(Vec::new()).await?;
-        let address = node.running().address.trim_start_matches("amqp://");
-        let mut peer = tokio::net::TcpStream::connect(address).await?;
-        peer.write_all(b"AMQP\0\x01\0\0").await?;
-        let mut response = [0; 8];
-        tokio::time::timeout(WAIT, peer.read_exact(&mut response)).await??;
-        assert_eq!(&response, b"AMQP\0\x01\0\0");
-        // The response proves the original was accepted. No Open follows, so
-        // the peer cannot complete admission on its own.
-        node.snapshot().await?;
-        drop(peer);
-        node.shutdown().await
-    }
-}
-
 pub fn namespace() -> NamespaceName {
     NamespaceName::new(NAMESPACE).expect("a valid namespace")
 }
@@ -869,4 +798,75 @@ pub fn assert_stored(
         .collect();
     assert_eq!(stored, expected, "{entity_path}/{sequence_number}: overlay");
     Ok(record)
+}
+
+#[cfg(test)]
+mod custody_tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canceled_reopen_keeps_the_original_listener_join_before_store_open() -> TestResult {
+        let mut node = DurableNode::create(Vec::new()).await?;
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let running = node.running.as_mut().expect("running");
+        let original = running.listener.take().expect("original listener");
+        // This retained wrapper cannot publish completion before its original
+        // listener has actually joined, even after the reopen waiter is canceled.
+        running.listener = Some(tokio::spawn(async move {
+            let result = original.await.map_err(|error| error.to_string())?;
+            let _ = gate.await;
+            result
+        }));
+        let inspected = Arc::new(AtomicBool::new(false));
+        {
+            let inspected = inspected.clone();
+            let reopen = node.reopen(move |_| {
+                inspected.store(true, Ordering::SeqCst);
+                Ok(())
+            });
+            tokio::pin!(reopen);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut reopen)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            !inspected.load(Ordering::SeqCst),
+            "unjoined owners cannot authorize reopen"
+        );
+        release
+            .send(())
+            .expect("original waiter retained after cancellation");
+        node.reopen(|_| {
+            inspected.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await?;
+        assert!(inspected.load(Ordering::SeqCst));
+        node.shutdown().await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_protocol_header_is_retired_before_reopen() -> TestResult {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut node = DurableNode::create(Vec::new()).await?;
+        let address = node.running().address.trim_start_matches("amqp://");
+        let mut peer = tokio::net::TcpStream::connect(address).await?;
+        peer.write_all(b"AMQP\0\x01\0\0").await?;
+        let mut response = [0; 8];
+        tokio::time::timeout(WAIT, peer.read_exact(&mut response)).await??;
+        assert_eq!(&response, b"AMQP\0\x01\0\0");
+        // The response proves the original was accepted. No Open follows, so
+        // the peer cannot complete admission on its own.
+        node.snapshot().await?;
+        drop(peer);
+        node.shutdown().await
+    }
 }

@@ -13,7 +13,7 @@ async fn actual_control_processed_end_and_reuse_keep_original_admission_identity
                 acceptance_frames(&mut wire, role).await;
                 assert!(matches!(custody.acceptance_result(), Some(Ok(_))));
             }
-            let mut original_end = Box::pin(environment.session.on_end_owned());
+            let mut original_end = std::pin::pin!(environment.session.on_end_owned());
             wire.writes.arm(false);
             peer_end(&mut wire).await;
             timeout(WAIT, wire.writes.reached()).await.unwrap();
@@ -80,13 +80,13 @@ async fn actual_control_route_lock_keeps_one_original_across_cancelled_finish() 
         let held = route_lock(role, &environment).await;
         assert!(begin_route(&mut custody, role, &environment));
         for _ in 0..2 {
-            let mut observer = Box::pin(custody.observe_route());
+            let mut observer = std::pin::pin!(custody.observe_route());
             pending_once(observer.as_mut()).await;
         }
         custody.retire();
         custody.set_primary(Ok(Ok(())));
         for _ in 0..2 {
-            let mut finish = Box::pin(custody.finish());
+            let mut finish = std::pin::pin!(custody.finish());
             pending_once(finish.as_mut()).await;
         }
         assert!(custody.route_result().is_none());
@@ -149,7 +149,7 @@ async fn actual_control_ready_fault_keeps_endpoint_and_route_before_adoption() {
             }
             let (mut wire, environment, attach, _baseline) = fixture(role).await;
             let fault = AdmissionFault::new(point);
-            let mut serving = Box::pin(
+            let mut serving = std::pin::pin!(
                 ADMISSION_FAULT.scope(
                     Arc::clone(&fault),
                     AssertUnwindSafe(serve_control_attachment(environment.context(), attach))
@@ -224,7 +224,7 @@ async fn actual_control_conditional_cleanup_preserves_same_address_replacement()
         let primary: Arc<str> = Arc::from("retained primary before conditional route cleanup");
         custody.set_primary(Err(Box::new(Arc::clone(&primary))));
         for _ in 0..2 {
-            let mut finish = Box::pin(custody.finish());
+            let mut finish = std::pin::pin!(custody.finish());
             pending_once(finish.as_mut()).await;
         }
         probe.check(custody.route_result().unwrap(), true);
@@ -258,19 +258,19 @@ enum PoisonPhase {
 async fn start_poison(custody: &mut ControlAttachmentCustody<'_>, phase: PoisonPhase) {
     match phase {
         PoisonPhase::Acceptance => {
-            let mut observer = Box::pin(custody.observe_acceptance());
+            let mut observer = std::pin::pin!(custody.observe_acceptance());
             pending_once(observer.as_mut()).await;
         }
         PoisonPhase::Route => {
-            let mut observer = Box::pin(custody.observe_route());
+            let mut observer = std::pin::pin!(custody.observe_route());
             pending_once(observer.as_mut()).await;
         }
         PoisonPhase::Refusal => {
-            let mut observer = Box::pin(custody.observe_refusal());
+            let mut observer = std::pin::pin!(custody.observe_refusal());
             pending_once(observer.as_mut()).await;
         }
         PoisonPhase::Unregister => {
-            let mut observer = Box::pin(custody.observe_unregister());
+            let mut observer = std::pin::pin!(custody.observe_unregister());
             pending_once(observer.as_mut()).await;
         }
     }
@@ -335,7 +335,7 @@ async fn qualified_control_cached_or_poisoned_phases_survive_cancelled_finish() 
                     },
                     &pending_polls,
                 ));
-                let mut observer = Box::pin(custody.observe_route());
+                let mut observer = std::pin::pin!(custody.observe_route());
                 pending_once(observer.as_mut()).await;
             } else if matches!(phase, PoisonPhase::Route) {
                 custody.seed_refusal(witness(
@@ -345,7 +345,7 @@ async fn qualified_control_cached_or_poisoned_phases_survive_cancelled_finish() 
                     },
                     &pending_polls,
                 ));
-                let mut observer = Box::pin(custody.observe_refusal());
+                let mut observer = std::pin::pin!(custody.observe_refusal());
                 pending_once(observer.as_mut()).await;
             } else if matches!(phase, PoisonPhase::Refusal) {
                 custody.seed_unregister(witness(
@@ -354,12 +354,12 @@ async fn qualified_control_cached_or_poisoned_phases_survive_cancelled_finish() 
                     },
                     &pending_polls,
                 ));
-                let mut observer = Box::pin(custody.observe_unregister());
+                let mut observer = std::pin::pin!(custody.observe_unregister());
                 pending_once(observer.as_mut()).await;
             } else {
                 // Last-phase poison has no later production phase; cancellation precedes it.
                 for _ in 0..2 {
-                    let mut finish = Box::pin(custody.finish());
+                    let mut finish = std::pin::pin!(custody.finish());
                     pending_once(finish.as_mut()).await;
                 }
                 drop(pending_rx);
@@ -374,7 +374,7 @@ async fn qualified_control_cached_or_poisoned_phases_survive_cancelled_finish() 
             poison_tx.send(()).unwrap();
             if !matches!(phase, PoisonPhase::Unregister) {
                 for _ in 0..2 {
-                    let mut finish = Box::pin(custody.finish());
+                    let mut finish = std::pin::pin!(custody.finish());
                     pending_once(finish.as_mut()).await;
                 }
                 assert!(Arc::ptr_eq(
@@ -425,12 +425,12 @@ async fn qualified_control_cached_or_poisoned_phases_survive_cancelled_finish() 
         let held = route_lock(role, &environment).await;
         assert!(begin_route(&mut custody, role, &environment));
         {
-            let mut observer = Box::pin(custody.observe_route());
+            let mut observer = std::pin::pin!(custody.observe_route());
             pending_once(observer.as_mut()).await;
         }
         custody.set_primary(Ok(Ok(())));
         for _ in 0..2 {
-            let mut finish = Box::pin(custody.finish());
+            let mut finish = std::pin::pin!(custody.finish());
             pending_once(finish.as_mut()).await;
         }
         let Some(Err(EngineError::InvalidState(cached))) = custody.acceptance_result() else {
@@ -562,7 +562,7 @@ async fn actual_control_refusal_and_retired_unstarted_work_preserve_existing_pol
             None
         )));
         {
-            let mut observer = Box::pin(custody.observe_refusal());
+            let mut observer = std::pin::pin!(custody.observe_refusal());
             pending_once(observer.as_mut()).await;
         }
         timeout(WAIT, wire.writes.reached()).await.unwrap();

@@ -252,7 +252,7 @@ async fn owned_receiver_waiter_survives_borrowed_observer_cancel_and_actual_term
     for terminal in 0..3 {
         let mut wire = Wire::new().await;
         let mut receiver = wire.receiver.take().unwrap();
-        let mut detached = Box::pin(receiver.on_detach_owned());
+        let mut detached = std::pin::pin!(receiver.on_detach_owned());
         let mut observer = Box::pin(detached.as_mut());
         pending_once(observer.as_mut()).await;
         drop(observer);
@@ -281,7 +281,7 @@ async fn owned_receiver_waiter_and_stale_close_cannot_retire_same_handle_replace
     wire.detach().await;
     timeout(WAIT, old_detached).await.unwrap();
     let mut replacement = wire.attach().await;
-    let mut replacement_detached = Box::pin(replacement.on_detach_owned());
+    let mut replacement_detached = std::pin::pin!(replacement.on_detach_owned());
     old.close().await.unwrap();
     drop(old);
     wire.fifo().await;
@@ -304,7 +304,7 @@ async fn owned_receiver_waiter_and_stale_close_cannot_retire_same_handle_replace
 async fn owned_receiver_waiter_outlives_endpoint_without_treating_drop_as_detach() {
     let mut wire = Wire::new().await;
     let receiver = wire.receiver.take().unwrap();
-    let mut detached = Box::pin(receiver.on_detach_owned());
+    let mut detached = std::pin::pin!(receiver.on_detach_owned());
     drop(receiver);
     wire.fifo().await;
     pending_once(detached.as_mut()).await;
@@ -447,7 +447,7 @@ async fn owned_sender_waiter_survives_cancelled_observer_beside_original_native_
 #[tokio::test(flavor = "current_thread")]
 async fn owned_sender_waiter_and_stale_close_cannot_retire_same_handle_replacement() {
     let (mut wire, old) = Wire::sender_wire().await;
-    let mut old_watch = Box::pin(old.on_detach_owned());
+    let mut old_watch = std::pin::pin!(old.on_detach_owned());
     pending_once(old_watch.as_mut()).await;
     wire.detach().await;
     timeout(WAIT, old_watch.as_mut()).await.unwrap();
@@ -497,7 +497,7 @@ async fn owned_sender_waiter_and_stale_close_cannot_retire_same_handle_replaceme
 #[tokio::test(flavor = "current_thread")]
 async fn owned_sender_waiter_outlives_endpoint_without_treating_drop_as_detach() {
     let (mut wire, sender) = Wire::sender_wire().await;
-    let mut watch = Box::pin(sender.on_detach_owned());
+    let mut watch = std::pin::pin!(sender.on_detach_owned());
     pending_once(watch.as_mut()).await;
     drop(sender);
     wire.fifo().await;
