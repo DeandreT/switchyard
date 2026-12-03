@@ -247,12 +247,17 @@ flowchart TD
     Edge --> Router[Placement router]
     Metadata[Metadata Raft group] --> Router
     Router --> Leader[Data-group leader]
-    Leader --> Log[Raft proposal]
+    Leader --> Admission{Write admitted?}
+    Admission -->|Known pre-admission refusal| Refuse[Retryable unavailability]
+    Admission -->|Admitted| Log[Raft proposal]
     Log --> Voters[Three voters: fsync replayable entry]
     Voters --> Quorum{Quorum durable?}
     Quorum -->|Yes| Apply[Deterministic atomic apply]
-    Apply --> Ack[Leader returns outcome]
-    Quorum -->|No| Refuse[Unavailable: refuse mutation]
+    Apply --> Result[Leader produces matching result]
+    Result --> Receipt{Client receives matching result?}
+    Receipt -->|Yes| Known[Known outcome]
+    Receipt -->|No| Unknown[Unknown outcome]
+    Quorum -->|Not confirmed for this request| Unknown
 ```
 
 ### Placement And Durability
@@ -267,8 +272,15 @@ flowchart TD
 - Edge connections and AMQP link state remain local; messages, locks, sessions,
   and settlements become replicated state.
 - Acknowledgement requires a quorum-fsynced replayable entry plus leader apply.
-  Without quorum, mutations, lock-acquiring receives, and consistent management
-  reads refuse with retryable availability errors.
+  Quorum loss is a retryable write refusal only when the request is known not
+  to have been admitted. If it may have entered the write path and the client
+  has no matching result, treat the outcome as unknown and do not automatically
+  resubmit. This includes lock-acquiring receives and operations that look like
+  reads but run as commands. The original may have committed or applied; the
+  leader producing a matching result does not mean the client received it.
+  Read-only queries such as native administration Get/List can refuse with
+  retryable unavailability when they cannot confirm quorum authority. See
+  [primary mutation and read authority](docs/consensus-primary.md#mutation-and-read-authority).
 - Moves require learner snapshot/catch-up, joint-consensus promotion, then
   removal. Applied indexes/snapshots fence log compaction.
 
