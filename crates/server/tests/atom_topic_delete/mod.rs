@@ -494,5 +494,17 @@ async fn pinned_clients_distinguish_topic_hide_and_waiting_on_real_loopback_http
                 .unwrap()
                 .is_some()
         );
+        assert_eq!(
+            machine
+                .admin_subscription(
+                    &namespace(),
+                    &waiting,
+                    &SubscriptionName::new("second").unwrap(),
+                )
+                .unwrap()
+                .unwrap()
+                .config,
+            children()[1].1
+        );
     }
 }

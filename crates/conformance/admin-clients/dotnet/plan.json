@@ -1,0 +1,144 @@
+{
+  "queue-definitions": {
+    "test": "pinned_clients_create_get_and_update_on_real_loopback_https",
+    "env": "SWITCHYARD_ATOM_QUEUE_SDK_ARGS",
+    "observation": "QUEUE",
+    "reopened": "Queue delivery count 17 and unlimited TTL.",
+    "wire": [
+      ["CreateQueueAsync", "PUT start", "/sdk-queue-{pin}", "", 201],
+      ["GetQueueAsync", "GET read", "/sdk-queue-{pin}", "&enrich=False", 200],
+      ["UpdateQueueAsync", "PUT replace", "/sdk-queue-{pin}", "", 200],
+      ["GetQueueAsync", "GET read", "/sdk-queue-{pin}", "&enrich=False", 200],
+      ["CreateQueueAsync (duplicate)", "PUT start", "/sdk-queue-{pin}", "", 409],
+      ["GetQueueRuntimePropertiesAsync", "GET read", "/sdk-queue-{pin}", "&enrich=True", 400],
+      ["GetQueuesAsync (stock)", "GET read", "/$resources/queues", "&enrich=False&$skip=0&$top=100", 400],
+      ["GetQueuesRuntimePropertiesAsync (stock)", "GET read", "/$resources/queues", "&enrich=False&$skip=0&$top=100", 400]
+    ]
+  },
+  "topic-definitions": {
+    "test": "pinned_topic_clients_propagate_child_size_on_real_loopback_https",
+    "env": "SWITCHYARD_ATOM_TOPIC_SDK_ARGS",
+    "observation": "TOPIC",
+    "reopened": "Topic updates, child and shadow size propagation, and unchanged child settings.",
+    "wire": [
+      ["CreateTopicAsync", "PUT start", "/sdk-topic-{pin}", "", 201],
+      ["GetTopicAsync", "GET read", "/sdk-topic-{pin}", "&enrich=False", 200],
+      ["UpdateTopicAsync", "PUT replace", "/sdk-topic-{pin}", "", 200],
+      ["GetTopicAsync", "GET read", "/sdk-topic-{pin}", "&enrich=False", 200],
+      ["GetTopicAsync", "GET read", "/sdk-propagation-{pin}", "&enrich=False", 200],
+      ["UpdateTopicAsync (ordering)", "PUT replace", "/sdk-propagation-{pin}", "", 400],
+      ["GetTopicAsync (unchanged)", "GET read", "/sdk-propagation-{pin}", "&enrich=False", 200],
+      ["UpdateTopicAsync (propagate size)", "PUT replace", "/sdk-propagation-{pin}", "", 200],
+      ["GetSubscriptionAsync", "GET read", "/sdk-propagation-{pin}/subscriptions/first", "&enrich=False", 200],
+      ["GetTopicRuntimePropertiesAsync", "GET read", "/sdk-topic-{pin}", "&enrich=True", 400]
+    ]
+  },
+  "subscription-definitions": {
+    "test": "subscription_definitions::pinned_subscription_clients_create_get_and_update_on_real_loopback_https",
+    "env": "SWITCHYARD_ATOM_SUBSCRIPTION_SDK_ARGS",
+    "observation": "SUBSCRIPTION",
+    "reopened": "Subscription, backing and shadow settings plus unchanged parent and siblings.",
+    "wire": [
+      ["CreateSubscriptionAsync (custom default)", "PUT start", "/sdk-subscriptions-{pin}/subscriptions/selected", "", 400],
+      ["CreateSubscriptionAsync", "PUT start", "/sdk-subscriptions-{pin}/subscriptions/selected", "", 201],
+      ["GetSubscriptionAsync", "GET read", "/sdk-subscriptions-{pin}/subscriptions/selected", "&enrich=False", 200],
+      ["UpdateSubscriptionAsync (change session mode)", "PUT replace", "/sdk-subscriptions-{pin}/subscriptions/selected", "", 400],
+      ["GetSubscriptionAsync (unchanged)", "GET read", "/sdk-subscriptions-{pin}/subscriptions/selected", "&enrich=False", 200],
+      ["UpdateSubscriptionAsync", "PUT replace", "/sdk-subscriptions-{pin}/subscriptions/selected", "", 200],
+      ["GetSubscriptionAsync", "GET read", "/sdk-subscriptions-{pin}/subscriptions/selected", "&enrich=False", 200],
+      ["GetSubscriptionRuntimePropertiesAsync", "GET read", "/sdk-subscriptions-{pin}/subscriptions/selected", "&enrich=True", 400],
+      ["GetSubscriptionsAsync (stock)", "GET read", "/sdk-subscriptions-{pin}/subscriptions", "&enrich=False&$skip=0&$top=100", 400],
+      ["GetSubscriptionsRuntimePropertiesAsync (stock)", "GET read", "/sdk-subscriptions-{pin}/subscriptions", "&enrich=False&$skip=0&$top=100", 400]
+    ]
+  },
+  "topic-delete": {
+    "test": "topic_delete::pinned_clients_distinguish_topic_hide_and_waiting_on_real_loopback_https",
+    "env": "SWITCHYARD_ATOM_TOPIC_DELETE_SDK_ARGS",
+    "observation": "TOPIC_DELETE",
+    "reopened": "Deleted topic and queue absent; conflicting topic and live sibling still visible.",
+    "values": {"hidden_status": 200, "waiting_status": 409, "retry_policy": "default", "waiting_delete_attempts": 1, "topic_and_sibling_visible": true, "queue_hidden_status": 200},
+    "wire": [
+      ["DeleteTopicAsync", "DELETE empty", "/sdk-delete-empty-{pin}", "", 200],
+      ["GetTopicAsync", "GET read", "/sdk-delete-empty-{pin}", "&enrich=False", 404],
+      ["DeleteTopicAsync (pending child cleanup)", "DELETE empty", "/sdk-delete-waiting-{pin}", "", 409],
+      ["GetTopicAsync", "GET read", "/sdk-delete-waiting-{pin}", "&enrich=False", 200],
+      ["GetSubscriptionAsync", "GET read", "/sdk-delete-waiting-{pin}/subscriptions/second", "&enrich=False", 200],
+      ["DeleteQueueAsync", "DELETE empty", "/sdk-delete-queue-{pin}", "", 200],
+      ["GetQueueAsync", "GET read", "/sdk-delete-queue-{pin}", "&enrich=False", 404]
+    ]
+  },
+  "subscription-delete": {
+    "test": "subscription_delete::pinned_clients_delete_subscription_over_real_loopback_https",
+    "env": "SWITCHYARD_ATOM_SUBSCRIPTION_SDK_ARGS",
+    "observation": "SUBSCRIPTION_DELETE",
+    "reopened": "Deleted subscription absent; parent and sibling ready/dead-letter records retained.",
+    "values": {"hidden_status": 200},
+    "wire": [
+      ["GetSubscriptionAsync", "GET read", "/sdk-sub-delete-{pin}/subscriptions/workers", "&enrich=False", 200],
+      ["DeleteSubscriptionAsync", "DELETE empty", "/sdk-sub-delete-{pin}/subscriptions/workers", "", 200],
+      ["GetSubscriptionAsync", "GET read", "/sdk-sub-delete-{pin}/subscriptions/workers", "&enrich=False", 404],
+      ["DeleteSubscriptionAsync (again)", "DELETE empty", "/sdk-sub-delete-{pin}/subscriptions/workers", "", 404],
+      ["GetSubscriptionAsync", "GET read", "/sdk-sub-delete-{pin}/subscriptions/workers-extra", "&enrich=False", 200],
+      ["GetTopicAsync", "GET read", "/sdk-sub-delete-{pin}", "&enrich=False", 200]
+    ]
+  },
+  "rule-reads": {
+    "test": "rule_reads::pinned_clients_get_and_page_stored_rules_over_real_loopback_https",
+    "env": "SWITCHYARD_ATOM_RULE_READ_SDK_ARGS",
+    "observation": "RULE_READ",
+    "reopened": "Full pre-read Fjall snapshot unchanged.",
+    "values": {"page_sizes": [100, 1], "continuations": ["100", null], "correlation_message_id": " \t", "correlation_space_value": " \t"},
+    "wire": [
+      ["GetRuleAsync", "GET read", "/orders/subscriptions/workers/rules/$default", "&enrich=False", 200],
+      ["GetRuleAsync", "GET read", "/orders/subscriptions/workers/rules/z-selected", "&enrich=False", 200],
+      ["GetRuleAsync (missing)", "GET read", "/orders/subscriptions/workers/rules/missing", "&enrich=False", 404],
+      ["GetRulesAsync (first page)", "GET read", "/orders/subscriptions/workers/rules", "&enrich=False&$skip=0&$top=100", 200],
+      ["GetRulesAsync (second page)", "GET read", "/orders/subscriptions/workers/rules", "&enrich=False&$skip=100&$top=100", 200]
+    ]
+  },
+  "rule-writes": {
+    "test": "rule_writes::pinned_clients_create_delete_stored_rules_over_real_loopback_https",
+    "env": "SWITCHYARD_ATOM_RULE_WRITE_SDK_ARGS",
+    "observation": "RULE_WRITE",
+    "reopened": "Typed correlation and false rule, recreated $Default, no refused or deleted rules, and unchanged sibling default.",
+    "values": {"final_rules": ["$Default", "correlation", "false-rule"]},
+    "wire": [
+      ["GetRuleAsync", "GET read", "{rules}/$default", "&enrich=False", 200],
+      ["CreateRuleAsync (SQL with action)", "PUT start", "{rules}/z-selected", "", 201],
+      ["CreateRuleAsync (duplicate)", "PUT start", "{rules}/z-selected", "", 409],
+      ["GetRuleAsync", "GET read", "{rules}/z-selected", "&enrich=False", 200],
+      ["CreateRuleAsync (unsupported SQL)", "PUT start", "{rules}/bad-sql", "", 400],
+      ["CreateRuleAsync (unsupported action)", "PUT start", "{rules}/bad-action", "", 400],
+      ["CreateRuleAsync (parameters)", "PUT start", "{rules}/parameterized", "", 501],
+      ["CreateRuleAsync (typed correlation)", "PUT start", "{rules}/correlation", "", 201],
+      ["CreateRuleAsync (false)", "PUT start", "{rules}/false-rule", "", 201],
+      ["GetRulesAsync", "GET read", "{rules}", "&enrich=False&$skip=0&$top=100", 200],
+      ["DeleteRuleAsync", "DELETE empty", "{rules}/z-selected", "", 200],
+      ["DeleteRuleAsync (again)", "DELETE empty", "{rules}/z-selected", "", 404],
+      ["DeleteRuleAsync", "DELETE empty", "{rules}/$default", "", 200],
+      ["GetRuleAsync (deleted)", "GET read", "{rules}/$default", "&enrich=False", 404],
+      ["CreateRuleAsync (default)", "PUT start", "{rules}/$default", "", 201],
+      ["GetRulesAsync", "GET read", "{rules}", "&enrich=False&$skip=0&$top=100", 200]
+    ]
+  },
+  "finite-topic-definitions": {
+    "target": "finite_topic_administration",
+    "test": "pinned_clients_round_trip_finite_mode_on_real_https",
+    "env": "SWITCHYARD_ATOM_FINITE_TOPIC_SDK_ARGS",
+    "observation": "FINITE_TOPIC",
+    "reopened": "Finite limit 2147483648 bytes, exact empty ledger usage, updated message size and TTL.",
+    "values": {"create_mib": 2048, "get_mib": 2048, "update_mib": 2048, "list_mib": 2048, "updated_message_kib": 64, "updated_ttl_ms": 20000},
+    "wire": [
+      ["CreateTopicAsync (wrong limit)", "PUT start", "/finite-topic-{pin}", "", 501],
+      ["CreateTopicAsync", "PUT start", "/finite-topic-{pin}", "", 201],
+      ["GetTopicAsync", "GET read", "/finite-topic-{pin}", "&enrich=False", 200],
+      ["UpdateTopicAsync (resize)", "PUT replace", "/finite-topic-{pin}", "", 501],
+      ["GetTopicAsync (unchanged)", "GET read", "/finite-topic-{pin}", "&enrich=False", 200],
+      ["UpdateTopicAsync", "PUT replace", "/finite-topic-{pin}", "", 200],
+      ["GetTopicsAsync (stock)", "GET read", "/$resources/topics", "&enrich=False&$skip=0&$top=100", 400],
+      ["GetTopicsRuntimePropertiesAsync (stock)", "GET read", "/$resources/topics", "&enrich=False&$skip=0&$top=100", 400],
+      ["GetTopicRuntimePropertiesAsync", "GET read", "/finite-topic-{pin}", "&enrich=True", 400],
+      ["GetTopicsAsync (definition-only)", "GET read", "/$resources/topics", "&enrich=False&$skip=0&$top=100&definition-only=true", 200]
+    ]
+  }
+}

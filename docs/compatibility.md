@@ -31,10 +31,12 @@ shapes. The original in-memory .NET controls exercise request construction
 and synthetic response parsing; a separate subscription Get mode consumes
 fresh Rust HTTPS captures without making SDK network calls. The
 [Atom entity profile guide](atom-entity-administration.md) covers the actual
-opt-in HTTPS listener's ordinary definition operations, local retirement
-embeddings, and narrowly scoped real HTTPS SDK fixtures. Ambiguous entity
-collections stay closed until truthful combined runtime data is available;
-none of these fixtures certifies broad administration compatibility.
+opt-in HTTPS listener's ordinary definition operations and local retirement
+embeddings. The [pinned .NET administration gate](../crates/conformance/admin-clients/dotnet/README.md)
+runs both declared versions against ordinary entity and rule owners and the
+explicit finite topic owner, including refused runtime requests and successful
+marked finite topic definition List. Ambiguous stock entity collections remain
+closed. The gate covers only the operations in its plan.
 
 ## Implemented Surface
 

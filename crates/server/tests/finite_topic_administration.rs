@@ -1,5 +1,5 @@
 //! The isolated finite owner behind native reads and real Atom HTTPS.
-use std::{error::Error, num::NonZeroU64, process::Stdio, sync::Arc, time::Duration};
+use std::{error::Error, num::NonZeroU64, sync::Arc, time::Duration};
 
 use admin_api::{
     atom::{
@@ -18,17 +18,16 @@ use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use server::{
     AdminListenerService, AdminTlsConfig, Broker, BrokerHandle, ManualClock, classify_admin_error,
 };
-use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    process::Command,
     time::timeout,
 };
 use tokio_rustls::TlsConnector;
 
 #[allow(dead_code)]
 mod admin_tls;
+mod atom_sdk_child;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 const LIMIT: u64 = 2048 * 1024 * 1024;
@@ -81,9 +80,13 @@ impl Fixture {
         })
     }
 
-    async fn finish(mut self) -> Result<(tempfile::TempDir, TopicLedger)> {
+    async fn finish(&mut self) -> Result {
         timeout(IO, self.listener.finish()).await?;
         assert!(self.listener.take_failure().is_none());
+        Ok(())
+    }
+
+    fn reopen(self) -> Result<(tempfile::TempDir, TopicLedger)> {
         drop(self.broker);
         let ledger = TopicLedger::reopen_fjall(self.directory.path(), self.namespace, self.path)?;
         Ok((self.directory, ledger))
@@ -368,7 +371,8 @@ async fn real_https_finite_mode_and_native_usage_round_trip_without_widening() -
         result
     };
     let (_, used) = tokio::join!(fixture.listener.serve(), commands);
-    let (_directory, ledger) = fixture.finish().await?;
+    fixture.finish().await?;
+    let (_directory, ledger) = fixture.reopen()?;
     let raw_actual = ledger
         .snapshot()?
         .entries()
@@ -385,47 +389,36 @@ async fn real_https_finite_mode_and_native_usage_round_trip_without_widening() -
 #[tokio::test]
 #[ignore = "requires the two approved pinned .NET builds and custody arguments"]
 async fn pinned_clients_round_trip_finite_mode_on_real_https() -> Result {
-    let args: Vec<Vec<String>> =
-        serde_json::from_str(&std::env::var("SWITCHYARD_ATOM_FINITE_TOPIC_SDK_ARGS")?)?;
-    assert_eq!(args.len(), 2);
-    for (entry, selector) in args.into_iter().zip(["declared-current", "previous"]) {
-        assert_eq!(entry.len(), 6);
-        assert!(std::path::Path::new(&entry[0]).is_absolute() && entry[1] == selector);
+    let args = atom_sdk_child::entries("SWITCHYARD_ATOM_FINITE_TOPIC_SDK_ARGS");
+    for (entry, selector) in args.iter().zip(atom_sdk_child::SELECTORS) {
         let mut fixture = Fixture::open(&format!("finite-topic-{selector}")).await?;
         let retirement = fixture.listener.retirement_handle();
-        let pin = format!("{:x}", Sha256::digest(fixture.cert.der()));
-        let random = ring::rand::generate::<[u8; 32]>(&ring::rand::SystemRandom::new()).unwrap();
-        let nonce: String = random
-            .expose()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let mut command = Command::new("dotnet");
-        command
-            .args(&entry)
-            .arg("finite-topic-definitions")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .env("DOTNET_ADD_GLOBAL_TOOLS_TO_PATH", "false")
-            .env("SWITCHYARD_SDK_NONCE", nonce)
-            .env(
-                "SWITCHYARD_ATOM_QUEUE_ENDPOINT",
-                format!("https://127.0.0.1:{}", fixture.port),
-            )
-            .env("SWITCHYARD_ATOM_QUEUE_LEAF_SHA256", pin)
-            .env(
-                "SWITCHYARD_ATOM_QUEUE_TOKEN",
+        let cert = &fixture.cert;
+        let port = fixture.port;
+        let exercise = async {
+            atom_sdk_child::run(
+                entry,
+                "finite-topic-definitions",
+                port,
+                cert,
                 admin_tls::sign(admin_tls::claims("operator")),
             )
-            .env_remove("SWITCHYARD_SDK_DIAGNOSTICS");
-        let exercise = async {
-            let status = timeout(Duration::from_secs(45), command.status()).await;
+            .await;
             retirement.request();
-            status
         };
-        let (_, status) = tokio::join!(fixture.listener.serve(), exercise);
-        assert!(status??.success(), "pinned finite SDK failed: {selector}");
-        let (_directory, ledger) = fixture.finish().await?;
+        tokio::join!(fixture.listener.serve(), exercise);
+        fixture.finish().await?;
+        assert_eq!(
+            native_usage(
+                fixture.broker.handle(),
+                fixture.namespace.clone(),
+                &fixture.path,
+                Some(LIMIT),
+            )
+            .await?,
+            Some(0)
+        );
+        let (_directory, ledger) = fixture.reopen()?;
         let Some(domain::AdminCatalogEntry::FiniteTopic {
             topic,
             max_size_bytes,

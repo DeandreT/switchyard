@@ -8,8 +8,9 @@ internal static class QueueDefinitionControls
     internal static async Task RunAsync(FixtureInputs inputs, bool delete)
     {
         string queue = $"sdk-queue-{inputs.Selector}";
+        const string collection = "/$Resources/queues";
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        using var loopback = new DefinitionLoopback(delete ? 9 : 6, "/" + queue);
+        using var loopback = new DefinitionLoopback(delete ? 9 : 8, "/" + queue, collection);
         var admin = loopback.Admin;
 
         var options = new CreateQueueOptions(queue)
@@ -76,6 +77,19 @@ internal static class QueueDefinitionControls
             expected.Add($"DELETE empty api-version={inputs.ApiVersion}");
             expected.Add($"GET read api-version={inputs.ApiVersion}&enrich=False");
             expected.Add($"DELETE empty api-version={inputs.ApiVersion}");
+        }
+        else
+        {
+            await DefinitionLoopback.RequireBadRequest(() =>
+                DefinitionLoopback.ReadFirstPage(admin.GetQueuesAsync(deadline.Token)));
+            await DefinitionLoopback.RequireBadRequest(() =>
+                DefinitionLoopback.ReadFirstPage(admin.GetQueuesRuntimePropertiesAsync(deadline.Token)));
+            string page = $"GET read api-version={inputs.ApiVersion}&enrich=False&$skip=0&$top=100";
+            expected.AddRange(new[] { page, page });
+            Require(loopback.Paths.SequenceEqual(Enumerable.Repeat("/" + queue, 6)
+                .Concat(new[] { collection.ToLowerInvariant(), collection.ToLowerInvariant() }))
+                && loopback.Statuses.SequenceEqual(new[] { 201, 200, 200, 200, 409, 400, 400, 400 }),
+                "pinned queue path or status drift");
         }
         Require(loopback.Requests.SequenceEqual(expected), "pinned request method/profile/condition drift");
         Console.WriteLine("SWITCHYARD_ATOM_QUEUE_OBSERVATION " + JsonSerializer.Serialize(new
