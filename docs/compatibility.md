@@ -486,17 +486,19 @@ deferral, scheduling, DLQ and replay contracts.
 
 ### Standalone Queue Transactions
 
-The domain `QueueTransaction` API runs immediate raw sends and completion of
-existing message locks on one retained ordinary, non-session, non-finite
-primary queue. A completion must carry the original delivery's binding as
-well as its sequence and token. Queue-local token numbers can coincide across
+The domain `QueueTransaction` API runs immediate raw or original AMQP sends
+and completion of existing message locks on one retained ordinary,
+non-session, non-finite primary queue. A completion must carry the original
+delivery's binding as well as its sequence and token. Queue-local token numbers can coincide across
 owners and do not authorize moving a completion between them. Operations
 cannot choose other targets or provide separate timestamps. Bindings are
 retained within the caller's store; they are not cross-store identity proofs.
 
 One transaction accepts 1–32 operations and at most 262,144 aggregate bytes
-of UTF-8 message IDs plus raw send bodies, both inclusive. The ordinary
-per-message size, ID, TTL, duplicate history and lock validity rules still
+of raw sends' UTF-8 IDs and bodies plus every original encoded AMQP byte, both
+inclusive. AMQP sends retain the original bytes and ordinary Azure-text ID
+projection; scheduled, session-bearing and forwarding content is refused.
+The ordinary per-message size, ID, TTL, duplicate history and lock validity rules still
 apply. A caller with exclusive write ownership of the ordinary unindexed
 store supplies one timestamp. The existing bound command planners run in
 order against private staged changes, so they see earlier counters, history

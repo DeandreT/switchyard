@@ -12,6 +12,9 @@ use domain::{
 use storage::{Key, StateStore, StorageError, StoreSnapshot, Value, WriteBatch};
 use testkit::{DurableProvider, MemoryProvider, StoreProvider};
 
+#[path = "queue_transaction/amqp.rs"]
+mod amqp;
+
 fn time(value: u64) -> Timestamp {
     Timestamp::from_millis(value)
 }

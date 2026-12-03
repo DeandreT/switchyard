@@ -3,20 +3,22 @@
 
 mod staged;
 
+use message_content::{AnnotationKey, Field, decode_content};
 use storage::StateStore;
 use thiserror::Error;
 
 use crate::{
-    BrokerError, Command, CommandKind, CommandOutcome, EntityBinding, EntityBindingKind, LockToken,
-    QueueCapacity, SequenceNumber, Timestamp, capacity_fence,
+    BrokerError, CONTENT_LIMITS, Command, CommandKind, CommandOutcome, EntityBinding,
+    EntityBindingKind, LockToken, MessageContent, MessageContentError, QueueCapacity,
+    SequenceNumber, Timestamp, capacity_fence,
 };
 
 use self::staged::Staged;
 use super::{PreparationFailure, StateMachine};
 
 pub const MAX_TRANSACTION_OPERATIONS: usize = 32;
-/// Sum of immediate-send message identifier UTF-8 bytes and raw body bytes.
-/// Ordinary queue limits on each send still apply.
+/// Sum of raw sends' UTF-8 identifier and body bytes, plus all original encoded
+/// AMQP send bytes. Ordinary queue limits on each send still apply.
 pub const MAX_TRANSACTION_SEND_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Eq, PartialEq)]
@@ -26,6 +28,9 @@ pub enum TransactionOperation {
         body: Vec<u8>,
         time_to_live_millis: Option<u64>,
     },
+    /// One original AMQP message, using ordinary Azure-text ID projection.
+    /// No batch wrapper or separate projected fields are accepted here.
+    SendAmqp { bytes: Vec<u8> },
     Complete {
         /// The binding retained when this delivery was locked.
         binding: EntityBinding,
@@ -35,8 +40,19 @@ pub enum TransactionOperation {
 }
 
 impl TransactionOperation {
-    fn into_command(self) -> CommandKind {
+    /// The variable send bytes charged against this transaction's budget.
+    pub fn send_bytes(&self) -> usize {
         match self {
+            Self::Send {
+                message_id, body, ..
+            } => message_id.len().saturating_add(body.len()),
+            Self::SendAmqp { bytes } => bytes.len(),
+            Self::Complete { .. } => 0,
+        }
+    }
+
+    fn into_command(self, index: usize) -> Result<CommandKind, TransactionError> {
+        Ok(match self {
             Self::Send {
                 message_id,
                 body,
@@ -49,6 +65,12 @@ impl TransactionOperation {
                 scheduled_enqueue_at: None,
                 envelope: None,
             },
+            Self::SendAmqp { bytes } => {
+                require_immediate_amqp(&bytes, index)?;
+                CommandKind::SendContent {
+                    content: MessageContent::AmqpTextIds(bytes),
+                }
+            }
             Self::Complete {
                 sequence,
                 lock_token,
@@ -57,8 +79,38 @@ impl TransactionOperation {
                 sequence,
                 lock_token,
             },
-        }
+        })
     }
+}
+
+fn require_immediate_amqp(bytes: &[u8], index: usize) -> Result<(), TransactionError> {
+    // Scope inspection does not reconstruct or change the original. The normal
+    // bound SendContent planner still parses it for canonical storage and the
+    // ordinary message limit. This extra bounded pass cannot mint authority.
+    let content =
+        decode_content(bytes, CONTENT_LIMITS).map_err(|error| TransactionError::Operation {
+            index,
+            source: BrokerError::MessageContent(MessageContentError::Amqp(error)),
+        })?;
+    let has_session = content
+        .properties
+        .as_ref()
+        .is_some_and(|properties| matches!(&properties.group_id, Field::Value(_)));
+    let has_routing = content
+        .message_annotations
+        .iter()
+        .flatten()
+        .any(|(key, _)| {
+            matches!(key, AnnotationKey::Symbol(symbol) if matches!(
+                symbol.text.as_str(),
+                "x-opt-scheduled-enqueue-time" | "x-opt-via-partition-key"
+                    | "x-opt-transfer-destination" | "com.microsoft:transfer-destination"
+            ))
+        });
+    if has_session || has_routing {
+        return Err(TransactionError::UnsupportedAmqp { index });
+    }
+    Ok(())
 }
 
 /// A single retained binding names the entire batch. Completion must present a
@@ -82,26 +134,20 @@ impl QueueTransaction {
         }
         let mut send_bytes = 0usize;
         for (index, operation) in operations.iter().enumerate() {
-            match operation {
-                TransactionOperation::Send {
-                    message_id, body, ..
-                } => {
-                    send_bytes = send_bytes
-                        .checked_add(message_id.len())
-                        .and_then(|total| total.checked_add(body.len()))
-                        .filter(|&total| total <= MAX_TRANSACTION_SEND_BYTES)
-                        .ok_or(TransactionError::SendBytes)?;
-                }
-                TransactionOperation::Complete {
-                    binding: delivery, ..
-                } if delivery != &binding => {
-                    return Err(TransactionError::Operation {
-                        index,
-                        source: BrokerError::InvalidEntityBinding,
-                    });
-                }
-                TransactionOperation::Complete { .. } => {}
+            if let TransactionOperation::Complete {
+                binding: delivery, ..
+            } = operation
+                && delivery != &binding
+            {
+                return Err(TransactionError::Operation {
+                    index,
+                    source: BrokerError::InvalidEntityBinding,
+                });
             }
+            send_bytes = send_bytes
+                .checked_add(operation.send_bytes())
+                .filter(|&total| total <= MAX_TRANSACTION_SEND_BYTES)
+                .ok_or(TransactionError::SendBytes)?;
         }
         Ok(Self {
             binding,
@@ -118,6 +164,10 @@ pub enum TransactionError {
     OperationCount,
     #[error("transaction send data exceeds {MAX_TRANSACTION_SEND_BYTES} bytes")]
     SendBytes,
+    #[error(
+        "transaction operation {index} requires immediate non-session AMQP content without forwarding"
+    )]
+    UnsupportedAmqp { index: usize },
     #[error("transaction owner refused: {0}")]
     Owner(#[from] BrokerError),
     #[error("transaction operation {index} refused: {source}")]
@@ -173,7 +223,7 @@ impl<S: StateStore> StateMachine<S> {
                 namespace.clone(),
                 entity.clone(),
                 issued_at,
-                operation.into_command(),
+                operation.into_command(index)?,
             );
             let (outcome, batch) =
                 machine
