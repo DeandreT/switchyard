@@ -4,10 +4,10 @@
 mod oracle;
 
 use domain::{
-    BrokerError, Command, CommandKind as C, CommandOutcome as O, DurableProposal, EntityPath,
-    IndexedApplyError, IndexedApplyOutcome, MessageContent, MessageState, NamespaceName,
-    QueueCapacity, QueueConfig, QueueConfigError, QueueConfigUpdate, RawMessage, ReceiveMode,
-    SequenceNumber, StateMachine, Timestamp, TopicConfig,
+    BoundCommand, BrokerError, Command, CommandKind as C, CommandOutcome as O, DurableProposal,
+    EntityPath, IndexedApplyError, IndexedApplyOutcome, MessageContent, MessageState,
+    NamespaceName, QueueCapacity, QueueConfig, QueueConfigError, QueueConfigUpdate, RawMessage,
+    ReceiveMode, SequenceNumber, StateMachine, Timestamp, TopicConfig,
     capacity_conservation::{CapacityHarness, CapacityIndexedHarness, TestOriginal},
     capacity_fence::CapacityIntent,
     keys,
@@ -474,5 +474,97 @@ fn malformed_topic_profile_is_not_a_checkpointable_collision() -> Result {
         IndexedApplyOutcome::Refused(BrokerError::EntityAlreadyExists)
     );
     checkpoint_only(&healthy, &store.snapshot()?);
+    Ok(())
+}
+
+#[test]
+fn retired_ordinary_frontiers_are_not_reset_by_finite_creation() -> Result {
+    let owner = owner()?;
+    let provider = DurableProvider::temporary()?;
+    let store = provider.open()?;
+    let machine = StateMachine::new(store.clone());
+    let command = |time, kind| {
+        Command::new(
+            owner.namespace().clone(),
+            owner.parent().clone(),
+            Timestamp::from_millis(time),
+            kind,
+        )
+    };
+    let ordinary = C::CreateQueue {
+        config: QueueConfig::default(),
+    };
+    let receive = C::Receive {
+        mode: ReceiveMode::PeekLock,
+        lock_duration_millis: None,
+        session: None,
+    };
+    machine.apply(&command(1, ordinary.clone()))?;
+    let old_binding = machine.bind_entity(owner.namespace(), owner.parent())?;
+    machine.apply(&command(2, send("old", 1)))?;
+    let O::Received(Some(old)) = machine.apply(&command(3, receive.clone()))? else {
+        panic!("expected original locked delivery");
+    };
+    let old_lock = old.lock.unwrap();
+    assert_eq!(
+        machine.apply_bound(&BoundCommand::new(
+            old_binding.clone(),
+            command(4, C::BeginEntityRetirement)
+        ))?,
+        O::EntityRetirementStarted { generation: 1 }
+    );
+    assert!(matches!(
+        machine.apply(&command(5, C::ContinueEntityRetirement { generation: 1 }))?,
+        O::EntityRetirementProgress { complete: true, .. }
+    ));
+    let frontier = keys::queue_counters(owner.namespace(), owner.parent());
+    assert!(store.get(&frontier)?.is_some());
+    let retired = store.snapshot()?;
+    drop(machine);
+    drop(store);
+
+    let store = provider.open()?;
+    let successor = CapacityOwner::new(owner.namespace().clone(), owner.parent().clone(), 2)?;
+    assert_eq!(store.snapshot()?, retired);
+    assert!(matches!(
+        CapacityHarness::create(store.clone(), &intent(&successor, 6, create(LIMIT))?),
+        Err(BrokerError::CapacityStateUnsupported)
+    ));
+    assert_eq!(store.snapshot()?, retired);
+    assert!(store.get(&usage(&owner))?.is_none());
+
+    let machine = StateMachine::new(store.clone());
+    machine.apply(&command(7, ordinary))?;
+    assert_eq!(
+        machine
+            .bind_entity(owner.namespace(), owner.parent())?
+            .generation(),
+        2
+    );
+    machine.apply(&command(8, send("replacement", 1)))?;
+    let O::Received(Some(new)) = machine.apply(&command(9, receive))? else {
+        panic!("expected replacement locked delivery");
+    };
+    assert_eq!(new.sequence.as_u64(), old.sequence.as_u64() + 1);
+    assert_eq!(
+        new.lock.unwrap().token.as_u64(),
+        old_lock.token.as_u64() + 1
+    );
+
+    let replacement_locked = store.snapshot()?;
+    assert_eq!(
+        machine.apply_bound(&BoundCommand::new(
+            old_binding,
+            command(
+                10,
+                C::Complete {
+                    sequence: old.sequence,
+                    lock_token: old_lock.token,
+                }
+            )
+        )),
+        Err(BrokerError::StaleEntityBinding)
+    );
+    assert_eq!(store.snapshot()?, replacement_locked);
     Ok(())
 }
