@@ -6,7 +6,10 @@ use std::{net::TcpListener, time::Duration};
 use admin_api::{
     CreateEntityRequest, EntityAddress, EntityKind, EntityOptions, GetEntityRequest,
     ListEntitiesRequest, ServiceError,
-    atom::{https::Refusal, queue_delete::QueueDeleteBackend},
+    atom::{
+        https::Refusal, queue_delete::QueueDeleteBackend,
+        subscription_delete::SubscriptionDeleteBackend,
+    },
 };
 use cluster::consensus::{
     ConsensusIdentity, Voter,
@@ -137,6 +140,15 @@ async fn cloned_consumers_use_only_the_quorum_owner() {
     assert_eq!(
         sender
             .bind_queue_delete(namespace.clone(), queue.clone())
+            .await,
+        Err(Refusal::Unsupported),
+    );
+    let child = queue
+        .subscription(&domain::SubscriptionName::new("workers").unwrap())
+        .unwrap();
+    assert_eq!(
+        sender
+            .bind_subscription_delete(namespace.clone(), child)
             .await,
         Err(Refusal::Unsupported),
     );

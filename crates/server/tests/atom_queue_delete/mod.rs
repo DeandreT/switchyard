@@ -28,7 +28,13 @@ fn spawning_owner<S: StateStore>(store: S) -> Broker {
 }
 
 #[derive(Clone, Default)]
-struct HideOnlyClock(Arc<AtomicU8>);
+pub(super) struct HideOnlyClock(Arc<AtomicU8>);
+
+impl HideOnlyClock {
+    pub(super) fn allow_hide_only(&self) {
+        self.0.store(1, Ordering::SeqCst);
+    }
+}
 
 impl Clock for HideOnlyClock {
     fn now(&self) -> domain::Timestamp {
@@ -182,7 +188,7 @@ async fn queue_delete_wire_scope_and_hide_survive_fjall_reopen() {
             assert!(reply.starts_with(&format!("HTTP/1.1 {status} ")), "{reply}");
         }
         assert_eq!(store.snapshot().unwrap(), before);
-        clock.0.store(1, Ordering::SeqCst);
+        clock.allow_hide_only();
         let reply = exchange(&client, port, "DELETE", path, "entity", "", "").await;
         let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
         assert!(headers.starts_with("HTTP/1.1 200 "), "{reply}");
