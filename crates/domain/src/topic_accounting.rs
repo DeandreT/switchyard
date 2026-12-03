@@ -11,6 +11,11 @@ use crate::{
     keys,
 };
 
+mod lifecycle;
+mod physical;
+pub use lifecycle::{TopicLedger, TopicLedgerError};
+pub use physical::PhysicalChargeRow;
+
 pub(crate) const USAGE_TAG: u8 = 0x15;
 pub(crate) const CHARGE_TAG: u8 = 0x16;
 
@@ -122,14 +127,14 @@ impl TopicOwner {
 }
 
 /// The physical copy's endpoint, not a message ID or a fan-out estimate.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum ChargeLocation {
     Scheduled,
     Subscription(SubscriptionName),
     DeadLetter(SubscriptionName),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ChargeId {
     location: ChargeLocation,
     sequence: SequenceNumber,

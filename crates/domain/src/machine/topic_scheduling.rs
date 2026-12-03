@@ -96,17 +96,14 @@ impl<S: StateStore> StateMachine<S> {
             .store()
             .scan_prefix(&scheduled_prefix, activation_limit)?;
         let mut prepared = Vec::with_capacity(due.len());
-        for (index_key, _) in due {
+        for (index_key, value) in due {
             let (enqueue_at, placeholder_sequence) =
                 keys::trailing_deadline(&index_key).ok_or(BrokerError::MalformedIndexKey)?;
             if enqueue_at > command.issued_at {
                 break;
             }
-            let record = self
-                .message(namespace, topic, placeholder_sequence)?
-                .ok_or(BrokerError::DanglingIndexEntry {
-                    sequence: placeholder_sequence,
-                })?;
+            let record =
+                self.selected_message(command, placeholder_sequence, &index_key, &value)?;
             validate_placeholder(&record, placeholder_sequence, enqueue_at)?;
             if record.session_id.is_some() && !session_placeholders {
                 return Err(BrokerError::TopicTopologyCorrupt);
