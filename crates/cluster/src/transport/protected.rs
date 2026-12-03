@@ -4,6 +4,7 @@
 use std::{array, sync::Arc, time::Duration};
 
 use ring::{digest, hmac, rand::SecureRandom};
+use storage::encryption::{APPLICATION_PROFILE, ROTATING_APPLICATION_PROFILE};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -26,8 +27,24 @@ pub(super) const IO_BYTES: usize = 1024;
 /// Both dimensions are in configured voter order: row is local, column remote.
 pub type GroupKeys = [[Option<Arc<LinkKey>>; 3]; 3];
 
+#[derive(Clone, Copy)]
+pub(crate) enum StoreProfile {
+    Fixed,
+    Rotating,
+}
+
+impl StoreProfile {
+    fn marker(self) -> u32 {
+        match self {
+            Self::Fixed => APPLICATION_PROFILE,
+            Self::Rotating => ROTATING_APPLICATION_PROFILE,
+        }
+    }
+}
+
 pub(super) struct Endpoint {
     claim: Claim,
+    profile: StoreProfile,
     voter_ids: [u64; 3],
     keys: [Option<Arc<LinkKey>>; 3],
 }
@@ -45,6 +62,7 @@ pub(crate) async fn admit_group(
     claims: [Claim; 3],
     keys: GroupKeys,
     timeout: Duration,
+    profile: StoreProfile,
 ) -> Result<[AdmittedListener; 3], TransportError> {
     let deadline = Instant::now() + timeout;
     let group = identity.fingerprint();
@@ -62,9 +80,13 @@ pub(crate) async fn admit_group(
         {
             return Err(TransportError::Identity);
         }
+        if claims[i].profile != profile.marker() {
+            return Err(TransportError::ProtectedPeer);
+        }
     }
     let mut endpoints = claims.into_iter().zip(keys).map(|(claim, keys)| Endpoint {
         claim,
+        profile,
         voter_ids,
         keys,
     });
@@ -142,6 +164,18 @@ impl Hello {
 }
 
 impl Endpoint {
+    fn compatible(&self, remote: Claim) -> bool {
+        match self.profile {
+            StoreProfile::Fixed => self.claim.compatible(remote),
+            StoreProfile::Rotating => {
+                remote.profile == ROTATING_APPLICATION_PROFILE
+                    && self.claim.group == remote.group
+                    && self.claim.voter != remote.voter
+                    && self.claim.epoch == remote.epoch
+            }
+        }
+    }
+
     fn key(&self, peer: u64) -> Result<Arc<LinkKey>, TransportError> {
         self.voter_ids
             .iter()
@@ -159,7 +193,7 @@ impl Endpoint {
         let source = Hello::fresh(self.claim)?;
         stream.write_all(&source.wire).await?;
         let destination = Hello::read(stream).await?;
-        if destination.claim.voter != peer || !self.claim.compatible(destination.claim) {
+        if destination.claim.voter != peer || !self.compatible(destination.claim) {
             return Err(TransportError::ProtectedPeer);
         }
         let auth = Authenticated::new(key, &source, &destination);
@@ -173,7 +207,7 @@ impl Endpoint {
         stream: &mut TcpStream,
     ) -> Result<Authenticated, TransportError> {
         let source = Hello::read(stream).await?;
-        if !self.claim.compatible(source.claim) {
+        if !self.compatible(source.claim) {
             return Err(TransportError::ProtectedPeer);
         }
         let key = self.key(source.claim.voter)?;
@@ -256,6 +290,15 @@ impl Authenticated {
 }
 
 #[cfg(test)]
+pub(crate) async fn write_test_hello(
+    stream: &mut TcpStream,
+    claim: Claim,
+) -> Result<(), TransportError> {
+    stream.write_all(&Hello::fresh(claim)?.wire).await?;
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) async fn send_with_mismatched_frame_tag(
     identity: &ConsensusIdentity,
     source: Claim,
@@ -266,6 +309,7 @@ pub(crate) async fn send_with_mismatched_frame_tag(
 ) -> Result<(), TransportError> {
     let endpoint = Endpoint {
         claim: source,
+        profile: StoreProfile::Fixed,
         voter_ids: array::from_fn(|i| identity.voters()[i].id),
         keys,
     };

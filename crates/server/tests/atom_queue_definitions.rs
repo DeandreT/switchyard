@@ -28,6 +28,8 @@ mod admin_tls;
 mod queue_delete;
 #[path = "atom_rule_reads/mod.rs"]
 mod rule_reads;
+#[path = "atom_rule_writes/mod.rs"]
+mod rule_writes;
 #[path = "atom_subscription_definitions/mod.rs"]
 mod subscription_definitions;
 #[path = "atom_subscription_delete/mod.rs"]
@@ -75,6 +77,15 @@ impl Fixture {
         handler: impl admin_api::atom::https::Handler,
         policy: serde_json::Value,
     ) -> Self {
+        Self::with_policy_and_limits(broker, handler, policy, Default::default()).await
+    }
+
+    async fn with_policy_and_limits(
+        broker: Broker,
+        handler: impl admin_api::atom::https::Handler,
+        policy: serde_json::Value,
+        limits: admin_api::atom::https::Limits,
+    ) -> Self {
         let CertifiedKey { cert, key_pair } =
             generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
         let namespace = NamespaceName::new("tenant").unwrap();
@@ -85,6 +96,8 @@ impl Fixture {
             namespace.clone(),
             ResourceScope::parse(admin_tls::ROOT).unwrap(),
         )
+        .unwrap()
+        .with_limits(limits)
         .unwrap();
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = socket.local_addr().unwrap().port();
@@ -382,6 +395,7 @@ async fn run_pinned_clients(mut fixture: Fixture, mode: &'static str) {
         }
         "topic-delete" => "SWITCHYARD_ATOM_TOPIC_DELETE_SDK_ARGS",
         "rule-reads" => "SWITCHYARD_ATOM_RULE_READ_SDK_ARGS",
+        "rule-writes" => "SWITCHYARD_ATOM_RULE_WRITE_SDK_ARGS",
         _ => "SWITCHYARD_ATOM_QUEUE_SDK_ARGS",
     };
     let raw = std::env::var(args_variable).unwrap();

@@ -11,7 +11,7 @@ does not prove that a majority agreed.
 `raft` is pinned to **0.7.0**, with default features disabled and only
 `protobuf-codec` enabled. `protobuf` is pinned to **2.28.0**; `raft-proto` 0.7.0
 and the complete dependency resolution are retained in `Cargo.lock`. Use the
-repository's Rust 1.97.1 toolchain. Fjall stays pinned to 3.1.13.
+repository's pinned Rust toolchain. Fjall stays pinned to 3.1.13.
 
 The core and `raft-proto` are Apache-2.0. `protobuf`/`protobuf-codegen` and
 `getset` are MIT. Select the MIT option for `slog` (not its MPL alternative),

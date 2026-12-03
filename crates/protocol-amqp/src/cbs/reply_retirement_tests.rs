@@ -392,7 +392,7 @@ impl Wire {
     }
 
     pub(super) async fn no_frame_yet(&mut self) {
-        pending_once(Box::pin(read_frame(&mut self.peer)).as_mut()).await;
+        pending_once(std::pin::pin!(read_frame(&mut self.peer))).await;
     }
 
     pub(super) async fn stop(&mut self) {
@@ -420,7 +420,7 @@ pub(super) async fn pending_once<F: Future + ?Sized>(mut future: Pin<&mut F>) {
 }
 
 async fn assert_unregistered(authorization: &ConnectionAuthorization) {
-    let mut probe = Box::pin(
+    let mut probe = std::pin::pin!(
         authorization.route_response(ADDRESS, CbsResponse::accepted(MessageId::Ulong(999))),
     );
     pending_once(probe.as_mut()).await;
@@ -445,7 +445,7 @@ async fn outer_reply_panic_before_native_start_closes_only_its_captured_route() 
                         .unwrap();
                 }
                 let fault = PumpFault::new(point);
-                let mut serving = Box::pin(
+                let mut serving = std::pin::pin!(
                     PUMP_FAULT.scope(
                         Arc::clone(&fault),
                         AssertUnwindSafe(serve_cbs_replies(
@@ -514,7 +514,7 @@ async fn outer_reply_panic_retains_begun_write_or_confirmation_and_preserves_pri
                 wire.writes.arm(false);
             }
             let fault = PumpFault::new(PumpPoint::ReplyNative);
-            let mut serving = Box::pin(
+            let mut serving = std::pin::pin!(
                 PUMP_FAULT.scope(
                     Arc::clone(&fault),
                     AssertUnwindSafe(serve_cbs_replies(
@@ -589,7 +589,7 @@ async fn outer_reply_panic_keeps_ready_or_cached_outcome_and_starts_no_new_confi
         .await
         .unwrap();
     let fault = PumpFault::new(PumpPoint::ReplyNative);
-    let mut serving = Box::pin(
+    let mut serving = std::pin::pin!(
         PUMP_FAULT.scope(
             Arc::clone(&fault),
             AssertUnwindSafe(serve_cbs_replies(
@@ -630,7 +630,7 @@ async fn outer_reply_panic_keeps_ready_or_cached_outcome_and_starts_no_new_confi
             .await
             .unwrap();
         let fault = PumpFault::new(PumpPoint::ReplyResult);
-        let mut serving = Box::pin(
+        let mut serving = std::pin::pin!(
             PUMP_FAULT.scope(
                 Arc::clone(&fault),
                 AssertUnwindSafe(serve_cbs_replies(
@@ -708,7 +708,7 @@ async fn reply_owner_retains_cached_native_packet_and_route_across_cancelled_unr
         ),
         control.clone(),
     ));
-    pending_once(Box::pin(custody.original.as_mut().unwrap().observe()).as_mut()).await;
+    pending_once(std::pin::pin!(custody.original.as_mut().unwrap().observe())).await;
     let (transfer, _) = wire.response_transfer().await;
     wire.accept_response(transfer.delivery_id.unwrap()).await;
     wire.barrier().await;
@@ -723,7 +723,7 @@ async fn reply_owner_retains_cached_native_packet_and_route_across_cancelled_unr
         authorization.register_reply_route(ADDRESS.to_owned()).await;
     let held = authorization.reply_route_lock().await;
     for _ in 0..2 {
-        pending_once(Box::pin(custody.finish()).as_mut()).await;
+        pending_once(std::pin::pin!(custody.finish())).await;
         assert!(custody.original.is_none() && route.is_closed());
         let packet = custody.packet.as_ref().unwrap();
         assert!(packet.started && !packet.panicked);
@@ -776,7 +776,7 @@ async fn outer_request_panic_retains_begun_accept_or_reject_until_native_stop_or
             wire.barrier().await;
             wire.writes.arm(false);
             let fault = PumpFault::new(PumpPoint::RequestNative);
-            let mut serving = Box::pin(
+            let mut serving = std::pin::pin!(
                 PUMP_FAULT.scope(
                     Arc::clone(&fault),
                     AssertUnwindSafe(serve_cbs_requests(receiver, Arc::clone(&authorization)))
@@ -825,7 +825,7 @@ async fn actual_no_credit_reply_retires_queued_original_without_replacement_retr
             .send(CbsResponse::accepted(MessageId::Ulong(42)))
             .await
             .unwrap();
-        let mut serving = Box::pin(serve_cbs_replies(
+        let mut serving = std::pin::pin!(serve_cbs_replies(
             sender,
             ADDRESS.to_owned(),
             route.clone(),
@@ -924,7 +924,7 @@ async fn actual_no_credit_native_error_precedes_secondary_diagnostic_panic_after
                 .catch_unwind(),
             );
             // Scope the subscriber to polls of this same original wrapper only.
-            let mut observed = Box::pin(poll_fn(|context| {
+            let mut observed = std::pin::pin!(poll_fn(|context| {
                 tracing::dispatcher::with_default(&dispatch, || serving.as_mut().poll(context))
             }));
             pending_once(observed.as_mut()).await;
@@ -980,7 +980,7 @@ async fn actual_idle_reply_detach_unregisters_only_its_captured_channel() {
         };
         let authorization = authorization();
         let (route, responses) = authorization.register_reply_route(ADDRESS.to_owned()).await;
-        let mut serving = Box::pin(serve_cbs_replies(
+        let mut serving = std::pin::pin!(serve_cbs_replies(
             sender,
             ADDRESS.to_owned(),
             route.clone(),
@@ -1029,7 +1029,7 @@ async fn actual_reply_writer_stays_original_until_explicit_stop_and_retained_nat
         .await
         .unwrap();
     wire.writes.arm(false);
-    let mut serving = Box::pin(serve_cbs_replies(
+    let mut serving = std::pin::pin!(serve_cbs_replies(
         sender,
         ADDRESS.to_owned(),
         route.clone(),
@@ -1072,7 +1072,7 @@ async fn actual_reply_write_error_and_closed_response_channel_unregister_origina
         } else {
             responses.close();
         }
-        let mut serving = Box::pin(serve_cbs_replies(
+        let mut serving = std::pin::pin!(serve_cbs_replies(
             sender,
             ADDRESS.to_owned(),
             route.clone(),
@@ -1111,7 +1111,7 @@ async fn actual_begun_second_confirmation_retains_original_error_through_retirem
             .send(CbsResponse::accepted(MessageId::Ulong(42)))
             .await
             .unwrap();
-        let mut serving = Box::pin(serve_cbs_replies(
+        let mut serving = std::pin::pin!(serve_cbs_replies(
             sender,
             ADDRESS.to_owned(),
             route.clone(),
@@ -1161,7 +1161,7 @@ async fn actual_ready_reply_outcome_then_retirement_starts_no_new_second_confirm
         .send(CbsResponse::accepted(MessageId::Ulong(42)))
         .await
         .unwrap();
-    let mut serving = Box::pin(serve_cbs_replies(
+    let mut serving = std::pin::pin!(serve_cbs_replies(
         sender,
         ADDRESS.to_owned(),
         route.clone(),
@@ -1193,7 +1193,7 @@ async fn healthy_correlated_reply_keeps_identity_bound_second_confirmation_and_w
         .send(CbsResponse::accepted(MessageId::Ulong(42)))
         .await
         .unwrap();
-    let mut serving = Box::pin(serve_cbs_replies(
+    let mut serving = std::pin::pin!(serve_cbs_replies(
         sender,
         ADDRESS.to_owned(),
         route.clone(),
@@ -1250,7 +1250,7 @@ async fn actual_request_accept_and_reject_preserve_begun_native_errors() {
         wire.request_message(&message, false).await;
         wire.barrier().await;
         wire.writes.arm(false);
-        let mut serving = Box::pin(serve_cbs_requests(receiver, Arc::clone(&authorization)));
+        let mut serving = std::pin::pin!(serve_cbs_requests(receiver, Arc::clone(&authorization)));
         pending_once(serving.as_mut()).await;
         timeout(WAIT, wire.writes.reached()).await.unwrap();
         pending_once(serving.as_mut()).await;

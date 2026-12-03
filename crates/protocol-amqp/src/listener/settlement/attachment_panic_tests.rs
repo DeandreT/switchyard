@@ -419,9 +419,11 @@ async fn cancelled_attachment_finish_retains_captured_unregister_and_one_lazy_ac
             let mut custody = AttachmentCustody::new(&session);
             custody.ready = Some(ready);
             for _ in 0..2 {
-                pending_once(
-                    Box::pin(custody.finish(&broker, &actor.namespace, &management)).as_mut(),
-                )
+                pending_once(std::pin::pin!(custody.finish(
+                    &broker,
+                    &actor.namespace,
+                    &management
+                )))
                 .await;
                 assert!(custody.ready.is_some());
                 assert!(release_holds(&actor).is_empty());
@@ -433,20 +435,30 @@ async fn cancelled_attachment_finish_retains_captured_unregister_and_one_lazy_ac
                 &session_id(),
             ));
             drop(held);
-            pending_once(Box::pin(custody.finish(&broker, &actor.namespace, &management)).as_mut())
-                .await;
+            pending_once(std::pin::pin!(custody.finish(
+                &broker,
+                &actor.namespace,
+                &management
+            )))
+            .await;
             actor.gate.reached(false).await;
             for _ in 0..2 {
-                pending_once(
-                    Box::pin(custody.finish(&broker, &actor.namespace, &management)).as_mut(),
-                )
+                pending_once(std::pin::pin!(custody.finish(
+                    &broker,
+                    &actor.namespace,
+                    &management
+                )))
                 .await;
                 assert_eq!(release_holds(&actor), vec![hold.clone()]);
             }
             actor.gate.release(false);
             actor.gate.reached(true).await;
-            pending_once(Box::pin(custody.finish(&broker, &actor.namespace, &management)).as_mut())
-                .await;
+            pending_once(std::pin::pin!(custody.finish(
+                &broker,
+                &actor.namespace,
+                &management
+            )))
+            .await;
             actor.gate.release(true);
             timeout(WAIT, custody.finish(&broker, &actor.namespace, &management))
                 .await

@@ -122,7 +122,7 @@ async fn outer_request_panic_retains_actual_begun_ack_or_reject_until_native_sto
             wire.barrier().await;
             wire.writes.arm(false);
             let fault = PumpFault::new(PumpPoint::RequestNative);
-            let mut serving = Box::pin(
+            let mut serving = std::pin::pin!(
                 PUMP_FAULT.scope(
                     Arc::clone(&fault),
                     AssertUnwindSafe(serve_management_requests(
@@ -182,7 +182,7 @@ async fn outer_request_panic_keeps_cached_response_and_retires_full_or_missing_r
             wire.request().await;
             wire.barrier().await;
             let fault = PumpFault::new(point);
-            let mut serving = Box::pin(
+            let mut serving = std::pin::pin!(
                 PUMP_FAULT.scope(
                     Arc::clone(&fault),
                     AssertUnwindSafe(serve_management_requests(
@@ -243,7 +243,7 @@ async fn outer_reply_panic_before_native_start_closes_only_the_captured_route() 
         let (route, responses) = management.register_reply_route(ADDRESS.to_owned()).await;
         route.send(response(42)).await.unwrap();
         let fault = PumpFault::new(point);
-        let mut serving = Box::pin(
+        let mut serving = std::pin::pin!(
             PUMP_FAULT.scope(
                 Arc::clone(&fault),
                 AssertUnwindSafe(serve_management_replies(
@@ -291,7 +291,7 @@ async fn outer_reply_panic_retains_actual_begun_write_and_second_confirmation_be
                 wire.writes.arm(false);
             }
             let fault = PumpFault::new(PumpPoint::ReplyNative);
-            let mut serving = Box::pin(
+            let mut serving = std::pin::pin!(
                 PUMP_FAULT.scope(
                     Arc::clone(&fault),
                     AssertUnwindSafe(serve_management_replies(
@@ -346,7 +346,7 @@ async fn outer_reply_panic_keeps_ready_outcome_without_starting_a_new_second_con
     let (route, responses) = management.register_reply_route(ADDRESS.to_owned()).await;
     route.send(response(42)).await.unwrap();
     let fault = PumpFault::new(PumpPoint::ReplyNative);
-    let mut serving = Box::pin(
+    let mut serving = std::pin::pin!(
         PUMP_FAULT.scope(
             Arc::clone(&fault),
             AssertUnwindSafe(serve_management_replies(
@@ -389,12 +389,12 @@ async fn reply_owner_retains_cached_native_packet_across_cancelled_conditional_r
             send_management_response(&sender, response(42), control.clone()),
             control,
         ));
-        pending_once(Box::pin(custody.original.as_mut().unwrap().observe()).as_mut()).await;
+        pending_once(std::pin::pin!(custody.original.as_mut().unwrap().observe())).await;
         let transfer = transfer(&mut wire).await;
         accept(&mut wire, transfer.delivery_id.unwrap()).await;
         wire.barrier().await;
         if settle == ReceiverSettleMode::Second {
-            pending_once(Box::pin(custody.original.as_mut().unwrap().observe()).as_mut()).await;
+            pending_once(std::pin::pin!(custody.original.as_mut().unwrap().observe())).await;
             let Performative::Disposition(confirmation) = wire.control(CHANNEL).await else {
                 panic!("original confirmation")
             };
@@ -412,7 +412,7 @@ async fn reply_owner_retains_cached_native_packet_across_cancelled_conditional_r
             management.register_reply_route(ADDRESS.to_owned()).await;
         let held = management.routes.lock().await;
         for _ in 0..2 {
-            pending_once(Box::pin(custody.finish(sender.on_detach_owned())).as_mut()).await;
+            pending_once(std::pin::pin!(custody.finish(sender.on_detach_owned()))).await;
             assert!(route.is_closed() && custody.original.is_none());
             let packet = custody.packet.as_ref().unwrap();
             assert!(packet.started && !packet.panicked);
@@ -505,7 +505,7 @@ async fn cancelled_concurrent_finish_keeps_completed_or_poisoned_branch_without_
                 &reply_polls
             };
             for _ in 0..2 {
-                pending_once(Box::pin(custody.finish(std::future::pending())).as_mut()).await;
+                pending_once(std::pin::pin!(custody.finish(std::future::pending()))).await;
                 assert_eq!(completed_polls.load(Ordering::SeqCst), 1);
                 assert!(held_polls.load(Ordering::SeqCst) >= 1);
                 assert!(route.is_closed());
@@ -628,7 +628,7 @@ async fn actual_no_credit_native_error_precedes_secondary_diagnostic_panic_after
                 ))
                 .catch_unwind(),
             );
-            let mut observed = Box::pin(poll_fn(|context| {
+            let mut observed = std::pin::pin!(poll_fn(|context| {
                 tracing::dispatcher::with_default(&dispatch, || serving.as_mut().poll(context))
             }));
             pending_once(observed.as_mut()).await;
