@@ -63,6 +63,8 @@ const WAIT: Duration = Duration::from_secs(15);
 const SHUTDOWN_SECONDS: u64 = 10;
 const SESSION_LOCK_MILLIS: u64 = 120_000;
 const NAMESPACE: &str = "tenant";
+// The catalog sweep should visit scheduled `orders` before the TTL queue and its shadow.
+const TTL_QUEUE: &str = "ttl-expiry";
 
 struct Process {
     child: Child,
@@ -567,7 +569,7 @@ async fn session_delivery(session: &mut Session) -> Result<Receiver> {
 
 async fn timer_delivery(session: &mut Session, orders: &mut Sender) -> Result {
     eprintln!("timer phase: send TTL message");
-    let mut expiry = Sender::attach(session, "ttl-sender", "expiry").await?;
+    let mut expiry = Sender::attach(session, "ttl-sender", TTL_QUEUE).await?;
     let mut ttl = message("expires", None);
     ttl.header = Some(Header {
         ttl: Some(1500),
@@ -730,7 +732,7 @@ fn assert_persisted(
     let ns = NamespaceName::new(NAMESPACE)?;
     let orders = EntityPath::new("orders")?;
     let sessions = EntityPath::new("sessions")?;
-    let expiry = EntityPath::new("expiry")?;
+    let expiry = EntityPath::new(TTL_QUEUE)?;
     let sequence = SequenceNumber::new(1);
     for (_, machine) in replicas {
         for sequence in 1..=4 {
@@ -1216,7 +1218,7 @@ async fn qualify() -> Result {
     assert_eq!(log_field(&observed, "term"), Some(term));
     let mut admin = admin_tls::client(ingress.admin, &cert, "localhost").await?;
     let mut catalog = Vec::new();
-    for queue in ["orders", "expiry"] {
+    for queue in ["orders", TTL_QUEUE] {
         catalog.push(
             admin
                 .create_entity(admin_tls::request(create(queue), &token))
