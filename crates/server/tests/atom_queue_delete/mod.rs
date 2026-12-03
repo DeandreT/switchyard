@@ -15,7 +15,8 @@ fn namespace() -> NamespaceName {
 
 async fn delete_fixture(broker: Broker, backend: impl QueueDeleteBackend) -> Fixture {
     let ns = namespace();
-    let definitions = TopicDefinitions::new(ns.clone(), broker.handle(), classify_admin_error);
+    let definitions =
+        SubscriptionDefinitions::new(ns.clone(), broker.handle(), classify_admin_error);
     Fixture::with_handler(broker, QueueDelete::new(ns, definitions, backend)).await
 }
 

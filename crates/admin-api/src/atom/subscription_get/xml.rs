@@ -12,6 +12,9 @@ use crate::atom::xml::{UNLIMITED, duration, scalar, writer};
 pub(super) fn entry(name: &str, config: SubscriptionConfig) -> Result<Vec<u8>, Failure> {
     // The only textual identity is a domain-valid ASCII subscription name.
     domain::SubscriptionName::new(name).map_err(|_| Failure::Internal)?;
+    if !supports_profile(config) {
+        return Err(Failure::Unsupported);
+    }
     let SubscriptionConfig {
         lock_duration_millis,
         max_delivery_count,
@@ -20,12 +23,6 @@ pub(super) fn entry(name: &str, config: SubscriptionConfig) -> Result<Vec<u8>, F
         dead_lettering_on_filter_evaluation_exceptions,
         requires_session,
     } = config;
-    if !(5000..=300000).contains(&lock_duration_millis)
-        || max_delivery_count > i32::MAX as u32
-        || default_time_to_live_millis.is_some_and(|ttl| !(1000..=MAX_TTL_MILLIS).contains(&ttl))
-    {
-        return Err(Failure::Unsupported);
-    }
     let mut w = writer();
     let result = (|| -> io::Result<()> {
         w.write_event(Event::Decl(BytesDecl::new("1.0", Some("utf-8"), None)))?;
@@ -80,6 +77,14 @@ pub(super) fn entry(name: &str, config: SubscriptionConfig) -> Result<Vec<u8>, F
     })();
     result.map_err(|_| Failure::Internal)?;
     Ok(w.into_inner().into_bytes())
+}
+
+pub(super) fn supports_profile(config: SubscriptionConfig) -> bool {
+    (5_000..=300_000).contains(&config.lock_duration_millis)
+        && config.max_delivery_count <= i32::MAX as u32
+        && config
+            .default_time_to_live_millis
+            .is_none_or(|ttl| (1_000..=MAX_TTL_MILLIS).contains(&ttl))
 }
 
 pub(super) fn error(failure: Failure) -> io::Result<Vec<u8>> {

@@ -11,7 +11,7 @@ use crate::{
     ServiceError,
     rpc::{BackendErrorClassifier, BackendErrorKind, InternalBackendErrors},
 };
-use domain::{AdminCatalogError, EntityPath, NamespaceName, SubscriptionName};
+use domain::{AdminCatalogError, EntityPath, NamespaceName, SubscriptionConfig, SubscriptionName};
 use hyper::{Method, StatusCode};
 
 /// Holds the existing namespace-bound typed service privately. Only its Get
@@ -179,6 +179,22 @@ fn project(
     }
     config.validate().map_err(|_| Failure::Internal)?;
     xml::entry(name.as_str(), config)
+}
+
+pub(super) fn definition_reply(
+    status: StatusCode,
+    name: &SubscriptionName,
+    config: SubscriptionConfig,
+) -> Result<Reply, Refusal> {
+    let bytes = xml::entry(name.as_str(), config).map_err(|failure| match failure {
+        Failure::Unsupported => Refusal::Unsupported,
+        _ => Refusal::Internal,
+    })?;
+    Ok(Reply::definition(status, bytes))
+}
+
+pub(super) fn supports_profile(config: SubscriptionConfig) -> bool {
+    config.validate().is_ok() && xml::supports_profile(config)
 }
 
 #[cfg(test)]
