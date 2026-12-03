@@ -17,11 +17,19 @@ Protect every durable copy. The [F0 journal](../crates/cluster/src/journal.rs),
 including uncommitted entries and any retained anchor original, can hold command
 payloads. In the [profile 4 application store](consensus-application.md), F2
 also retains proposal data and independent context. Encrypt these values before
-persistence, or refuse that composition. F0/F2 byte comparisons and F1 applied
-identity use the original logical bytes after authentication. Ciphertext and
-nonces must not enter deterministic apply or change proposal identity. The
-physical ciphertext budget includes key/record expansion and framing; the
-existing logical limits and effects/Clock/F1 atomicity still apply.
+persistence, or refuse that composition. A protected owner must match the
+original's decoded namespace to its independently bound scope before append
+and again before replay. The opaque standalone F0 append path is unsupported.
+F0/F2 byte comparisons and F1 applied identity use the original logical bytes
+after authentication. Ciphertext and nonces must not enter deterministic apply
+or change proposal identity. The physical ciphertext budget includes key/record
+expansion and framing; the existing logical limits and effects/Clock/F1 atomicity
+still apply.
+
+F2 coverage here is local. The current [peer identity](../crates/cluster/src/consensus/identity.rs)
+does not bind the storage profile. Keep live protected replication closed until
+every voter verifies a common protected profile and the immutable namespace
+index-secret epoch before exchanging originals, including uncommitted ones.
 
 Trusted nodes see plaintext during authorized processing. Hosts with access to
 keys, online access patterns, sizes and counts, deletion, and rollback of a valid
