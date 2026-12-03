@@ -2,6 +2,8 @@
 #![cfg(target_os = "linux")]
 
 mod admin_tls;
+#[path = "local_replicated_server/custody.rs"]
+mod custody;
 #[cfg(all(feature = "local-partition-test-support", debug_assertions))]
 #[path = "local_replicated_server/partition.rs"]
 mod partition;
@@ -51,6 +53,7 @@ use tokio::{
 };
 use tonic::{Code, transport::Channel};
 
+use custody::inspection_copy;
 #[path = "local_replicated_server/restart_setup.rs"]
 mod restart_setup;
 use restart_setup::{
@@ -262,15 +265,6 @@ impl Process {
         })
         .await??;
         Ok((status, fs::read_to_string(&self.log)?))
-    }
-}
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
     }
 }
 
@@ -976,7 +970,8 @@ async fn qualify_reopen() -> Result {
     stop_restart_group(&mut nodes, "before group restart").await?;
     let mut before_restart = Vec::new();
     for (index, node) in nodes.iter().enumerate() {
-        let store = retained_raft(&node.store, &identity, (index + 1) as u64)?;
+        let copy = inspection_copy(&node.store)?;
+        let store = retained_raft(copy.path(), &identity, (index + 1) as u64)?;
         before_restart.push((store.hard_state()?.commit, store));
     }
     before_restart.sort_by_key(|(commit, _)| *commit);
@@ -1151,7 +1146,7 @@ async fn reopen_refuses_another_voters_store_before_logical_writes() -> Result {
         wait_locally_applied(&mut nodes[1], created_index).await?;
         stop_restart_group(&mut nodes, "before wrong-voter reopen").await?;
         let source = &nodes[1].store;
-        let before = retained_rows(source)?;
+        let before = retained_rows(inspection_copy(source)?.path())?;
         assert!(before.iter().any(|(key, _)| key[0] == 0xf2));
         assert!(before.iter().any(|(key, _)| key[0] == 0x01));
         let mut wrong = Process::reopen_from(root, 1, 2, &endpoints, 1)?;
@@ -1163,7 +1158,7 @@ async fn reopen_refuses_another_voters_store_before_logical_writes() -> Result {
             "{log}"
         );
         assert!(!log.contains("accepting AMQP connections"), "{log}");
-        assert_eq!(retained_rows(source)?, before);
+        assert_eq!(retained_rows(inspection_copy(source)?.path())?, before);
         println!(
             "voter 1 wrong-store reopen exited {status}; voter 2 retained all {} logical rows",
             before.len()
