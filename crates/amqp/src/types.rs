@@ -193,6 +193,7 @@ pub struct Target {
     pub dynamic: bool,
     pub dynamic_node_properties: Option<Fields>,
     pub capabilities: Option<Array<Symbol>>,
+    pub(crate) coordinator: Option<crate::transaction::Coordinator>,
 }
 
 impl Target {
@@ -201,6 +202,17 @@ impl Target {
             address: Some(address.into()),
             ..Self::default()
         }
+    }
+
+    pub fn coordinator(terminus: crate::transaction::Coordinator) -> Self {
+        Self {
+            coordinator: Some(terminus),
+            ..Self::default()
+        }
+    }
+
+    pub fn as_coordinator(&self) -> Option<&crate::transaction::Coordinator> {
+        self.coordinator.as_ref()
     }
 }
 
@@ -497,6 +509,8 @@ pub enum DeliveryState {
     Rejected(Rejected),
     Released(Released),
     Modified(Modified),
+    Declared(crate::transaction::Declared),
+    Transactional(crate::transaction::TransactionalState),
 }
 
 impl DeliveryState {

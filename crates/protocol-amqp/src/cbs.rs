@@ -167,6 +167,7 @@ async fn cbs_request_pump<'a>(
         .message()
         .properties
         .as_ref()
+        .filter(|_| delivery.transaction().is_none())
         .and_then(|properties| {
             Some((properties.message_id.clone()?, properties.reply_to.clone()?))
         });

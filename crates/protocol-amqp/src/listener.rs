@@ -49,6 +49,7 @@ mod ingress;
 pub(super) mod service;
 pub(crate) mod session_custody;
 mod settlement;
+mod transaction_link;
 
 use attachments::{EntityAdmissionExit, serve_entity_attachment_into_family};
 #[cfg(test)]
@@ -73,6 +74,7 @@ pub struct AmqpListener<B> {
     #[cfg(feature = "workload-tls")]
     workload_endpoint: Option<auth::workload::PreparedWorkloadTls>,
     shared_access_authentication: Option<SharedAccessAuthentication>,
+    local_queue_transactions: bool,
     max_connections: Option<NonZeroUsize>,
     admission_timeout: Duration,
 }
@@ -90,6 +92,7 @@ impl<B: Broker> AmqpListener<B> {
             #[cfg(feature = "workload-tls")]
             workload_endpoint: None,
             shared_access_authentication: None,
+            local_queue_transactions: false,
             max_connections: None,
             admission_timeout: DEFAULT_ADMISSION_TIMEOUT,
         }
@@ -183,6 +186,13 @@ impl<B: Broker> AmqpListener<B> {
         authentication: SharedAccessAuthentication,
     ) -> Self {
         self.shared_access_authentication = Some(authentication);
+        self
+    }
+
+    /// Installs the standalone queue transaction coordinator on authenticated
+    /// loopback TCP connections to a supporting local broker. Off by default.
+    pub fn with_local_queue_transactions(mut self) -> Self {
+        self.local_queue_transactions = true;
         self
     }
 
@@ -296,15 +306,32 @@ where
     custody.finish_exit()
 }
 
+#[cfg(test)]
 async fn serve_open_connection<B: Broker>(
     custody: &mut ConnectionCustody,
     namespace: NamespaceName,
     broker: B,
     authorization: Option<Arc<ConnectionAuthorization>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    serve_managed_connection(
+        custody,
+        namespace,
+        broker,
+        authorization,
+        ConnectionManagement::new(),
+    )
+    .await
+}
+
+async fn serve_managed_connection<B: Broker>(
+    custody: &mut ConnectionCustody,
+    namespace: NamespaceName,
+    broker: B,
+    authorization: Option<Arc<ConnectionAuthorization>>,
+    management: Arc<ConnectionManagement>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let retired = custody.retirement_observer();
     tokio::pin!(retired);
-    let management = ConnectionManagement::new();
     let mut awaiting_authorization = authorization.is_some();
     let timeout = authorization
         .as_ref()
@@ -477,6 +504,28 @@ async fn serve_session_pump<B: Broker>(
     loop {
         let attach = custody.next_attach().await;
         let Some(attach) = attach else { break };
+        if attach
+            .target
+            .as_ref()
+            .and_then(amqp::Target::as_coordinator)
+            .is_some()
+        {
+            let (session, pending_admitted, retirement) = custody.admission_parts();
+            let context = control_attachment_custody::ControlContext {
+                session,
+                broker: &broker,
+                namespace: &namespace,
+                authorization: authorization.as_ref(),
+                management: &management,
+                retirement,
+            };
+            *pending_admitted =
+                control_attachment_custody::serve_coordinator_attachment(context, attach).await?;
+            if let Some((kind, id)) = custody.adopt_pending() {
+                session_custody::adopted_checkpoint(kind, id).await;
+            }
+            continue;
+        }
         let source_address = attach
             .source
             .as_ref()
@@ -685,8 +734,15 @@ async fn serve_sending_client_with_retirement<B: Broker>(
     notice: Option<ConnectionRetirementRequest>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let binding = broker.bind_entity(namespace, entity).await?;
-    serve_bound_sending_client_with_retirement(receiver, binding, broker, authorization, notice)
-        .await
+    serve_bound_sending_client_with_retirement(
+        receiver,
+        binding,
+        broker,
+        authorization,
+        notice,
+        None,
+    )
+    .await
 }
 
 async fn serve_bound_sending_client_with_retirement<B: Broker>(
@@ -695,6 +751,7 @@ async fn serve_bound_sending_client_with_retirement<B: Broker>(
     broker: B,
     authorization: Option<LinkAuthorization>,
     notice: Option<ConnectionRetirementRequest>,
+    transactions: Option<Arc<crate::transaction::Registry>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let detached = receiver.on_detach_owned();
     let retirement = async {
@@ -739,6 +796,25 @@ async fn serve_bound_sending_client_with_retirement<B: Broker>(
                     close_sending_client(&receiver, notice.as_ref()).await?;
                 }
                 return Ok(());
+            }
+        }
+        if let Some(transaction) = delivery.transaction() {
+            let result = transaction_link::stage_send(
+                &receiver,
+                &delivery,
+                &binding,
+                transactions.as_deref(),
+                transaction,
+                &broker,
+            )
+            .await;
+            match result {
+                Ok(()) if !delivery.is_settled() => continue,
+                Ok(())
+                | Err(
+                    EngineError::RemoteDetached | EngineError::RemoteClosed | EngineError::Stopped,
+                ) => return Ok(()),
+                Err(error) => return Err(error.into()),
             }
         }
         let mut custody = SendCustody::default();

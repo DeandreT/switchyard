@@ -100,6 +100,7 @@ fn receiving_session(
     let (deliveries, receiver) = incoming::delivery_channel();
     let (detached, _detached) = watch::channel(false);
     let link = ReceivingLink {
+        coordinator: false,
         incarnation: next_link_incarnation(),
         credit: incoming::ReceivingCredit::new(0),
         max_message_size: u64::MAX,
@@ -1176,7 +1177,8 @@ async fn a_confirmation_is_sendable_and_bound_to_its_delivery_identity() {
     assert!(
         reply
             .send(Ok(RemoteOutcome {
-                outcome: Outcome::Accepted(Accepted),
+                state: DeliveryState::Accepted(Accepted),
+                work: None,
                 confirmation: Some(PendingConfirmation {
                     handle: identity.handle(),
                     incarnation: 11,

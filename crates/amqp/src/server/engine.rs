@@ -79,6 +79,7 @@ pub(super) enum Command {
         incarnation: u64,
         delivery_id: u32,
         state: DeliveryState,
+        transaction_work: Option<incoming::TransactionWork>,
         reply: oneshot::Sender<Result<(), EngineError>>,
     },
     Detach {
@@ -232,7 +233,7 @@ pub(super) struct TransmittingSend {
     started: oneshot::Sender<Result<DeliveryIdentity, EngineError>>,
     // The unsettled map owns the permit until transmission and any required
     // settlement finish. Early peer outcomes stay here until the final frame.
-    early_outcome: Option<(Outcome, bool, bool)>,
+    early_outcome: Option<PeerDisposition>,
     settled_reply: Option<oneshot::Sender<Result<RemoteOutcome, EngineError>>>,
     _settled_permit: Option<OwnedSemaphorePermit>,
 }
@@ -243,8 +244,16 @@ pub(super) struct UnsettledSend {
 }
 
 pub(super) struct RemoteOutcome {
-    pub(super) outcome: Outcome,
+    pub(super) state: DeliveryState,
     pub(super) confirmation: Option<PendingConfirmation>,
+    pub(super) work: Option<incoming::TransactionWork>,
+}
+
+struct PeerDisposition {
+    state: DeliveryState,
+    settled: bool,
+    batchable: bool,
+    work: Option<incoming::TransactionWork>,
 }
 
 pub(super) struct PendingConfirmation {
@@ -256,6 +265,7 @@ pub(super) struct PendingConfirmation {
 }
 
 pub(super) struct ReceivingLink {
+    pub(super) coordinator: bool,
     pub(super) incarnation: u64,
     pub(super) credit: incoming::ReceivingCredit,
     pub(super) max_message_size: u64,
@@ -268,6 +278,8 @@ pub(super) struct PartialDelivery {
     id: u32,
     settled: bool,
     message_format: u32,
+    transaction: Option<crate::transaction::TransactionalState>,
+    transaction_work: Option<incoming::TransactionWork>,
     bytes: Vec<u8>,
     custody: incoming::Custody,
 }
@@ -469,7 +481,24 @@ async fn handle_frame<W: AsyncWrite + Unpin>(
                 .map_err(|_| EngineError::Stopped)?;
         }
         Performative::Flow(flow) => {
-            apply_session_flow(channel, flow, writer, sessions, remote_max_frame_size).await?;
+            if flow
+                .properties
+                .as_ref()
+                .is_some_and(|properties| properties.get(&Symbol::from("txn-id")).is_some())
+            {
+                if let Some(handle) = flow.handle {
+                    incoming::retire_receiver(
+                        channel,
+                        handle,
+                        "amqp:not-implemented",
+                        sessions,
+                        writer,
+                    )
+                    .await?;
+                }
+            } else {
+                apply_session_flow(channel, flow, writer, sessions, remote_max_frame_size).await?;
+            }
         }
         Performative::Transfer(transfer) => {
             incoming::receive(
@@ -679,6 +708,11 @@ async fn handle_command<W: AsyncWrite + Unpin>(
                     session.links.insert(
                         handle,
                         LinkState::Receiving(ReceivingLink {
+                            coordinator: attach
+                                .target
+                                .as_ref()
+                                .and_then(crate::Target::as_coordinator)
+                                .is_some(),
                             incarnation,
                             credit: incoming::ReceivingCredit::new(
                                 attach.initial_delivery_count.unwrap_or(0),
@@ -882,6 +916,7 @@ async fn handle_command<W: AsyncWrite + Unpin>(
             incarnation,
             delivery_id,
             state,
+            transaction_work,
             reply,
         } => {
             let Some(session) = sessions.get_mut(&channel) else {
@@ -917,6 +952,9 @@ async fn handle_command<W: AsyncWrite + Unpin>(
                 Vec::new(),
             )
             .await?;
+            if let Some(work) = transaction_work {
+                work.lock().unwrap().take();
+            }
             let _ = reply.send(Ok(()));
         }
         Command::Detach {
@@ -1094,19 +1132,13 @@ pub(super) async fn flush_sends<W: AsyncWrite + Unpin>(
             }));
             if let Some(reply) = sending.settled_reply {
                 let _ = reply.send(Ok(RemoteOutcome {
-                    outcome: Outcome::Accepted(Accepted),
+                    state: DeliveryState::Accepted(Accepted),
                     confirmation: None,
+                    work: None,
                 }));
             }
-            if let Some((outcome, settled, batchable)) = sending.early_outcome {
-                settle_send(
-                    link,
-                    handle,
-                    sending.delivery_id,
-                    outcome,
-                    settled,
-                    batchable,
-                );
+            if let Some(disposition) = sending.early_outcome {
+                settle_send(link, handle, sending.delivery_id, disposition);
             }
         }
     }
@@ -1157,9 +1189,9 @@ pub(super) fn apply_disposition(
     let Some(state) = disposition.state else {
         return;
     };
-    let Ok(outcome) = Outcome::try_from(state) else {
+    if !state.is_terminal() {
         return;
-    };
+    }
     let last = disposition.last.unwrap_or(disposition.first);
     if last < disposition.first {
         return;
@@ -1179,38 +1211,32 @@ pub(super) fn apply_disposition(
             .collect::<Vec<_>>();
         delivery_ids.sort_unstable();
         for id in delivery_ids {
+            let received = || PeerDisposition {
+                state: state.clone(),
+                settled: disposition.settled,
+                batchable: disposition.batchable,
+                work: session.incoming.transaction_work(&state),
+            };
             if let Some(sending) = link.transmitting.as_mut()
                 && sending.delivery_id == id
             {
                 // Do not release the original send permit while its payload
                 // is still retained, or expose a complete send prematurely.
-                sending.early_outcome.get_or_insert((
-                    outcome.clone(),
-                    disposition.settled,
-                    disposition.batchable,
-                ));
+                sending.early_outcome.get_or_insert_with(received);
                 continue;
             }
-            settle_send(
-                link,
-                *handle,
-                id,
-                outcome.clone(),
-                disposition.settled,
-                disposition.batchable,
-            );
+            settle_send(link, *handle, id, received());
         }
     }
 }
 
-fn settle_send(
-    link: &mut SendingLink,
-    handle: u32,
-    id: u32,
-    outcome: Outcome,
-    settled: bool,
-    batchable: bool,
-) {
+fn settle_send(link: &mut SendingLink, handle: u32, id: u32, disposition: PeerDisposition) {
+    let PeerDisposition {
+        state,
+        settled,
+        batchable,
+        work,
+    } = disposition;
     if let Some(unsettled) = link.unsettled.remove(&id) {
         let confirmation = (link.receiver_settle_mode == ReceiverSettleMode::Second && !settled)
             .then(|| PendingConfirmation {
@@ -1221,8 +1247,9 @@ fn settle_send(
                 permit: unsettled._permit,
             });
         let _ = unsettled.reply.send(Ok(RemoteOutcome {
-            outcome,
+            state,
             confirmation,
+            work,
         }));
     }
 }

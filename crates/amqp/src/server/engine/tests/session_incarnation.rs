@@ -324,6 +324,7 @@ async fn settlement_after_session_end_is_link_scoped() {
 
     handle_command(
         Command::Settle {
+            transaction_work: None,
             channel: 3,
             handle: 1,
             incarnation: 9,

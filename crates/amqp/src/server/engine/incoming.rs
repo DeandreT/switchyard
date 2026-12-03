@@ -73,7 +73,31 @@ struct Storage {
 #[derive(Debug, Default)]
 pub(in crate::server) struct Resources {
     storage: Arc<Mutex<Storage>>,
+    transactions: Arc<Mutex<HashMap<Vec<u8>, usize>>>,
     wake: Notify,
+}
+
+pub(in crate::server) type TransactionWork = Arc<Mutex<Option<Work>>>;
+
+#[derive(Debug)]
+pub(in crate::server) struct Work {
+    id: Vec<u8>,
+    transactions: Arc<Mutex<HashMap<Vec<u8>, usize>>>,
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        let mut transactions = self.transactions.lock().unwrap();
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            transactions.entry(std::mem::take(&mut self.id))
+        {
+            if *entry.get() == 1 {
+                entry.remove();
+            } else {
+                *entry.get_mut() -= 1;
+            }
+        }
+    }
 }
 
 impl Resources {
@@ -83,9 +107,39 @@ impl Resources {
     fn notify_one(&self) {
         self.wake.notify_one();
     }
+
+    pub(super) fn transaction_work(
+        &self,
+        id: &crate::transaction::TransactionId,
+    ) -> TransactionWork {
+        let id = id.as_bytes().to_vec();
+        *self
+            .transactions
+            .lock()
+            .unwrap()
+            .entry(id.clone())
+            .or_default() += 1;
+        Arc::new(Mutex::new(Some(Work {
+            id,
+            transactions: self.transactions.clone(),
+        })))
+    }
+
+    fn unfinished(&self, id: &crate::transaction::TransactionId) -> bool {
+        self.transactions
+            .lock()
+            .unwrap()
+            .contains_key(id.as_bytes())
+    }
 }
 
 impl IncomingWindow {
+    pub(super) fn transaction_work(&self, state: &DeliveryState) -> Option<TransactionWork> {
+        match state {
+            DeliveryState::Transactional(state) => Some(self.wake.transaction_work(&state.id)),
+            _ => None,
+        }
+    }
     pub(in crate::server) fn new(next: u32, wake: Arc<Resources>) -> Self {
         Self {
             next,
@@ -473,6 +527,20 @@ fn assemble(
             "message format changed across transfer continuations",
         ));
     }
+    let transaction = match transfer.state {
+        Some(DeliveryState::Transactional(transaction)) => Some(transaction),
+        _ => None,
+    };
+    if let Some(partial) = &link.partial
+        && transaction != partial.transaction
+    {
+        return Err(invalid_state(
+            "transaction changed across transfer continuations",
+        ));
+    }
+    if transfer.resume && (transaction.is_some() || link.coordinator) {
+        return Err(invalid_state("transactional deliveries cannot resume"));
+    }
     let mut partial = match link.partial.take() {
         Some(partial) => partial,
         None => {
@@ -494,6 +562,10 @@ fn assemble(
                 id,
                 settled: transfer.settled.unwrap_or(false),
                 message_format,
+                transaction_work: transaction
+                    .as_ref()
+                    .map(|state| session.incoming.wake.transaction_work(&state.id)),
+                transaction,
                 bytes: Vec::new(),
                 custody,
             }
@@ -504,6 +576,7 @@ fn assemble(
         // not. Dropping its prepaid reservation returns that single slot.
         return Ok(false);
     }
+    partial.settled |= transfer.settled.unwrap_or(false);
     let size = partial.bytes.len() as u64 + payload.len() as u64;
     if size > partial.custody.bytes {
         return Err(EngineError::MessageSizeExceeded {
@@ -519,11 +592,26 @@ fn assemble(
         return Ok(false);
     }
     let message = decode_message(&partial.bytes)?;
+    let premature_discharge = if link.coordinator
+        && partial.transaction.is_none()
+        && !partial.settled
+        && message_format == 0
+        && let crate::Body::Value(body) = &message.body
+        && let Ok(crate::transaction::Control::Discharge { id, fail: false }) =
+            crate::transaction::Control::from_value(body.clone())
+    {
+        session.incoming.wake.unfinished(&id)
+    } else {
+        false
+    };
     partial.custody.completed(size);
     link.deliveries.send(Delivery {
         id: partial.id,
         settled: partial.settled,
         message_format,
+        transaction: partial.transaction,
+        transaction_work: partial.transaction_work,
+        premature_discharge,
         message,
         encoded_message: partial.bytes,
         custody: Some(Arc::new(partial.custody)),
@@ -620,6 +708,9 @@ mod tests {
                 id: id as u32,
                 settled: true,
                 message_format: 0,
+                transaction: None,
+                transaction_work: None,
+                premature_discharge: false,
                 message: Message::default(),
                 encoded_message: vec![],
                 custody: Some(Arc::new(custody)),

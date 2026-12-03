@@ -113,6 +113,10 @@ impl DeliveryRegistration {
     pub(crate) fn session(&self) -> Option<&SessionHold> {
         self.managed.session.as_ref()
     }
+
+    pub(crate) fn binding(&self) -> &domain::EntityBinding {
+        &self.managed.binding
+    }
 }
 
 impl PartialEq for DeliveryRegistration {
@@ -239,6 +243,7 @@ struct ReplyRoutes {
 /// replicated broker state, and both disappear when the connection does.
 #[derive(Debug, Default)]
 pub(crate) struct ConnectionManagement {
+    pub(crate) transactions: Option<Arc<crate::transaction::Registry>>,
     deliveries: RwLock<HashMap<DeliveryKey, DeliveryRegistration>>,
     request_response_deliveries:
         RwLock<HashMap<RequestResponseDeliveryKey, RequestResponseDelivery>>,
@@ -249,6 +254,16 @@ pub(crate) struct ConnectionManagement {
 }
 
 impl ConnectionManagement {
+    pub(crate) fn with_transactions(
+        transactions: Option<Arc<crate::transaction::Registry>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            transactions,
+            ..Self::default()
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
@@ -962,6 +977,7 @@ async fn management_request_pump<'a, B: Broker>(
         .message()
         .properties
         .as_ref()
+        .filter(|_| delivery.transaction().is_none())
         .and_then(|properties| {
             Some((properties.message_id.clone()?, properties.reply_to.clone()?))
         });

@@ -1,5 +1,4 @@
-//! Restricted AMQP 1.0 transaction values. These explicit codecs do not
-//! advertise a coordinator or change ordinary frame or delivery admission.
+//! Restricted AMQP 1.0 transaction values for explicitly enabled peers.
 
 use std::io;
 
@@ -23,7 +22,31 @@ const DISCHARGE: u64 = 0x32;
 const DECLARED: u64 = 0x33;
 const TRANSACTIONAL_STATE: u64 = 0x34;
 
+pub(super) fn is_coordinator(value: &Value) -> bool {
+    has_descriptor(value, COORDINATOR, "amqp:coordinator:list")
+}
+
+pub(super) fn is_transactional_state(value: &Value) -> bool {
+    has_descriptor(value, TRANSACTIONAL_STATE, "amqp:transactional-state:list")
+}
+
+pub(super) fn is_declared(value: &Value) -> bool {
+    has_descriptor(value, DECLARED, "amqp:declared:list")
+}
+
+fn has_descriptor(value: &Value, numeric: u64, symbolic: &str) -> bool {
+    let Value::Described(value) = value else {
+        return false;
+    };
+    match &value.descriptor {
+        Descriptor::Code(code) => *code == numeric,
+        Descriptor::Name(name) => name.as_str() == symbolic,
+    }
+}
+
 pub const LOCAL_TRANSACTIONS: &str = "amqp:local-transactions";
+pub const MULTIPLE_TRANSACTION_SESSIONS: &str = "amqp:multi-ssns-per-txn";
+pub const MULTIPLE_SESSION_TRANSACTIONS: &str = "amqp:multi-txns-per-ssn";
 pub const MAX_TRANSACTION_ID_BYTES: usize = 32;
 const MAX_CAPABILITIES: usize = 8;
 const MAX_CAPABILITY_BYTES: usize = 128;

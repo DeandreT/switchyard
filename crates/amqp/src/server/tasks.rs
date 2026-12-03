@@ -11,7 +11,6 @@ use super::{
     EngineError, IncomingSession,
     engine::{CleanupCommand, Command, run_connection},
 };
-use crate::read_frame;
 
 /// Failed original tasks, distinct from an AMQP Close result.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -79,6 +78,7 @@ impl ConnectionTasks {
         commands: mpsc::Receiver<Command>,
         cleanup: mpsc::UnboundedReceiver<CleanupCommand>,
         incoming_sessions: mpsc::Sender<IncomingSession>,
+        transactions: bool,
     ) -> Self
     where
         Io: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -99,7 +99,9 @@ impl ConnectionTasks {
             let _panic_guard = panic_guard;
             let read = async move {
                 loop {
-                    let frame = read_frame(&mut reader).await.map_err(EngineError::from);
+                    let frame = crate::codec::read_frame_mode(&mut reader, transactions)
+                        .await
+                        .map_err(EngineError::from);
                     let done = frame.is_err();
                     if frames_tx.send(frame).await.is_err() || done {
                         break;

@@ -71,7 +71,6 @@ impl ConnectionRetirementRequest {
         wait_for_retirement(self.requested.subscribe())
     }
 
-    #[cfg(test)]
     pub(crate) fn is_requested(&self) -> bool {
         *self.requested.borrow()
     }
