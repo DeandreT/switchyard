@@ -107,33 +107,28 @@ fn endpoint(
     Ok((endpoint, Some(generation)))
 }
 
-/// The ordinary planner may materialize a correct companion key from the
-/// primary even when it encountered a different, corrupt index. Check the
-/// scanned row itself before letting it choose any expiry or delivery.
-pub(super) fn validate_scanned_index(
-    store: &impl StateStore,
-    owner: &TopicOwner,
-    key: &[u8],
-    value: &[u8],
-) -> Result<(), TopicLedgerError> {
-    if !matches!(key.first(), Some(0x04..=0x07 | 0x09 | 0x0B)) {
-        return Ok(());
+impl TopicOwner {
+    /// The planner may derive a correct companion key from the primary even
+    /// when it selected a different, corrupt index. Compare the row it used.
+    pub(crate) fn validate_selected_index(
+        &self,
+        endpoint: &EntityPath,
+        key: &[u8],
+        value: &[u8],
+        record: &MessageRecord,
+    ) -> Result<(), Error> {
+        let row = self
+            .physical_charge_row(key, value)?
+            .ok_or(Error::InvalidIdentity)?;
+        if row.id.sequence() != record.sequence
+            || !companions(self, &row.id, endpoint, record)?
+                .iter()
+                .any(|expected| expected.as_slice() == key)
+        {
+            return Err(Error::CorruptRecord);
+        }
+        Ok(())
     }
-    let row = owner
-        .physical_charge_row(key, value)?
-        .ok_or(Error::InvalidIdentity)?;
-    let (_, path) = keys::entity_scope_parts(key).ok_or(Error::InvalidIdentity)?;
-    let endpoint = EntityPath::from_internal(path).map_err(|_| Error::InvalidIdentity)?;
-    let primary = keys::message(&owner.namespace, &endpoint, row.id.sequence());
-    let raw = store.get(&primary)?.ok_or(Error::CorruptRecord)?;
-    let record = canonical_message(&row.id, &raw)?;
-    if !companions(owner, &row.id, &endpoint, &record)?
-        .iter()
-        .any(|expected| expected.as_slice() == key)
-    {
-        return Err(Error::CorruptRecord.into());
-    }
-    Ok(())
 }
 
 fn canonical_message(id: &ChargeId, raw: &[u8]) -> Result<MessageRecord, Error> {

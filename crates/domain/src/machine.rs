@@ -39,7 +39,7 @@ use crate::{
     DeadLetterReason, Delivery, DeliveryLock, DeliveryOrigin, EntityBinding, EntityPath, LockToken,
     MessageContent, MessageRecord, MessageRecordFormat, MessageState, NamespaceName, QueueConfig,
     QueueConfigUpdate, QueueCounters, ReceiveMode, SequenceNumber, SessionHold, SessionId,
-    SessionLock, SessionRecord, Timestamp, codec, keys,
+    SessionLock, SessionRecord, Timestamp, codec, keys, topic_accounting::TopicOwner,
 };
 
 use self::incarnations::Kind;
@@ -82,6 +82,7 @@ const MAX_SESSION_SCAN: usize = 32;
 #[derive(Clone, Debug)]
 pub struct StateMachine<S> {
     store: S,
+    topic_accounting: Option<TopicOwner>,
     #[cfg(feature = "capacity-conservation-test-support")]
     capacity: Option<capacity::TransitionContext>,
 }
@@ -143,6 +144,7 @@ impl<S: StateStore> StateMachine<S> {
     pub fn new(store: S) -> Self {
         Self {
             store,
+            topic_accounting: None,
             #[cfg(feature = "capacity-conservation-test-support")]
             capacity: None,
         }
@@ -150,6 +152,11 @@ impl<S: StateStore> StateMachine<S> {
 
     pub fn store(&self) -> &S {
         &self.store
+    }
+
+    pub(crate) fn with_topic_accounting(mut self, owner: &TopicOwner) -> Self {
+        self.topic_accounting = Some(owner.clone());
+        self
     }
 
     /// Applies one replicated command.
@@ -501,6 +508,28 @@ impl<S: StateStore> StateMachine<S> {
         self.read_message(&keys::message(namespace, entity, sequence))
     }
 
+    fn selected_message(
+        &self,
+        command: &Command,
+        sequence: SequenceNumber,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<MessageRecord, BrokerError> {
+        let record = self
+            .message(&command.namespace, &command.entity, sequence)?
+            .ok_or(BrokerError::DanglingIndexEntry { sequence })?;
+        // Validate only selected rows, using the primary already loaded for
+        // the transition. Prefetched future timers need no primary reads.
+        if let Some(owner) = &self.topic_accounting {
+            owner
+                .validate_selected_index(&command.entity, key, value, &record)
+                .map_err(|error| storage::StorageError::CorruptMetadata {
+                    detail: error.to_string(),
+                })?;
+        }
+        Ok(record)
+    }
+
     pub fn dead_lettered_message(
         &self,
         namespace: &NamespaceName,
@@ -795,11 +824,9 @@ impl<S: StateStore> StateMachine<S> {
         };
         let ready = self.store.scan_prefix(&ready_prefix, MAX_RECEIVE_SCAN)?;
 
-        for (key, _) in ready {
+        for (key, value) in ready {
             let sequence = keys::trailing_sequence(&key).ok_or(BrokerError::MalformedIndexKey)?;
-            let mut record = self
-                .message(namespace, entity, sequence)?
-                .ok_or(BrokerError::DanglingIndexEntry { sequence })?;
+            let mut record = self.selected_message(command, sequence, &key, &value)?;
 
             // A timer sweep normally reaps these, but a receive must never hand
             // out a message whose lifetime has already elapsed.
@@ -1027,7 +1054,7 @@ impl<S: StateStore> StateMachine<S> {
         let mut start = prefix.clone();
 
         for _ in 0..MAX_SESSION_SCAN {
-            let Some((key, _)) = self.store.scan_from(&prefix, &start, 1)?.into_iter().next()
+            let Some((key, value)) = self.store.scan_from(&prefix, &start, 1)?.into_iter().next()
             else {
                 return Ok(CommandOutcome::SessionAccepted(None));
             };
@@ -1037,6 +1064,11 @@ impl<S: StateStore> StateMachine<S> {
             )?;
             let record = self.load_session(command, &session_id)?;
             if record.live_lock_at(command.issued_at).is_none() {
+                if self.topic_accounting.is_some() {
+                    let sequence =
+                        keys::trailing_sequence(&key).ok_or(BrokerError::MalformedIndexKey)?;
+                    self.selected_message(command, sequence, &key, &value)?;
+                }
                 let accepted =
                     self.lock_session(command, &session_id, record, locked_until, batch)?;
                 return Ok(CommandOutcome::SessionAccepted(Some(accepted)));

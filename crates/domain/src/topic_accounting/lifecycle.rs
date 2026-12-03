@@ -46,7 +46,7 @@ enum Backend {
 /// A read-only cloneable store view for the ordinary command planner. Its
 /// physical backend never leaves the ledger, and the planner cannot apply.
 #[derive(Clone)]
-struct PlannerStore(Arc<Backend>, TopicOwner);
+struct PlannerStore(Arc<Backend>);
 
 impl StateStore for PlannerStore {
     fn get(&self, key: &[u8]) -> Result<Option<Value>, StorageError> {
@@ -62,21 +62,10 @@ impl StateStore for PlannerStore {
         start: &[u8],
         limit: usize,
     ) -> Result<Vec<(Key, Value)>, StorageError> {
-        let rows = match &*self.0 {
+        match &*self.0 {
             Backend::Memory(store) => store.scan_from(prefix, start, limit),
             Backend::Fjall(store) => store.scan_from(prefix, start, limit),
-        }?;
-        for (key, value) in &rows {
-            account::validate_scanned_index(self, &self.1, key, value).map_err(
-                |error| match error {
-                    TopicLedgerError::Storage(error) => error,
-                    error => StorageError::CorruptMetadata {
-                        detail: error.to_string(),
-                    },
-                },
-            )?;
         }
-        Ok(rows)
     }
 
     fn snapshot(&self) -> Result<StoreSnapshot, StorageError> {
@@ -131,7 +120,7 @@ impl TopicLedger {
 
     fn with_backend(backend: Backend, owner: TopicOwner) -> Self {
         Self {
-            store: PlannerStore(Arc::new(backend), owner.clone()),
+            store: PlannerStore(Arc::new(backend)),
             owner,
             usable: true,
         }
@@ -228,7 +217,7 @@ impl TopicLedger {
             self.usage()?
         };
         let (outcome, mut batch) = {
-            let machine = StateMachine::new(self.store.clone());
+            let machine = StateMachine::new(self.store.clone()).with_topic_accounting(&self.owner);
             match binding {
                 Some(binding) => machine.prepare_bound(command, binding),
                 None => machine.prepare(command),

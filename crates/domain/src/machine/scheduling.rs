@@ -68,18 +68,15 @@ impl<S: StateStore> StateMachine<S> {
 
         let mut counters = self.load_counters(command)?;
         let mut activated = 0_u32;
-        for (index_key, _) in due {
+        for (index_key, value) in due {
             let (enqueue_at, placeholder_sequence) =
                 keys::trailing_deadline(&index_key).ok_or(BrokerError::MalformedIndexKey)?;
             if enqueue_at > command.issued_at {
                 break;
             }
 
-            let mut record = self
-                .message(namespace, entity, placeholder_sequence)?
-                .ok_or(BrokerError::DanglingIndexEntry {
-                    sequence: placeholder_sequence,
-                })?;
+            let mut record =
+                self.selected_message(command, placeholder_sequence, &index_key, &value)?;
             if record.state != MessageState::Scheduled {
                 return Err(BrokerError::MessageNotScheduled {
                     sequence: placeholder_sequence,

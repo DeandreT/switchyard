@@ -22,16 +22,14 @@ impl<S: StateStore> StateMachine<S> {
         let mut returned_to_ready = 0;
         let mut dead_lettered = 0;
         let mut deleted = 0;
-        for (key, _) in locks {
+        for (key, value) in locks {
             let (locked_until, sequence) =
                 keys::trailing_deadline(&key).ok_or(BrokerError::MalformedIndexKey)?;
             if locked_until > command.issued_at {
                 break;
             }
 
-            let record = self
-                .message(namespace, entity, sequence)?
-                .ok_or(BrokerError::DanglingIndexEntry { sequence })?;
+            let record = self.selected_message(command, sequence, &key, &value)?;
             let origin = match record.state {
                 MessageState::Locked { origin, .. } => origin,
                 _ => return Err(BrokerError::MessageNotLocked { sequence }),
@@ -87,16 +85,14 @@ impl<S: StateStore> StateMachine<S> {
         let mut dead_lettered = 0;
         let mut deleted = 0;
         let mut index_entries_retired = 0;
-        for (key, _) in expiring {
+        for (key, value) in expiring {
             let (expires_at, sequence) =
                 keys::trailing_deadline(&key).ok_or(BrokerError::MalformedIndexKey)?;
             if expires_at > command.issued_at {
                 break;
             }
 
-            let record = self
-                .message(namespace, entity, sequence)?
-                .ok_or(BrokerError::DanglingIndexEntry { sequence })?;
+            let record = self.selected_message(command, sequence, &key, &value)?;
             match record.state {
                 MessageState::Ready => {
                     let config = match config {

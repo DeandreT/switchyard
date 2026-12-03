@@ -47,11 +47,12 @@ There is no ordinary `StateStore` handle on the format opener.
 `TopicLedger` starts on an empty Memory or isolated format-5 Fjall store.
 It creates and accounts for one non-finite topic and its subscriptions,
 using the same planner as ordinary commands. The prepared batch identifies
-the affected schedule, backing or DLQ rows. Scanned message indexes must
-match the authoritative primary before they can select a transition. The
-ledger then measures exact
-before and final primary/index rows, verifies the stored charge and generation,
-and commits the domain and ledger changes in one batch. This measures actual
+the affected schedule, backing or DLQ rows. The planner checks the index
+of each selected message against the primary it loaded. Future timers and
+rows after a successful receive do not trigger primary reads. The ledger
+then measures exact before and final primary/index rows, verifies the stored
+charge and generation, and commits the domain and ledger changes in one batch.
+This measures actual
 copies and indexes, including session-ready keys and SQL action overlays;
 unmatched or suppressed siblings produce no charge. Session grants/state
 and duplicate history are not charged message indexes.

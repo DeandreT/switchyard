@@ -636,6 +636,32 @@ fn corrupt_selected_indexes(durable: bool) -> Result {
     ));
     assert_eq!(ledger.snapshot()?, clean);
 
+    // This key is prefetched even while it is too early to use. A sweep
+    // must leave it alone until due, when its missing primary is an error.
+    let missing = SequenceNumber::new(9_000);
+    let future = keys::expiry(&namespace, &ordinary, Timestamp::from_millis(50), missing);
+    seed(
+        &mut ledger,
+        WriteBatch::default().put(future.clone(), Vec::new()),
+    )?;
+    let before = ledger.snapshot()?;
+    assert_eq!(
+        run(&mut ledger, &ordinary, 5, C::ExpireMessages)?,
+        O::MessagesExpired {
+            dead_lettered: 0,
+            deleted: 0,
+            index_entries_retired: 0,
+        },
+    );
+    assert_eq!(ledger.snapshot()?, before);
+    assert!(matches!(
+        run(&mut ledger, &ordinary, 50, C::ExpireMessages),
+        Err(TopicLedgerError::Broker(BrokerError::DanglingIndexEntry { sequence }))
+            if sequence == missing
+    ));
+    assert_eq!(ledger.snapshot()?, before);
+    seed(&mut ledger, WriteBatch::default().delete(future))?;
+
     let actual = SessionId::new("actual")?;
     let other = SessionId::new("other")?;
     let session_seq = sequence(run(
@@ -697,20 +723,31 @@ fn corrupt_selected_indexes(durable: bool) -> Result {
         panic!("expected the actual session grant")
     };
     let count = oracle(&ledger)?.len();
-    let O::Received(Some(delivery)) = run(
+    // Both keys match the held session's prefix, but the valid copy sorts
+    // first. The prefetched second key must not interfere with delivery.
+    let later = keys::session_ready(&namespace, &session_backing, &accepted.session_id, missing);
+    seed(
         &mut ledger,
-        &session_backing,
-        10,
-        C::Receive {
-            mode: ReceiveMode::ReceiveAndDelete,
-            lock_duration_millis: None,
-            session: Some(SessionHold::new(accepted.session_id, accepted.lock.token)),
-        },
-    )?
+        WriteBatch::default().put(later.clone(), Vec::new()),
+    )?;
+    let receive = C::Receive {
+        mode: ReceiveMode::ReceiveAndDelete,
+        lock_duration_millis: None,
+        session: Some(SessionHold::new(accepted.session_id, accepted.lock.token)),
+    };
+    let O::Received(Some(delivery)) = run(&mut ledger, &session_backing, 10, receive.clone())?
     else {
         panic!("expected the actual copy")
     };
     assert_eq!(delivery.sequence, session_seq);
+    let before = ledger.snapshot()?;
+    assert!(matches!(
+        run(&mut ledger, &session_backing, 11, receive),
+        Err(TopicLedgerError::Broker(BrokerError::DanglingIndexEntry { sequence }))
+            if sequence == missing
+    ));
+    assert_eq!(ledger.snapshot()?, before);
+    seed(&mut ledger, WriteBatch::default().delete(later))?;
     assert_eq!(oracle(&ledger)?.len(), count - 1);
     Ok(())
 }
@@ -740,6 +777,7 @@ fn activation_stages_the_physical_rows_and_ledger_in_one_batch() -> Result {
         C::ActivateScheduled,
     );
     let (_, mut batch) = StateMachine::new(ledger.store.clone())
+        .with_topic_accounting(&ledger.owner)
         .prepare(&command)
         .map_err(PreparationFailure::into_broker)?;
     account::stage(
