@@ -1,7 +1,7 @@
 # Atom collection profiles
 
 The original #10 fixtures below remain source-derived synthetic inputs. The
-separate [ordinary subscription Get profile](../../../docs/atom-subscription-get.md)
+separate [ordinary subscription Get profile](../../../docs/atom-entity-administration.md#ordinary-subscription-definition-get)
 adds `profiles/subscription-get.rng` and `responses/subscription-get/*.xml` without
 changing their five-field grammar. Its six-field fixtures are checked against
 deterministic Rust writer/real HTTPS owner responses. Selected SDK controls use
@@ -143,11 +143,9 @@ merely by adding this directory.
 
 ## Remaining acceptance boundaries
 
-- Execute current/previous SDK request interception using the approved binaries,
-  without live service provisioning. Retain those observations separately from
-  these source-derived fixtures. Sift interception belongs to a separately scoped
-  client gate; the approved source-only pin does not make its execution a #10
-  acceptance condition.
+- Retain current/previous SDK interception observations separately from these
+  source-derived fixtures. Sift interception belongs to a separately scoped
+  client gate; its source-only pin is not execution evidence.
 - Integrate the standalone .NET harness with a qualified parent launcher if
   automatic workspace discovery is required. Unknown query, strict XML,
   resource-limit and no-mutation adapter controls remain separate; the
