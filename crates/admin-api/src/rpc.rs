@@ -8,7 +8,9 @@ use auth::{JwtError, JwtPolicy, Permission, ResourceScope};
 use domain::AdminCatalogError;
 use tonic::{Request, Response, Status, metadata::MetadataMap};
 
-use crate::{EntityBackend, EntityService, ServiceError, wire};
+use crate::{
+    EntityBackend, EntityGeneration, EntityRetirementOutcome, EntityService, ServiceError, wire,
+};
 
 /// A deliberately small, public-safe classification, never a backend's message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -292,12 +294,90 @@ where
         Ok(Response::new(page.try_into()?))
     }
 
+    async fn update_entity(
+        &self,
+        request: Request<wire::UpdateEntityRequest>,
+    ) -> Result<Response<wire::Operation>, Status> {
+        self.authorize(request.metadata())?;
+        if !self.service.supports_lifecycle() {
+            return Err(Status::unimplemented("entity update unsupported"));
+        }
+        let (request, options) = conversion::update(request.into_inner())?;
+        self.service
+            .update(request, options)
+            .await
+            .map_err(|e| self.status(e))?;
+        Ok(Response::new(operation("updated")))
+    }
+
     async fn delete_entity(
         &self,
         request: Request<wire::DeleteEntityRequest>,
     ) -> Result<Response<wire::Operation>, Status> {
         self.authorize(request.metadata())?;
-        Err(Status::unimplemented("entity deletion unsupported"))
+        if !self.service.supports_lifecycle() {
+            return Err(Status::unimplemented("entity deletion unsupported"));
+        }
+        let request = request.into_inner();
+        let generation = request
+            .expected_generation
+            .filter(|generation| *generation != 0)
+            .ok_or_else(invalid)?;
+        let listener_epoch = request
+            .listener_epoch
+            .as_slice()
+            .try_into()
+            .map_err(|_| invalid())?;
+        match self
+            .service
+            .delete(
+                request.try_into()?,
+                EntityGeneration {
+                    generation,
+                    listener_epoch,
+                },
+            )
+            .await
+            .map_err(|e| self.status(e))?
+        {
+            // A successful reply proves the hide, not eventual cleanup completion.
+            EntityRetirementOutcome::Hidden => Ok(Response::new(operation("hidden"))),
+            EntityRetirementOutcome::StaleGeneration => Err(Status::failed_precondition(
+                "entity generation or listener lifetime no longer matches",
+            )),
+            EntityRetirementOutcome::WaitingForSubscription => Err(Status::failed_precondition(
+                "a subscription retirement is still in progress",
+            )),
+            EntityRetirementOutcome::Unknown => Err(Status::internal(
+                "retirement may have committed; do not automatically resubmit",
+            )),
+        }
+    }
+
+    async fn get_entity_generation(
+        &self,
+        request: Request<wire::GetEntityGenerationRequest>,
+    ) -> Result<Response<wire::EntityGeneration>, Status> {
+        self.authorize(request.metadata())?;
+        if !self.service.supports_lifecycle() {
+            return Err(Status::unimplemented("entity generation unavailable"));
+        }
+        let current = self
+            .service
+            .generation(request.into_inner().try_into()?)
+            .await
+            .map_err(|error| self.status(error))?;
+        Ok(Response::new(wire::EntityGeneration {
+            generation: current.generation,
+            listener_epoch: current.listener_epoch.to_vec(),
+        }))
+    }
+}
+
+fn operation(state: &str) -> wire::Operation {
+    wire::Operation {
+        state: state.into(),
+        ..Default::default()
     }
 }
 

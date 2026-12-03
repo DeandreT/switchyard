@@ -15,11 +15,12 @@ service NamespaceService {
 }
 
 service EntityService {
-  // Library contract only; no gRPC/HTTP listener or runtime activation exists.
   rpc CreateEntity(CreateEntityRequest) returns (Entity);
   rpc GetEntity(GetEntityRequest) returns (Entity);
   rpc ListEntities(ListEntitiesRequest) returns (ListEntitiesResponse);
-  // Reserved contract: deletion is not implemented by the local service.
+  // Exposed only by the explicitly selected ordinary local lifecycle owner.
+  rpc UpdateEntity(UpdateEntityRequest) returns (Operation);
+  rpc GetEntityGeneration(GetEntityGenerationRequest) returns (EntityGeneration);
   rpc DeleteEntity(DeleteEntityRequest) returns (Operation);
 }
 
@@ -150,9 +151,55 @@ message ListEntitiesRequest {
   optional bytes continuation = 5;
 }
 
+message UpdateEntityRequest {
+  string namespace = 1;
+  string path = 2;
+  EntityKind kind = 3;
+  optional string subscription_topic = 4;
+  optional string subscription_name = 5;
+  // An omitted lifetime leaves the current default unchanged.
+  oneof default_ttl {
+    uint64 default_ttl_millis = 6;
+    bool unlimited_default_ttl = 7;
+  }
+  optional uint64 lock_duration_millis = 8;
+  optional uint32 max_delivery_count = 9;
+  optional uint64 max_message_bytes = 10;
+  optional bool requires_session = 11;
+  optional bool requires_duplicate_detection = 12;
+  optional uint64 duplicate_detection_history_millis = 13;
+  // No capacity, usage, or placement mutations on this owner profile.
+  optional uint64 max_size_bytes = 14;
+  optional uint64 used_logical_bytes = 15;
+  optional string placement_group_id = 16;
+}
+
+message GetEntityGenerationRequest {
+  string namespace = 1;
+  string path = 2;
+  EntityKind kind = 3;
+  optional string subscription_topic = 4;
+  optional string subscription_name = 5;
+}
+
+message EntityGeneration {
+  uint64 generation = 1;
+  // Opaque discriminator for this native listener lifetime.
+  bytes listener_epoch = 2;
+}
+
 message DeleteEntityRequest {
   string namespace = 1;
   string path = 2;
+  // An exact kind is required; unspecified cannot authorize a deletion.
+  EntityKind kind = 3;
+  optional string subscription_topic = 4;
+  optional string subscription_name = 5;
+  // Required generation obtained from GetEntityGeneration. A retry must keep
+  // the same generation to avoid deleting a replacement at the same path.
+  optional uint64 expected_generation = 6;
+  // Required from the same GetEntityGeneration reply as expected_generation.
+  bytes listener_epoch = 7;
 }
 
 message Entity {
