@@ -1,4 +1,6 @@
 using System.Security.Cryptography;
+using System.Text.Json;
+using Azure;
 using Azure.Core;
 using Azure.Core.Pipeline;
 using Azure.Messaging.ServiceBus.Administration;
@@ -54,6 +56,26 @@ internal sealed class DefinitionLoopback : IDisposable
 
     public void Dispose() => client.Dispose();
 
+    internal static async Task RequireBadRequest(Func<Task> call)
+    {
+        try
+        {
+            await call();
+        }
+        catch (ArgumentException)
+        {
+            return; // The caller also checks the actual HTTPS status.
+        }
+        throw new InvalidOperationException("unsupported read did not return Bad Request");
+    }
+
+    internal static async Task ReadFirstPage<T>(AsyncPageable<T> values) where T : notnull
+    {
+        await using var pages = values.AsPages().GetAsyncEnumerator();
+        if (await pages.MoveNextAsync())
+            throw new InvalidOperationException("unmarked collection returned a page");
+    }
+
     private static string Required(string name) => Environment.GetEnvironmentVariable(name)
         ?? throw new InvalidOperationException($"missing fixture setting {name}");
 
@@ -78,13 +100,28 @@ internal sealed class DefinitionLoopback : IDisposable
         {
             Route(message);
             wire.Process(message);
-            statuses.Add(message.Response.Status);
+            Observe(message);
         }
         public override async ValueTask ProcessAsync(HttpMessage message)
         {
             Route(message);
             await wire.ProcessAsync(message);
-            statuses.Add(message.Response.Status);
+            Observe(message);
+        }
+
+        private void Observe(HttpMessage message)
+        {
+            int status = message.Response.Status;
+            statuses.Add(status);
+            var uri = message.Request.Uri.ToUri();
+            Console.WriteLine("SWITCHYARD_ATOM_HTTPS " + JsonSerializer.Serialize(new
+            {
+                schema = 1,
+                nonce = Environment.GetEnvironmentVariable("SWITCHYARD_SDK_NONCE"),
+                request = requests[^1],
+                target = uri.PathAndQuery,
+                status,
+            }));
         }
 
         private void Route(HttpMessage message)
