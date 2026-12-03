@@ -100,6 +100,10 @@ impl StoreSnapshot {
     pub fn entries(&self) -> &[(Key, Value)] {
         &self.entries
     }
+
+    pub fn into_entries(self) -> Vec<(Key, Value)> {
+        self.entries
+    }
 }
 
 /// An immutable logical image paired with the provenance observed during capture.

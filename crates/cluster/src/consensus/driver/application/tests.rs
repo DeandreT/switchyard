@@ -700,6 +700,7 @@ fn physical_frontier_companion_namespace_clock_and_anchor_fences_are_read_only()
                 4 => {
                     let anchored = p
                         .writer
+                        .ordinary()
                         .prepare_snapshot_anchor_owner(
                             &DurableProposal::decode(&proposal(
                                 CommandKind::CreateQueue {

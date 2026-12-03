@@ -1,5 +1,7 @@
 //! A generation-scoped cleanup job over exact, already hidden keyspaces.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use storage::{StateStore, WriteBatch};
 
@@ -123,6 +125,53 @@ impl<S: StateStore> StateMachine<S> {
         Ok(self
             .retirement_job(namespace, owner)?
             .map(|(job, _)| job.generation))
+    }
+
+    /// Proves the remaining owners of an isolated topic's retirement jobs.
+    /// An owner before the durable cursor may have counters and a tombstone,
+    /// but cannot still have records that this job would otherwise clean.
+    pub(crate) fn pending_topic_retirements(
+        &self,
+        namespace: &NamespaceName,
+        topic: &EntityPath,
+        jobs: &BTreeSet<EntityPath>,
+    ) -> Result<BTreeSet<EntityPath>, BrokerError> {
+        let mut pending = BTreeSet::new();
+        if let Some((job, Kind::Topic)) = self.retirement_job(namespace, topic)? {
+            if jobs.len() != 1 || !jobs.contains(topic) {
+                return Err(BrokerError::EntityMetadataCorrupt);
+            }
+            if job.next_owner == 0 {
+                pending.insert(topic.clone());
+            }
+            for (index, child) in job.children.iter().enumerate() {
+                let path = topic.subscription(&child.name)?;
+                if self.hidden_head(namespace, &path, child.generation)?.kind != Kind::Subscription
+                {
+                    return Err(BrokerError::EntityMetadataCorrupt);
+                }
+                if index + 1 >= job.next_owner as usize {
+                    pending.insert(path);
+                }
+            }
+        } else {
+            let head = self
+                .owner_head(namespace, topic)?
+                .ok_or(BrokerError::EntityMetadataCorrupt)?;
+            if head.retired && !jobs.is_empty() {
+                return Err(BrokerError::EntityMetadataCorrupt);
+            }
+            for path in jobs {
+                if !matches!(
+                    self.retirement_job(namespace, path)?,
+                    Some((_, Kind::Subscription))
+                ) {
+                    return Err(BrokerError::EntityMetadataCorrupt);
+                }
+                pending.insert(path.clone());
+            }
+        }
+        Ok(pending)
     }
 
     pub(super) fn begin_retirement(
@@ -279,8 +328,8 @@ impl<S: StateStore> StateMachine<S> {
         let previous = job.next_owner;
         let owner_count = job.children.len() + 1;
         for index in (previous as usize..owner_count).take(MAX_OWNERS_PER_PAGE) {
-            if index == 0 {
-                self.purge_owner(namespace, owner, kind, batch, &mut deleted)?;
+            let exhausted = if index == 0 {
+                self.purge_owner(namespace, owner, kind, batch, &mut deleted)?
             } else {
                 let child = &job.children[index - 1];
                 let path = owner.subscription(&child.name)?;
@@ -293,9 +342,9 @@ impl<S: StateStore> StateMachine<S> {
                 {
                     return Err(BrokerError::EntityMetadataCorrupt);
                 }
-                self.purge_owner(namespace, &path, Kind::Subscription, batch, &mut deleted)?;
-            }
-            if deleted == MAX_RETIREMENT_KEYS {
+                self.purge_owner(namespace, &path, Kind::Subscription, batch, &mut deleted)?
+            };
+            if !exhausted {
                 break;
             }
             job.next_owner += 1;
@@ -410,21 +459,50 @@ impl<S: StateStore> StateMachine<S> {
         kind: Kind,
         batch: &mut WriteBatch,
         deleted: &mut u32,
-    ) -> Result<(), BrokerError> {
+    ) -> Result<bool, BrokerError> {
+        let mut staged_indexes = BTreeSet::new();
         for prefix in cleanup_prefixes(namespace, owner, kind)? {
-            let budget = MAX_RETIREMENT_KEYS - *deleted;
-            if budget == 0 {
-                break;
-            }
-            for key in self.store.scan_keys(&prefix, budget as usize)? {
+            let budget = (MAX_RETIREMENT_KEYS - *deleted) as usize;
+            // Indexes already staged with their primaries still appear in
+            // the store's pre-commit scan. They do not consume the budget twice.
+            for key in self
+                .store
+                .scan_keys(&prefix, budget + staged_indexes.len())?
+            {
                 if key.len() > MAX_CLEANUP_KEY_BYTES {
                     return Err(BrokerError::MalformedIndexKey);
                 }
+                if staged_indexes.remove(&key) {
+                    continue;
+                }
+                if let Some(accounting) = &self.topic_accounting {
+                    let indexes =
+                        accounting
+                            .retirement_indexes(&self.store, &key)
+                            .map_err(|error| match error {
+                                crate::topic_accounting::TopicLedgerError::Storage(error) => error,
+                                error => storage::StorageError::CorruptMetadata {
+                                    detail: error.to_string(),
+                                },
+                            })?;
+                    let remaining = (MAX_RETIREMENT_KEYS - *deleted) as usize;
+                    if 1 + indexes.len() > remaining {
+                        return Ok(false);
+                    }
+                    for index in indexes {
+                        batch.push_delete(index.clone());
+                        staged_indexes.insert(index);
+                        *deleted += 1;
+                    }
+                }
                 batch.push_delete(key);
                 *deleted += 1;
+                if *deleted == MAX_RETIREMENT_KEYS {
+                    return Ok(false);
+                }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn require_retirement_empty(

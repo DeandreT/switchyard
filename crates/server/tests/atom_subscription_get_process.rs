@@ -155,8 +155,18 @@ async fn spawned_opt_in_serves_subscription_definition_get_and_drains() -> TestR
         .await?
         .starts_with("HTTP/1.1 403")
     );
+    let topic = atom_http::exchange(
+        atom,
+        &identity,
+        &token,
+        "/topic?api-version=2024-05&enrich=False",
+    )
+    .await?;
+    assert!(
+        topic.starts_with("HTTP/1.1 200") && topic.contains("<TopicDescription "),
+        "{topic}"
+    );
     for (target, status) in [
-        ("/topic?api-version=2024-05&enrich=False", 501),
         ("/orders?api-version=2024-05&enrich=False", 404),
         ("/topic/Subscriptions?api-version=2024-05&enrich=False", 400),
         (

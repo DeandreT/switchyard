@@ -5,6 +5,7 @@ use std::future::Future;
 
 use domain::{EntityPath, NamespaceName, QueueConfig, QueueConfigUpdate};
 use hyper::{Method, StatusCode};
+use roxmltree::Node;
 
 use super::{
     https::{
@@ -12,6 +13,7 @@ use super::{
         Refusal, Reply,
     },
     subscription_get::SubscriptionGet,
+    xml::{Error, description, parse_definition},
 };
 use crate::{
     EntityAddress, EntityBackend, EntityProfile, EntityService, GetEntityRequest, ServiceError,
@@ -61,7 +63,11 @@ impl<B: QueueBackend, C: BackendErrorClassifier<B::Error> + Clone> QueueDefiniti
         }
     }
 
-    async fn get(&self, head: &AuthorizedHead, path: &EntityPath) -> Result<QueueConfig, Refusal> {
+    pub(super) async fn get(
+        &self,
+        head: &AuthorizedHead,
+        path: &EntityPath,
+    ) -> Result<EntityProfile, Refusal> {
         let service = EntityService::new(self.namespace.clone(), self.backend.clone());
         #[cfg(feature = "workload-tls")]
         let service = service.with_connection(head.connection.clone());
@@ -77,30 +83,28 @@ impl<B: QueueBackend, C: BackendErrorClassifier<B::Error> + Clone> QueueDefiniti
         if &result.path != path || result.namespace != self.namespace {
             return Err(Refusal::Internal);
         }
-        let EntityProfile::Queue(config) = result.profile else {
-            return Err(Refusal::Unsupported);
-        };
         if result.placement_group_id.is_some()
             || result.max_size_bytes.is_some()
             || result.used_logical_bytes.is_some()
         {
             return Err(Refusal::Unsupported);
         }
-        Ok(config)
+        Ok(result.profile)
     }
 
-    async fn put(
+    pub(super) async fn put(
         &self,
         request: &AuthorizedRequest,
         path: &EntityPath,
-    ) -> Result<(StatusCode, QueueConfig), Refusal> {
+        description: Node<'_, '_>,
+    ) -> Result<Reply, Refusal> {
         let head = request.head();
         let replace = head.queue_replace();
-        let input = xml::Input::parse(request.body(), replace).map_err(input_error)?;
+        let input = xml::Input::parse(description, replace).map_err(|_| Refusal::Invalid)?;
         let write = if replace {
             QueueWrite::Update(input.update())
         } else {
-            QueueWrite::Create(input.create().map_err(input_error)?)
+            QueueWrite::Create(input.create().map_err(|_| Refusal::Invalid)?)
         };
         #[cfg(feature = "workload-tls")]
         if head
@@ -115,17 +119,18 @@ impl<B: QueueBackend, C: BackendErrorClassifier<B::Error> + Clone> QueueDefiniti
             .write_queue(self.namespace.clone(), path.clone(), write)
             .await
             .map_err(|error| self.failure(error))?;
-        Ok((
+        reply(
             if replace {
                 StatusCode::OK
             } else {
                 StatusCode::CREATED
             },
             config,
-        ))
+            path,
+        )
     }
 
-    fn failure(&self, error: ServiceError<B::Error>) -> Refusal {
+    pub(super) fn failure(&self, error: ServiceError<B::Error>) -> Refusal {
         use BackendErrorKind as Kind;
         match error {
             #[cfg(feature = "workload-tls")]
@@ -181,26 +186,32 @@ impl<B: QueueBackend + 'static, C: BackendErrorClassifier<B::Error> + Clone + 's
             let Address::Entity(path) = head.address() else {
                 return self.subscription.handle(request).await;
             };
-            let (status, config) = match (head.method(), head.profile()) {
+            match (head.method(), head.profile()) {
                 (method, Profile::DefinitionSingleton) if method == Method::GET => {
-                    (StatusCode::OK, self.get(head, path).await?)
+                    let EntityProfile::Queue(config) = self.get(head, path).await? else {
+                        return Err(Refusal::Unsupported);
+                    };
+                    reply(StatusCode::OK, config, path)
                 }
                 (method, Profile::DefinitionWrite) if method == Method::PUT => {
-                    self.put(&request, path).await?
+                    let doc = parse_definition(request.body()).map_err(|_| Refusal::Invalid)?;
+                    let description = description(&doc).map_err(|_| Refusal::Invalid)?;
+                    self.put(&request, path, description).await
                 }
-                _ => return Err(Refusal::Unsupported),
-            };
-            let bytes = xml::entry(path, config).map_err(|error| match error {
-                xml::Error::Invalid => Refusal::Internal,
-                xml::Error::Unsupported => Refusal::Unsupported,
-            })?;
-            Ok(Reply::definition(status, bytes))
+                _ => Err(Refusal::Unsupported),
+            }
         })
     }
 }
 
-fn input_error(error: xml::Error) -> Refusal {
-    match error {
-        xml::Error::Invalid | xml::Error::Unsupported => Refusal::Invalid,
-    }
+pub(super) fn reply(
+    status: StatusCode,
+    config: QueueConfig,
+    path: &EntityPath,
+) -> Result<Reply, Refusal> {
+    let bytes = xml::entry(path, config).map_err(|error| match error {
+        Error::Invalid => Refusal::Internal,
+        Error::Unsupported => Refusal::Unsupported,
+    })?;
+    Ok(Reply::definition(status, bytes))
 }

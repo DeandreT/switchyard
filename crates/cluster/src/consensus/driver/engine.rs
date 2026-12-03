@@ -142,6 +142,14 @@ impl<B: ConsensusBackend> Engine<B> {
                         original.finish(Err(super::application::ApplicationError::Busy));
                         return Ok(());
                     }
+                    #[cfg(any(test, feature = "protected-peer-fixture"))]
+                    if !e
+                        .application
+                        .admits_original(e.core.store().identity().namespace(), &original.data)?
+                    {
+                        original.finish(Err(super::application::ApplicationError::InvalidProposal));
+                        return Ok(());
+                    }
                     let before = e.core.raft.raft_log.last_index();
                     match e
                         .core
@@ -249,6 +257,9 @@ impl<B: ConsensusBackend> Engine<B> {
             if !ready.snapshot().is_empty() {
                 return Err(DriverError::Bound("snapshot unsupported"));
             }
+            #[cfg(any(test, feature = "protected-peer-fixture"))]
+            self.application
+                .check_entries(self.core.store().identity().namespace(), ready.entries())?;
             // Even leader messages permitted before fsync are held here. The
             // store performs its real atomic SyncAll, irrespective of must_sync.
             self.core.mut_store().persist(ready.entries(), ready.hs())?;

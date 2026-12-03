@@ -1,6 +1,6 @@
 use super::{
     ApplicationError,
-    composition::{F2View, Hub, View},
+    composition::{F2View, Hub, View, Writer},
     original::Shared,
 };
 use crate::{
@@ -8,8 +8,7 @@ use crate::{
     consensus::{ConsensusStore, EntryKind, entry_kind},
 };
 use domain::{
-    BrokerError, DurableProposal, IndexedApplyOutcome, IndexedWriter, NamespaceName, StateMachine,
-    Timestamp,
+    BrokerError, DurableProposal, IndexedApplyOutcome, NamespaceName, StateMachine, Timestamp,
 };
 use raft::eraftpb::Entry;
 use std::sync::Arc;
@@ -41,11 +40,13 @@ pub(in crate::consensus::driver) struct Projection {
     pub(super) hub: Hub,
     pub(super) shared: Arc<Shared>,
     pub(super) journal: Journal<View>,
-    pub(super) writer: IndexedWriter<View>,
+    pub(super) writer: Writer,
     stage: Option<Stage>,
     pub(super) a: u64,
     pub(super) r: u64,
     max_applied_time: Timestamp,
+    #[cfg(any(test, feature = "protected-peer-fixture"))]
+    pub(super) protected_entity: Option<domain::EntityPath>,
 }
 impl Projection {
     pub(super) fn new(
@@ -54,8 +55,7 @@ impl Projection {
     ) -> Result<(ConsensusStore<F2View>, Self), ApplicationError> {
         let (store, hub, r, max_applied_time) = validated.consume();
         let journal = Journal::open(hub.journal())?;
-        let writer = IndexedWriter::open(hub.indexed())?;
-        let a = writer.applied_index()?;
+        let (writer, a) = hub.writer()?;
         let projection = Self {
             hub,
             shared,
@@ -65,6 +65,8 @@ impl Projection {
             a,
             r,
             max_applied_time,
+            #[cfg(any(test, feature = "protected-peer-fixture"))]
+            protected_entity: None,
         };
         projection.publish(store.hard_state()?.commit)?;
         Ok((store, projection))
@@ -181,6 +183,47 @@ impl Projection {
     }
 }
 impl Policy {
+    #[cfg(any(test, feature = "protected-peer-fixture"))]
+    pub fn admits_original(
+        &self,
+        namespace: &NamespaceName,
+        data: &[u8],
+    ) -> Result<bool, ApplicationError> {
+        use domain::DurableProposalAuthority;
+
+        let Self::Committed(p) = self else {
+            return Ok(true);
+        };
+        let Some(entity) = &p.protected_entity else {
+            return Ok(true);
+        };
+        let Ok(proposal) = super::protected::checked_original(namespace, entity, data) else {
+            return Ok(false);
+        };
+        let DurableProposalAuthority::Bound(expected) = proposal.authority() else {
+            return Ok(true);
+        };
+        match StateMachine::new(p.hub.readonly()).bind_entity(namespace, entity) {
+            Ok(actual) => Ok(&actual == expected),
+            Err(BrokerError::Storage(error)) => Err(error.into()),
+            Err(_) => Ok(false),
+        }
+    }
+
+    #[cfg(any(test, feature = "protected-peer-fixture"))]
+    pub fn check_entries(
+        &self,
+        namespace: &NamespaceName,
+        entries: &[Entry],
+    ) -> Result<(), ApplicationError> {
+        if let Self::Committed(p) = self
+            && let Some(entity) = &p.protected_entity
+        {
+            super::protected::check_entries(namespace, entity, entries)?;
+        }
+        Ok(())
+    }
+
     pub fn max_applied_time(&self) -> Timestamp {
         match self {
             Self::Committed(p) => p.max_applied_time,

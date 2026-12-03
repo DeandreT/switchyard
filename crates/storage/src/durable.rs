@@ -133,6 +133,20 @@ impl FjallStore {
         Self::open_isolated(directory, TOPIC_CHARGE_STORE_FORMAT)
     }
 
+    pub(crate) fn from_topic_charge_native(
+        database: Database,
+        directory: &Path,
+    ) -> Result<Self, StorageError> {
+        let (meta, records) = existing_keyspaces(&database)?;
+        Self::from_isolated(
+            database,
+            meta,
+            records,
+            directory,
+            TOPIC_CHARGE_STORE_FORMAT,
+        )
+    }
+
     fn open_isolated(directory: &Path, expected: u32) -> Result<Self, StorageError> {
         let nonempty = match std::fs::read_dir(directory) {
             Ok(mut entries) => entries
@@ -154,6 +168,16 @@ impl FjallStore {
             return Self::open_profile(directory, expected);
         }
         let (database, meta, records) = recover_existing(directory)?;
+        Self::from_isolated(database, meta, records, directory, expected)
+    }
+
+    fn from_isolated(
+        database: Database,
+        meta: Keyspace,
+        records: Keyspace,
+        directory: &Path,
+        expected: u32,
+    ) -> Result<Self, StorageError> {
         inspect_native(&database, &meta, &records, |recorded| {
             require_format(recorded, expected)?;
             Ok(false)
@@ -209,7 +233,12 @@ pub(crate) fn recover_existing(
     // upgrade cannot silently change this noncreating behavior.
     let database = Database::recover(Database::builder(directory).into_config())
         .map_err(|error| StorageError::backend("recover an existing store directory", &error))?;
-    require_known_inventory(&database)?;
+    let (meta, records) = existing_keyspaces(&database)?;
+    Ok((database, meta, records))
+}
+
+fn existing_keyspaces(database: &Database) -> Result<(Keyspace, Keyspace), StorageError> {
+    require_known_inventory(database)?;
     // The exact inventory makes both lookups noncreating under exclusion.
     let meta = database
         .keyspace(META_KEYSPACE, KeyspaceCreateOptions::default)
@@ -217,7 +246,7 @@ pub(crate) fn recover_existing(
     let records = database
         .keyspace(RECORDS_KEYSPACE, KeyspaceCreateOptions::default)
         .map_err(|error| StorageError::backend("open the record keyspace", &error))?;
-    Ok((database, meta, records))
+    Ok((meta, records))
 }
 
 fn require_known_inventory(database: &Database) -> Result<(), StorageError> {
