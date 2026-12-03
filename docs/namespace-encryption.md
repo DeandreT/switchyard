@@ -187,7 +187,8 @@ startup path.
 
 The separate rotating application profile (`0x53594507`) can be opened
 explicitly by the non-serving retained loopback group. Stop and drop every
-driver before using the stopped-voter maintenance opener. A rewrite can
+driver before using the stopped-voter maintenance opener, which holds all
+three voter stores exclusively while working on one voter. A rewrite can
 leave authenticated records under both wrapping versions; each voter must
 reopen with every required key and validate its logical state before the
 group can start any writer epoch or replay. The authenticated peer

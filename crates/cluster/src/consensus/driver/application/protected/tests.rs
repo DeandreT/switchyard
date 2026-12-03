@@ -116,7 +116,7 @@ impl Fixture {
             &self.identity,
             &self.entity,
             self.identity.voters()[i].id,
-            ProviderVoterStore::from(self.store(i, index)),
+            self.store(i, index).into(),
             &options(),
             ApplicationLimits::default(),
             true,

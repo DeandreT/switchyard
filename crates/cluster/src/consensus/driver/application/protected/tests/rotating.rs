@@ -55,34 +55,22 @@ async fn group(
     .await
 }
 
-fn interrupt_rewrite(fixture: &Fixture, keys: &BTreeMap<u64, WrappingKey>, i: usize) {
+fn interrupt_rewrite(
+    fixture: &Fixture,
+    keys: &[BTreeMap<u64, WrappingKey>; 3],
+    active: [u64; 3],
+    i: usize,
+) {
     let mut stopped = StoppedRotatingVoter::reopen(
         &fixture.identity,
         &fixture.entity,
         fixture.identity.voters()[i].id,
-        RotatingVoterStore {
-            path: &fixture.paths[i],
-            active: 1,
-            keys,
-            index: fixture.index.clone(),
-        },
+        stores(fixture, keys, active),
     )
     .unwrap();
     stopped.rotate_to(2).unwrap();
     let rewritten = stopped.rewrite_page(b"").unwrap();
     assert!(rewritten.rewritten > 0 && rewritten.next.is_some());
-}
-
-async fn elect(leader: &ApplicationHandle) {
-    let before = leader.status().applied_raft;
-    timeout(WAIT, leader.campaign().unwrap().wait())
-        .await
-        .unwrap()
-        .unwrap();
-    eventually(|| {
-        leader.driver_status().role == Role::Leader && leader.status().applied_raft > before
-    })
-    .await;
 }
 
 #[tokio::test]
@@ -105,9 +93,8 @@ async fn rotating_group_reopens_mixed_versions_and_rejects_missing_or_mismatched
     );
     drop(finish(tasks, &handles).await);
 
-    for (i, keys) in keys[..2].iter().enumerate() {
-        interrupt_rewrite(&fixture, keys, i);
-    }
+    interrupt_rewrite(&fixture, &keys, [1, 1, 1], 0);
+    interrupt_rewrite(&fixture, &keys, [2, 1, 1], 1);
     let before: [Image; 3] = array::from_fn(|i| image(&fixture.paths[i]));
     assert!(matches!(
         group(&fixture, &keys, [2, 2, 1], false).await,
@@ -115,7 +102,7 @@ async fn rotating_group_reopens_mixed_versions_and_rejects_missing_or_mismatched
     ));
     assert_eq!(before, array::from_fn(|i| image(&fixture.paths[i])));
 
-    interrupt_rewrite(&fixture, &keys[2], 2);
+    interrupt_rewrite(&fixture, &keys, [2, 2, 1], 2);
     let before: [Image; 3] = array::from_fn(|i| image(&fixture.paths[i]));
     for image in &before {
         assert!(image.metadata.contains(&(
@@ -160,7 +147,12 @@ async fn rotating_group_reopens_mixed_versions_and_rejects_missing_or_mismatched
     let reopened = group(&fixture, &keys, [2; 3], false).await.unwrap();
     for (peer, handle) in &reopened {
         assert_original(&fixture, peer, &created, &create, first_context);
-        assert_eq!(handle.status().applied_ordinal, created.application_ordinal);
+        let status = handle.status();
+        assert_eq!(status.committed_raft, created.raft_index);
+        assert_eq!(status.applied_raft, created.raft_index);
+        assert_eq!(status.projected, created.application_ordinal);
+        assert_eq!(status.projected_commit, created.application_ordinal);
+        assert_eq!(status.applied_ordinal, created.application_ordinal);
     }
     let (tasks, handles) = launch(reopened);
     elect(&handles[0]).await;
@@ -184,14 +176,16 @@ async fn rotating_group_reopens_mixed_versions_and_rejects_missing_or_mismatched
     ));
     for (i, peer) in finish(tasks, &handles).await.into_iter().enumerate() {
         assert_original(&fixture, &peer, &sent, &send, second_context);
-        let view = peer.0.hub.readonly();
         let ready = keys::session_ready(
             fixture.identity.namespace(),
             &fixture.entity,
             &session,
             SequenceNumber::new(1),
         );
-        assert_eq!(view.get(&ready).unwrap().as_deref(), Some(&[][..]));
+        assert_eq!(
+            peer.0.hub.readonly().get(&ready).unwrap().as_deref(),
+            Some(&[][..])
+        );
         drop(peer);
         let f2 = crate::consensus::entry_key(sent.raft_index);
         let current = image(&fixture.paths[i]);

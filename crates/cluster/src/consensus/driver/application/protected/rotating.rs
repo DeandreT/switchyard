@@ -38,9 +38,10 @@ impl<'a> From<RotatingVoterStore<'a>> for StoreInput<'a> {
     }
 }
 
-/// Open the rotating loopback profile. On reopen, retained images and keys
-/// validate read-only, then all three peers authenticate matching index
-/// epochs and persisted active wrapping versions before any activation.
+/// Open the rotating loopback profile. `fresh` bootstraps empty stores only.
+/// On reopen, retained images and keys validate read-only, then all three
+/// peers authenticate matching index epochs and persisted active wrapping
+/// versions before any activation.
 pub async fn bind_rotating_group(
     identity: ConsensusIdentity,
     entity: EntityPath,
@@ -62,13 +63,13 @@ pub async fn bind_rotating_group(
     .await
 }
 
-/// Maintenance capability for a single stopped voter. Fjall excludes a live
-/// owner of the same directory. No proposal, peer, or application writer is
-/// exposed; rotate and rewrite only while the fixture group is stopped.
+/// Maintenance capability for one voter of a fully stopped group. Holds
+/// exclusive ownership of all three Fjall stores until maintenance ends.
 pub struct StoppedRotatingVoter<'a> {
     storage: Arc<Mutex<FixtureStore>>,
     authority: LocalApplicationIndex,
     keys: KeyRegistry<'a>,
+    _other_voters: Vec<Arc<Mutex<FixtureStore>>>,
 }
 
 impl<'a> StoppedRotatingVoter<'a> {
@@ -76,35 +77,34 @@ impl<'a> StoppedRotatingVoter<'a> {
         identity: &ConsensusIdentity,
         entity: &EntityPath,
         local: u64,
-        input: RotatingVoterStore<'a>,
+        stores: [RotatingVoterStore<'a>; 3],
     ) -> Result<Self, ApplicationError> {
-        if !identity.contains(local) {
-            return Err(crate::consensus::ConsensusError::Identity(
-                "local ID is not a configured voter",
-            )
-            .into());
-        }
+        let voters = identity.voters();
+        let selected = voters.iter().position(|voter| voter.id == local).ok_or(
+            crate::consensus::ConsensusError::Identity("local ID is not a configured voter"),
+        )?;
         let authority = LocalApplicationIndex::new(
             identity.namespace().clone(),
             entity.clone(),
-            input.index.clone(),
+            stores[selected].index.clone(),
         )?;
-        let prepared = Prepared::open(
+        let mut prepared = prepare_group(
             identity,
             entity,
-            local,
-            input,
+            stores.map(Into::into),
             &options(),
             ApplicationLimits::default(),
             false,
         )?;
-        let StoreWrapping::Rotating(keys) = prepared.wrapping else {
+        let target = prepared.remove(selected);
+        let StoreWrapping::Rotating(keys) = target.wrapping else {
             return Err(ApplicationError::Corrupt("expected rotating store"));
         };
         let owner = Self {
-            storage: prepared.physical,
+            storage: target.physical,
             authority,
             keys,
+            _other_voters: prepared.into_iter().map(|voter| voter.physical).collect(),
         };
         owner
             .storage

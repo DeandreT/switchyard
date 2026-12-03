@@ -147,12 +147,7 @@ async fn bind(
             .await
             .map_err(TransportError::from)?,
     ];
-    let mut prepared = Vec::with_capacity(3);
-    for (voter, input) in voters.iter().zip(stores) {
-        prepared.push(Prepared::open(
-            &identity, &entity, voter.id, input, &options, limits, fresh,
-        )?);
-    }
+    let prepared = prepare_group(&identity, &entity, stores, &options, limits, fresh)?;
     let claims = array::from_fn(|i| prepared[i].claim);
     let listeners = admit_group(
         &identity,
@@ -239,6 +234,24 @@ struct Prepared<'a> {
     claim: Claim,
 }
 
+fn prepare_group<'a>(
+    identity: &ConsensusIdentity,
+    entity: &EntityPath,
+    stores: [StoreInput<'a>; 3],
+    options: &DriverOptions,
+    limits: ApplicationLimits,
+    fresh: bool,
+) -> Result<Vec<Prepared<'a>>, ApplicationError> {
+    identity
+        .voters()
+        .iter()
+        .zip(stores)
+        .map(|(voter, input)| {
+            Prepared::open(identity, entity, voter.id, input, options, limits, fresh)
+        })
+        .collect()
+}
+
 struct StoreInput<'a> {
     path: &'a Path,
     index: Arc<IndexSecret>,
@@ -255,6 +268,13 @@ impl<'a> From<ProviderVoterStore<'a>> for StoreInput<'a> {
                 operations: input.wrapping,
             },
         }
+    }
+}
+
+#[cfg(test)]
+impl<'a> From<VoterStore<'a>> for StoreInput<'a> {
+    fn from(input: VoterStore<'a>) -> Self {
+        ProviderVoterStore::from(input).into()
     }
 }
 
@@ -283,7 +303,7 @@ impl<'a> Prepared<'a> {
         identity: &ConsensusIdentity,
         entity: &EntityPath,
         local: u64,
-        input: impl Into<StoreInput<'a>>,
+        input: StoreInput<'a>,
         options: &DriverOptions,
         limits: ApplicationLimits,
         fresh: bool,
@@ -292,7 +312,7 @@ impl<'a> Prepared<'a> {
             path,
             index,
             wrapping,
-        } = input.into();
+        } = input;
         let group = identity.fingerprint();
         let authority =
             LocalApplicationIndex::new(identity.namespace().clone(), entity.clone(), index)?;
