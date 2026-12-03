@@ -4,8 +4,8 @@ use std::{error::Error, time::Duration};
 
 use amqp::{
     AnnotationKey, ApplicationProperties, Array, Body, ClientConnection as Connection,
-    ClientReceiver as Receiver, ClientSender as Sender, ClientSession as Session, Message,
-    MessageAnnotations, OrderedMap, Outcome, Properties, Value,
+    ClientReceiver as Receiver, ClientSender as Sender, ClientSession as Session, FilterSet,
+    Message, MessageAnnotations, OrderedMap, Outcome, Properties, Source, Symbol, Value,
 };
 use domain::{
     CommandKind, CommandOutcome, CorrelationFilter, EntityPath, RuleFilter, RuleName, StateMachine,
@@ -33,6 +33,10 @@ struct Node {
 
 impl Node {
     async fn start() -> Result<Self, Box<dyn Error>> {
+        Self::start_with_sessions(false).await
+    }
+
+    async fn start_with_sessions(selected_requires_session: bool) -> Result<Self, Box<dyn Error>> {
         let clock = ManualClock::at(1_000);
         let broker = Broker::spawn(LocalProposer::new(
             StateMachine::new(MemoryStore::default()),
@@ -55,7 +59,10 @@ impl Node {
                 topic.clone(),
                 CommandKind::CreateSubscription {
                     name: subscription_name.clone(),
-                    config: SubscriptionConfig::default(),
+                    config: SubscriptionConfig {
+                        requires_session: selected_requires_session && name == "selected",
+                        ..SubscriptionConfig::default()
+                    },
                 },
             )?;
             let subscription = topic.subscription(&subscription_name)?;
@@ -154,6 +161,9 @@ fn schedule_entry(message_id: &str, message: &Message) -> Value {
         Value::String(String::from("message-id")),
         Value::String(message_id.to_owned()),
     );
+    if let Some(group) = message.properties.as_ref().and_then(|p| p.group_id.clone()) {
+        entry.insert(Value::String("session-id".into()), Value::String(group));
+    }
     Value::Map(entry)
 }
 
@@ -285,6 +295,67 @@ fn assert_scheduled_peek(message: &Message, enqueue_at: i64) {
         annotations.get(&AnnotationKey::from("x-opt-scheduled-enqueue-time")),
         Some(Value::Timestamp(value)) if value.milliseconds() == enqueue_at
     ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn topic_management_schedule_routes_the_original_group_only_when_due()
+-> Result<(), Box<dyn Error>> {
+    let node = Node::start_with_sessions(true).await?;
+    let mut connection = node.connect().await?;
+    let mut session = Session::begin(&mut connection).await?;
+    let address = format!("{TOPIC}/$management");
+    let mut replies = Receiver::builder()
+        .name("scheduled-session-replies")
+        .source(address.clone())
+        .target(REPLY_TO)
+        .attach(&mut session)
+        .await?;
+    let mut requests = Sender::attach(&mut session, "scheduled-session-requests", address).await?;
+    let mut grouped = scheduled_message("cart-due", "due in Cart", 5_000);
+    grouped.properties.as_mut().unwrap().group_id = Some("Cart".into());
+    let response = management_request(
+        &mut requests,
+        &mut replies,
+        "schedule-with-group",
+        protocol_amqp::SCHEDULE_MESSAGE_OPERATION,
+        map([(
+            "messages",
+            Value::List(vec![schedule_entry("cart-due", &grouped)]),
+        )]),
+        200,
+    )
+    .await?;
+    assert_eq!(sequence_response(&response)?, vec![1]);
+    assert_eq!(node.activate_at(4_999)?, (0, vec![]));
+    assert_eq!(
+        node.activate_at(5_000)?,
+        (1, vec![EntityPath::new(SELECTED)?])
+    );
+
+    let mut filter = FilterSet::default();
+    filter.insert(Symbol::from(protocol_amqp::SESSION_FILTER), Value::Null);
+    let mut receiver = Receiver::builder()
+        .name("next-available-group")
+        .source(Source::builder().address(SELECTED).filter(filter).build())
+        .attach(&mut session)
+        .await?;
+    assert_eq!(
+        receiver
+            .source()
+            .as_ref()
+            .unwrap()
+            .filter
+            .as_ref()
+            .unwrap()
+            .get(&Symbol::from(protocol_amqp::SESSION_FILTER)),
+        Some(&Value::String("Cart".into())),
+    );
+    let delivery = tokio::time::timeout(WAIT, receiver.recv()).await??;
+    assert_eq!(text_of(delivery.message()), "due in Cart");
+    assert_eq!(sequence_of(delivery.message()), 2);
+    receiver.accept(&delivery).await?;
+    connection.close().await?;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
