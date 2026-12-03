@@ -18,7 +18,7 @@ use admin_api::wire::{
     entity_service_server::{EntityService, EntityServiceServer},
 };
 use auth::{JwtPolicy, ResourceScope};
-use domain::{CommandKind, CommandOutcome, EntityPath, NamespaceName, StateMachine};
+use domain::{CommandKind, CommandOutcome, EntityPath, NamespaceName, StateMachine, TopicConfig};
 use jwt_fixture::{ROOT, claims, policy, sign};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use serde_json::Value;
@@ -65,9 +65,10 @@ struct Files {
     token: PathBuf,
     credential: String,
     endpoint: String,
+    namespace: String,
 }
 impl Files {
-    fn new(certificate: &str, port: u16) -> Result<Self> {
+    fn new(certificate: &str, port: u16, namespace: &str) -> Result<Self> {
         let directory = TempDir::new()?;
         let ca = directory.path().join("ca.pem");
         let token = directory.path().join("token");
@@ -80,6 +81,7 @@ impl Files {
             token,
             credential,
             endpoint: format!("https://localhost:{port}"),
+            namespace: namespace.into(),
         })
     }
     async fn invoke(&self, args: &[&str]) -> Result<Output> {
@@ -88,7 +90,7 @@ impl Files {
                 "--endpoint",
                 &self.endpoint,
                 "--namespace",
-                "tenant",
+                &self.namespace,
                 "--ca-file",
             ])
             .arg(&self.ca)
@@ -143,10 +145,10 @@ struct Real {
 }
 impl Real {
     async fn start() -> Result<Self> {
-        Self::with_lifecycle(false, TcpListener::bind("127.0.0.1:0").await?).await
+        Self::with_lifecycle(false, TcpListener::bind("127.0.0.1:0").await?, "tenant").await
     }
 
-    async fn with_lifecycle(enabled: bool, socket: TcpListener) -> Result<Self> {
+    async fn with_lifecycle(enabled: bool, socket: TcpListener, namespace: &str) -> Result<Self> {
         let CertifiedKey { cert, key_pair } =
             generate_simple_self_signed(vec!["localhost".into()])?;
         let config = AdminTlsConfig::new(
@@ -157,7 +159,7 @@ impl Real {
             JwtPolicy::from_json(&policy().to_string())?,
             ResourceScope::parse(ROOT)?,
         )?;
-        let namespace = NamespaceName::new("tenant")?;
+        let namespace = NamespaceName::new(namespace)?;
         let store = MemoryStore::default();
         let proposer = LocalProposer::new(StateMachine::new(store.clone()), SystemClock);
         let broker = if enabled {
@@ -165,7 +167,7 @@ impl Real {
         } else {
             Broker::spawn(proposer)
         };
-        let files = Files::new(&cert.pem(), socket.local_addr()?.port())?;
+        let files = Files::new(&cert.pem(), socket.local_addr()?.port(), namespace.as_str())?;
         let mut admin = AdminListenerService::new(socket, config, broker.handle(), namespace, WAIT);
         let retirement = admin.retirement_handle();
         let task = tokio::spawn(async move {
@@ -194,7 +196,7 @@ impl Real {
 async fn spawned_lifecycle_updates_and_hides_the_exact_kind_over_tls() -> Result {
     let socket = TcpListener::bind("127.0.0.1:0").await?;
     let address = socket.local_addr()?;
-    let real = Real::with_lifecycle(true, socket).await?;
+    let real = Real::with_lifecycle(true, socket, "tenant").await?;
     let cli = &real.files;
     cli.ok(&[
         "queue",
@@ -303,7 +305,7 @@ async fn spawned_lifecycle_updates_and_hides_the_exact_kind_over_tls() -> Result
     real.finish().await?;
 
     // This new memory owner reuses both the TCP address and generation 1.
-    let fresh = Real::with_lifecycle(true, TcpListener::bind(address).await?).await?;
+    let fresh = Real::with_lifecycle(true, TcpListener::bind(address).await?, "tenant").await?;
     let cli = &fresh.files;
     let replacement = cli.ok(&["queue", "create", "orders"]).await?;
     let before = fresh.store.snapshot()?;
@@ -329,6 +331,55 @@ async fn spawned_lifecycle_updates_and_hides_the_exact_kind_over_tls() -> Result
         .await?;
     assert_eq!(hidden["state"], "hidden");
     fresh.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawned_create_reports_confirmed_success_when_output_exceeds_budget() -> Result {
+    let namespace = "n".repeat(50);
+    let topic = "t".repeat(260);
+    let name = "s".repeat(50);
+    let socket = TcpListener::bind("127.0.0.1:0").await?;
+    let real = Real::with_lifecycle(false, socket, &namespace).await?;
+    assert_eq!(
+        real.broker
+            .handle()
+            .submit(
+                NamespaceName::new(&namespace)?,
+                EntityPath::new(&topic)?,
+                CommandKind::CreateTopic {
+                    config: TopicConfig::default(),
+                },
+            )
+            .await?,
+        CommandOutcome::TopicCreated,
+    );
+    let output = real
+        .files
+        .invoke(&[
+            "subscription",
+            "create",
+            &topic,
+            &name,
+            "--max-output-bytes",
+            "1024",
+        ])
+        .await?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr)?,
+        "switchyardctl: server confirmed the entity was created, but local output failed: \
+         output byte budget exhausted; no complete result emitted\n"
+    );
+    let entity = real
+        .files
+        .ok(&["subscription", "get", &topic, &name])
+        .await?;
+    assert_eq!(entity["namespace"], namespace);
+    assert_eq!(entity["path"], format!("{topic}/subscriptions/{name}"));
+    assert_eq!(entity["subscription_topic"], topic);
+    assert_eq!(entity["subscription_name"], name);
+    real.finish().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -598,7 +649,7 @@ async fn scripted(
 ) -> Result<Vec<wire::ListEntitiesRequest>> {
     let CertifiedKey { cert, key_pair } = generate_simple_self_signed(vec!["localhost".into()])?;
     let socket = TcpListener::bind("127.0.0.1:0").await?;
-    let files = Files::new(&cert.pem(), socket.local_addr()?.port())?;
+    let files = Files::new(&cert.pem(), socket.local_addr()?.port(), "tenant")?;
     let requests = Arc::new(Mutex::new(Vec::new()));
     let service = Script {
         requests: requests.clone(),
