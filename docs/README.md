@@ -6,6 +6,7 @@
 - [Native command-line administration and offline store upgrade](../crates/switchyardctl/README.md)
 - [Native administration API](../crates/admin-api/README.md) and
   [Atom entity administration](atom-entity-administration.md)
+- [Opt-in Atom subscription rule Get and List](atom-rule-reads.md)
 - [Offline JWT and the bounded OIDC library](offline-jwt.md);
   [workload identity policies and listeners](workload-identity.md)
 
