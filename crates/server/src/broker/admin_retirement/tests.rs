@@ -55,16 +55,17 @@ fn owner_with_cleanup_parked(store: &storage::MemoryStore, namespace: &Namespace
     )
 }
 
-struct PauseFirstContinuation {
+struct PauseHideAndFirstContinuation {
     calls: AtomicUsize,
-    entered: flume::Sender<()>,
+    entered: flume::Sender<usize>,
     resume: flume::Receiver<()>,
 }
 
-impl Clock for PauseFirstContinuation {
+impl Clock for PauseHideAndFirstContinuation {
     fn now(&self) -> Timestamp {
-        if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
-            self.entered.send(()).unwrap();
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call < 2 {
+            self.entered.send(call).unwrap();
             self.resume.recv_timeout(WAIT).unwrap();
         }
         Timestamp::from_millis(10)
@@ -121,7 +122,7 @@ async fn dropped_request_and_pending_reopen(provider: impl StoreProvider) {
     let broker = Broker::spawn_with_admin_retirement(
         LocalProposer::new(
             StateMachine::new(store.clone()),
-            PauseFirstContinuation {
+            PauseHideAndFirstContinuation {
                 calls: AtomicUsize::new(0),
                 entered,
                 resume: paused,
@@ -135,10 +136,15 @@ async fn dropped_request_and_pending_reopen(provider: impl StoreProvider) {
         call.as_mut().poll(&mut Context::from_waker(Waker::noop())),
         Poll::Pending,
     );
+    assert_eq!(waiting.recv_timeout(WAIT).unwrap(), 0, "hide is gated");
+    assert_eq!(store.snapshot().unwrap(), before);
     drop(call);
-    waiting
-        .recv_timeout(WAIT)
-        .expect("the owner starts cleanup even though the caller dropped the result");
+    resume.send(()).unwrap();
+    assert_eq!(
+        waiting.recv_timeout(WAIT).unwrap(),
+        1,
+        "the owner proceeds to the separately gated cleanup despite reply loss",
+    );
     assert!(machine.admin_queue(&ns, &queue).unwrap().is_none());
     assert!(!machine.retirement_complete(&binding).unwrap());
     assert_eq!(
@@ -220,6 +226,80 @@ async fn memory_owner_keeps_custody_after_request_loss_and_restart() {
 #[tokio::test]
 async fn fjall_owner_keeps_custody_after_request_loss_and_reopen() {
     dropped_request_and_pending_reopen(DurableProvider::temporary().unwrap()).await;
+}
+
+#[test]
+fn selected_cleanup_finishes_while_newer_jobs_keep_arriving() {
+    let ns = NamespaceName::new("tenant").unwrap();
+    let original = EntityPath::new("orders").unwrap();
+    let proposer = LocalProposer::new(
+        StateMachine::new(storage::MemoryStore::default()),
+        ManualClock::at(10),
+    );
+    let create = |path: &EntityPath| {
+        proposer
+            .propose(
+                &ns,
+                path,
+                CommandKind::CreateQueue {
+                    config: QueueConfig::default(),
+                },
+            )
+            .unwrap();
+        proposer.bind_entity(&ns, path).unwrap()
+    };
+    let binding = create(&original);
+    proposer
+        .propose(
+            &ns,
+            &original,
+            CommandKind::SendBatch {
+                messages: (0..96)
+                    .map(|index| MessageInput {
+                        message_id: format!("order-{index}"),
+                        ..Default::default()
+                    })
+                    .collect(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        begin(&proposer, binding.clone()),
+        Ok(RetirementStart::Hidden(_)),
+    ));
+    let mut position = CleanupPosition::Start;
+    assert!(page(&proposer, &ns, &mut position).unwrap());
+    assert!(!proposer.machine().retirement_complete(&binding).unwrap());
+
+    // Add an exact persisted job between each bounded turn. The `z` jobs
+    // keep the forward scan open; the `a` job probes insertion behind it.
+    for name in ["z-1", "a-1", "z-2"] {
+        let path = EntityPath::new(name).unwrap();
+        assert!(matches!(
+            begin(&proposer, create(&path)),
+            Ok(RetirementStart::Hidden(_)),
+        ));
+        assert!(page(&proposer, &ns, &mut position).unwrap());
+        assert!(
+            proposer
+                .machine()
+                .retirement_generation(&ns, &path)
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert!(proposer.machine().retirement_complete(&binding).unwrap());
+
+    // Completing the selected job also releases the cursor to its peers.
+    assert!(page(&proposer, &ns, &mut position).unwrap());
+    let first_later = EntityPath::new("z-1").unwrap();
+    assert_eq!(
+        proposer
+            .machine()
+            .retirement_generation(&ns, &first_later)
+            .unwrap(),
+        None
+    );
 }
 
 #[tokio::test]

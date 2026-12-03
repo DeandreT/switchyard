@@ -92,15 +92,23 @@ impl BrokerHandle {
 
 pub(super) struct Cleanup {
     namespace: NamespaceName,
-    after: Option<RetirementCursor>,
+    position: CleanupPosition,
     due: Instant,
+}
+
+#[derive(Default)]
+pub(super) enum CleanupPosition {
+    #[default]
+    Start,
+    Resume(RetirementCursor),
+    After(RetirementCursor),
 }
 
 impl Cleanup {
     pub(super) fn new(namespace: NamespaceName) -> Self {
         Self {
             namespace,
-            after: None,
+            position: CleanupPosition::Start,
             due: Instant::now() + ACTIVE_INTERVAL,
         }
     }
@@ -140,7 +148,7 @@ impl Cleanup {
         }
         // One page per owner turn, even when requests are continuously queued.
         // Shutdown does not drain this backlog: the persisted jobs are custody.
-        let interval = match proposer.cleanup_retirement_page(&self.namespace, &mut self.after) {
+        let interval = match proposer.cleanup_retirement_page(&self.namespace, &mut self.position) {
             Ok(true) => ACTIVE_INTERVAL,
             Ok(false) => IDLE_INTERVAL,
             Err(error) => {
@@ -187,31 +195,48 @@ pub(super) fn status<S: StateStore, C: Clock>(
 pub(super) fn page<S: StateStore, C: Clock>(
     proposer: &LocalProposer<S, C>,
     namespace: &NamespaceName,
-    after: &mut Option<RetirementCursor>,
+    position: &mut CleanupPosition,
 ) -> Result<bool, RetirementError> {
     let machine = proposer.machine();
-    let Some(next) = machine
-        .next_retirement(namespace, after.as_ref())
-        .map_err(ProposeError::from)?
-    else {
-        // Wrap after visiting the last job. A failing job cannot pin the scan.
-        return Ok(after.take().is_some());
+    let cursor = match std::mem::take(position) {
+        CleanupPosition::Resume(cursor) => cursor,
+        position => {
+            let after = match &position {
+                CleanupPosition::After(cursor) => Some(cursor),
+                _ => None,
+            };
+            let Some(cursor) = machine
+                .next_retirement(namespace, after)
+                .map_err(ProposeError::from)?
+            else {
+                // Wrap after the final key; idle only after an empty scan from the start.
+                return Ok(after.is_some());
+            };
+            cursor
+        }
     };
-    let owner = next.owner();
-    *after = Some(next);
-    let owner = owner.map_err(ProposeError::from)?;
-    let generation = machine
-        .retirement_generation(namespace, &owner)
-        .map_err(ProposeError::from)?
-        .ok_or(ProposeError::Broker(BrokerError::EntityMetadataCorrupt))?;
-    match proposer.propose(
-        namespace,
-        &owner,
-        CommandKind::ContinueEntityRetirement { generation },
-    )? {
-        CommandOutcome::EntityRetirementProgress { .. } => Ok(true),
-        outcome => Err(unexpected(&outcome)),
-    }
+    let progress = (|| {
+        let owner = cursor.owner().map_err(ProposeError::from)?;
+        let generation = machine
+            .retirement_generation(namespace, &owner)
+            .map_err(ProposeError::from)?
+            .ok_or(ProposeError::Broker(BrokerError::EntityMetadataCorrupt))?;
+        match proposer.propose(
+            namespace,
+            &owner,
+            CommandKind::ContinueEntityRetirement { generation },
+        )? {
+            CommandOutcome::EntityRetirementProgress { complete, .. } => Ok(complete),
+            outcome => Err(unexpected(&outcome)),
+        }
+    })();
+    // Once selected, a hidden owner has a fixed backlog. Finish it one page
+    // per turn so new keys cannot displace it. Failure still advances the scan.
+    *position = match progress {
+        Ok(false) => CleanupPosition::Resume(cursor),
+        _ => CleanupPosition::After(cursor),
+    };
+    progress.map(|_| true)
 }
 
 fn unexpected(outcome: &CommandOutcome) -> RetirementError {

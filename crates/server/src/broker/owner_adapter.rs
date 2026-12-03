@@ -1,7 +1,8 @@
 //! Private drivers for the one Broker owner loop. No public trait injection.
 
-use domain::{BrokerError, RetirementCursor};
+use domain::BrokerError;
 
+use super::admin_retirement::CleanupPosition;
 use super::*;
 
 pub(super) trait OwnerAdapter: Send + 'static {
@@ -59,7 +60,7 @@ pub(super) trait OwnerAdapter: Send + 'static {
     fn cleanup_retirement_page(
         &mut self,
         _namespace: &NamespaceName,
-        _after: &mut Option<RetirementCursor>,
+        _position: &mut CleanupPosition,
     ) -> Result<bool, RetirementError> {
         Err(RetirementError::Unsupported)
     }
@@ -164,13 +165,13 @@ impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
     fn cleanup_retirement_page(
         &mut self,
         namespace: &NamespaceName,
-        after: &mut Option<RetirementCursor>,
+        position: &mut CleanupPosition,
     ) -> Result<bool, RetirementError> {
-        admin_retirement::page(&self.0, namespace, after)
+        admin_retirement::page(&self.0, namespace, position)
     }
 }
 
-fn require_ordinary_command(kind: &CommandKind) -> Result<(), ProposeError> {
+pub(super) fn require_ordinary_command(kind: &CommandKind) -> Result<(), ProposeError> {
     match kind {
         CommandKind::BeginEntityRetirement | CommandKind::ContinueEntityRetirement { .. } => {
             Err(BrokerError::InvalidEntityBinding.into())

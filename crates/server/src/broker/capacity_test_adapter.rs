@@ -1,6 +1,7 @@
 //! Concrete test-only proposer. Uses the same Broker owner loop and the actual
 //! shared domain preparation. Retained requests never recapture their binding.
 
+use super::owner_adapter::require_ordinary_command;
 use super::*;
 use domain::{
     BoundCommand, Command, DurableProposal, capacity_conservation::CapacityHarness,
@@ -85,6 +86,7 @@ impl<S: StateStore, C: Clock> OwnerAdapter for CapacityTestProposer<S, C> {
         target: &EntityPath,
         kind: CommandKind,
     ) -> Result<CommandOutcome, ProposeError> {
+        require_ordinary_command(&kind)?;
         if self.harness.is_owned(namespace, target) {
             let binding = self.harness.bind(target)?;
             self.harness.preflight(&binding, &kind)?;
@@ -108,6 +110,7 @@ impl<S: StateStore, C: Clock> OwnerAdapter for CapacityTestProposer<S, C> {
         binding: &EntityBinding,
         kind: CommandKind,
     ) -> Result<CommandOutcome, ProposeError> {
+        require_ordinary_command(&kind)?;
         let owned = self.harness.is_owned(binding.namespace(), binding.target());
         if owned {
             self.harness.preflight(binding, &kind)?;
