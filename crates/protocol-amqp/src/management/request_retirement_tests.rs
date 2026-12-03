@@ -264,6 +264,7 @@ struct ActualBroker {
     handle: server::BrokerHandle,
     submissions: Arc<StdMutex<Vec<Submission>>>,
     result_gate: Arc<ResultGate>,
+    session_owned_receives: bool,
 }
 
 impl Broker for ActualBroker {
@@ -299,6 +300,18 @@ impl Broker for ActualBroker {
         };
         async move {
             self.submissions.lock().unwrap()[index].polled = true;
+            let kind = match kind {
+                CommandKind::ReceiveDeferred {
+                    sequences,
+                    mode: ReceiveMode::PeekLock,
+                    lock_duration_millis: None,
+                    session: Some(session),
+                } if self.session_owned_receives => CommandKind::ReceiveUnderSessionLock {
+                    session,
+                    deferred_sequences: Some(sequences),
+                },
+                kind => kind,
+            };
             let result =
                 self.handle
                     .submit_bound(binding, kind)
@@ -403,6 +416,7 @@ impl Actor {
             handle: owner.handle(),
             submissions: Arc::clone(&submissions),
             result_gate: Arc::clone(&result_gate),
+            session_owned_receives: false,
         };
         let mut actor = Self {
             authority: None,
@@ -1894,6 +1908,15 @@ fn deferred_session_request(sequence: SequenceNumber) -> Message {
     )
 }
 
+fn session_delivery_broker(actor: &Actor) -> ActualBroker {
+    ActualBroker {
+        handle: actor.actual.as_ref().unwrap().handle.clone(),
+        submissions: Arc::default(),
+        result_gate: Arc::default(),
+        session_owned_receives: true,
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn pending_session_renewal_keeps_a_second_request_authorized_past_the_old_horizon() {
     let actor = Actor::new(false, true);
@@ -1901,13 +1924,13 @@ async fn pending_session_renewal_keeps_a_second_request_authorized_past_the_old_
     let sequence = defer_session_message(&actor, &hold);
     let management = ConnectionManagement::new();
     install_hold(&management, &actor, hold.clone()).await;
-    let real_broker = &actor.actual.as_ref().unwrap().handle;
+    let real_broker = session_delivery_broker(&actor);
     let delivered = process_request(
         &deferred_session_request(sequence),
         MessageId::Ulong(87),
         &actor.namespace,
         &actor.entity,
-        real_broker,
+        &real_broker,
         &management,
         None,
     )
@@ -1959,7 +1982,7 @@ async fn pending_session_renewal_keeps_a_second_request_authorized_past_the_old_
             MessageId::Ulong(87),
             &actor.namespace,
             &actor.entity,
-            real_broker,
+            &real_broker,
             &management,
             None,
         ),
@@ -2003,14 +2026,14 @@ async fn deferred_reply_handoff(lose_route: bool) {
     wire.request_message(&message).await;
     wire.barrier().await;
     actor.gate.arm(
-        keys::message(&actor.namespace, &actor.entity, sequence),
+        domain::keys::message(&actor.namespace, &actor.entity, sequence),
         true,
     );
     let mut serving = Box::pin(serve_management_requests(
         receiver,
         actor.namespace.clone(),
         actor.entity.clone(),
-        actor.actual.as_ref().unwrap().handle.clone(),
+        session_delivery_broker(&actor),
         Arc::clone(&management),
         None,
     ));

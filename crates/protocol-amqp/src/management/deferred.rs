@@ -144,19 +144,14 @@ pub(super) async fn receive_by_sequence_number<B: Broker>(
     let entries = match encode_deliveries(&deliveries) {
         Ok(entries) => entries,
         Err(error) => {
-            abandon_unpublished_session_deliveries(
-                broker,
-                &binding,
-                hold.as_ref(),
-                &deliveries,
-                &staged_locks,
-            )
-            .await;
-            return ManagementResponse::internal(
+            let mut response = ManagementResponse::internal(
                 message_id,
                 tracking_id,
                 format!("a deferred message could not be encoded: {error}"),
             );
+            response.unpublished_deferred =
+                unpublished_session_deliveries(binding, hold, &deliveries, &staged_locks);
+            return response;
         }
     };
     let mut response = ManagementResponse::accepted(
@@ -170,15 +165,11 @@ pub(super) async fn receive_by_sequence_number<B: Broker>(
             // All or nothing: the client named these messages, and a partial
             // answer would hide the rest behind locks it never received.
             // Session renewal could otherwise keep them hidden indefinitely.
-            abandon_unpublished_session_deliveries(
-                broker,
-                &binding,
-                hold.as_ref(),
-                &deliveries,
-                &staged_locks,
-            )
-            .await;
-            return ManagementResponse::message_size_exceeded(message_id, tracking_id, size, limit);
+            let mut response =
+                ManagementResponse::message_size_exceeded(message_id, tracking_id, size, limit);
+            response.unpublished_deferred =
+                unpublished_session_deliveries(binding, hold, &deliveries, &staged_locks);
+            return response;
         }
     }
     if staged {
@@ -217,7 +208,7 @@ pub(super) async fn receive_by_sequence_number<B: Broker>(
                 )
                 .await;
             if hold.is_some() {
-                registered.push((sequence, lock.token, registration));
+                registered.push((sequence, lock.token, Some(registration)));
             }
         }
     }
@@ -240,40 +231,45 @@ pub(super) struct UnpublishedDeferred {
     registered: Vec<(
         SequenceNumber,
         LockToken,
-        RequestResponseDeliveryRegistration,
+        Option<RequestResponseDeliveryRegistration>,
     )>,
 }
 
 impl UnpublishedDeferred {
     pub(super) async fn abandon(self, broker: &impl Broker, management: &ConnectionManagement) {
         for (sequence, token, registration) in self.registered {
-            management
-                .unregister_request_response_delivery(&registration)
-                .await;
+            if let Some(registration) = registration {
+                management
+                    .unregister_request_response_delivery(&registration)
+                    .await;
+            }
             abandon_session_delivery(broker, &self.binding, &self.session, sequence, token).await;
         }
     }
 }
 
-async fn abandon_unpublished_session_deliveries<B: Broker>(
-    broker: &B,
-    binding: &EntityBinding,
-    session: Option<&SessionHold>,
+fn unpublished_session_deliveries(
+    binding: EntityBinding,
+    session: Option<SessionHold>,
     deliveries: &[Delivery],
     staged_locks: &[Option<DeliveryLock>],
-) {
-    let Some(session) = session else {
-        return;
-    };
-    for (index, delivery) in deliveries.iter().enumerate() {
-        let Some(lock) = delivery
-            .lock
-            .or_else(|| staged_locks.get(index).copied().flatten())
-        else {
-            continue;
-        };
-        abandon_session_delivery(broker, binding, session, delivery.sequence, lock.token).await;
-    }
+) -> Option<UnpublishedDeferred> {
+    let session = session?;
+    let registered: Vec<_> = deliveries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, delivery)| {
+            let lock = delivery
+                .lock
+                .or_else(|| staged_locks.get(index).copied().flatten())?;
+            Some((delivery.sequence, lock.token, None))
+        })
+        .collect();
+    (!registered.is_empty()).then_some(UnpublishedDeferred {
+        binding,
+        session,
+        registered,
+    })
 }
 
 async fn abandon_session_delivery(

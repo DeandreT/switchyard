@@ -157,7 +157,7 @@ struct RequestResponseDelivery {
     expires_at: Instant,
     /// Session-owned tokens follow the original grant's lifetime. Settlement
     /// checks that grant at the broker, so renewal need not visit this map.
-    session_registration: Option<Weak<StdMutex<SessionTokenHorizon>>>,
+    session_registration: Option<Arc<StdMutex<SessionTokenHorizon>>>,
 }
 
 impl PartialEq for RequestResponseDelivery {
@@ -166,7 +166,7 @@ impl PartialEq for RequestResponseDelivery {
             && self.registration == other.registration
             && self.expires_at == other.expires_at
             && match (&self.session_registration, &other.session_registration) {
-                (Some(left), Some(right)) => Weak::ptr_eq(left, right),
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
                 (None, None) => true,
                 _ => false,
             }
@@ -188,12 +188,12 @@ fn purge_request_response_deliveries(
     now: Instant,
 ) {
     deliveries.retain(|_, delivery| match &delivery.session_registration {
-        Some(registration) => registration.upgrade().is_some_and(|horizon| {
-            let horizon = horizon
+        Some(registration) => {
+            let horizon = registration
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             horizon.renewals_in_flight != 0 || horizon.until > now
-        }),
+        }
         None => delivery.expires_at > now,
     });
 }
@@ -485,7 +485,7 @@ impl ConnectionManagement {
                 registration: registration.clone(),
                 expires_at: request_response_deadline(now, lock.lock_duration_millis),
                 session_registration: session
-                    .map(|registration| Arc::downgrade(&registration.identity)),
+                    .map(|registration| Arc::clone(&registration.identity)),
             },
         );
         registration
@@ -1140,7 +1140,10 @@ async fn management_request_pump<'a, B: Broker>(
     );
     #[cfg(test)]
     custody::pump_checkpoint(PumpPoint::RequestResponse).await;
-    let response = custody.response.as_ref().unwrap();
+    let response = custody.response.as_mut().unwrap();
+    response
+        .recover_refused_deferred(request_broker.actual(), management)
+        .await;
     debug!(correlation_id = ?response.correlation_id, %reply_to, status_code = response.status_code, "management request processed");
     custody.native = Some(native_operation(receiver.accept(delivery)));
     if let Some(exit) = observe_or_retire(
@@ -1304,7 +1307,7 @@ async fn process_bounded_request<B: Broker>(
     reply_route: ReplyRoute,
 ) -> ManagementResponse {
     let encoded = amqp::encode_message(message).expect("test request encodes");
-    process_encoded_request(
+    let mut response = process_encoded_request(
         message,
         &encoded,
         message_id,
@@ -1315,7 +1318,9 @@ async fn process_bounded_request<B: Broker>(
         authorization,
         reply_route,
     )
-    .await
+    .await;
+    response.recover_refused_deferred(broker, management).await;
+    response
 }
 
 /// The original delivery bytes are borrowed through the same request future.

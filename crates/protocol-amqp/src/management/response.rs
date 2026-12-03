@@ -21,6 +21,18 @@ pub(crate) struct ManagementResponse {
 }
 
 impl ManagementResponse {
+    pub(super) async fn recover_refused_deferred(
+        &mut self,
+        broker: &impl crate::Broker,
+        management: &super::ConnectionManagement,
+    ) {
+        if self.status_code != 200
+            && let Some(unpublished) = self.unpublished_deferred.take()
+        {
+            unpublished.abandon(broker, management).await;
+        }
+    }
+
     pub(super) fn accepted(
         correlation_id: MessageId,
         tracking_id: Option<String>,

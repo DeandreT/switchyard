@@ -100,6 +100,10 @@ impl<B> RequestBroker<B> {
     pub(super) fn control(&self) -> OperationControl {
         self.control.clone()
     }
+
+    pub(super) fn actual(&self) -> &B {
+        &self.actual
+    }
 }
 
 impl<B: Broker> Broker for RequestBroker<B> {
