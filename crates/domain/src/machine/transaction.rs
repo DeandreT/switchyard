@@ -122,6 +122,12 @@ pub struct QueueTransaction {
 }
 
 impl QueueTransaction {
+    /// The retained primary, for a serialized local owner to validate before
+    /// choosing its timestamp or waking receivers after a committed plan.
+    pub fn binding(&self) -> &EntityBinding {
+        &self.binding
+    }
+
     pub fn new(
         binding: EntityBinding,
         operations: Vec<TransactionOperation>,
@@ -182,6 +188,29 @@ pub enum TransactionError {
 }
 
 impl<S: StateStore> StateMachine<S> {
+    /// Read-only admission of an exact, retained transaction primary.
+    pub fn validate_queue_transaction_binding(
+        &self,
+        binding: &EntityBinding,
+    ) -> Result<(), TransactionError> {
+        if binding.kind() != EntityBindingKind::Queue || binding.target() != binding.owner() {
+            return Err(TransactionError::UnsupportedQueue);
+        }
+        let namespace = binding.namespace();
+        let entity = binding.target();
+        // Preserve ordinary bound admission ordering, including isolated data.
+        capacity_fence::check_bound_profile(self.store(), namespace, entity)?;
+        self.validate_binding(binding)?;
+        capacity_fence::check_command(self.store(), namespace, entity)?;
+        let config = self
+            .queue_config(namespace, entity)?
+            .ok_or(BrokerError::QueueNotFound)?;
+        if config.requires_session || config.capacity != QueueCapacity::NonFinite {
+            return Err(TransactionError::UnsupportedQueue);
+        }
+        Ok(())
+    }
+
     /// Plans in submitted order and commits once. Only the final successful
     /// store write publishes outcomes. All operations use the same caller-
     /// supplied timestamp; this function does not sample a host clock.
@@ -203,18 +232,7 @@ impl<S: StateStore> StateMachine<S> {
         } = transaction;
         let namespace = binding.namespace();
         let entity = binding.target();
-
-        // Preserve ordinary bound admission ordering. The full check refuses
-        // fenced V4, usage rows and any orphan isolated data before planning.
-        capacity_fence::check_bound_profile(self.store(), namespace, entity)?;
-        self.validate_binding(&binding)?;
-        capacity_fence::check_command(self.store(), namespace, entity)?;
-        let config = self
-            .queue_config(namespace, entity)?
-            .ok_or(BrokerError::QueueNotFound)?;
-        if config.requires_session || config.capacity != QueueCapacity::NonFinite {
-            return Err(TransactionError::UnsupportedQueue);
-        }
+        self.validate_queue_transaction_binding(&binding)?;
 
         let machine = StateMachine::new(Staged::new(self.store().clone()));
         let mut outcomes = Vec::with_capacity(operations.len());

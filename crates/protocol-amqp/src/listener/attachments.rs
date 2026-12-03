@@ -820,6 +820,7 @@ async fn prepare_and_adopt_with_retirement<B: Broker>(
             let broker = broker.clone();
             let authorization = ready.authorization.clone();
             let retirement = retirement.cloned();
+            let transactions = management.transactions.clone();
             let prepared_task = PreparedLeafTask::new(LeafKind::DataSend);
             pump_checkpoint(PumpPoint::EntryPrepared).await;
             info!(%address, entity = %ready.entity, "link attached");
@@ -840,6 +841,7 @@ async fn prepare_and_adopt_with_retirement<B: Broker>(
                     broker,
                     authorization,
                     retirement,
+                    transactions,
                 )
                 .await
             }));

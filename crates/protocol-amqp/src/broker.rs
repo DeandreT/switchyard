@@ -9,7 +9,7 @@ use std::future::Future;
 
 use domain::{
     BrokerError, CommandKind, CommandOutcome, EntityBinding, EntityPath, NamespaceName,
-    SessionDelivery, SessionHold,
+    QueueTransaction, SessionDelivery, SessionHold,
 };
 
 /// Why a command did not produce an outcome.
@@ -73,6 +73,34 @@ impl BrokerRejection {
 }
 
 pub trait Broker: Clone + Send + Sync + 'static {
+    /// Whether this owner can discharge a standalone transaction. The
+    /// replicated and capacity writers do not share this local contract.
+    fn supports_queue_transactions(&self) -> bool {
+        false
+    }
+
+    fn validate_queue_transaction_binding(
+        &self,
+        _binding: EntityBinding,
+    ) -> impl Future<Output = Result<(), BrokerRejection>> + Send {
+        async {
+            Err(BrokerRejection::InvalidRequest(
+                "queue transactions are unsupported".into(),
+            ))
+        }
+    }
+
+    fn submit_queue_transaction(
+        &self,
+        _transaction: QueueTransaction,
+    ) -> impl Future<Output = Result<(), BrokerRejection>> + Send {
+        async {
+            Err(BrokerRejection::InvalidRequest(
+                "queue transactions are unsupported".into(),
+            ))
+        }
+    }
+
     /// Captures immutable authority on the broker owner. Unsupported adapters
     /// refuse; resolving names locally is not an equivalent implementation.
     fn bind_entity(

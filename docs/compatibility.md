@@ -507,10 +507,22 @@ The full successful batch uses one atomic Memory/Fjall write. A commit error
 can mean the whole batch persisted and must be reconciled before retry.
 
 Topic, subscription, DLQ, session, finite-capacity and cross-primary batches
-are unsupported. There is no AMQP coordinator, transaction registry, outbox,
-serialized transaction command, SWDP version, or indexed/consensus admission
-for this API. Existing capacity V11 and separate retirement/session proposal
-contracts are unaffected.
+are unsupported. This path has no outbox, durable transaction command or
+indexed/consensus admission.
+
+`AmqpListener::with_local_queue_transactions()` opts an authenticated loopback
+TCP listener into the coordinator when its broker owns a standalone store.
+Each connection holds up to eight active transactions for up to 60 seconds
+and remembers up to 32 terminal discharge results. The declaring coordinator
+link owns discharge; work can be staged across links and AMQP sessions on
+that connection. Use unsettled, format-zero sends and unsettled transactional
+`Accepted` dispositions in receiver-settle-mode `second` on ordinary
+peek-locked deliveries. Await staging before discharging. A
+commit acknowledges the single serialized broker write; abort, expiry and
+control-link or connection closure discard undischarged work. Locks whose
+transaction did not commit remain subject to ordinary lock expiry.
+The server executable leaves this opt-in off. Pinned .NET SDK qualification
+is tracked separately in [#423](https://github.com/DeandreT/switchyard/issues/423).
 
 ### Topic Integrity
 

@@ -359,7 +359,9 @@ impl ClientSender {
             .await
             .map_err(|_| EngineError::Stopped)?;
         start.await.map_err(|_| EngineError::Stopped)??;
-        Ok(outcome.await.map_err(|_| EngineError::Stopped)??.outcome)
+        let outcome = outcome.await.map_err(|_| EngineError::Stopped)??;
+        Outcome::try_from(outcome.state)
+            .map_err(|_| invalid_state("ordinary delivery outcome required"))
     }
 
     pub async fn close(&self) -> Result<(), EngineError> {
@@ -1017,6 +1019,7 @@ async fn drive_client<W: AsyncWrite + Unpin>(
                             Role::Receiver => {
                                 let incarnation = next_link_incarnation();
                                 session.links.insert(handle, LinkState::Receiving(ReceivingLink {
+                                    coordinator: false,
                                     incarnation,
                                     credit: engine::incoming::ReceivingCredit::new(0),
                                     max_message_size: receive_limit,

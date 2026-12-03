@@ -228,8 +228,8 @@ async fn first_write_publishes_wrap_but_drain_waits_for_original_final_fragment_
     .unwrap();
     assert_eq!(started.await.unwrap().unwrap().delivery_id, 0);
     assert!(matches!(
-        outcome.await.unwrap().unwrap().outcome,
-        Outcome::Accepted(_)
+        outcome.await.unwrap().unwrap().state,
+        DeliveryState::Accepted(_)
     ));
     assert_eq!(capacity.available_permits(), 1);
     assert_eq!(sessions[&1].next_delivery_id, 1);

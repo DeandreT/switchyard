@@ -113,8 +113,8 @@ async fn early_outcome_keeps_the_original_permit_and_start_until_the_last_fragme
         .unwrap();
     assert_eq!(start.await.unwrap().unwrap().delivery_id, 0);
     assert!(matches!(
-        outcome.await.unwrap().unwrap().outcome,
-        Outcome::Accepted(_)
+        outcome.await.unwrap().unwrap().state,
+        DeliveryState::Accepted(_)
     ));
     assert_eq!(capacity.available_permits(), 1);
     assert_eq!(sessions[&1].next_delivery_id, 1);

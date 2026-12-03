@@ -28,6 +28,26 @@ pub(super) trait OwnerAdapter: Send + 'static {
         ))
     }
 
+    fn supports_queue_transactions(&self) -> bool {
+        false
+    }
+    fn validate_queue_transaction_binding(
+        &self,
+        _binding: &EntityBinding,
+    ) -> Result<(), protocol_amqp::BrokerRejection> {
+        Err(protocol_amqp::BrokerRejection::InvalidRequest(
+            "queue transactions are unsupported".into(),
+        ))
+    }
+    fn propose_queue_transaction(
+        &mut self,
+        _transaction: QueueTransaction,
+    ) -> Result<Vec<CommandOutcome>, protocol_amqp::BrokerRejection> {
+        Err(protocol_amqp::BrokerRejection::InvalidRequest(
+            "queue transactions are unsupported".into(),
+        ))
+    }
+
     fn admin_get(
         &self,
         namespace: &NamespaceName,
@@ -206,6 +226,22 @@ impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
             });
         }
         Ok(config)
+    }
+
+    fn supports_queue_transactions(&self) -> bool {
+        true
+    }
+    fn validate_queue_transaction_binding(
+        &self,
+        binding: &EntityBinding,
+    ) -> Result<(), protocol_amqp::BrokerRejection> {
+        self.0.validate_queue_transaction_binding(binding)
+    }
+    fn propose_queue_transaction(
+        &mut self,
+        transaction: QueueTransaction,
+    ) -> Result<Vec<CommandOutcome>, protocol_amqp::BrokerRejection> {
+        self.0.propose_queue_transaction(transaction)
     }
 
     fn admin_get(

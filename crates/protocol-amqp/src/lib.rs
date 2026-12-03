@@ -20,6 +20,7 @@ mod test_deadline;
 #[cfg(test)]
 mod test_sas;
 mod tls;
+mod transaction;
 mod websocket;
 #[cfg(feature = "workload-tls")]
 mod workload;
