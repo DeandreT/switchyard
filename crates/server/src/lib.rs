@@ -132,6 +132,8 @@ pub enum StartupError {
     AuthScope(#[from] auth::ResourceScopeError),
     #[error("the runtime could not be started: {0}")]
     Runtime(String),
+    #[error("local replication configuration is invalid: {0}")]
+    LocalReplicationConfiguration(String),
     #[error("native administration configuration is invalid: {0}")]
     AdminConfiguration(String),
     #[error("Atom HTTPS configuration is invalid: {0}")]

@@ -377,8 +377,12 @@ pub fn classify(error: &SubmitError) -> BackendErrorKind {
     use cluster::consensus::driver::primary::PrimaryError;
 
     match error {
-        SubmitError::BrokerStopped => BackendErrorKind::Unavailable,
+        SubmitError::BrokerStopped => {
+            tracing::debug!("native administration broker stopped");
+            BackendErrorKind::Unavailable
+        }
         SubmitError::Propose(ProposeError::Primary(PrimaryError::Unavailable)) => {
+            tracing::debug!("native administration quorum request unavailable");
             BackendErrorKind::Unavailable
         }
         SubmitError::Propose(
