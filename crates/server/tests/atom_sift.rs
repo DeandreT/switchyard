@@ -128,7 +128,8 @@ async fn pinned_sift_management_uses_real_https_routes() {
     ));
     let handle = broker.handle();
     let [member, sibling] = seed(&handle, &namespace).await;
-    let mut expected = db.snapshot().unwrap().entries().to_vec();
+    let before = db.snapshot().unwrap();
+    let mut expected = before.entries().to_vec();
     let selected = keys(&namespace, &member, "selected");
     assert_eq!(
         expected.iter().filter(|(key, _)| key == &selected).count(),
@@ -141,23 +142,64 @@ async fn pinned_sift_management_uses_real_https_routes() {
     let reads = RuleReads::new(namespace.clone(), definitions, handle.clone());
     let handler = RuleWrites::new(namespace.clone(), reads, handle);
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("https://localhost:{}/", socket.local_addr().unwrap().port());
+    let address = socket.local_addr().unwrap();
+    let endpoint = format!("https://localhost:{}/", address.port());
+    println!(
+        "SWITCHYARD_SIFT_FIXTURE {}",
+        serde_json::json!({
+            "nonce": nonce, "address": address, "endpoint": endpoint, "auth": "fixture bearer JWT",
+            "ca_sha256": format!("{:x}", Sha256::digest(identity.ca.as_ref())),
+            "chain_pem_sha256": format!("{:x}", Sha256::digest(identity.chain.as_bytes())),
+        })
+    );
     let mut listener = HttpsListener::with_handler(socket, config, Arc::new(handler));
     let retire = listener.retirement_handle();
     let run = async {
+        // A separate control using the existing CA-bound TLS client distinguishes
+        // listener/auth failures from a client-specific connection failure.
+        let operator = admin_tls::sign(admin_tls::claims("operator"));
+        let control = timeout(
+            Duration::from_secs(4),
+            atom_http::exchange(
+                address,
+                &identity,
+                &operator,
+                "/$namespaceinfo?api-version=2021-05",
+            ),
+        )
+        .await;
+        let control_status = match control {
+            Ok(Ok(reply)) => reply
+                .split_ascii_whitespace()
+                .nth(1)
+                .and_then(|n| n.parse::<u16>().ok()),
+            Ok(Err(error)) => {
+                eprintln!("Sift fixture TLS control failed: {error}");
+                None
+            }
+            Err(_) => {
+                eprintln!("Sift fixture TLS control timed out");
+                None
+            }
+        };
+        println!(
+            "SWITCHYARD_SIFT_TLS_CONTROL {}",
+            serde_json::json!({
+                "nonce": nonce, "peer": address, "method": "GET",
+                "target": "/$namespaceinfo?api-version=2021-05", "status": control_status,
+            })
+        );
         let output = timeout(
             CHILD_LIMIT,
             Command::new(&binary)
                 .args([SELECTOR, "--ignored", "--exact", "--nocapture"])
                 .stdin(Stdio::null())
+                .stderr(Stdio::inherit())
                 .kill_on_drop(true)
                 .env_clear()
                 .env("SWITCHYARD_SIFT_ENDPOINT", endpoint)
                 .env("SWITCHYARD_SIFT_CA_PEM", &identity.ca_pem)
-                .env(
-                    "SWITCHYARD_SIFT_OPERATOR",
-                    admin_tls::sign(admin_tls::claims("operator")),
-                )
+                .env("SWITCHYARD_SIFT_OPERATOR", &operator)
                 .env(
                     "SWITCHYARD_SIFT_MEMBER",
                     admin_tls::sign(admin_tls::claims("member")),
@@ -167,15 +209,39 @@ async fn pinned_sift_management_uses_real_https_routes() {
         )
         .await;
         retire.request();
-        output
+        (control_status, output)
     };
-    let (_, output) = tokio::join!(listener.serve(), run);
+    let (_, (control_status, output)) = tokio::join!(listener.serve(), run);
     timeout(CHILD_LIMIT, listener.finish()).await.unwrap();
     assert!(listener.take_failure().is_none());
     let output = output.expect("pinned Sift timed out").unwrap();
     let stdout = String::from_utf8(output.stdout).unwrap();
     print!("{stdout}");
     eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(digest(&binary), sha256);
+    drop(broker);
+    drop(db);
+    let reopened = store.open().unwrap();
+    let actual = reopened.snapshot().unwrap();
+    let sibling_present = reopened
+        .get(&keys(&namespace, &sibling, "selected"))
+        .unwrap()
+        .is_some();
+    let catalog_effect = if actual == before {
+        "unchanged"
+    } else if actual.entries() == expected {
+        "exact rule removed"
+    } else {
+        "unexpected changes"
+    };
+    println!(
+        "SWITCHYARD_SIFT_REOPEN {}",
+        serde_json::json!({
+            "nonce": nonce, "catalog_effect": catalog_effect, "sibling_present": sibling_present,
+            "child_exit": output.status.code(),
+        })
+    );
+    assert_eq!(control_status, Some(501));
     assert_eq!(output.status.code(), Some(0));
     assert!(stdout.contains("test result: ok. 1 passed; 0 failed;"));
     let mut observations = stdout.lines().filter_map(|line| {
@@ -193,6 +259,21 @@ async fn pinned_sift_management_uses_real_https_routes() {
     assert_eq!(
         observation["requests"],
         serde_json::json!([
+            [
+                "DELETE",
+                format!("/sift-topic/subscriptions/workers-extra/rules/selected{GET}"),
+                403
+            ],
+            [
+                "DELETE",
+                format!("/sift-topic/subscriptions/workers/rules/selected{GET}"),
+                200
+            ],
+            [
+                "DELETE",
+                format!("/sift-topic/subscriptions/workers/rules/selected{GET}"),
+                404
+            ],
             ["GET", format!("/$namespaceinfo{GET}"), 501],
             ["GET", format!("/sift-queue{GET}"), 400],
             ["GET", format!("/$Resources/queues{LIST}"), 400],
@@ -212,34 +293,10 @@ async fn pinned_sift_management_uses_real_https_routes() {
                 format!("/sift-topic/subscriptions/workers/rules/new-rule{GET}"),
                 415
             ],
-            [
-                "DELETE",
-                format!("/sift-topic/subscriptions/workers-extra/rules/selected{GET}"),
-                403
-            ],
-            [
-                "DELETE",
-                format!("/sift-topic/subscriptions/workers/rules/selected{GET}"),
-                200
-            ],
-            [
-                "DELETE",
-                format!("/sift-topic/subscriptions/workers/rules/selected{GET}"),
-                404
-            ],
         ])
     );
-    assert_eq!(digest(&binary), sha256);
-    drop(broker);
-    drop(db);
-    let reopened = store.open().unwrap();
-    assert_eq!(reopened.snapshot().unwrap().entries(), expected);
-    assert!(
-        reopened
-            .get(&keys(&namespace, &sibling, "selected"))
-            .unwrap()
-            .is_some()
-    );
+    assert_eq!(catalog_effect, "exact rule removed");
+    assert!(sibling_present);
     println!(
         "SWITCHYARD_SIFT_CUSTODY {}",
         serde_json::json!({

@@ -191,6 +191,20 @@ The fixture authenticates loopback frames without encrypting them. It uses
 injected ephemeral pairwise keys and has no serving adapter or production
 startup path.
 
+### Restarting A Rotating Retained Group
+
+The separate rotating application profile (`0x53594507`) can be opened
+explicitly by the non-serving retained loopback group. Stop and drop every
+driver before using the stopped-voter maintenance opener, which holds all
+three voter stores exclusively while working on one voter. A rewrite can
+leave authenticated records under both wrapping versions; each voter must
+reopen with every required key, validate its logical state, and have room
+for a new epoch before the group can activate writers or replay. The
+authenticated peer compatibility field binds the index epoch and the
+persisted active wrapping version for this profile. Unequal versions or
+profiles refuse admission. Existing nonrotating peers and stores keep
+their original profile and compatibility field.
+
 ## Threat Model
 
 The protected profile protects retained bytes from a reader or modifier of the

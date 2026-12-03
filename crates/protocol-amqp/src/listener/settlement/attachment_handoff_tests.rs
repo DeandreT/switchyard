@@ -1173,7 +1173,7 @@ async fn actual_management_authorization_preparation_retires_with_grant_row_stil
             .unwrap();
             // The real second Begin proves the offered management Attach is buffered.
             let _independent = wire.begin(2).await;
-            let mut original = Box::pin(crate::listener::serve_session(
+            let mut original = std::pin::pin!(crate::listener::serve_session(
                 session,
                 actor.namespace.clone(),
                 broker.clone(),

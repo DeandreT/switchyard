@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import signal
@@ -124,7 +125,7 @@ def workspace(root):
                     matches = [owner for owner, relative in paths.items() if root / relative == destination]
                     require(len(matches) == 1, f"unowned path dependency: {destination}")
                     dependencies[name].add(matches[0])
-    # Cargo 1.97 clean ignores path qualifiers and removes every version by name.
+    # Treat Cargo clean's package selector as name-wide even with a path qualifier.
     lock = tomllib.loads(read_file(root / "Cargo.lock").decode())
     entries = lock.get("package", [])
     require(lock.get("version") == 4 and isinstance(entries, list) and all(isinstance(entry, dict) for entry in entries), "a structured version-4 Cargo.lock is required")
@@ -203,10 +204,13 @@ def scan_configuration(root, environment):
                 continue
             body = read_file(path)
             data = tomllib.loads(body.decode())
-            unsupported = ("include", "unstable", "env", "host") if directory == home else ("include", "unstable", "env", "target", "host")
-            require(not any(key in data for key in unsupported), f"unsupported Cargo configuration: {path}")
+            require(not any(key in data for key in ("include", "unstable", "env", "host")), f"unsupported Cargo configuration: {path}")
             if "target" in data:
-                targets[str(canonical(path))] = user_targets(path, data["target"])
+                if directory == home:
+                    targets[str(canonical(path))] = user_targets(path, data["target"])
+                else:
+                    frontend = {"cfg(all())": {"rustflags": ["-Zunstable-options", "--jobs-frontend=2"]}}
+                    require(path == root / ".cargo/config.toml" and data["target"] == frontend, f"unsupported Cargo configuration: {path}")
             build = data.get("build", {})
             require(isinstance(build, dict), f"unsupported Cargo configuration: {path}")
             wrappers = sorted(key for key in WRAPPERS if key in build) if directory == home else []
@@ -367,6 +371,19 @@ def original_process(command, root, environment, directory, name, timeout):
     return {"command": command, "exit_code": child.returncode, "stdout": {"path": str(stdout), "sha256": digest(stdout.read_bytes()), "bytes": stdout.stat().st_size}, "stderr": {"path": str(stderr), "sha256": digest(stderr.read_bytes()), "bytes": stderr.stat().st_size}}
 
 
+def pinned_toolchain(root, environment):
+    pin = tomllib.loads(read_file(root / "rust-toolchain.toml").decode())
+    channel = pin.get("toolchain", {}).get("channel", "")
+    require(isinstance(channel, str) and re.fullmatch(r"nightly-\d{4}-\d{2}-\d{2}", channel), "a dated nightly toolchain pin is required")
+    toolchain = {}
+    for tool in ("cargo", "rustc"):
+        pinned = subprocess.check_output(["rustup", "run", channel, tool, "-Vv"], cwd=root, env=environment, text=True, timeout=10)
+        active = subprocess.check_output([tool, "-Vv"], cwd=root, env=environment, text=True, timeout=10)
+        require(active == pinned, f"active {tool} does not match the pinned {channel} toolchain")
+        toolchain[tool] = active
+    return toolchain
+
+
 def run(root, target, command, receipt, min_free, timeout):
     require(sys.platform == "linux" and len(os.sched_getaffinity(0)) <= 2, "Linux and caller-selected affinity of at most two CPUs are required")
     target = target_path(root, target)
@@ -376,8 +393,7 @@ def run(root, target, command, receipt, min_free, timeout):
     environment = dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS="2", CARGO_INCREMENTAL="0", CARGO_TERM_COLOR="never")
     _, neutralized, user_target_settings = scan_configuration(root, environment)
     environment.update(neutralized["environment"])
-    toolchain = {tool: subprocess.check_output([tool, "-Vv"], cwd=root, env=environment, text=True, timeout=10) for tool in ("cargo", "rustc")}
-    require(toolchain["cargo"].startswith("cargo 1.97.1 ") and toolchain["rustc"].startswith("rustc 1.97.1 "), "only the pinned 1.97.1 toolchain layout is supported")
+    toolchain = pinned_toolchain(root, environment)
     marker = read_json(target.parent / MARKER)
     validate_marker(marker, target, workspace(root)[0])
     owner_entries(target)

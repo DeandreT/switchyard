@@ -62,6 +62,7 @@ PY
 
     local status=0
     printf '%s\n' 'gate=sift-build timeout=12m jobs=2 offline=true toolchain=1.97.1'
+    rustc +1.97.1 --version --verbose
     (
         cd -- "$lane/source"
         timeout --kill-after=20s 12m cargo +1.97.1 test --locked --offline -j2 \
@@ -82,9 +83,13 @@ PY
     printf '%s  %s\n' "$hash" "$binary" > "$lane/sift-executable.sha256"
     printf 'sift_binary=%s\nsift_sha256=%s\nsift_selector=%s\n' "$binary" "$hash" "$selector"
     runner=$(jq -nc --arg scratch "$lane/fixtures" '["env",("TMPDIR=" + $scratch)]')
-    printf '%s\n' 'gate=switchyard-sift-https timeout=16m jobs=2 child=40s'
+    local switchyard_toolchain
+    switchyard_toolchain=$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' "$root/rust-toolchain.toml")
+    test -n "$switchyard_toolchain"
+    printf 'gate=switchyard-sift-https timeout=16m jobs=2 child=40s toolchain=%s\n' "$switchyard_toolchain"
+    rustc "+$switchyard_toolchain" --version --verbose
     SWITCHYARD_SIFT_BINARY="$binary" SWITCHYARD_SIFT_BINARY_SHA256="$hash" \
-        timeout --kill-after=20s 16m cargo +1.97.1 test --locked --offline -j2 \
+        timeout --kill-after=20s 16m cargo "+$switchyard_toolchain" test --locked --offline -j2 \
         --target-dir "$lane/switchyard-target" --config profile.dev.debug=0 \
         --config "target.x86_64-unknown-linux-gnu.runner=$runner" \
         -p server --test atom_sift -- pinned_sift_management_uses_real_https_routes \

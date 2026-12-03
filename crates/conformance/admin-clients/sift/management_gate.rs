@@ -1,6 +1,6 @@
 //! Appended as a test-only child of the exact upstream `sift_mgmt::client` module.
 //! Only endpoint, trust and credential construction differ from stock Sift.
-use std::{cell::RefCell, env, net::Ipv4Addr, sync::Mutex, time::Duration};
+use std::{cell::RefCell, env, error::Error, net::Ipv4Addr, sync::Mutex, time::Duration};
 
 use async_trait::async_trait;
 use azure_core::credentials::{AccessToken, TokenRequestOptions};
@@ -24,6 +24,13 @@ thread_local! {
 pub(super) fn observe_response(response: &reqwest::Response) {
     RESPONSES.with_borrow_mut(|responses| {
         if let Some(responses) = responses {
+            eprintln!(
+                "SWITCHYARD_SIFT_HTTP_RESPONSE {}",
+                serde_json::json!({
+                    "url": response.url().as_str(), "status": response.status().as_u16(),
+                    "peer": response.remote_addr().map(|address| address.to_string()),
+                })
+            );
             responses.push((response.url().clone(), response.status().as_u16()));
         }
     });
@@ -100,9 +107,69 @@ impl Subscriber for Trace {
         let mut fields = RequestFields::default();
         event.record(&mut fields);
         if let (Some(method), Some(url)) = (fields.method, fields.url) {
+            eprintln!(
+                "SWITCHYARD_SIFT_REQUEST_PREPARED {}",
+                serde_json::json!({
+                    "method": method, "url": url,
+                })
+            );
             self.0.lock().unwrap().push((method, url));
         }
     }
+}
+
+fn check<T>(
+    operation: &'static str,
+    result: Result<T, MgmtError>,
+    expected: bool,
+    mismatches: &mut Vec<&'static str>,
+) {
+    let outcome = match &result {
+        Ok(_) => serde_json::json!({"kind": "Ok"}),
+        Err(MgmtError::Http(error)) => {
+            // The fixture has one fixed loopback origin. Record connector/TLS
+            // causes without logging request headers, body or token.
+            let mut causes = Vec::new();
+            let mut cause = error.source();
+            while let Some(current) = cause {
+                causes.push(current.to_string());
+                cause = current.source();
+            }
+            serde_json::json!({
+                "kind": "Http", "connect": error.is_connect(),
+                "timeout": error.is_timeout(), "causes": causes,
+            })
+        }
+        Err(MgmtError::Server { status, .. }) => {
+            serde_json::json!({"kind": "Server", "status": status})
+        }
+        Err(MgmtError::BadRequest { .. }) => serde_json::json!({"kind": "BadRequest"}),
+        Err(MgmtError::Forbidden { .. }) => serde_json::json!({"kind": "Forbidden"}),
+        Err(MgmtError::Unauthorized { .. }) => serde_json::json!({"kind": "Unauthorized"}),
+        Err(MgmtError::NotFound { .. }) => serde_json::json!({"kind": "NotFound"}),
+        Err(MgmtError::Authentication(_)) => serde_json::json!({"kind": "Authentication"}),
+        Err(MgmtError::Conflict { .. }) => serde_json::json!({"kind": "Conflict"}),
+        Err(MgmtError::Throttled { .. }) => serde_json::json!({"kind": "Throttled"}),
+        Err(MgmtError::Xml(_)) => serde_json::json!({"kind": "Xml"}),
+        Err(MgmtError::Url(_)) => serde_json::json!({"kind": "Url"}),
+    };
+    eprintln!(
+        "SWITCHYARD_SIFT_RESULT {}",
+        serde_json::json!({
+            "operation": operation, "outcome": outcome, "matched_expected": expected,
+        })
+    );
+    if !expected {
+        mismatches.push(operation);
+    }
+}
+
+macro_rules! observe {
+    ($mismatches:ident, $operation:literal, $call:expr, $expected:pat) => {{
+        let result = $call.await;
+        let expected = matches!(result, $expected);
+        check($operation, result, expected, &mut $mismatches);
+    }};
 }
 
 #[tokio::test]
@@ -121,6 +188,13 @@ async fn actual_management_client() {
         .into();
     let member = std::sync::Arc::new(FixtureToken(env::var("SWITCHYARD_SIFT_MEMBER").unwrap()));
     let operator = std::sync::Arc::new(FixtureToken(env::var("SWITCHYARD_SIFT_OPERATOR").unwrap()));
+    let nonce = env::var("SWITCHYARD_SIFT_NONCE").unwrap();
+    eprintln!(
+        "SWITCHYARD_SIFT_START {}",
+        serde_json::json!({
+            "nonce": nonce, "source": SOURCE, "requested_peer": format!("{address}"), "endpoint": base.as_str(),
+        })
+    );
     let trace = std::sync::Arc::new(Trace::default());
     let _trace = tracing::subscriber::set_default(trace.clone());
     RESPONSES.with_borrow_mut(|responses| *responses = Some(Vec::new()));
@@ -132,10 +206,17 @@ async fn actual_management_client() {
     ));
     assert!(trace.0.lock().unwrap().is_empty());
     RESPONSES.with_borrow(|responses| assert!(responses.as_ref().unwrap().is_empty()));
+    eprintln!(
+        "SWITCHYARD_SIFT_STOCK_CONSTRUCTOR {}",
+        serde_json::json!({
+            "nonce": nonce, "kind": "Authentication", "request_prepared": false, "http_responses": 0,
+        })
+    );
 
     let ca = reqwest::Certificate::from_pem(env::var("SWITCHYARD_SIFT_CA_PEM").unwrap().as_bytes())
         .unwrap();
     let http = reqwest::Client::builder()
+        .use_rustls_tls()
         .resolve("localhost", address)
         .https_only(true)
         .http1_only()
@@ -158,30 +239,63 @@ async fn actual_management_client() {
         authorizer: Authorizer::Bearer(member),
     };
 
-    assert!(matches!(
-        client.get_namespace_info().await,
+    let mut mismatches = Vec::new();
+    // An unrelated discovery refusal cannot prevent the actual Delete from
+    // being attempted. Retain every mismatch and fail the test at the end.
+    observe!(
+        mismatches,
+        "delete-sibling",
+        member.delete_rule(TOPIC, "workers-extra", "selected"),
+        Err(MgmtError::Forbidden { .. })
+    );
+    observe!(
+        mismatches,
+        "delete-named-rule",
+        member.delete_rule(TOPIC, MEMBER, "selected"),
+        Ok(())
+    );
+    observe!(
+        mismatches,
+        "delete-missing-rule",
+        member.delete_rule(TOPIC, MEMBER, "selected"),
+        Err(MgmtError::NotFound { .. })
+    );
+    observe!(
+        mismatches,
+        "get-namespace-info",
+        client.get_namespace_info(),
         Err(MgmtError::Server { status: 501, .. })
-    ));
-    assert!(matches!(
-        client.get_queue("sift-queue").await,
+    );
+    observe!(
+        mismatches,
+        "get-queue",
+        client.get_queue("sift-queue"),
         Err(MgmtError::BadRequest { .. })
-    ));
-    assert!(matches!(
-        client.list_queues().await,
+    );
+    observe!(
+        mismatches,
+        "list-queues",
+        client.list_queues(),
         Err(MgmtError::BadRequest { .. })
-    ));
-    assert!(matches!(
-        client.list_topics().await,
+    );
+    observe!(
+        mismatches,
+        "list-topics",
+        client.list_topics(),
         Err(MgmtError::BadRequest { .. })
-    ));
-    assert!(matches!(
-        client.get_subscription(TOPIC, MEMBER).await,
+    );
+    observe!(
+        mismatches,
+        "get-subscription",
+        client.get_subscription(TOPIC, MEMBER),
         Err(MgmtError::BadRequest { .. })
-    ));
-    assert!(matches!(
-        member.list_rules(TOPIC, MEMBER).await,
+    );
+    observe!(
+        mismatches,
+        "list-rules",
+        member.list_rules(TOPIC, MEMBER),
         Err(MgmtError::BadRequest { .. })
-    ));
+    );
     let new_rule = RuleProperties {
         topic: TOPIC.into(),
         subscription: MEMBER.into(),
@@ -189,19 +303,16 @@ async fn actual_management_client() {
         filter: RuleFilter::True,
         action: None,
     };
-    assert!(matches!(
-        member.create_rule(&new_rule).await,
+    observe!(
+        mismatches,
+        "create-rule",
+        member.create_rule(&new_rule),
         Err(MgmtError::Server { status: 415, .. })
-    ));
-    assert!(matches!(
-        member.delete_rule(TOPIC, "workers-extra", "selected").await,
-        Err(MgmtError::Forbidden { .. })
-    ));
-    member.delete_rule(TOPIC, MEMBER, "selected").await.unwrap();
-    assert!(matches!(
-        member.delete_rule(TOPIC, MEMBER, "selected").await,
-        Err(MgmtError::NotFound { .. })
-    ));
+    );
+    assert!(
+        mismatches.is_empty(),
+        "unexpected Sift results: {mismatches:?}"
+    );
 
     let trace = trace.0.lock().unwrap();
     let responses = RESPONSES.with_borrow_mut(|responses| responses.take().unwrap());
@@ -224,7 +335,7 @@ async fn actual_management_client() {
         "SWITCHYARD_SIFT_OBSERVATION {}",
         serde_json::json!({
             "schema": 1,
-            "nonce": env::var("SWITCHYARD_SIFT_NONCE").unwrap(),
+            "nonce": nonce,
             "source": SOURCE,
             "version": env!("CARGO_PKG_VERSION"),
             "stock_loopback": "constructor-refused",

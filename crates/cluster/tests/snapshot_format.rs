@@ -90,8 +90,10 @@ fn nibble(byte: u8) -> u8 {
 fn hex(text: &str) -> Vec<u8> {
     assert!(text.len().is_multiple_of(2));
     text.as_bytes()
-        .chunks_exact(2)
-        .map(|pair| nibble(pair[0]) * 16 + nibble(pair[1]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[high, low]| nibble(high) * 16 + nibble(low))
         .collect()
 }
 

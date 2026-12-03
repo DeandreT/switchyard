@@ -77,10 +77,8 @@ fn persist_quorum_commit_on_stopped_follower(
     hard_state.vote = 0;
     hard_state.commit = due.raft_index;
     follower
-        .physical
-        .lock()
-        .unwrap()
-        .start_epoch_with_provider(follower.wrapping_version, follower.wrapping)
+        .wrapping
+        .activate(&mut follower.physical.lock().unwrap())
         .unwrap();
     store.persist(&suffix, Some(&hard_state)).unwrap();
     assert_eq!(store.hard_state().unwrap().commit, due.raft_index);

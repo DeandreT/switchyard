@@ -10,8 +10,7 @@ use serde_amqp::{
 use crate::Broker;
 
 use super::{
-    ConnectionManagement, ManagementResponse, SESSION_ID, map_value, requested_session,
-    session_lookup_response,
+    ConnectionManagement, ManagementResponse, map_value, optional_session, session_lookup_response,
 };
 
 pub const PEEK_MESSAGE_OPERATION: &str = "com.microsoft:peek-message";
@@ -38,17 +37,9 @@ pub(super) async fn peek<B: Broker>(
             return ManagementResponse::bad_request(message_id, tracking_id, description);
         }
     };
-    let session = match optional_session(
-        message,
-        message_id.clone(),
-        tracking_id.clone(),
-        entity,
-        management,
-    )
-    .await
-    {
+    let session = match optional_session(message, entity, management).await {
         Ok(session) => session,
-        Err(response) => return response,
+        Err(error) => return session_lookup_response(message_id, tracking_id, error),
     };
 
     let kind = CommandKind::Peek {
@@ -108,22 +99,6 @@ fn peek_request(body: &Body) -> Result<(SequenceNumber, u32), &'static str> {
     Ok((from_sequence, max_messages))
 }
 
-async fn optional_session(
-    message: &Message,
-    message_id: MessageId,
-    tracking_id: Option<String>,
-    entity: &EntityPath,
-    management: &ConnectionManagement,
-) -> Result<Option<super::SessionRegistration>, ManagementResponse> {
-    if map_value(&message.body, SESSION_ID).is_none() {
-        return Ok(None);
-    }
-    requested_session(message, entity, management)
-        .await
-        .map(Some)
-        .map_err(|error| session_lookup_response(message_id, tracking_id, error))
-}
-
 fn encode_deliveries(deliveries: &[Delivery]) -> Result<Vec<Value>, crate::ProtocolError> {
     deliveries
         .iter()
@@ -160,7 +135,7 @@ mod tests {
     };
     use serde_amqp::primitives::Uuid;
 
-    use super::*;
+    use super::{super::SESSION_ID, *};
     use crate::ASSOCIATED_LINK_NAME_PROPERTY;
 
     #[derive(Clone)]

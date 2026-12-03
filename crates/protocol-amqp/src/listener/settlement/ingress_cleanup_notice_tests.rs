@@ -300,7 +300,7 @@ async fn qualified_send_poison_caches_before_notice_and_held_actual_native_drain
                 let terminal_polls = polls.load(Ordering::SeqCst);
                 notice.request();
                 for _ in 0..2 {
-                    pending_once(Box::pin(custody.finish_with_retirement(Some(&notice))).as_mut()).await;
+                    pending_once(std::pin::pin!(custody.finish_with_retirement(Some(&notice)))).await;
                 }
                 {
                     let mut finish = Box::pin(custody.finish_with_retirement(Some(&notice)));
@@ -390,12 +390,9 @@ async fn qualified_native_poison_notifies_before_begun_opposite_close_finishes()
             Arc::clone(&release),
             Arc::clone(&calls),
         )));
-        pending_once(
-            Box::pin(tokio::task::unconstrained(
-                custody.close.as_mut().unwrap().observe(),
-            ))
-            .as_mut(),
-        )
+        pending_once(std::pin::pin!(tokio::task::unconstrained(
+            custody.close.as_mut().unwrap().observe(),
+        )))
         .await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(!notice.is_requested());
@@ -415,7 +412,10 @@ async fn qualified_native_poison_notifies_before_begun_opposite_close_finishes()
         let terminal_polls = polls.load(Ordering::SeqCst);
         notice.request();
         for _ in 0..2 {
-            pending_once(Box::pin(custody.finish_with_retirement(Some(&notice))).as_mut()).await;
+            pending_once(std::pin::pin!(
+                custody.finish_with_retirement(Some(&notice))
+            ))
+            .await;
         }
         {
             let mut finish = Box::pin(custody.finish_with_retirement(Some(&notice)));
@@ -894,9 +894,9 @@ async fn qualified_multiple_raw_poisons_preserve_primary_priority_and_notice_ide
             Arc::clone(&polls[2]),
             false,
         )));
-        pending_once(Box::pin(custody.original.as_mut().unwrap().observe()).as_mut()).await;
-        pending_once(Box::pin(custody.native.as_mut().unwrap().observe()).as_mut()).await;
-        pending_once(Box::pin(custody.close.as_mut().unwrap().observe()).as_mut()).await;
+        pending_once(std::pin::pin!(custody.original.as_mut().unwrap().observe())).await;
+        pending_once(std::pin::pin!(custody.native.as_mut().unwrap().observe())).await;
+        pending_once(std::pin::pin!(custody.close.as_mut().unwrap().observe())).await;
         let mut cancelled_notice = Box::pin(notice.observer());
         pending_once(cancelled_notice.as_mut()).await;
         drop(cancelled_notice);
