@@ -63,6 +63,9 @@ impl<B: TopicBackend, C: BackendErrorClassifier<B::Error> + Clone> TopicDefiniti
         if description.tag_name().name() == "QueueDescription" {
             return self.queue.put(request, path, description).await;
         }
+        if !sdk_topic_name(path) {
+            return Err(Refusal::Invalid);
+        }
         let head = request.head();
         let replace = head.queue_replace();
         let write = xml::write(description, replace).map_err(|_| Refusal::Invalid)?;
@@ -127,9 +130,19 @@ impl<B: TopicBackend + 'static, C: BackendErrorClassifier<B::Error> + Clone + 's
 }
 
 fn reply(status: StatusCode, config: TopicConfig, path: &EntityPath) -> Result<Reply, Refusal> {
+    if !sdk_topic_name(path) {
+        return Err(Refusal::Unsupported);
+    }
     let bytes = xml::entry(path, config).map_err(|error| match error {
         Error::Invalid => Refusal::Internal,
         Error::Unsupported => Refusal::Unsupported,
     })?;
     Ok(Reply::definition(status, bytes))
+}
+
+fn sdk_topic_name(path: &EntityPath) -> bool {
+    // Both pinned clients validate the decoded Atom title when reading it.
+    // Routing already enforces the length and slash limits.
+    let name = path.as_str();
+    !name.trim().is_empty() && !name.contains(['@', '?', '#', '*'])
 }

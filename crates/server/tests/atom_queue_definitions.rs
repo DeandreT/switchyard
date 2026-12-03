@@ -509,7 +509,34 @@ async fn ordinary_topic<P: StoreProvider>(provider: P) {
         assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
         let response = exchange(&client, port, "PUT", put, "operator", update, TOPIC_BODY).await;
         assert!(response.starts_with("HTTP/1.1 404 "), "{response}");
+        let escaped = "/events%40east?api-version=2021-05";
+        let response = exchange(
+            &client, port, "PUT", escaped, "operator", create, TOPIC_BODY,
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
         assert_eq!(store.snapshot().unwrap(), empty);
+        broker
+            .submit(
+                ns.clone(),
+                EntityPath::new("events@east").unwrap(),
+                CommandKind::CreateTopic {
+                    config: TopicConfig::default(),
+                },
+            )
+            .await
+            .unwrap();
+        let response = exchange(
+            &client,
+            port,
+            "GET",
+            "/events%40east?api-version=2021-05&enrich=False",
+            "operator",
+            "",
+            "",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 501 "), "{response}");
         let response = exchange(&client, port, "PUT", put, "operator", create, TOPIC_BODY).await;
         assert!(response.starts_with("HTTP/1.1 201 "), "{response}");
         assert!(response.contains("<TopicDescription "), "{response}");
