@@ -211,15 +211,7 @@ impl<S: StateStore> StateMachine<S> {
         command: &Command,
         binding: Option<&EntityBinding>,
     ) -> Result<(CommandOutcome, WriteBatch), PreparationFailure> {
-        let last_applied = self.last_applied_time()?;
-        if command.issued_at < last_applied {
-            return Err(BrokerError::ClockRegression {
-                last_applied,
-                proposed: command.issued_at,
-            }
-            .into());
-        }
-
+        self.check_issued_at(command.issued_at)?;
         let mut batch = WriteBatch::default();
         let operation = match &command.kind {
             CommandKind::SessionDelivery(delivery) => delivery.operation(),
@@ -506,6 +498,22 @@ impl<S: StateStore> StateMachine<S> {
             }
         };
 
+        Self::stage_applied_time(command.issued_at, &mut batch)?;
+        Ok((outcome, batch))
+    }
+
+    fn check_issued_at(&self, issued_at: Timestamp) -> Result<(), BrokerError> {
+        let last_applied = self.last_applied_time()?;
+        if issued_at < last_applied {
+            return Err(BrokerError::ClockRegression {
+                last_applied,
+                proposed: issued_at,
+            });
+        }
+        Ok(())
+    }
+
+    fn stage_applied_time(issued_at: Timestamp, batch: &mut WriteBatch) -> Result<(), BrokerError> {
         // A command that changed nothing commits nothing. The clock advance is
         // bookkeeping for the mutations alongside it, and committing it alone
         // would turn every empty receive and every idle timer sweep into a
@@ -515,12 +523,9 @@ impl<S: StateStore> StateMachine<S> {
         if !batch.is_empty() {
             // Advancing the clock in the same batch keeps the applied timestamp
             // and the state it produced consistent under a crash.
-            batch.push_put(
-                keys::clock(),
-                codec::encode(&command.issued_at).map_err(BrokerError::from)?,
-            );
+            batch.push_put(keys::clock(), codec::encode(&issued_at)?);
         }
-        Ok((outcome, batch))
+        Ok(())
     }
 
     // ---- reads -------------------------------------------------------------

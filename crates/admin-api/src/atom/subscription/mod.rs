@@ -4,7 +4,8 @@ mod xml;
 use std::future::Future;
 
 use domain::{
-    EntityPath, NamespaceName, SubscriptionConfig, SubscriptionConfigUpdate, SubscriptionName,
+    EntityPath, NamespaceName, SqlRuleFilter, SubscriptionConfig, SubscriptionConfigUpdate,
+    SubscriptionName,
 };
 use hyper::{Method, StatusCode};
 
@@ -19,9 +20,12 @@ use super::{
 };
 use crate::{ServiceError, UnsupportedFeature, rpc::BackendErrorClassifier};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum SubscriptionWrite {
-    Create(SubscriptionConfig),
+    Create {
+        config: SubscriptionConfig,
+        initial_sql: Option<SqlRuleFilter>,
+    },
     Update {
         update: SubscriptionConfigUpdate,
         requires_session: bool,

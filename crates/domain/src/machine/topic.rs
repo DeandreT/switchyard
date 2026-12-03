@@ -4,8 +4,9 @@ use storage::{StateStore, WriteBatch};
 
 use crate::{
     BrokerError, Command, CommandOutcome, EntityPath, FilterProperties, MAX_MESSAGE_ID_CHARACTERS,
-    MAX_TOPIC_SUBSCRIPTIONS, MessageEnvelope, QueueConfig, SequenceNumber, SubscriptionConfig,
-    SubscriptionName, TopicConfig, codec, keys,
+    MAX_TOPIC_SUBSCRIPTIONS, MessageEnvelope, NamespaceName, QueueConfig, RuleDefinition,
+    RuleFilter, SequenceNumber, SqlRuleFilter, SubscriptionConfig, SubscriptionName, Timestamp,
+    TopicConfig, codec, keys,
 };
 
 use super::{
@@ -492,8 +493,59 @@ impl<S: StateStore> StateMachine<S> {
         config: SubscriptionConfig,
         batch: &mut WriteBatch,
     ) -> Result<CommandOutcome, PreparationFailure> {
-        let topic = self.load_topic_config(command)?;
-        let index_key = keys::topic_subscription(&command.namespace, &command.entity, name);
+        let entity = self.stage_subscription(
+            &command.namespace,
+            &command.entity,
+            name,
+            config,
+            false,
+            batch,
+        )?;
+        let rule = RuleDefinition::default_at(command.issued_at);
+        Self::stage_initial_rule(&command.namespace, &entity, &rule, batch)?;
+        Ok(CommandOutcome::SubscriptionCreated { entity })
+    }
+
+    /// Creates a subscription and its sole `$Default` SQL rule in one local
+    /// write. Only the ordinary standalone owner may call this; it must hold
+    /// exclusive write ownership through preparation and apply, as in `apply`.
+    pub fn create_local_subscription_with_sql(
+        &self,
+        namespace: &NamespaceName,
+        topic: &EntityPath,
+        name: &SubscriptionName,
+        config: SubscriptionConfig,
+        filter: SqlRuleFilter,
+        issued_at: Timestamp,
+    ) -> Result<CommandOutcome, BrokerError> {
+        crate::capacity_fence::check_command(self.store(), namespace, topic)?;
+        self.check_issued_at(issued_at)?;
+        filter.compile()?;
+        let mut batch = WriteBatch::default();
+        let entity = self
+            .stage_subscription(namespace, topic, name, config, true, &mut batch)
+            .map_err(PreparationFailure::into_broker)?;
+        let mut rule = RuleDefinition::default_at(issued_at);
+        rule.filter = RuleFilter::Sql(filter);
+        Self::stage_initial_rule(namespace, &entity, &rule, &mut batch)?;
+        Self::stage_applied_time(issued_at, &mut batch)?;
+        self.store().apply(batch)?;
+        Ok(CommandOutcome::SubscriptionCreated { entity })
+    }
+
+    fn stage_subscription(
+        &self,
+        namespace: &NamespaceName,
+        parent: &EntityPath,
+        name: &SubscriptionName,
+        config: SubscriptionConfig,
+        uses_sql: bool,
+        batch: &mut WriteBatch,
+    ) -> Result<EntityPath, PreparationFailure> {
+        let topic = self
+            .topic_config(namespace, parent)?
+            .ok_or(BrokerError::TopicNotFound)?;
+        let index_key = keys::topic_subscription(namespace, parent, name);
         if self
             .store()
             .get(&index_key)
@@ -503,21 +555,14 @@ impl<S: StateStore> StateMachine<S> {
             return Err(BrokerError::SubscriptionAlreadyExists.into());
         }
 
-        let subscriptions = self.subscriptions(
-            &command.namespace,
-            &command.entity,
-            MAX_TOPIC_SUBSCRIPTIONS + 1,
-        )?;
+        let subscriptions = self.subscriptions(namespace, parent, MAX_TOPIC_SUBSCRIPTIONS + 1)?;
         if subscriptions.len() >= MAX_TOPIC_SUBSCRIPTIONS {
             // The complete bounded topology proof leaves only exact-full capacity.
             return Err(PreparationFailure::HealthySubscriptionCapacity);
         }
 
-        let entity = command
-            .entity
-            .subscription(name)
-            .map_err(BrokerError::from)?;
-        let queue_key = keys::queue_config(&command.namespace, &entity);
+        let entity = parent.subscription(name).map_err(BrokerError::from)?;
+        let queue_key = keys::queue_config(namespace, &entity);
         if self
             .store()
             .get(&queue_key)
@@ -525,7 +570,7 @@ impl<S: StateStore> StateMachine<S> {
             .is_some()
             || self
                 .store()
-                .get(&keys::topic_config(&command.namespace, &entity))
+                .get(&keys::topic_config(namespace, &entity))
                 .map_err(BrokerError::from)?
                 .is_some()
         {
@@ -545,19 +590,29 @@ impl<S: StateStore> StateMachine<S> {
 
         if self
             .store()
-            .get(&keys::queue_config(&command.namespace, &dead_letter_queue))
+            .get(&keys::queue_config(namespace, &dead_letter_queue))
             .map_err(BrokerError::from)?
             .is_some()
             || self
                 .store()
-                .get(&keys::topic_config(&command.namespace, &dead_letter_queue))
+                .get(&keys::topic_config(namespace, &dead_letter_queue))
                 .map_err(BrokerError::from)?
                 .is_some()
         {
             return Err(BrokerError::TopicTopologyCorrupt.into());
         }
 
-        self.stage_new_owner(&command.namespace, &entity, Kind::Subscription, batch)?;
+        self.stage_new_owner(namespace, &entity, Kind::Subscription, batch)?;
+        if uses_sql {
+            self.require_topic_sql_slot(namespace, &subscriptions)?;
+            if !self
+                .store()
+                .scan_keys(&keys::subscription_rule_prefix(namespace, &entity), 1)?
+                .is_empty()
+            {
+                return Err(BrokerError::EntityMetadataCorrupt.into());
+            }
+        }
         batch.push_put(
             index_key,
             codec::membership::encode(
@@ -571,11 +626,10 @@ impl<S: StateStore> StateMachine<S> {
             codec::queue::encode_endpoint(&entity, &queue).map_err(BrokerError::from)?,
         );
         batch.push_put(
-            keys::queue_config(&command.namespace, &dead_letter_queue),
+            keys::queue_config(namespace, &dead_letter_queue),
             codec::queue::encode(&shadow).map_err(BrokerError::from)?,
         );
-        self.stage_default_rule(command, &entity, batch)?;
-        Ok(CommandOutcome::SubscriptionCreated { entity })
+        Ok(entity)
     }
 
     pub(super) fn publish(

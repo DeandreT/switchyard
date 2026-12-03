@@ -857,6 +857,20 @@ fn sql_rule_quota<P: StoreProvider>(provider: P) -> TestResult {
         Ok(CommandOutcome::RuleCreated)
     );
     let before = image(&machine);
+    assert_eq!(
+        machine.create_local_subscription_with_sql(
+            &t.namespace,
+            &t.topic,
+            &SubscriptionName::new("over")?,
+            SubscriptionConfig::default(),
+            SqlRuleFilter::new("user.region = 'west'"),
+            Timestamp::from_millis(3),
+        ),
+        Err(BrokerError::SqlRuleLimitExceeded {
+            maximum: MAX_TOPIC_SQL_RULES
+        })
+    );
+    assert_eq!(image(&machine), before);
     for entity in ["a", "b"] {
         assert_eq!(
             t.apply(

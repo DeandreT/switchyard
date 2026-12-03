@@ -8,10 +8,12 @@ internal static class SubscriptionDefinitionControls
     {
         string topic = $"sdk-subscriptions-{inputs.Selector}";
         const string name = "selected";
+        const string filteredName = "filtered";
         string collection = $"/{topic}/subscriptions";
         string path = $"{collection}/{name}";
+        string filteredPath = $"{collection}/{filteredName}";
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        using var loopback = new DefinitionLoopback(10, path, collection);
+        using var loopback = new DefinitionLoopback(13, path, filteredPath, collection);
         var admin = loopback.Admin;
         var token = deadline.Token;
         var options = new CreateSubscriptionOptions(topic, name)
@@ -26,7 +28,7 @@ internal static class SubscriptionDefinitionControls
         try
         {
             await admin.CreateSubscriptionAsync(options, new CreateRuleOptions("$Default", new FalseRuleFilter()), token);
-            throw new InvalidOperationException("a custom default rule was accepted");
+            throw new InvalidOperationException("a FalseFilter default rule was accepted");
         }
         catch (ArgumentException) { }
         var created = await admin.CreateSubscriptionAsync(options, token);
@@ -63,6 +65,16 @@ internal static class SubscriptionDefinitionControls
         await DefinitionLoopback.RequireBadRequest(() =>
             DefinitionLoopback.ReadFirstPage(admin.GetSubscriptionsRuntimePropertiesAsync(topic, token)));
 
+        var filtered = new CreateSubscriptionOptions(topic, filteredName);
+        await DefinitionLoopback.RequireBadRequest(() =>
+            admin.CreateSubscriptionAsync(filtered, new CreateRuleOptions("$Default", new SqlRuleFilter("user.region =")), token));
+        Require(!(await admin.SubscriptionExistsAsync(topic, filteredName, token)).Value,
+            "invalid initial SQL left a subscription");
+        var sqlCreated = await admin.CreateSubscriptionAsync(
+            filtered, new CreateRuleOptions("$Default", new SqlRuleFilter("user.region = 'west'")), token);
+        Require(sqlCreated.GetRawResponse().Status == 201 && sqlCreated.Value.SubscriptionName == filteredName,
+            "wrong filtered subscription Create response");
+
         string create = $"PUT start api-version={inputs.ApiVersion}";
         string read = $"GET read api-version={inputs.ApiVersion}&enrich=False";
         string update = $"PUT replace api-version={inputs.ApiVersion}";
@@ -70,9 +82,10 @@ internal static class SubscriptionDefinitionControls
         Require(loopback.Requests.SequenceEqual(new[]
         {
             create, create, read, update, read, update, read,
-            $"GET read api-version={inputs.ApiVersion}&enrich=True", page, page,
-        }) && loopback.Paths.SequenceEqual(Enumerable.Repeat(path, 8).Concat(new[] { collection, collection }))
-            && loopback.Statuses.SequenceEqual(new[] { 400, 201, 200, 400, 200, 200, 200, 400, 400, 400 }),
+            $"GET read api-version={inputs.ApiVersion}&enrich=True", page, page, create, read, create,
+        }) && loopback.Paths.SequenceEqual(Enumerable.Repeat(path, 8)
+            .Concat(new[] { collection, collection, filteredPath, filteredPath, filteredPath }))
+            && loopback.Statuses.SequenceEqual(new[] { 400, 201, 200, 400, 200, 200, 200, 400, 400, 400, 400, 404, 201 }),
             "pinned subscription request shape or status drift");
         Console.WriteLine("SWITCHYARD_ATOM_SUBSCRIPTION_OBSERVATION " + JsonSerializer.Serialize(new
         {

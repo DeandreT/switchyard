@@ -429,11 +429,12 @@ pub fn classify(error: &SubmitError) -> BackendErrorKind {
             BrokerError::QueueConfig(_)
             | BrokerError::TopicConfig(_)
             | BrokerError::SubscriptionConfig(_)
+            | BrokerError::RuleConfig(domain::RuleConfigError::Sql(_))
             | BrokerError::EntityPathReserved
             | BrokerError::DeadLetterQueueIsReserved => BackendErrorKind::InvalidArgument,
-            BrokerError::SubscriptionLimitExceeded { .. } | BrokerError::StaleEntityBinding => {
-                BackendErrorKind::FailedPrecondition
-            }
+            BrokerError::SubscriptionLimitExceeded { .. }
+            | BrokerError::SqlRuleLimitExceeded { .. }
+            | BrokerError::StaleEntityBinding => BackendErrorKind::FailedPrecondition,
             _ => BackendErrorKind::Internal,
         },
         _ => BackendErrorKind::Internal,
