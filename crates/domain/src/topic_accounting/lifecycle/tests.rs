@@ -488,10 +488,7 @@ fn fjall_actions_error_dlq_and_session_siblings_charge_the_actual_rows() -> Resu
 }
 
 fn seed(ledger: &mut TopicLedger, batch: WriteBatch) -> Result {
-    match Arc::get_mut(&mut ledger.store.0).unwrap() {
-        Backend::Memory(store) => store.apply(batch)?,
-        Backend::Fjall(store) => store.apply_accounting_batch(batch)?,
-    }
+    Arc::get_mut(&mut ledger.store.0).unwrap().apply(batch)?;
     Ok(())
 }
 

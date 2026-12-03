@@ -92,6 +92,11 @@ fn interrupted_subscription(durable: bool) -> Result {
     }
     run(&mut ledger, &parent, 3, raw("pending", Some(500), None))?;
     dead_letter_one(&mut ledger, &removed, 4)?;
+    let O::Received(Some(held)) = run(&mut ledger, &removed, 4, receive(ReceiveMode::PeekLock))?
+    else {
+        panic!("expected a held copy")
+    };
+    assert!(held.lock.is_some());
     let binding = ledger.bind(&removed)?;
     let shadow_binding = ledger.bind(&shadow)?;
     let topic_binding = ledger.bind(&parent)?;
@@ -411,12 +416,107 @@ fn corrupt_image(durable: bool) -> Result {
 
 #[test]
 fn memory_recovery_proof_and_retirement_refuse_corruption_without_writes() -> Result {
-    corrupt_image(false)
+    corrupt_image(false)?;
+    refuses_partial_frontier(false)
 }
 
 #[test]
 fn fjall_reopen_and_retirement_refuse_corruption_without_writes() -> Result {
-    corrupt_image(true)
+    corrupt_image(true)?;
+    refuses_partial_frontier(true)
+}
+
+fn refuses_partial_frontier(durable: bool) -> Result {
+    for fault in ["session index", "duplicate index", "message token"] {
+        let (mut ledger, directory) = ledger(durable)?;
+        topic(&mut ledger, true)?;
+        let n = ledger.owner.namespace.clone();
+        let parent = ledger.owner.topic.clone();
+        let session_scoped = fault == "session index";
+        let endpoint = child(
+            &mut ledger,
+            "one",
+            SubscriptionConfig {
+                requires_session: session_scoped,
+                ..SubscriptionConfig::default()
+            },
+        )?;
+        let owner_path = if fault == "duplicate index" {
+            &parent
+        } else {
+            &endpoint
+        };
+        run(&mut ledger, &parent, 3, raw("ordinary", None, None))?;
+        let bad = match fault {
+            "session index" => {
+                let session_id = SessionId::new("held")?;
+                let O::SessionAccepted(Some(session)) = run(
+                    &mut ledger,
+                    &endpoint,
+                    4,
+                    C::AcceptSession {
+                        session_id: Some(session_id.clone()),
+                        lock_duration_millis: None,
+                    },
+                )?
+                else {
+                    panic!("expected a named grant")
+                };
+                WriteBatch::default().delete(keys::session_lock(
+                    &n,
+                    &endpoint,
+                    session.lock.locked_until,
+                    &session_id,
+                ))
+            }
+            "duplicate index" => {
+                let raw = ledger
+                    .store
+                    .get(&keys::duplicate_id(&n, &parent, "ordinary"))?
+                    .unwrap();
+                let expires_at = codec::decode(&raw)?;
+                WriteBatch::default()
+                    .delete(keys::duplicate_expiry(&n, &parent, expires_at, "ordinary"))
+            }
+            "message token" => {
+                let O::Received(Some(delivery)) =
+                    run(&mut ledger, &endpoint, 4, receive(ReceiveMode::PeekLock))?
+                else {
+                    panic!("expected a held delivery")
+                };
+                let key = keys::queue_counters(&n, &endpoint);
+                let mut counters: crate::QueueCounters =
+                    codec::decode(&ledger.store.get(&key)?.unwrap())?;
+                counters.next_lock_token = delivery.lock.unwrap().token.as_u64();
+                WriteBatch::default().put(key, codec::encode(&counters)?)
+            }
+            _ => unreachable!(),
+        };
+        let binding = ledger.bind(owner_path)?;
+        begin(&mut ledger, &binding, 5)?;
+        ledger = reopen(ledger, directory.as_ref())?;
+        seed(&mut ledger, bad)?;
+        let corrupt = ledger.snapshot()?;
+        if let Some(directory) = directory {
+            drop(ledger);
+            assert!(
+                TopicLedger::reopen_fjall(directory.path(), n, parent).is_err(),
+                "{fault}"
+            );
+            assert_eq!(
+                TopicChargeFjallStore::open(directory.path())?.snapshot()?,
+                corrupt,
+                "{fault}"
+            );
+        } else {
+            assert!(
+                recovery::validate(corrupt.clone(), ledger.owner.clone()).is_err(),
+                "{fault}"
+            );
+            assert_eq!(ledger.snapshot()?, corrupt, "{fault}");
+        }
+    }
+    Ok(())
 }
 
 #[test]

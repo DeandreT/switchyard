@@ -526,6 +526,7 @@ dependencies = [
 name = "domain"
 version = "0.1.0"
 dependencies = [
+ "fjall",
  "message-content",
  "postcard",
  "regex-automata",

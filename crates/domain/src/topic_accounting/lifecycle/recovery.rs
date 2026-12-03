@@ -1,18 +1,83 @@
 //! No-write proof of the retained format-5 image before resuming custody.
 
-use std::{collections::BTreeSet, num::NonZeroU64, sync::Arc};
+use std::{collections::BTreeSet, num::NonZeroU64, path::Path, sync::Arc};
 
-use storage::{Key, StateStore, StorageError, StoreSnapshot, Value, WriteBatch};
+use storage::{
+    Key, Mutation, StateStore, StorageError, StoreSnapshot, TopicChargeFjallStore,
+    TopicChargeFjallWriter, Value, WriteBatch,
+};
 
 use crate::{
-    BrokerError, EntityBindingKind, EntityPath, NamespaceName, QueueCounters, SessionRecord,
-    StateMachine, Timestamp, codec, keys,
+    BrokerError, EntityBindingKind, EntityPath, LockToken, MessageState, NamespaceName,
+    QueueCounters, SessionRecord, StateMachine, Timestamp, codec, keys,
     machine::decode_catalog_head,
     snapshot_validation::validate_complete_state,
     topic_accounting::{CHARGE_TAG, TopicAccountingError as Error, USAGE_TAG},
 };
 
 use super::{ChargeLocation, TopicLedgerError, TopicOwner, TopicUsage, account};
+
+pub(super) fn reopen_fjall(
+    directory: &Path,
+    owner: TopicOwner,
+) -> Result<(ResumedFjall, TopicOwner), TopicLedgerError> {
+    // Pinned Fjall's recover opens an existing directory without creating it.
+    // Keep its exclusive native handle private through validation and commit.
+    let database = fjall::Database::recover(fjall::Database::builder(directory).into_config())
+        .map_err(|error| StorageError::Backend {
+            operation: "recover an existing topic ledger",
+            detail: error.to_string(),
+        })?;
+    let view = TopicChargeFjallStore::inspect_owned_native(database.clone(), directory)?;
+    let owner = validate(view.snapshot()?, owner)?;
+    // Exact inventory was checked above and the same database lock is held.
+    let records = database
+        .keyspace("records", fjall::KeyspaceCreateOptions::default)
+        .map_err(|error| StorageError::Backend {
+            operation: "read recovered topic record keyspace",
+            detail: error.to_string(),
+        })?;
+    Ok((
+        ResumedFjall {
+            view,
+            database,
+            records,
+        },
+        owner,
+    ))
+}
+
+/// Only `reopen_fjall` constructs this, after the verification above. Neither
+/// the inspector nor any public storage API can issue this write capability.
+pub(super) struct ResumedFjall {
+    view: TopicChargeFjallStore,
+    database: fjall::Database,
+    records: fjall::Keyspace,
+}
+
+impl ResumedFjall {
+    pub(super) fn view(&self) -> &TopicChargeFjallStore {
+        &self.view
+    }
+
+    pub(super) fn apply(&mut self, batch: WriteBatch) -> Result<(), StorageError> {
+        TopicChargeFjallWriter::check_accounting_batch(&batch)?;
+        let mut durable = self
+            .database
+            .batch()
+            .durability(Some(fjall::PersistMode::SyncAll));
+        for mutation in batch.into_mutations() {
+            match mutation {
+                Mutation::Put { key, value } => durable.insert(&self.records, key, value),
+                Mutation::Delete { key } => durable.remove(&self.records, key),
+            }
+        }
+        durable.commit().map_err(|error| StorageError::Backend {
+            operation: "commit resumed topic ledger batch",
+            detail: error.to_string(),
+        })
+    }
+}
 
 pub(super) fn validate(
     snapshot: StoreSnapshot,
@@ -119,7 +184,7 @@ fn validate_row(
                 .filter
                 .canonicalized()
                 .map_err(|_| Error::CorruptRecord)?;
-            if rule.name != name
+            if rule.name.as_str() != name.as_str()
                 || rule.created_at > clock
                 || filter != rule.filter
                 || rule.action.is_some_and(|action| action.compile().is_err())
@@ -150,27 +215,37 @@ fn validate_row(
             // An interrupted ordinary cleanup can have removed uncharged
             // session/duplicate primaries before their indexes. Their row
             // formats must still be canonical; charged graphs remain whole.
-            match state {
+            match &state {
                 keys::StateKey::Message(_, _, sequence) => {
                     let counters: QueueCounters = canonical(source.ok_or(Error::CorruptRecord)?)?;
                     if sequence.as_u64() >= counters.next_sequence {
                         return Err(Error::CorruptRecord.into());
                     }
                 }
-                keys::StateKey::Session(..) => {
+                keys::StateKey::Lock(_, _, _, sequence) => {
+                    let primary = keys::message(n, path, *sequence);
+                    let raw = image.row(&primary).ok_or(Error::CorruptRecord)?;
+                    let record = codec::message::decode(raw).map_err(|_| Error::CorruptRecord)?;
+                    let MessageState::Locked { token, .. } = record.state else {
+                        return Err(Error::CorruptRecord.into());
+                    };
+                    require_local_token(local, token)?;
+                }
+                keys::StateKey::Session(_, _, session_id) => {
                     let session = canonical::<SessionRecord>(value)?;
-                    let counters: QueueCounters = canonical(local.ok_or(Error::CorruptRecord)?)?;
-                    if !matches!(location, ChargeLocation::Subscription(_))
-                        || session.lock.is_some_and(|lock| {
-                            lock.token.as_u64() == 0
-                                || lock.token.as_u64() >= counters.next_lock_token
-                        })
-                    {
+                    if !matches!(location, ChargeLocation::Subscription(_)) {
                         return Err(Error::CorruptRecord.into());
                     }
+                    if let Some(lock) = session.lock {
+                        require_local_token(local, lock.token)?;
+                        let key = keys::session_lock(n, path, lock.locked_until, session_id);
+                        require_empty_index(image, &key)?;
+                    }
                 }
-                keys::StateKey::DuplicateId(..) if location == ChargeLocation::Scheduled => {
-                    canonical::<Timestamp>(value)?;
+                keys::StateKey::DuplicateId(_, _, id) if location == ChargeLocation::Scheduled => {
+                    let expires_at = canonical::<Timestamp>(value)?;
+                    let key = keys::duplicate_expiry(n, path, expires_at, id);
+                    require_empty_index(image, &key)?;
                 }
                 keys::StateKey::SessionLock(..)
                     if matches!(location, ChargeLocation::Subscription(_)) && value.is_empty() => {}
@@ -189,6 +264,21 @@ fn validate_row(
         USAGE_TAG if key == owner.usage_key() => Ok(false),
         _ => Err(Error::InvalidIdentity.into()),
     }
+}
+
+fn require_local_token(raw: Option<&[u8]>, token: LockToken) -> Result<(), Error> {
+    let counters: QueueCounters = canonical(raw.ok_or(Error::CorruptRecord)?)?;
+    if token.as_u64() == 0 || token.as_u64() >= counters.next_lock_token {
+        return Err(Error::CorruptRecord);
+    }
+    Ok(())
+}
+
+fn require_empty_index(image: &Image, key: &[u8]) -> Result<(), Error> {
+    if !image.row(key).is_some_and(<[u8]>::is_empty) {
+        return Err(Error::CorruptRecord);
+    }
+    Ok(())
 }
 
 fn scope(

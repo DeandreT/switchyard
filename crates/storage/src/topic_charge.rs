@@ -4,18 +4,24 @@ use std::{ops::Deref, path::Path};
 
 use crate::{FjallStore, Key, StateStore, StorageError, StoreSnapshot, Value, WriteBatch};
 
-/// Owns a fresh-only format-5 directory. This boundary does not expose a
+/// Read access to a format-5 directory. This boundary does not expose a
 /// `StateStore`, ordinary writer, recovery adapter, or raw Fjall handle.
 #[derive(Debug)]
 pub struct TopicChargeFjallStore {
     inner: FjallStore,
 }
 
-/// Restricted write custody for a fresh or explicitly validated format-5 store.
+/// Restricted write custody for an initially empty format-5 store.
 ///
 /// ```compile_fail
 /// let mut store = storage::TopicChargeFjallStore::open("topic-data").unwrap();
 /// store.apply_accounting_batch(storage::WriteBatch::default()).unwrap();
+/// ```
+///
+/// ```compile_fail
+/// let _ = storage::TopicChargeFjallWriter::recover("topic-data", |_| {
+///     Ok::<_, storage::StorageError>(())
+/// });
 /// ```
 #[derive(Debug)]
 pub struct TopicChargeFjallWriter(TopicChargeFjallStore);
@@ -25,6 +31,15 @@ impl TopicChargeFjallStore {
     /// marker; existing directories are never upgraded or made writable.
     pub fn open(directory: impl AsRef<Path>) -> Result<Self, StorageError> {
         Self::inspect(FjallStore::open_topic_charge(directory.as_ref())?)
+    }
+
+    /// Read-only inspection of an already-held native handle, without giving
+    /// the view any way to extract that handle or acquire write custody.
+    pub fn inspect_owned_native(
+        database: fjall::Database,
+        directory: &Path,
+    ) -> Result<Self, StorageError> {
+        Self::inspect(FjallStore::from_topic_charge_native(database, directory)?)
     }
 
     fn inspect(inner: FjallStore) -> Result<Self, StorageError> {
@@ -83,22 +98,15 @@ impl Deref for TopicChargeFjallWriter {
 }
 
 impl TopicChargeFjallWriter {
-    /// Recovers an existing image under the exclusive directory lock. The
-    /// domain owner must prove its catalog, records, and charges using this
-    /// inspection-only view before custody can be returned.
-    pub fn recover<O, E: From<StorageError>>(
-        directory: impl AsRef<Path>,
-        validate: impl FnOnce(&TopicChargeFjallStore) -> Result<O, E>,
-    ) -> Result<(Self, O), E> {
-        let store =
-            TopicChargeFjallStore::inspect(FjallStore::recover_topic_charge(directory.as_ref())?)?;
-        let owner = validate(&store)?;
-        Ok((Self(store), owner))
-    }
-
     /// Commits the explicit owner's fully validated domain and ledger batch.
     /// The caller owns validation of both, and retires on an ambiguous write.
     pub fn apply_accounting_batch(&mut self, batch: WriteBatch) -> Result<(), StorageError> {
+        Self::check_accounting_batch(&batch)?;
+        self.0.inner.apply(batch)
+    }
+
+    /// Checks the allowed physical tag range for a standalone accounting batch.
+    pub fn check_accounting_batch(batch: &WriteBatch) -> Result<(), StorageError> {
         for mutation in batch.mutations() {
             let key = match mutation {
                 crate::Mutation::Put { key, .. } | crate::Mutation::Delete { key } => key,
@@ -110,7 +118,7 @@ impl TopicChargeFjallWriter {
                 detail: "record is outside the topic accounting writer format".into(),
             });
         }
-        self.0.inner.apply(batch)
+        Ok(())
     }
 }
 

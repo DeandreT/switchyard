@@ -72,7 +72,9 @@ Fresh Fjall custody checks emptiness with one key at most. A populated store
 can resume through `TopicLedger::reopen_fjall` after validating the catalog,
 pending job authority, exact remaining message/index groups, each charge
 and stored usage against the locked image. Uncharged session and duplicate
-indexes can outlast their primaries during ordinary retirement; the reopen
-proof checks their encoding under the pending job. Reopen never fills in
-missing accounting. The separate format opener is read-only; generic
+indexes can outlast their primaries during ordinary retirement. Retained
+primaries must still have their exact companions, and retained message and
+session lock tokens must be below the endpoint's frontier. Reopen never
+fills in missing accounting. Only the domain recovery path can resume this
+writer. The separate format opener is read-only; generic
 snapshot, indexed and replay recovery remain closed.

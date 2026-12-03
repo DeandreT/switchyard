@@ -43,7 +43,18 @@ pub enum TopicLedgerError {
 
 enum Backend {
     Memory(MemoryStore),
-    Fjall(TopicChargeFjallWriter),
+    FreshFjall(TopicChargeFjallWriter),
+    ResumedFjall(recovery::ResumedFjall),
+}
+
+impl Backend {
+    fn apply(&mut self, batch: WriteBatch) -> Result<(), StorageError> {
+        match self {
+            Self::Memory(store) => store.apply(batch),
+            Self::FreshFjall(store) => store.apply_accounting_batch(batch),
+            Self::ResumedFjall(store) => store.apply(batch),
+        }
+    }
 }
 
 /// A read-only cloneable store view for the ordinary command planner. Its
@@ -55,14 +66,16 @@ impl StateStore for PlannerStore {
     fn get(&self, key: &[u8]) -> Result<Option<Value>, StorageError> {
         match &*self.0 {
             Backend::Memory(store) => store.get(key),
-            Backend::Fjall(store) => store.get(key),
+            Backend::FreshFjall(store) => store.get(key),
+            Backend::ResumedFjall(store) => store.view().get(key),
         }
     }
 
     fn scan_keys(&self, prefix: &[u8], limit: usize) -> Result<Vec<Key>, StorageError> {
         match &*self.0 {
             Backend::Memory(store) => store.scan_keys(prefix, limit),
-            Backend::Fjall(store) => store.scan_keys(prefix, limit),
+            Backend::FreshFjall(store) => store.scan_keys(prefix, limit),
+            Backend::ResumedFjall(store) => store.view().scan_keys(prefix, limit),
         }
     }
 
@@ -74,14 +87,16 @@ impl StateStore for PlannerStore {
     ) -> Result<Vec<(Key, Value)>, StorageError> {
         match &*self.0 {
             Backend::Memory(store) => store.scan_from(prefix, start, limit),
-            Backend::Fjall(store) => store.scan_from(prefix, start, limit),
+            Backend::FreshFjall(store) => store.scan_from(prefix, start, limit),
+            Backend::ResumedFjall(store) => store.view().scan_from(prefix, start, limit),
         }
     }
 
     fn snapshot(&self) -> Result<StoreSnapshot, StorageError> {
         match &*self.0 {
             Backend::Memory(store) => store.snapshot(),
-            Backend::Fjall(store) => store.snapshot(),
+            Backend::FreshFjall(store) => store.snapshot(),
+            Backend::ResumedFjall(store) => store.view().snapshot(),
         }
     }
 
@@ -114,7 +129,7 @@ impl TopicLedger {
         let owner = TopicOwner::new(namespace, topic, NonZeroU64::MIN)?;
         let store =
             TopicChargeFjallStore::create_writer(directory)?.ok_or(TopicLedgerError::NotEmpty)?;
-        Ok(Self::with_backend(Backend::Fjall(store), owner))
+        Ok(Self::with_backend(Backend::FreshFjall(store), owner))
     }
 
     /// Resume the exact owner from a complete, verified format-5 image.
@@ -126,10 +141,8 @@ impl TopicLedger {
         topic: EntityPath,
     ) -> Result<Self, TopicLedgerError> {
         let owner = TopicOwner::new(namespace, topic, NonZeroU64::MIN)?;
-        let (writer, owner) = TopicChargeFjallWriter::recover(directory, |store| {
-            recovery::validate(store.snapshot()?, owner)
-        })?;
-        Ok(Self::with_backend(Backend::Fjall(writer), owner))
+        let (writer, owner) = recovery::reopen_fjall(directory.as_ref(), owner)?;
+        Ok(Self::with_backend(Backend::ResumedFjall(writer), owner))
     }
 
     fn new(
@@ -305,10 +318,7 @@ impl TopicLedger {
         };
         self.usable = false;
         let backend = Arc::get_mut(&mut self.store.0).ok_or(TopicLedgerError::Unusable)?;
-        match backend {
-            Backend::Memory(store) => store.apply(batch)?,
-            Backend::Fjall(store) => store.apply_accounting_batch(batch)?,
-        }
+        backend.apply(batch)?;
         if let Some(owner) = recreated {
             self.owner = owner;
         }
