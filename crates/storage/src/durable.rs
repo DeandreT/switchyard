@@ -89,9 +89,9 @@ impl FjallStore {
             }
             None => {
                 // A missing marker does not prove this is a fresh store.
-                let metadata_entry = meta.iter().next().map(read_entry).transpose()?;
-                let record_entry = records.iter().next().map(read_entry).transpose()?;
-                if metadata_entry.is_some() || record_entry.is_some() {
+                if meta.iter().next().map(read_entry).transpose()?.is_some()
+                    || records.iter().next().map(read_entry).transpose()?.is_some()
+                {
                     return Err(StorageError::CorruptMetadata {
                         detail: String::from(
                             "unversioned store contains existing records or metadata",
