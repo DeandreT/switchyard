@@ -28,6 +28,8 @@ mod admin_tls;
 mod queue_delete;
 #[path = "atom_rule_reads/mod.rs"]
 mod rule_reads;
+#[path = "atom_rule_writes/mod.rs"]
+mod rule_writes;
 #[path = "atom_subscription_definitions/mod.rs"]
 mod subscription_definitions;
 #[path = "atom_subscription_delete/mod.rs"]
@@ -382,6 +384,7 @@ async fn run_pinned_clients(mut fixture: Fixture, mode: &'static str) {
         }
         "topic-delete" => "SWITCHYARD_ATOM_TOPIC_DELETE_SDK_ARGS",
         "rule-reads" => "SWITCHYARD_ATOM_RULE_READ_SDK_ARGS",
+        "rule-writes" => "SWITCHYARD_ATOM_RULE_WRITE_SDK_ARGS",
         _ => "SWITCHYARD_ATOM_QUEUE_SDK_ARGS",
     };
     let raw = std::env::var(args_variable).unwrap();

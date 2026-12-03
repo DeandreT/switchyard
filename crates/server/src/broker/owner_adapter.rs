@@ -54,6 +54,16 @@ pub(super) trait OwnerAdapter: Send + 'static {
         Err(Refusal::Unsupported)
     }
 
+    fn atom_rule_write(
+        &mut self,
+        _: &NamespaceName,
+        _: &EntityPath,
+        _: &SubscriptionName,
+        _: RuleMutation,
+    ) -> Result<Vec<u8>, Refusal> {
+        Err(Refusal::Unsupported)
+    }
+
     fn supports_queue_transactions(&self) -> bool {
         false
     }
@@ -357,6 +367,66 @@ impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
         }
     }
 
+    fn atom_rule_write(
+        &mut self,
+        namespace: &NamespaceName,
+        topic: &EntityPath,
+        subscription: &SubscriptionName,
+        mutation: RuleMutation,
+    ) -> Result<Vec<u8>, Refusal> {
+        let machine = self.0.machine();
+        let member = machine
+            .admin_subscription(namespace, topic, subscription)
+            .map_err(|_| Refusal::Internal)?
+            .ok_or(Refusal::NotFound)?;
+        let binding = self
+            .0
+            .bind_entity(namespace, &member.path)
+            .map_err(rule_write_refusal)?;
+        match mutation {
+            RuleMutation::Create {
+                definition,
+                reply_bytes,
+            } => {
+                let kind = match &definition.action {
+                    Some(action) => CommandKind::CreateRuleWithAction {
+                        name: definition.name.clone(),
+                        filter: definition.filter.clone(),
+                        action: action.clone(),
+                    },
+                    None => CommandKind::CreateRule {
+                        name: definition.name.clone(),
+                        filter: definition.filter.clone(),
+                    },
+                };
+                let command = self
+                    .0
+                    .prepare_bound(&binding, kind)
+                    .map_err(rule_write_refusal)?;
+                // The exact timestamp is chosen before encoding, and there is
+                // no writer interleaving between this preflight and commit.
+                let reply = definition.reply(command.command().issued_at, reply_bytes)?;
+                let outcome = machine
+                    .apply_bound(&command)
+                    .map_err(|error| rule_write_refusal(error.into()))?;
+                if outcome != CommandOutcome::RuleCreated {
+                    return Err(Refusal::Internal);
+                }
+                Ok(reply)
+            }
+            RuleMutation::Delete(name) => {
+                let outcome = self
+                    .0
+                    .propose_bound(&binding, CommandKind::DeleteRule { name })
+                    .map_err(rule_write_refusal)?;
+                if outcome != CommandOutcome::RuleDeleted {
+                    return Err(Refusal::Internal);
+                }
+                Ok(Vec::new())
+            }
+        }
+    }
+
     fn admin_get(
         &self,
         namespace: &NamespaceName,
@@ -456,6 +526,25 @@ impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
         scan: &mut CleanupScan,
     ) -> Result<bool, RetirementError> {
         admin_retirement::page(&self.0, namespace, scan)
+    }
+}
+
+fn rule_write_refusal(error: ProposeError) -> Refusal {
+    match error {
+        ProposeError::Broker(BrokerError::RuleAlreadyExists { .. }) => Refusal::AlreadyExists,
+        ProposeError::Broker(
+            BrokerError::RuleNotFound { .. }
+            | BrokerError::SubscriptionNotFound
+            | BrokerError::StaleEntityBinding
+            | BrokerError::EntityNotFound,
+        ) => Refusal::NotFound,
+        ProposeError::Broker(
+            BrokerError::RuleConfig(_)
+            | BrokerError::RuleLimitExceeded { .. }
+            | BrokerError::SqlRuleLimitExceeded { .. },
+        ) => Refusal::Invalid,
+        ProposeError::Broker(BrokerError::CapacityStateUnsupported) => Refusal::Unsupported,
+        _ => Refusal::Internal,
     }
 }
 

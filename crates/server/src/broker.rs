@@ -24,7 +24,12 @@ use std::{
 use admin_api::{
     EntityTarget, ServiceError, UnsupportedFeature,
     atom::queue::QueueWrite,
-    atom::{https::Refusal, rules::RuleQuery, subscription::SubscriptionWrite, topic::TopicWrite},
+    atom::{
+        https::Refusal,
+        rules::{RuleMutation, RuleQuery},
+        subscription::SubscriptionWrite,
+        topic::TopicWrite,
+    },
 };
 use cluster::consensus::driver::primary::{PrimaryError, PrimaryRouter};
 use domain::{
@@ -83,6 +88,13 @@ enum Request {
         subscription: SubscriptionName,
         query: RuleQuery,
         reply: flume::Sender<Result<Vec<RuleDefinition>, Refusal>>,
+    },
+    AtomRuleWrite {
+        namespace: NamespaceName,
+        topic: EntityPath,
+        subscription: SubscriptionName,
+        mutation: RuleMutation,
+        reply: flume::Sender<Result<Vec<u8>, Refusal>>,
     },
     AdminGet {
         namespace: NamespaceName,
@@ -380,6 +392,26 @@ impl BrokerHandle {
             topic,
             subscription,
             query,
+            reply,
+        })
+        .await
+        .map_err(|_| Refusal::Retiring)?;
+        result.recv_async().await.map_err(|_| Refusal::Retiring)?
+    }
+
+    pub(crate) async fn atom_rule_write(
+        &self,
+        namespace: NamespaceName,
+        topic: EntityPath,
+        subscription: SubscriptionName,
+        mutation: RuleMutation,
+    ) -> Result<Vec<u8>, Refusal> {
+        let (reply, result) = flume::bounded(1);
+        self.enqueue(Request::AtomRuleWrite {
+            namespace,
+            topic,
+            subscription,
+            mutation,
             reply,
         })
         .await
@@ -722,6 +754,20 @@ impl Broker {
                                 &topic,
                                 &subscription,
                                 query,
+                            ));
+                        }
+                        Request::AtomRuleWrite {
+                            namespace,
+                            topic,
+                            subscription,
+                            mutation,
+                            reply,
+                        } => {
+                            let _ = reply.send(proposer.atom_rule_write(
+                                &namespace,
+                                &topic,
+                                &subscription,
+                                mutation,
                             ));
                         }
                         Request::AdminGet {

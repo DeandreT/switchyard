@@ -63,6 +63,11 @@ impl CorrelationValue {
         &self.0
     }
 
+    /// Uses the same canonical encoding as message-property projection.
+    pub fn from_property(value: &Value) -> Result<Self, crate::MessageContentError> {
+        crate::content::encode_correlation_value(value).map(Self)
+    }
+
     /// Decode an AMQP scalar for management projection, without changing its type.
     pub fn decode_scalar(&self) -> Option<Value> {
         let value = decode_value(
