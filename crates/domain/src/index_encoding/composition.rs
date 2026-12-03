@@ -123,6 +123,17 @@ impl LocalApplicationIndex {
 }
 
 impl ProtectedIndexFixture {
+    /// Compatibility tag derived from the exact verified index secret and
+    /// epoch, scoped to this fixed group and queue. No index key bytes escape.
+    pub fn local_peer_profile(&self, group: &[u8; 32]) -> Result<(u32, [u8; 32]), FixtureError> {
+        Ok(self.view.with_store(|store| {
+            Ok((
+                store.fixture_profile()?,
+                self.view.authority.peer_index_epoch(group),
+            ))
+        })?)
+    }
+
     pub fn local_log_view(&self, family: LogFamily, writable: bool) -> LocalLogView {
         LocalLogView {
             view: self.view.clone(),

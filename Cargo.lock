@@ -370,6 +370,7 @@ dependencies = [
  "postcard",
  "protobuf",
  "raft",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
