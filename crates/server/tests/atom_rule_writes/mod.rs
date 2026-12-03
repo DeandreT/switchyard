@@ -1,4 +1,7 @@
-use admin_api::atom::rules::{RuleReads, RuleWrites};
+use admin_api::atom::{
+    https::Limits,
+    rules::{RuleReads, RuleWrites},
+};
 use domain::{RuleFilter, RuleName};
 
 use super::*;
@@ -15,6 +18,22 @@ const NAMED: &str = concat!(
     "<SqlExpression>SET user.tag = 'a&amp;b'</SqlExpression><Parameters/></Action>",
     "<Name>Selected</Name></RuleDescription></content></entry>",
 );
+const WRONG_FILTER_NAMESPACE: &str = concat!(
+    r#"<entry xmlns="http://www.w3.org/2005/Atom"><content type="application/xml">"#,
+    r#"<bus:RuleDescription xmlns:bus="http://schemas.microsoft.com/netservices/2010/10/servicebus/connect" xmlns="urn:unrelated">"#,
+    r#"<bus:Filter xmlns:i="http://www.w3.org/2001/XMLSchema-instance" i:type="TrueFilter">"#,
+    "<bus:SqlExpression>1=1</bus:SqlExpression></bus:Filter>",
+    "<bus:Name>Selected</bus:Name></bus:RuleDescription></content></entry>",
+);
+const SUB_MILLISECOND_PROPERTY: &str = concat!(
+    r#"<entry xmlns="http://www.w3.org/2005/Atom"><content type="application/xml">"#,
+    r#"<RuleDescription xmlns="http://schemas.microsoft.com/netservices/2010/10/servicebus/connect">"#,
+    r#"<Filter xmlns:i="http://www.w3.org/2001/XMLSchema-instance" i:type="CorrelationFilter">"#,
+    "<Properties><KeyValueOfstringanyType><Key>time</Key>",
+    r#"<Value xmlns:x="http://www.w3.org/2001/XMLSchema" i:type="x:dateTime">2026-01-01T00:00:00.1230000001Z</Value>"#,
+    "</KeyValueOfstringanyType></Properties></Filter>",
+    "<Name>Selected</Name></RuleDescription></content></entry>",
+);
 
 fn namespace() -> NamespaceName {
     NamespaceName::new("tenant").unwrap()
@@ -27,7 +46,7 @@ fn subscription(topic: &str, name: &str) -> EntityPath {
         .unwrap()
 }
 
-async fn fixture(store: impl StateStore) -> Fixture {
+async fn open_fixture(store: impl StateStore, limits: Limits) -> Fixture {
     let ns = namespace();
     let broker = Broker::spawn(LocalProposer::new(
         StateMachine::new(store),
@@ -47,7 +66,7 @@ async fn fixture(store: impl StateStore) -> Fixture {
             "scope": format!("{}/orders/subscriptions/workers", admin_tls::ROOT),
             "permissions": ["manage"],
         }));
-    Fixture::with_policy(broker, writes, policy).await
+    Fixture::with_policy_and_limits(broker, writes, policy, limits).await
 }
 
 async fn seed(broker: &BrokerHandle, path: &str) {
@@ -89,7 +108,7 @@ async fn seed(broker: &BrokerHandle, path: &str) {
 async fn real_https_rule_create_delete_is_scoped_atomic_and_survives_reopen() {
     let provider = DurableProvider::temporary().unwrap().preserving_failures();
     let store = provider.open().unwrap();
-    let mut fixture = fixture(store.clone()).await;
+    let mut fixture = open_fixture(store.clone(), Limits::default()).await;
     seed(&fixture.broker.handle(), "orders").await;
     let before = store.snapshot().unwrap();
     let client = fixture.client();
@@ -128,6 +147,20 @@ async fn real_https_rule_create_delete_is_scoped_atomic_and_survives_reopen() {
                 ATOM_XML,
                 bad_action.as_str(),
                 400,
+            ),
+            (
+                selected.as_str(),
+                "member",
+                ATOM_XML,
+                WRONG_FILTER_NAMESPACE,
+                501,
+            ),
+            (
+                selected.as_str(),
+                "member",
+                ATOM_XML,
+                SUB_MILLISECOND_PROPERTY,
+                501,
             ),
             (
                 selected.as_str(),
@@ -191,6 +224,36 @@ async fn real_https_rule_create_delete_is_scoped_atomic_and_survives_reopen() {
     .unwrap();
     fixture.finish().await;
     drop(store);
+
+    let store = provider.open().unwrap();
+    assert_eq!(store.snapshot().unwrap(), before);
+    let mut constrained = open_fixture(
+        store.clone(),
+        Limits {
+            reply_bytes: 128,
+            ..Limits::default()
+        },
+    )
+    .await;
+    let client = constrained.client();
+    let port = constrained.port;
+    let retire = constrained.listener.retirement_handle();
+    let request = async {
+        let target = format!("{CATALOG}/Selected?{VERSION}");
+        let reply = exchange(&client, port, "PUT", &target, "member", ATOM_XML, NAMED).await;
+        assert!(
+            reply.starts_with("HTTP/1.1 413 ") && reply.contains("<Error><Code>413</Code>"),
+            "{reply}"
+        );
+        retire.request();
+    };
+    tokio::time::timeout(IO_LIMIT, async {
+        tokio::join!(constrained.listener.serve(), request)
+    })
+    .await
+    .unwrap();
+    constrained.finish().await;
+    drop(store);
     assert_eq!(provider.open().unwrap().snapshot().unwrap(), before);
 }
 
@@ -199,7 +262,7 @@ async fn real_https_rule_create_delete_is_scoped_atomic_and_survives_reopen() {
 async fn pinned_clients_create_delete_stored_rules_over_real_loopback_https() {
     let provider = DurableProvider::temporary().unwrap().preserving_failures();
     let store = provider.open().unwrap();
-    let fixture = fixture(store.clone()).await;
+    let fixture = open_fixture(store.clone(), Limits::default()).await;
     let topics =
         ["declared-current", "previous"].map(|selector| format!("sdk-rule-writes-{selector}"));
     for topic in &topics {

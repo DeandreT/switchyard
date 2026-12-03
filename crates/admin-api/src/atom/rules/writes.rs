@@ -119,6 +119,14 @@ impl<H: Handler, B: RuleWriteBackend> Handler for RuleWrites<H, B> {
             } else {
                 (RuleMutation::Delete(name.clone()), false)
             };
+            #[cfg(feature = "workload-tls")]
+            if head
+                .connection
+                .as_ref()
+                .is_some_and(|connection| connection.ensure_live().is_err())
+            {
+                return Err(Refusal::Forbidden);
+            }
             match self
                 .backend
                 .mutate_rule(

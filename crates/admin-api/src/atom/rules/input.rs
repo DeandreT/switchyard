@@ -14,13 +14,15 @@ use super::{
 };
 use crate::atom::{
     https::Refusal,
-    xml::{CONNECT, blank, description, parse_definition, scalar_fields},
+    xml::{CONNECT, blank, description, parse_definition_with_nodes, scalar_fields},
 };
 
 type Result<T> = std::result::Result<T, Refusal>;
 
 pub(super) fn create(bytes: &[u8], expected: &RuleName) -> Result<RuleCreate> {
-    let doc = parse_definition(bytes).map_err(|_| Refusal::Invalid)?;
+    // Rule correlation properties are nested and SDK indentation adds text
+    // nodes. Keep the same byte cap and allow the bounded nested shape.
+    let doc = parse_definition_with_nodes(bytes, 512).map_err(|_| Refusal::Invalid)?;
     let rule = description(&doc).map_err(|_| Refusal::Invalid)?;
     if !rule.has_tag_name((CONNECT, "RuleDescription")) {
         return Err(Refusal::Invalid);
@@ -43,7 +45,7 @@ pub(super) fn create(bytes: &[u8], expected: &RuleName) -> Result<RuleCreate> {
 }
 
 fn filter(node: Node<'_, '_>) -> Result<RuleFilter> {
-    let kind = xml_type(node)?;
+    let kind = xml_type(node, CONNECT)?;
     match kind {
         "TrueFilter" if sql(node)? == "1=1" => Ok(RuleFilter::True),
         "FalseFilter" if sql(node)? == "1=0" => Ok(RuleFilter::False),
@@ -54,7 +56,7 @@ fn filter(node: Node<'_, '_>) -> Result<RuleFilter> {
 }
 
 fn action(node: Node<'_, '_>) -> Result<SqlRuleAction> {
-    if xml_type(node)? != "SqlRuleAction" {
+    if xml_type(node, CONNECT)? != "SqlRuleAction" {
         return Err(Refusal::Unsupported);
     }
     Ok(SqlRuleAction::new(sql(node)?))
@@ -120,12 +122,7 @@ fn correlation(node: Node<'_, '_>) -> Result<CorrelationFilter> {
 }
 
 fn property_value(node: Node<'_, '_>) -> Result<CorrelationValue> {
-    let (prefix, kind) = xml_type(node)?
-        .split_once(':')
-        .ok_or(Refusal::Unsupported)?;
-    if node.lookup_namespace_uri(Some(prefix)) != Some(XSD) {
-        return Err(Refusal::Unsupported);
-    }
+    let kind = xml_type(node, XSD)?;
     let input = text_content(node)?;
     let value = match kind {
         "string" => Value::String(Text {
@@ -151,6 +148,14 @@ fn property_value(node: Node<'_, '_>) -> Result<CorrelationValue> {
             Value::Double(number.to_bits())
         }
         "dateTime" => {
+            if input.split_once('.').is_some_and(|(_, tail)| {
+                tail.bytes()
+                    .take_while(u8::is_ascii_digit)
+                    .skip(3)
+                    .any(|byte| byte != b'0')
+            }) {
+                return Err(Refusal::Unsupported);
+            }
             let nanos = OffsetDateTime::parse(input, &Rfc3339)
                 .map_err(|_| Refusal::Invalid)?
                 .unix_timestamp_nanos();
@@ -184,11 +189,18 @@ fn take<'a, 'input>(
     fields.remove(key).ok_or(Refusal::Invalid)
 }
 
-fn xml_type<'a>(node: Node<'a, '_>) -> Result<&'a str> {
+fn xml_type<'a>(node: Node<'a, '_>, namespace: &str) -> Result<&'a str> {
     if node.attributes().len() != 1 {
         return Err(Refusal::Invalid);
     }
-    node.attribute((XSI, "type")).ok_or(Refusal::Invalid)
+    let qualified = node.attribute((XSI, "type")).ok_or(Refusal::Invalid)?;
+    let (prefix, local) = qualified
+        .split_once(':')
+        .map_or((None, qualified), |(prefix, local)| (Some(prefix), local));
+    if node.lookup_namespace_uri(prefix) != Some(namespace) {
+        return Err(Refusal::Unsupported);
+    }
+    Ok(local)
 }
 
 fn text<'a>(node: Node<'a, '_>) -> Result<&'a str> {

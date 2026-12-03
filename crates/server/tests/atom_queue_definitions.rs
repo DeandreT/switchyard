@@ -77,6 +77,15 @@ impl Fixture {
         handler: impl admin_api::atom::https::Handler,
         policy: serde_json::Value,
     ) -> Self {
+        Self::with_policy_and_limits(broker, handler, policy, Default::default()).await
+    }
+
+    async fn with_policy_and_limits(
+        broker: Broker,
+        handler: impl admin_api::atom::https::Handler,
+        policy: serde_json::Value,
+        limits: admin_api::atom::https::Limits,
+    ) -> Self {
         let CertifiedKey { cert, key_pair } =
             generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
         let namespace = NamespaceName::new("tenant").unwrap();
@@ -87,6 +96,8 @@ impl Fixture {
             namespace.clone(),
             ResourceScope::parse(admin_tls::ROOT).unwrap(),
         )
+        .unwrap()
+        .with_limits(limits)
         .unwrap();
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = socket.local_addr().unwrap().port();

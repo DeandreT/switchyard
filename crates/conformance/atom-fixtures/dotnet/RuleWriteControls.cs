@@ -83,6 +83,8 @@ internal static class RuleWriteControls
         correlation.ApplicationProperties.Add("int", 7);
         correlation.ApplicationProperties.Add("long", 7L);
         correlation.ApplicationProperties.Add("space", " \t");
+        foreach (string key in new[] { "a", "b", "c", "d", "e" })
+            correlation.ApplicationProperties.Add(key, key);
         CheckCorrelation(await Create(new CreateRuleOptions(correlationRule, correlation)));
         Require((await Create(new CreateRuleOptions(falseRule, new FalseRuleFilter()))).Filter is FalseRuleFilter,
             "FalseFilter Create reply was not typed");
@@ -136,6 +138,8 @@ internal static class RuleWriteControls
     private static void CheckCorrelation(RuleProperties rule)
     {
         Require(rule.Filter is CorrelationRuleFilter correlation && correlation.Subject == "route<&>"
+            && correlation.ApplicationProperties.Count == 8
+            && new[] { "a", "b", "c", "d", "e" }.All(key => Equals(correlation.ApplicationProperties[key], key))
             && correlation.ApplicationProperties["int"] is int i && i == 7
             && correlation.ApplicationProperties["long"] is long l && l == 7
             && correlation.ApplicationProperties["space"] is string s && s == " \t",
