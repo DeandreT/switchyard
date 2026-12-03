@@ -31,8 +31,14 @@ BOUNDED = runpy.run_path(str(BOUNDED_TEST))
 TOTAL_SECONDS = 3000
 
 
-def total_expired(_signum, _frame):
-    raise SystemExit(124)
+class QualificationInterrupted(SystemExit):
+    def __init__(self, signum):
+        self.signum = signum
+        super().__init__(124 if signum == signal.SIGALRM else 128 + signum)
+
+
+def interrupt_qualification(signum, _frame):
+    raise QualificationInterrupted(signum)
 
 
 def require(condition, detail):
@@ -393,18 +399,23 @@ def main():
     output.mkdir(mode=0o700)
     started = now()
     status = 1
-    signal.signal(signal.SIGALRM, total_expired)
+    interrupted_by = None
+    for signum in (signal.SIGALRM, signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, interrupt_qualification)
     signal.setitimer(signal.ITIMER_REAL, TOTAL_SECONDS)
     try:
         qualify(args, output)
         status = 0
     except SystemExit as error:
         status = error.code
+        if isinstance(error, QualificationInterrupted):
+            interrupted_by = signal.Signals(error.signum).name
         raise
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         save(output, "run", {"head": args.head, "started_utc": started, "finished_utc": now(),
-                             "timeout_seconds": TOTAL_SECONDS, "exit": status})
+                             "timeout_seconds": TOTAL_SECONDS, "exit": status,
+                             "interrupted_by": interrupted_by})
     print(f"Verified both administration pins; evidence: {output / 'verified.json'}")
 
 
