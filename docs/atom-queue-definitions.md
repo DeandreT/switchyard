@@ -15,7 +15,10 @@ creation; update may only restate them. The SDK omits unlimited TTL in its
 replacement PUT, which clears any finite TTL. Omitted optional size and
 duplicate history are kept on update. XML with DTDs, unsupported fields with
 nondefault values, duplicate fields, or a mismatched address is rejected before
-owner dispatch.
+owner dispatch. This request profile does not accept an XML declaration; the
+pinned clients omit it. Explicitly supplied out-of-range fields are bad input;
+an otherwise valid request whose stored result cannot be represented is
+unsupported and leaves the current profile untouched.
 
 The pinned client always emits some default-only settings, including
 `MaxSizeInMegabytes=1024`. The selected defaults are request compatibility

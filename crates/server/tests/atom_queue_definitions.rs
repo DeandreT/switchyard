@@ -5,7 +5,10 @@ use admin_api::atom::{
     queue::QueueDefinitions,
 };
 use auth::{JwtPolicy, ResourceScope};
-use domain::{EntityPath, NamespaceName, StateMachine};
+use domain::{
+    CommandKind, CommandOutcome, EntityPath, NamespaceName, QueueConfig, ReceiveMode, StateMachine,
+    keys,
+};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use server::{Broker, LocalProposer, ManualClock, classify_admin_error};
@@ -27,7 +30,9 @@ const BODY: &str = concat!(
     r#"<entry xmlns="http://www.w3.org/2005/Atom"><content type="application/xml">"#,
     r#"<QueueDescription xmlns="http://schemas.microsoft.com/netservices/2010/10/servicebus/connect">"#,
     "<LockDuration>PT1M</LockDuration><RequiresSession>false</RequiresSession>",
-    "<RequiresDuplicateDetection>false</RequiresDuplicateDetection>",
+    "<RequiresDuplicateDetection>true</RequiresDuplicateDetection>",
+    "<DuplicateDetectionHistoryTimeWindow>PT2M</DuplicateDetectionHistoryTimeWindow>",
+    "<DefaultMessageTimeToLive>PT10S</DefaultMessageTimeToLive>",
     "<DeadLetteringOnMessageExpiration>false</DeadLetteringOnMessageExpiration>",
     "<MaxDeliveryCount>14</MaxDeliveryCount></QueueDescription></content></entry>",
 );
@@ -115,6 +120,10 @@ async fn ordinary_queue<P: StoreProvider>(provider: P) {
             .with_no_client_auth(),
     ));
     let port = fixture.port;
+    let namespace = NamespaceName::new("tenant").unwrap();
+    let path = EntityPath::new("orders").unwrap();
+    let unsupported = EntityPath::new("unsupported").unwrap();
+    let broker = fixture.broker.handle();
     let retirement = fixture.listener.retirement_handle();
     let calls = async {
         let put = "/orders?api-version=2024-05";
@@ -122,6 +131,12 @@ async fn ordinary_queue<P: StoreProvider>(provider: P) {
         let media = "Content-Type: application/atom+xml\r\n";
         let reply = exchange(&client, port, "PUT", put, "sender", media, BODY).await;
         assert!(reply.starts_with("HTTP/1.1 403 "), "{reply}");
+        let wrong = "/other?api-version=2024-05";
+        let conditional = "Content-Type: application/atom+xml\r\nIf-Match: *\r\n";
+        let reply = exchange(&client, port, "PUT", wrong, "entity", media, BODY).await;
+        assert!(reply.starts_with("HTTP/1.1 403 "), "{reply}");
+        let reply = exchange(&client, port, "PUT", wrong, "operator", conditional, BODY).await;
+        assert!(reply.starts_with("HTTP/1.1 404 "), "{reply}");
         assert_eq!(store.snapshot().unwrap(), before);
         let reply = exchange(&client, port, "PUT", put, "entity", media, BODY).await;
         assert!(reply.starts_with("HTTP/1.1 201 "), "{reply}");
@@ -131,6 +146,50 @@ async fn ordinary_queue<P: StoreProvider>(provider: P) {
                 && reply.contains("<MaxDeliveryCount>14</MaxDeliveryCount>"),
             "{reply}"
         );
+        let send = CommandKind::Send {
+            message_id: "locked-message".into(),
+            body: b"unchanged".to_vec(),
+            time_to_live_millis: None,
+            session_id: None,
+            scheduled_enqueue_at: None,
+            envelope: None,
+        };
+        let CommandOutcome::Sent { sequence } = broker
+            .submit(namespace.clone(), path.clone(), send.clone())
+            .await
+            .unwrap()
+        else {
+            panic!("expected stored message");
+        };
+        assert_eq!(sequence.as_u64(), 1);
+        let outcome = broker
+            .submit(
+                namespace.clone(),
+                path.clone(),
+                CommandKind::Receive {
+                    mode: ReceiveMode::PeekLock,
+                    lock_duration_millis: None,
+                    session: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, CommandOutcome::Received(Some(delivery)) if delivery.lock.is_some())
+        );
+        broker
+            .submit(
+                namespace.clone(),
+                unsupported.clone(),
+                CommandKind::CreateQueue {
+                    config: QueueConfig {
+                        max_message_bytes: 123,
+                        ..QueueConfig::default()
+                    },
+                },
+            )
+            .await
+            .unwrap();
         let active = store.snapshot().unwrap();
         let reply = exchange(&client, port, "PUT", put, "entity", media, BODY).await;
         assert!(reply.starts_with("HTTP/1.1 409 "), "{reply}");
@@ -147,13 +206,58 @@ async fn ordinary_queue<P: StoreProvider>(provider: P) {
         )
         .await;
         assert!(reply.starts_with("HTTP/1.1 400 "), "{reply}");
-        let conditional = "Content-Type: application/atom+xml\r\nIf-Match: *\r\n";
+        for invalid in [
+            "Content-Type: application/atom+xml\r\nIf-Match: \"unverified\"\r\n",
+            "Content-Type: application/atom+xml\r\nIf-Match: *\r\nIf-Match: *\r\n",
+        ] {
+            let reply = exchange(&client, port, "PUT", put, "entity", invalid, BODY).await;
+            assert!(reply.starts_with("HTTP/1.1 400 "), "{reply}");
+        }
         let invalid = BODY.replace(
             "</QueueDescription>",
             "<ForwardTo>other</ForwardTo></QueueDescription>",
         );
         let reply = exchange(&client, port, "PUT", put, "entity", conditional, &invalid).await;
         assert!(reply.starts_with("HTTP/1.1 400 "), "{reply}");
+        let declaration = format!("<?xml version=\"1.0\" standalone=\"sometimes\"?>{BODY}");
+        let reply = exchange(
+            &client,
+            port,
+            "PUT",
+            put,
+            "entity",
+            conditional,
+            &declaration,
+        )
+        .await;
+        assert!(reply.starts_with("HTTP/1.1 400 "), "{reply}");
+        let invalid_lock = BODY.replace(">PT1M<", ">PT1S<");
+        let reply = exchange(
+            &client,
+            port,
+            "PUT",
+            put,
+            "entity",
+            conditional,
+            &invalid_lock,
+        )
+        .await;
+        assert!(reply.starts_with("HTTP/1.1 400 "), "{reply}");
+        let stored = BODY.replace(
+            "<RequiresDuplicateDetection>true",
+            "<RequiresDuplicateDetection>false",
+        );
+        let reply = exchange(
+            &client,
+            port,
+            "PUT",
+            "/unsupported?api-version=2024-05",
+            "operator",
+            conditional,
+            &stored,
+        )
+        .await;
+        assert!(reply.starts_with("HTTP/1.1 501 "), "{reply}");
         assert_eq!(store.snapshot().unwrap(), active);
         let change = BODY.replace(">14<", ">17<");
         let reply = exchange(&client, port, "PUT", put, "entity", conditional, &change).await;
@@ -162,23 +266,58 @@ async fn ordinary_queue<P: StoreProvider>(provider: P) {
                 && reply.contains("<MaxDeliveryCount>17</MaxDeliveryCount>"),
             "{reply}"
         );
+        let after = store.snapshot().unwrap();
+        let config_keys = [
+            keys::queue_config(&namespace, &path),
+            keys::queue_config(&namespace, &path.dead_letter_queue().unwrap()),
+        ];
+        let retained = |snapshot: &storage::StoreSnapshot| {
+            snapshot
+                .entries()
+                .iter()
+                .filter(|(key, _)| !config_keys.contains(key))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(retained(&after), retained(&active));
+        assert_eq!(
+            broker
+                .submit(namespace.clone(), path.clone(), send)
+                .await
+                .unwrap(),
+            CommandOutcome::DuplicateSuppressed {
+                sequence: domain::SequenceNumber::new(2)
+            },
+        );
         retirement.request();
     };
     tokio::join!(fixture.listener.serve(), calls);
     fixture.finish().await;
     drop(store);
+    let machine = StateMachine::new(provider.open().unwrap());
+    let reopened = machine
+        .admin_queue(&namespace, &path)
+        .unwrap()
+        .unwrap()
+        .config;
     assert_eq!(
-        StateMachine::new(provider.open().unwrap())
-            .admin_queue(
-                &NamespaceName::new("tenant").unwrap(),
-                &EntityPath::new("orders").unwrap()
-            )
-            .unwrap()
-            .unwrap()
-            .config
-            .max_delivery_count,
-        17,
+        reopened,
+        QueueConfig {
+            lock_duration_millis: 60_000,
+            default_time_to_live_millis: Some(10_000),
+            max_delivery_count: 17,
+            requires_duplicate_detection: true,
+            duplicate_detection_history_millis: 120_000,
+            dead_lettering_on_message_expiration: false,
+            ..QueueConfig::default()
+        }
     );
+    let locked = machine
+        .message(&namespace, &path, domain::SequenceNumber::new(1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(locked.body, b"unchanged");
+    assert!(matches!(locked.state, domain::MessageState::Locked { .. }));
 }
 
 #[tokio::test]

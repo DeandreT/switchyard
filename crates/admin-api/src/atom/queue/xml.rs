@@ -31,6 +31,11 @@ impl Input {
             return Err(Error::Invalid);
         }
         let xml = std::str::from_utf8(bytes).map_err(|_| Error::Invalid)?;
+        // The closed SDK request shape has no XML declaration. The parser
+        // otherwise accepts declaration values outside the XML grammar.
+        if xml.trim_start_matches('\u{feff}').starts_with("<?xml") {
+            return Err(Error::Invalid);
+        }
         let doc = Document::parse_with_options(
             xml,
             ParsingOptions {
@@ -115,6 +120,19 @@ impl Input {
             || patch.requires_duplicate_detection.is_none()
             || patch.max_delivery_count.is_none()
             || patch.dead_lettering_on_message_expiration.is_none()
+        {
+            return Err(Error::Invalid);
+        }
+        if patch
+            .lock_duration_millis
+            .is_some_and(|lock| !(5_000..=300_000).contains(&lock))
+            || patch
+                .max_delivery_count
+                .is_some_and(|count| !(1..=i32::MAX as u32).contains(&count))
+            || matches!(
+                patch.default_time_to_live_millis,
+                Some(QueueTimeToLiveUpdate::Finite { millis }) if !(1_000..=MAX_TTL_MILLIS).contains(&millis)
+            )
         {
             return Err(Error::Invalid);
         }
