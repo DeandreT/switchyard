@@ -4,8 +4,8 @@ use std::sync::{
 };
 
 use domain::{
-    BrokerError, Command, CommandKind, CommandOutcome, EntityBinding, EntityPath, LockToken,
-    MAX_TRANSACTION_OPERATIONS, MAX_TRANSACTION_SEND_BYTES, NamespaceName, QueueConfig,
+    BoundCommand, BrokerError, Command, CommandKind, CommandOutcome, EntityBinding, EntityPath,
+    LockToken, MAX_TRANSACTION_OPERATIONS, MAX_TRANSACTION_SEND_BYTES, NamespaceName, QueueConfig,
     QueueTransaction, ReceiveMode, SequenceNumber, StateMachine, Timestamp, TransactionError,
     TransactionOperation as Op,
 };
@@ -335,35 +335,58 @@ fn a_foreign_delivery_with_the_same_lock_numbers_cannot_replace_the_retained_bin
 }
 
 #[test]
-fn stale_incarnation_refuses_before_clock_and_never_recaptures() {
+fn retired_and_recreated_queue_refuses_original_binding_before_clock() {
     let mut queue = Queue::new(storage::MemoryStore::default(), QueueConfig::default());
-    #[derive(serde::Serialize)]
-    struct OwnerHead {
-        generation: u64,
-        kind: u8,
-        retired: bool,
-    }
-    queue
-        .machine
-        .store()
-        .apply(
-            WriteBatch::default().put(
-                domain::keys::entity_metadata(queue.binding.namespace(), queue.binding.target()),
-                domain::codec::encode(&OwnerHead {
-                    generation: 2,
-                    kind: 0,
-                    retired: false,
-                })
-                .unwrap(),
-            ),
-        )
-        .unwrap();
+    let namespace = queue.binding.namespace().clone();
+    let entity = queue.binding.target().clone();
+    let generation = queue.binding.generation();
+    let command = |kind| Command::new(namespace.clone(), entity.clone(), time(2), kind);
+    assert_eq!(
+        queue
+            .machine
+            .apply_bound(&BoundCommand::new(
+                queue.binding.clone(),
+                command(CommandKind::BeginEntityRetirement),
+            ))
+            .unwrap(),
+        CommandOutcome::EntityRetirementStarted { generation }
+    );
     let before = queue.image();
     assert_eq!(
         queue.transact(0, vec![send("stale", 1)]),
         Err(TransactionError::Owner(BrokerError::StaleEntityBinding))
     );
     assert_eq!(queue.image(), before);
+    assert!(matches!(
+        queue
+            .machine
+            .apply(&command(CommandKind::ContinueEntityRetirement {
+                generation
+            }))
+            .unwrap(),
+        CommandOutcome::EntityRetirementProgress { complete: true, .. }
+    ));
+    queue
+        .machine
+        .apply(&command(CommandKind::CreateQueue {
+            config: QueueConfig::default(),
+        }))
+        .unwrap();
+    let before = queue.image();
+    assert_eq!(
+        queue.transact(0, vec![send("still stale", 1)]),
+        Err(TransactionError::Owner(BrokerError::StaleEntityBinding))
+    );
+    assert_eq!(queue.image(), before);
+    queue.binding = queue.machine.bind_entity(&namespace, &entity).unwrap();
+    assert!(queue.binding.generation() > generation);
+    assert!(matches!(
+        queue
+            .transact(3, vec![send("fresh", 1)])
+            .unwrap()
+            .as_slice(),
+        [CommandOutcome::Sent { .. }]
+    ));
 }
 
 #[test]
