@@ -171,22 +171,12 @@ async fn rotating_group_reopens_mixed_versions_and_rejects_missing_or_mismatched
     let session = SessionId::new(SESSION).unwrap();
     let pending = send(&fixture, 2, "before-rotation", &session);
     let pending_context = b"\0committed before rotation";
-    let mut receipt = handles[0]
-        .submit(pending.clone(), pending_context.to_vec(), created.term)
-        .unwrap();
-    let committed = timeout(WAIT, receipt.wait()).await.unwrap().unwrap();
+    let quorum_handles = [handles[0].clone(), handles[2].clone()];
+    let committed = replicate(&quorum_handles, &pending, pending_context).await;
     assert!(matches!(
         committed.outcome,
         IndexedApplyOutcome::Applied(CommandOutcome::Sent { .. })
     ));
-    timeout(WAIT, async {
-        while handles[2].status().applied_raft < committed.raft_index {
-            handles[0].tick().unwrap().wait().await.unwrap();
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    })
-    .await
-    .unwrap();
     let [leader, stopped, later] = finish(tasks, &handles).await;
     let quorum = open_f2(&fixture, &leader);
     assert_eq!(quorum.hard_state().unwrap().commit, committed.raft_index);
@@ -279,8 +269,9 @@ async fn rotating_group_reopens_mixed_versions_and_rejects_missing_or_mismatched
     assert_ne!(current.epoch, stale.epoch);
     let reopened = group(&fixture, &keys, [2; 3], false).await.unwrap();
     for (peer, handle) in &reopened {
-        assert_rotated_original(&fixture, peer, &created, &create, first_context);
-        assert_rotated_original(&fixture, peer, &committed, &pending, pending_context);
+        let retained = open_f2(&fixture, peer);
+        assert_original(peer, &retained, &created, &create, first_context);
+        assert_original(peer, &retained, &committed, &pending, pending_context);
         let status = handle.status();
         assert_eq!(status.committed_raft, committed.raft_index);
         assert_eq!(status.applied_raft, committed.raft_index);
@@ -318,7 +309,9 @@ async fn rotating_group_reopens_mixed_versions_and_rejects_missing_or_mismatched
         if i == 0 {
             assert_eq!(peer.0.transport_status().report.refused, 2);
         }
-        assert_rotated_original(&fixture, &peer, &sent, &send, second_context);
+        let retained = open_f2(&fixture, &peer);
+        assert_eq!(retained.hard_state().unwrap().commit, sent.raft_index);
+        assert_original(&peer, &retained, &sent, &send, second_context);
         assert_checkpoint(&peer, &send);
         let ready = keys::session_ready(
             fixture.identity.namespace(),
@@ -330,7 +323,7 @@ async fn rotating_group_reopens_mixed_versions_and_rejects_missing_or_mismatched
             peer.0.hub.readonly().get(&ready).unwrap().as_deref(),
             Some(&[][..])
         );
-        drop(peer);
+        drop((retained, peer));
         let f2 = crate::consensus::entry_key(sent.raft_index);
         let current = image(&fixture.paths[i]);
         let (_, frame) = current.records.iter().find(|(key, _)| key == &f2).unwrap();
@@ -387,31 +380,6 @@ async fn refuse_full_inventory(fixture: &Fixture, keys: &mut [BTreeMap<u64, Wrap
         )))
     ));
     assert_eq!(before, array::from_fn(|i| image(&fixture.paths[i])));
-}
-
-fn assert_rotated_original(
-    fixture: &Fixture,
-    peer: &ProtectedRaftPeer,
-    result: &ApplicationResult,
-    data: &[u8],
-    context: &[u8],
-) {
-    let store = open_f2(fixture, peer);
-    assert!(store.hard_state().unwrap().commit >= result.raft_index);
-    let entry = store
-        .read_entries(result.raft_index, 1)
-        .unwrap()
-        .pop()
-        .unwrap();
-    assert_eq!(entry.data.as_ref(), data);
-    assert_eq!(entry.context.as_ref(), context);
-    let key = crate::journal::entry_key(result.application_ordinal);
-    let view = peer.0.hub.readonly();
-    let row = view.get(&key).unwrap().unwrap();
-    assert_eq!(
-        crate::journal::decode_entry(&key, &row).unwrap().payload(),
-        data
-    );
 }
 
 fn assert_checkpoint(peer: &ProtectedRaftPeer, original: &[u8]) {
