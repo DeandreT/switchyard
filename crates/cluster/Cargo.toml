@@ -12,7 +12,8 @@ consensus-driver-testkit = []
 capacity-conservation-test-support = ["domain/capacity-conservation-test-support"]
 
 [dependencies]
-domain.workspace = true
+domain = { workspace = true, features = ["local-primary-replies"] }
+postcard.workspace = true
 protobuf = "=2.28.0"
 raft = { version = "=0.7.0", default-features = false, features = ["protobuf-codec"] }
 serde.workspace = true

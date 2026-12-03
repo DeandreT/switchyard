@@ -25,6 +25,8 @@ mod entity_binding;
 mod error;
 mod identifier;
 mod indexed;
+#[cfg(feature = "local-primary-replies")]
+mod local_primary_reply;
 mod machine;
 mod message;
 mod queue;

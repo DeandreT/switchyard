@@ -166,6 +166,10 @@ impl SubscriptionConfig {
 }
 
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum TopicConfigError {
     #[error("default time to live must be at least one millisecond when set")]
     TimeToLiveTooShort,
@@ -178,6 +182,10 @@ pub enum TopicConfigError {
 }
 
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum SubscriptionConfigError {
     #[error("lock duration must be at least one millisecond")]
     LockDurationTooShort,

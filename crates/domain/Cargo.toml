@@ -8,6 +8,7 @@ repository.workspace = true
 
 [features]
 capacity-conservation-test-support = []
+local-primary-replies = ["message-content/local-primary-replies"]
 
 [dependencies]
 message-content.workspace = true

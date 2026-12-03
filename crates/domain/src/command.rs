@@ -353,6 +353,7 @@ impl SessionDelivery {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "local-primary-replies", derive(Serialize, Deserialize))]
 pub enum CommandOutcome {
     QueueCreated,
     TopicCreated,
@@ -362,6 +363,10 @@ pub enum CommandOutcome {
     RuleCreated,
     RuleDeleted,
     RulesListed {
+        #[cfg_attr(
+            feature = "local-primary-replies",
+            serde(with = "crate::local_primary_reply::rules")
+        )]
         rules: Vec<RuleDefinition>,
     },
     Sent {
@@ -453,13 +458,16 @@ pub enum CommandOutcome {
     QueueUpdated,
     TopicUpdated,
     SubscriptionUpdated,
+    #[cfg_attr(feature = "local-primary-replies", serde(skip))]
     EntityRetirementStarted {
         generation: u64,
     },
     /// A direct child retirement must finish before its topic can be retired.
+    #[cfg_attr(feature = "local-primary-replies", serde(skip))]
     EntityRetirementWaitingForSubscription {
         entity: EntityPath,
     },
+    #[cfg_attr(feature = "local-primary-replies", serde(skip))]
     EntityRetirementProgress {
         deleted: u32,
         complete: bool,

@@ -27,10 +27,15 @@ const CHECKPOINT_HASH_SCOPE: &[u8] = b"switchyard indexed checkpoint v1\0";
 const PROPOSAL_HASH_SCOPE: &[u8] = b"switchyard indexed proposal v1\0";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum IndexedApplyOutcome {
     Applied(CommandOutcome),
     Refused(BrokerError),
     /// Only the latest index and proposal identity are retained, not its result.
+    #[cfg_attr(feature = "local-primary-replies", serde(skip))]
     AlreadyApplied,
 }
 

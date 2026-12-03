@@ -11,7 +11,7 @@ pub const MAX_READY_SEQUENCES: usize = 256;
 /// A bounded timer page includes one lookahead entity.
 pub const MAX_TIMER_ENTITY_PAGE: usize = 1_025;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum TimerEntityKind {
     Queue,
     Topic,
@@ -19,7 +19,7 @@ pub enum TimerEntityKind {
 
 /// The only non-mutating reads exposed by the primary. Each runs in a single
 /// owner turn after a fresh quorum barrier and actual application catch-up.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum ReadQuery {
     BindEntity(EntityPath),
     ReadySequences {

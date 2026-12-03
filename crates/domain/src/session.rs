@@ -55,6 +55,7 @@ impl SessionHold {
 
 /// One accepted session, handed to the receiver that now owns it.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "local-primary-replies", derive(Serialize, Deserialize))]
 pub struct AcceptedSession {
     pub session_id: SessionId,
     pub lock: SessionLock,

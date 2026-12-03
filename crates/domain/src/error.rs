@@ -12,6 +12,10 @@ use crate::{
 /// These are decided from replicated state alone, so a follower replaying a
 /// command rejects it exactly where the leader did.
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum BrokerError {
     #[error("capacity reservation model 1 does not support message version {version}")]
     CapacityMessageUnsupported { version: u8 },
@@ -158,11 +162,14 @@ pub enum BrokerError {
     #[error("index key is malformed")]
     MalformedIndexKey,
     #[error(transparent)]
+    #[cfg_attr(feature = "local-primary-replies", serde(skip))]
     Codec(#[from] CodecError),
     /// An identifier read back out of an index key failed to validate, which
     /// means the key was not one this build wrote.
     #[error(transparent)]
+    #[cfg_attr(feature = "local-primary-replies", serde(skip))]
     Identifier(#[from] IdentifierError),
     #[error(transparent)]
+    #[cfg_attr(feature = "local-primary-replies", serde(skip))]
     Storage(#[from] StorageError),
 }
