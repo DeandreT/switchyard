@@ -19,8 +19,14 @@ use codec::{
 };
 
 pub use codec::WrappingKey;
-pub use provider::{WrappedDataKey, WrappingContext, WrappingFailure, WrappingOperations};
-pub use rotation::{FixtureKeyProvider, ProtectedImage, RewritePage};
+pub use provider::{
+    RotationContext, RotationOperations, RotationTag, WrappedDataKey, WrappingContext,
+    WrappingFailure, WrappingOperations,
+};
+pub use rotation::{
+    FixtureKeyOperations, FixtureKeyProvider, PreparedRotationActivation, ProtectedImage,
+    RewritePage,
+};
 
 // Reserved for this non-serving fixture only, not a production profile number.
 pub const PROFILE: u32 = 0x5359_4501;
