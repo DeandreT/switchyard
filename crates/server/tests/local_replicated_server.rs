@@ -47,7 +47,10 @@ use tonic::{Code, transport::Channel};
 
 #[path = "local_replicated_server/restart_setup.rs"]
 mod restart_setup;
-use restart_setup::{create_restart_queue, replica_fixture, restart_command, start_restart_group};
+use restart_setup::{
+    create_restart_queue, finish_failed_restart_group, replica_fixture, restart_command,
+    start_restart_group,
+};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 const WAIT: Duration = Duration::from_secs(15);
@@ -106,7 +109,18 @@ impl Process {
             endpoints,
             None,
             generation,
-            restart_command,
+            |command| {
+                restart_command(command);
+                if generation == 2 && voter == store_voter {
+                    command
+                        .env(
+                            "RUST_LOG",
+                            "info,switchyard_local_restart=debug,switchyard::local_replication=debug,switchyard_receipt=debug",
+                        )
+                        .env("SWITCHYARD_TRACE_RECEIVE_LINK", "after-restart")
+                        .env("SWITCHYARD_TRACE_RECEIVE_ENTITY", "orders");
+                }
+            },
         )
     }
 
@@ -1013,21 +1027,14 @@ async fn qualify_reopen() -> Result {
     }
 
     eprintln!("restart phase: settle the accepted pre-restart AMQP message");
-    timeout(WAIT, async {
-        let mut connection = Connection::builder()
-            .container_id("after-restart-receiver")
-            .open(&format!("amqp://{}", nodes[2].amqp))
-            .await?;
-        let mut session = Session::begin(&mut connection).await?;
-        let mut receiver = Receiver::attach(&mut session, "after-restart", "orders").await?;
-        let delivery = receiver.recv().await?;
-        assert_message(delivery.message(), "retained-through-restart");
-        receiver.accept(&delivery).await?;
-        receiver.close().await?;
-        connection.close().await?;
-        Ok::<_, Box<dyn Error>>(())
-    })
-    .await??;
+    let result = timeout(WAIT, receive_restarted_message(nodes[2].amqp))
+        .await
+        .unwrap_or_else(|error| Err(error.into()));
+    if let Err(error) = result {
+        eprintln!("restart AMQP original failed: {error:?}; retiring reopened voters");
+        finish_failed_restart_group(&mut nodes).await;
+        return Err(error);
+    }
     let (complete_term, complete_index) = mutation_position(&mut nodes[2], "complete").await?;
     timeout(WAIT, async {
         for node in &mut nodes {
@@ -1080,6 +1087,40 @@ async fn qualify_reopen() -> Result {
         }
     }
     assert_eq!((sent, completed), (1, 1));
+    Ok(())
+}
+
+async fn receive_restarted_message(amqp: SocketAddr) -> Result {
+    eprintln!("restart AMQP voter 3: open connection to {amqp}");
+    let mut connection = Connection::builder()
+        .container_id("after-restart-receiver")
+        .open(&format!("amqp://{amqp}"))
+        .await?;
+    eprintln!("restart AMQP voter 3: Begin session");
+    let mut session = Session::begin(&mut connection).await?;
+    eprintln!("restart AMQP voter 3: Attach after-restart to orders");
+    let mut receiver = Receiver::attach(&mut session, "after-restart", "orders").await?;
+    let result: Result = async {
+        eprintln!("restart AMQP voter 3: Attach returned; await original Transfer");
+        let delivery = receiver.recv().await?;
+        eprintln!("restart AMQP voter 3: Transfer received");
+        assert_message(delivery.message(), "retained-through-restart");
+        eprintln!("restart AMQP voter 3: submit Accepted disposition");
+        receiver.accept(&delivery).await?;
+        eprintln!("restart AMQP voter 3: Accepted disposition call returned; close receiver");
+        receiver.close().await?;
+        Ok(())
+    }
+    .await;
+    if result.is_err() {
+        eprintln!(
+            "restart AMQP voter 3: peer Detach error={:?}",
+            receiver.detach_error()
+        );
+    }
+    result?;
+    eprintln!("restart AMQP voter 3: receiver close returned; close connection");
+    connection.close().await?;
     Ok(())
 }
 

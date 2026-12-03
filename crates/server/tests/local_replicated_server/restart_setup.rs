@@ -93,7 +93,7 @@ pub(super) async fn start_restart_group(
     }
 }
 
-async fn finish_failed_restart_group(nodes: &mut [Process]) {
+pub(super) async fn finish_failed_restart_group(nodes: &mut [Process]) {
     for node in &*nodes {
         if let Err(error) = node.signal() {
             eprintln!("{}: could not signal original: {error}", node.log.display());
