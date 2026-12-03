@@ -14,8 +14,8 @@ use amqp::{
 };
 use auth::Permission;
 use domain::{
-    AcceptedSession, CommandKind, CommandOutcome, EntityBinding, EntityPath, NamespaceName,
-    ReceiveMode,
+    AcceptedSession, BrokerError, CommandKind, CommandOutcome, EntityBinding, EntityPath,
+    NamespaceName, ReceiveMode,
 };
 use futures_util::FutureExt;
 use serde_amqp::primitives::Symbol;
@@ -647,7 +647,19 @@ async fn entity_attachment_pump<'a, B: Broker>(
                         format!("accepting a session produced an unexpected outcome: {other:?}"),
                     ))
                 }
-                Some(Err(rejection)) => plan = Err(rejection_error(rejection)),
+                Some(Err(rejection)) => {
+                    if matches!(&prepared.session, SessionRequest::Named(_))
+                        && matches!(
+                            rejection,
+                            BrokerRejection::Refused(BrokerError::SessionAlreadyLocked { .. })
+                        )
+                    {
+                        // AMQP signals a refused receiving link with a null
+                        // local source before sending the error Detach.
+                        attach.source = None;
+                    }
+                    plan = Err(rejection_error(rejection));
+                }
             }
         }
     }

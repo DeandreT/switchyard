@@ -34,6 +34,9 @@ mod test_deadline;
 
 use test_deadline::WAIT;
 
+#[path = "amqp_auth_end_to_end/session_contention.rs"]
+mod session_contention;
+
 const HOST: &str = "tenant.servicebus.windows.net";
 const AUDIENCE: &str = "amqps://tenant.servicebus.windows.net/orders";
 const MIXED_CASE_AUDIENCE: &str = "amqps://tenant.servicebus.windows.net/oRdErS";
@@ -43,6 +46,7 @@ const REPLY_TO: &str = "cbs-client-reply-to";
 
 struct AuthNode {
     _broker: Broker,
+    store: MemoryStore,
     address: String,
     certificate: CertificateDer<'static>,
 }
@@ -50,6 +54,23 @@ struct AuthNode {
 enum SaslProfile {
     Anonymous,
     Plain { username: String, password: String },
+}
+
+impl SaslProfile {
+    fn init(self) -> SaslInit {
+        let (mechanism, initial_response) = match self {
+            Self::Anonymous => ("ANONYMOUS", None),
+            Self::Plain { username, password } => {
+                let response = [b"\0", username.as_bytes(), b"\0", password.as_bytes()].concat();
+                ("PLAIN", Some(response.into()))
+            }
+        };
+        SaslInit {
+            mechanism: Symbol::from(mechanism),
+            initial_response,
+            hostname: Some(String::from(HOST)),
+        }
+    }
 }
 
 impl AuthNode {
@@ -70,8 +91,18 @@ impl AuthNode {
         permissions: PermissionSet,
         authorization_timeout: Duration,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::start_with_seed(scope, permissions, authorization_timeout, None).await
+    }
+
+    async fn start_with_seed(
+        scope: ResourceScope,
+        permissions: PermissionSet,
+        authorization_timeout: Duration,
+        seed_session: Option<domain::SessionId>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let store = MemoryStore::default();
         let broker = Broker::spawn(LocalProposer::new(
-            StateMachine::new(MemoryStore::default()),
+            StateMachine::new(store.clone()),
             ManualClock::at(1_000),
         ));
         let namespace = domain::NamespaceName::new("tenant")?;
@@ -79,7 +110,10 @@ impl AuthNode {
             namespace.clone(),
             domain::EntityPath::new("orders")?,
             CommandKind::CreateQueue {
-                config: QueueConfig::default(),
+                config: QueueConfig {
+                    requires_session: seed_session.is_some(),
+                    ..QueueConfig::default()
+                },
             },
         )?;
         broker.handle().submit_blocking(
@@ -89,7 +123,7 @@ impl AuthNode {
                 message_id: String::from("seed"),
                 body: b"seed".to_vec(),
                 time_to_live_millis: None,
-                session_id: None,
+                session_id: seed_session,
                 scheduled_enqueue_at: None,
                 envelope: None,
             },
@@ -120,6 +154,7 @@ impl AuthNode {
 
         Ok(Self {
             _broker: broker,
+            store,
             address,
             certificate: cert.der().clone(),
         })
@@ -133,6 +168,16 @@ impl AuthNode {
         &self,
         profile: SaslProfile,
     ) -> Result<Connection, Box<dyn Error>> {
+        Ok(Connection::builder()
+            .container_id("test-client")
+            .sasl(profile.init())
+            .open_with_stream(self.connect_tls().await?)
+            .await?)
+    }
+
+    async fn connect_tls(
+        &self,
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, Box<dyn Error>> {
         let mut roots = RootCertStore::empty();
         roots.add(self.certificate.clone())?;
         let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
@@ -140,34 +185,8 @@ impl AuthNode {
             .with_root_certificates(roots)
             .with_no_client_auth();
         let tcp = TcpStream::connect(&self.address).await?;
-        let tls = TlsConnector::from(Arc::new(config))
+        Ok(TlsConnector::from(Arc::new(config))
             .connect(ServerName::try_from("localhost")?, tcp)
-            .await?;
-        let init = match profile {
-            SaslProfile::Anonymous => SaslInit {
-                mechanism: Symbol::from("ANONYMOUS"),
-                initial_response: None,
-                hostname: Some(String::from(HOST)),
-            },
-            SaslProfile::Plain { username, password } => SaslInit {
-                mechanism: Symbol::from("PLAIN"),
-                initial_response: Some(
-                    [
-                        b"\0".as_slice(),
-                        username.as_bytes(),
-                        b"\0",
-                        password.as_bytes(),
-                    ]
-                    .concat()
-                    .into(),
-                ),
-                hostname: Some(String::from(HOST)),
-            },
-        };
-        Ok(Connection::builder()
-            .container_id("test-client")
-            .sasl(init)
-            .open_with_stream(tls)
             .await?)
     }
 }
