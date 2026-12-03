@@ -1176,7 +1176,17 @@ async fn qualify() -> Result {
     let cert = write_admin_identity(path)?;
     let token = admin_tls::sign(admin_tls::claims("operator"));
     let (endpoints, voters) = reserve_placement();
-    let mut first = Process::start(path, 1, &endpoints, &voters)?;
+    let start = |voter| {
+        Process::start_with(path, voter, &endpoints, &voters, |command| {
+            command
+                .env("SWITCHYARD_TRACE_SESSION_QUEUE_CREATE", "1")
+                .env(
+                    "RUST_LOG",
+                    "info,server::timer=debug,server::admin_listener=debug,switchyard::local_replication=debug,switchyard_receipt=debug",
+                );
+        })
+    };
+    let mut first = start(1)?;
     first
         .wait_log(|line| line.contains("accepting AMQP connections"))
         .await?;
@@ -1186,14 +1196,14 @@ async fn qualify() -> Result {
         .await
         .unwrap_err();
     assert_eq!(before.code(), Code::Unavailable);
-    let mut second = Process::start(path, 2, &endpoints, &voters)?;
+    let mut second = start(2)?;
     let initial = first
         .wait_log(|line| line.contains("local replica observed primary"))
         .await?;
     let leader = usize::try_from(log_field(&initial, "leader").unwrap())?;
     assert!((1..=2).contains(&leader));
     let term = log_field(&initial, "term").unwrap();
-    let mut ingress = Process::start(path, 3, &endpoints, &voters)?;
+    let mut ingress = start(3)?;
     let observed = ingress
         .wait_log(|line| line.contains("local replica observed primary"))
         .await?;
@@ -1234,12 +1244,23 @@ async fn qualify() -> Result {
                 && log_field(line, "messages_dead_lettered") == Some(1)
         })
         .await?;
-    catalog.push(
-        admin
-            .create_entity(admin_tls::request(create("sessions"), &token))
-            .await?
-            .into_inner(),
+    eprintln!(
+        "follower phase: voter 3 at {} CreateEntity tenant/sessions (once)",
+        ingress.admin
     );
+    let began = Instant::now();
+    let sessions = admin
+        .create_entity(admin_tls::request(create("sessions"), &token))
+        .await;
+    eprintln!(
+        "follower phase: voter 3 CreateEntity tenant/sessions returned {:?} after {:?}",
+        sessions
+            .as_ref()
+            .map(|_| Code::Ok)
+            .unwrap_or_else(|status| status.code()),
+        began.elapsed(),
+    );
+    catalog.push(sessions?.into_inner());
     // Compare the whole catalog after its writes have committed, before
     // parked receiving links add Receive traffic during the same ReadIndex work.
     eprintln!("quorum read phase: compare catalogs from all three listeners");
