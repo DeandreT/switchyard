@@ -1,8 +1,9 @@
 # Contributing to Switchyard
 
-Switchyard is pre-alpha. Keep current design in [ARCHITECTURE.md](ARCHITECTURE.md),
-progress/dependencies in [the roadmap](docs/roadmap.md), and behavior in
-[compatibility](docs/compatibility.md). Do not add decision-history archives.
+Keep design and release requirements in [ARCHITECTURE.md](ARCHITECTURE.md),
+supported behavior in [compatibility](docs/compatibility.md), and live ownership
+and dependencies in [GitHub issues](https://github.com/DeandreT/switchyard/issues).
+Use the [documentation index](docs/README.md) to find the relevant contract.
 
 ## Issue And PR Workflow
 
@@ -12,7 +13,8 @@ progress/dependencies in [the roadmap](docs/roadmap.md), and behavior in
 - Assign the issue to yourself before starting. Keep issue comments succinct:
   result, next action, or blocker, not a development transcript. Use first person
   (`I`/`me`) when commenting on someone's behalf.
-- Use `feat/<description>` and one cohesive, independently reviewable PR per
+- Use a descriptive branch (for example, `feat/<description>` or
+  `docs/<description>`) and one cohesive, independently reviewable PR per
   increment. Link its issue and state verification and remaining limitations.
 - Plan larger work as dependent small PRs. Merge verified prerequisites first,
   then start the next increment from current `main`; do not merge catch-all

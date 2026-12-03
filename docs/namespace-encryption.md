@@ -169,6 +169,14 @@ missing queue authority and unsupported session delivery operations are
 refused before proposal. A wrong token or expired lock on an otherwise
 valid completion is an indexed refusal.
 
+The retained group also admits bound raw-body scheduled sends, cancellation
+by placeholder sequence, and explicit activation on that ordinary queue
+when duplicate detection and finite TTL are disabled. Activation uses the
+original's timestamp; an early request leaves the schedule pending. Each
+due placeholder is removed and assigned a new ready sequence in the same
+indexed apply. A stale cancellation is an indexed refusal. There is no
+autonomous timer in this group.
+
 It has bounded, uncompacted retention. Reopening the group
 recovers the on-disk images and authenticates the voter set again before
 starting new writer epochs.

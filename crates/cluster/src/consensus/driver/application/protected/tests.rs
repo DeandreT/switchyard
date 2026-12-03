@@ -14,7 +14,7 @@ use domain::{
 };
 use raft::eraftpb::{Message, MessageType};
 use std::{path::PathBuf, time::Duration};
-use storage::{ConsensusFjallStore, Key, StateStore, Value, WriteBatch};
+use storage::{ConsensusBackend, ConsensusFjallStore, Key, StateStore, Value, WriteBatch};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -23,6 +23,7 @@ use tokio::{
 };
 
 mod provider;
+mod scheduling;
 mod session;
 mod settlement;
 
@@ -187,9 +188,9 @@ impl Fixture {
     }
 }
 
-fn launch(
-    peers: [(ProtectedRaftPeer, ApplicationHandle); 3],
-) -> (JoinSet<(usize, ProtectedRaftPeer)>, [ApplicationHandle; 3]) {
+fn launch<const N: usize>(
+    peers: [(ProtectedRaftPeer, ApplicationHandle); N],
+) -> (JoinSet<(usize, ProtectedRaftPeer)>, [ApplicationHandle; N]) {
     let mut tasks = JoinSet::new();
     let mut peers = peers.into_iter().enumerate();
     let handles = array::from_fn(|_| {
@@ -246,14 +247,14 @@ async fn refuse_before_persist(leader: &ApplicationHandle, proposal: Vec<u8>) {
     assert_eq!(after.applied_ordinal, application.applied_ordinal);
 }
 
-async fn finish(
+async fn finish<const N: usize>(
     mut tasks: JoinSet<(usize, ProtectedRaftPeer)>,
-    handles: &[ApplicationHandle; 3],
-) -> [ProtectedRaftPeer; 3] {
+    handles: &[ApplicationHandle; N],
+) -> [ProtectedRaftPeer; N] {
     for handle in handles {
         handle.retire();
     }
-    let mut peers: [Option<_>; 3] = array::from_fn(|_| None);
+    let mut peers: [Option<_>; N] = array::from_fn(|_| None);
     while let Some(result) = timeout(WAIT, tasks.join_next()).await.unwrap() {
         let (i, peer) = result.unwrap();
         assert!(peer.error().is_none(), "voter {i}: {:?}", peer.error());
@@ -282,7 +283,7 @@ async fn expect_peer_closed(stream: &mut TcpStream) {
 }
 
 async fn replicate(
-    handles: &[ApplicationHandle; 3],
+    handles: &[ApplicationHandle],
     original: &[u8],
     context: &[u8],
 ) -> ApplicationResult {
@@ -308,6 +309,28 @@ async fn replicate(
     .await
     .unwrap();
     result
+}
+
+fn assert_original<B: ConsensusBackend>(
+    peer: &ProtectedRaftPeer,
+    store: &ConsensusStore<B>,
+    result: &ApplicationResult,
+    original: &[u8],
+    context: &[u8],
+) {
+    let entry = store
+        .read_entries(result.raft_index, 1)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(entry.data.as_ref(), original);
+    assert_eq!(entry.context.as_ref(), context);
+    let key = crate::journal::entry_key(result.application_ordinal);
+    let row = peer.0.hub.readonly().get(&key).unwrap().unwrap();
+    assert_eq!(
+        crate::journal::decode_entry(&key, &row).unwrap().payload(),
+        original
+    );
 }
 
 #[tokio::test]

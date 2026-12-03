@@ -2,10 +2,12 @@
 
 ## Current Runtime
 
-Switchyard is pre-alpha and single-node. One namespace reaches the deterministic
-state machine through the repository-owned AMQP engine and local proposer. Fjall
-survives restart; memory does not. Neither survives loss of its only node.
-Configured voters validate startup policy but do not start Raft or establish quorum.
+Switchyard is pre-alpha. In the default single-node development runtime, one
+namespace reaches the deterministic state machine through the repository-owned
+AMQP engine and local proposer. Fjall survives restart; memory does not.
+Neither standalone backend survives loss of its only node. The separate
+[fixed-group replication contracts](docs/consensus-primary.md) do not qualify
+production startup.
 
 ```mermaid
 flowchart TD
@@ -96,11 +98,11 @@ See [native administration](crates/server/README.md) and
 Atom has a separate opt-in TLS/HTTP/1 listener with namespace/entity Manage checks,
 bounded admission, messages and deadlines, and one request per connection. Accepted
 handler originals survive client disconnect or wire deadlines until actual join.
-The server installs one [ordinary subscription definition Get](docs/atom-subscription-get.md)
-adapter with bounded structured XML and truthful client-representable fields.
-Other definition singletons remain 501; unsupported or ambiguous profiles refuse.
-Mutable CRUD, collections/runtime and rule adapters remain closed. In-memory
-client controls are not SDK network administration certification.
+The [Atom entity profiles](docs/atom-entity-administration.md) specify
+ordinary definition Get/Create/Update, the separate local-only Delete handlers,
+and refusal of ambiguous collections and unrepresentable results. The
+in-memory client controls and narrow loopback SDK cases have different scopes;
+neither is broad administration certification.
 
 The [OIDC library](docs/offline-jwt.md#bounded-discovery-library)
 supports explicit HTTPS discovery/key refresh with exact issuer/JWKS URL and public
@@ -108,10 +110,9 @@ dial-IP pins, no DNS tasks or token-triggered fetch, and shared bounded freshnes
 It preserves the narrow local JWT profile; the server still uses offline policy
 files. The optional [workload TLS foundation](docs/workload-identity.md) verifies
 client certificates and provides endpoint-bound scoped authority with a fixed
-lease. An optional AMQP TCP/WSS library consumer preserves that lease across
-token refresh and checks it at final broker admission. Server/admin consumption
-and restart activation remain separate.
-Transactions and production activation also remain separate work.
+lease. The optional AMQP TCP/WSS consumer preserves that lease across token
+refresh and checks it at final broker admission. AMQP, native h2, and Atom
+HTTPS have independent policy-file opt-ins with restart-only activation.
 
 ### Message State
 
@@ -201,19 +202,16 @@ original handle identity, then reads metadata and records through one snapshot.
 Callers must exclude all writers and keyspace creation, deletion and configuration
 changes; it is not authentication or a read-only directory opener.
 
-The pure [retained-byte kernel](docs/retained-byte-accounting.md) measures exact
-message/index KV lengths and prepaid automatic-growth reservations. An explicit
-nondefault [conservation test facade](docs/capacity-lifecycle-conservation.md) runs
-the shared lifecycle dispatcher, finalizer and unanchored indexed/replay core over
-validated generation-bound parent/DLQ images. It is not production admission.
-Historical finite V3/V7 metadata stays metadata-only. Normal writers, proposer
-timestamp selection, replay, snapshots and upgrades retain their
-[capacity fences](docs/capacity-writer-fences.md), even with test support compiled.
-Message V4 accounting remains numerically unsupported in reservation model 1.
+The [standalone finite queue capacity contract](docs/retained-byte-accounting.md)
+specifies exact encoded message/index charge, automatic-growth reservations,
+and explicit test-only lifecycle/replay writers. Historical finite V3/V7
+metadata stays metadata-only; normal writers and recovery retain their refusal
+fences. The [explicit local finite topic owner](docs/topic-accounting-format.md)
+has a separate format, charge model and activation boundary.
 
-Production startup remains refused. These libraries do not activate runtime
-replay, quorum, full-state recovery, installation or compaction. Encryption and
-live quota enforcement remain planned; see [compatibility](docs/compatibility.md).
+Production startup remains refused. Offline replay, snapshot installation and
+compaction do not establish live recovery. Protected storage fixtures and
+isolated finite entity owners do not qualify production encryption or quotas.
 
 Separate opt-in [consensus persistence](docs/consensus-persistence.md) pins a Raft
 core and stores fixed-three identity, term/vote/log/commit under `0xF2` in isolated
@@ -230,9 +228,11 @@ The opt-in [persisted consensus driver](docs/consensus-driver.md) combines that
 transport with the pinned raft-rs RawNode and one exclusive profile-4 store.
 It persists each Ready before any associated message and separately persists
 LightReady commit changes. Elections, voting and replicated commit use the core's
-fixed-three rules. This library exposes only local proposal admission and
-diagnostic frontiers: actual application progress remains zero, no client
-outcomes or consistent reads exist, and production startup stays refused.
+fixed-three rules. The log-only driver exposes local proposal admission and
+diagnostic frontiers, with no applied outcomes or consistent reads. The separate
+[committed application mode](docs/consensus-application.md) and
+[primary adapter](docs/consensus-primary.md) specify when those stronger
+contracts apply.
 
 ## Production Target: Not Implemented
 
@@ -305,14 +305,25 @@ feed readiness/alerts. Exporters remain operator-configured.
 
 ## Completion Gates
 
-The [roadmap](docs/roadmap.md) owns issue status and dependencies. The release
-contract remains unfulfilled until these independent gates pass:
+The release contract remains unfulfilled until all of the following gates pass
+on merged `main`. [Release issue #53](https://github.com/DeandreT/switchyard/issues/53)
+tracks dependencies and evidence; code presence, reference branches, and skipped
+tests do not close gates.
 
+- [ ] Live owner health, retained-authority fencing, bounded lifecycle, and
+  format refusal/reopen; stale authority cannot mutate a recreated entity
 - [ ] Current/previous pinned .NET and pinned Sift data/administration gates;
-  differential checks for supported behavior, not blanket compatibility claims
+  differential checks for supported rules, sessions, TTL, modes, transactions,
+  and other declared behavior, with explicit refusal of unsupported requests
+- [ ] Physical-byte conservation on every queue/topic lifecycle and copy/error
+  route; no public finite profile without a ledger
 - [ ] Crash/fsync/snapshot recovery and partition/leader-change replay tests
-- [ ] Authorization, hard quotas/fairness, KMS outage/rotation, and audit integrity
-- [ ] Corrupt-backup refusal, empty-cluster restore, and rolling-upgrade checks
+- [ ] Production proposals, timers, and consistent reads use real quorum
+  routing with no local fallback
+- [ ] Authorization, hard quotas/fairness, KMS outage/rotation, and committed
+  audit integrity
+- [ ] Full-state restart/install/compaction, corrupt-backup refusal,
+  empty-cluster restore, and rolling-upgrade checks under faults
 - [ ] Parser fuzzing, model/property tests, and protocol/configuration golden vectors
 - [ ] Signed Linux x86_64/arm64 binaries/images, SBOMs, and deployment guidance
 - [ ] Published reference-hardware evidence: 5 TiB retained-data compaction,
@@ -321,6 +332,7 @@ contract remains unfulfilled until these independent gates pass:
   NVMe/10 GbE, and send acknowledgement below 20 ms p99
 
 Version 1.0 is reserved for passing compatibility, durability, security, recovery,
-and performance gates. Premium features, cross-region replication, a browser
-dashboard, a Kubernetes operator, and non-Linux production servers are not
-initial release commitments.
+and performance gates. Premium features, cross-group atomic transactions,
+cross-region replication, regulatory certification, a browser dashboard, a
+Kubernetes operator, and non-Linux production servers are not initial release
+commitments.

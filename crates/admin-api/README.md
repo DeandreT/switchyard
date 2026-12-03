@@ -107,4 +107,4 @@ six actual definition fields, including both stored dead-letter policies. A
 healthy absence returns 404; corrupt state returns fixed 500, stopped backend
 503, and domain-valid values outside the selected client's representation 501.
 No error includes backend diagnostics. Details, bounds and remaining closed
-surfaces are in [the profile contract](../../docs/atom-subscription-get.md).
+surfaces are in [the profile contract](../../docs/atom-entity-administration.md#ordinary-subscription-definition-get).
