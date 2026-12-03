@@ -1143,7 +1143,7 @@ async fn management_request_pump<'a, B: Broker>(
     custody::pump_checkpoint(PumpPoint::RequestResponse).await;
     let response = custody.response.as_mut().unwrap();
     response
-        .recover_refused_deferred(request_broker.actual(), management)
+        .recover_omitted_deferred(request_broker.actual(), management)
         .await;
     debug!(correlation_id = ?response.correlation_id, %reply_to, status_code = response.status_code, "management request processed");
     custody.native = Some(native_operation(receiver.accept(delivery)));
@@ -1320,7 +1320,7 @@ async fn process_bounded_request<B: Broker>(
         reply_route,
     )
     .await;
-    response.recover_refused_deferred(broker, management).await;
+    response.recover_omitted_deferred(broker, management).await;
     response
 }
 

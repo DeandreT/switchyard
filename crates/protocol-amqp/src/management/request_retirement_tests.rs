@@ -2003,6 +2003,85 @@ async fn pending_session_renewal_keeps_a_second_request_authorized_past_the_old_
 async fn deferred_reply_route_loss_before_handoff_releases_the_exact_delivery() {
     deferred_reply_handoff(true).await;
     deferred_reply_handoff(false).await;
+    staged_request_retires_before_completion().await;
+}
+
+async fn staged_request_retires_before_completion() {
+    let actor = Actor::new(false, true);
+    let hold = actor.accept();
+    let sequence = defer_session_message(&actor, &hold);
+    let management = ConnectionManagement::new();
+    install_hold(&management, &actor, hold.clone()).await;
+    let (_route, mut responses) = management
+        .register_limited_reply_route("staged-replies".into(), Some(4_096))
+        .await;
+    let (mut wire, endpoint) = Wire::new(Role::Sender, 0, ReceiverSettleMode::First).await;
+    let LinkEndpoint::Receiver(receiver) = endpoint else {
+        panic!("an actual request-link receiver");
+    };
+    let mut message = deferred_session_request(sequence);
+    let Body::Value(Value::Map(fields)) = &mut message.body else {
+        unreachable!()
+    };
+    fields.insert(Value::String("receiver-settle-mode".into()), Value::Uint(0));
+    message.properties = Some(Properties {
+        message_id: Some(MessageId::Ulong(87)),
+        reply_to: Some("staged-replies".into()),
+        ..Default::default()
+    });
+    wire.request_message(&message).await;
+    wire.barrier().await;
+    actor.gate.arm(
+        domain::keys::message(&actor.namespace, &actor.entity, sequence),
+        true,
+    );
+    let broker = session_delivery_broker(&actor);
+    let submissions = Arc::clone(&broker.submissions);
+    let mut serving = Box::pin(serve_management_requests(
+        receiver,
+        actor.namespace.clone(),
+        actor.entity.clone(),
+        broker,
+        Arc::clone(&management),
+        None,
+    ));
+    drive_to_apply(serving.as_mut(), &actor.gate).await;
+    wire.detach().await;
+    pending_once(serving.as_mut()).await;
+    actor.gate.release_all();
+    timeout(WAIT, serving.as_mut()).await.unwrap().unwrap();
+    drop(serving);
+    wire.no_frame_yet().await;
+    wire.stop().await;
+    assert!(matches!(
+        responses.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert_eq!(
+        actor.message(sequence).unwrap().state,
+        MessageState::Deferred
+    );
+    assert_eq!(actor.session().lock.unwrap().token, hold.token);
+    let operations = submissions.lock().unwrap();
+    let [receive, abandon] = operations.as_slice() else {
+        panic!("only the receive and exact abandon can be submitted: {operations:?}");
+    };
+    assert!(matches!(
+        receive.result,
+        Some(Ok(CommandOutcome::DeferredReceived(ref deliveries))) if deliveries.len() == 1
+    ));
+    assert!(matches!(
+        &abandon.kind,
+        CommandKind::SessionDelivery(delivery)
+            if delivery.hold() == &hold
+             && matches!(delivery.operation(), CommandKind::Abandon { sequence: old, .. } if *old == sequence)
+    ));
+    assert_eq!(
+        abandon.result,
+        Some(Ok(CommandOutcome::Abandoned {
+            dead_lettered: false
+        }))
+    );
 }
 
 async fn deferred_reply_handoff(lose_route: bool) {

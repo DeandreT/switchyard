@@ -21,12 +21,15 @@ pub(crate) struct ManagementResponse {
 }
 
 impl ManagementResponse {
-    pub(super) async fn recover_refused_deferred(
+    pub(super) async fn recover_omitted_deferred(
         &mut self,
         broker: &impl crate::Broker,
         management: &super::ConnectionManagement,
     ) {
-        if self.status_code != 200
+        if self
+            .unpublished_deferred
+            .as_ref()
+            .is_some_and(|recovery| recovery.recover_before_reply)
             && let Some(unpublished) = self.unpublished_deferred.take()
         {
             unpublished.abandon(broker, management).await;

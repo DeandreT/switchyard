@@ -219,6 +219,7 @@ pub(super) async fn receive_by_sequence_number<B: Broker>(
             binding,
             session,
             registered,
+            recover_before_reply: false,
         });
     }
     response
@@ -233,6 +234,8 @@ pub(super) struct UnpublishedDeferred {
         LockToken,
         Option<RequestResponseDeliveryRegistration>,
     )>,
+    /// A separate confirmed subset may still have a response to publish.
+    pub(super) recover_before_reply: bool,
 }
 
 impl UnpublishedDeferred {
@@ -269,6 +272,7 @@ fn unpublished_session_deliveries(
         binding,
         session,
         registered,
+        recover_before_reply: true,
     })
 }
 
@@ -312,7 +316,22 @@ async fn delete_staged<B: Broker>(
 ) -> Option<ManagementResponse> {
     let mut deleted = Vec::with_capacity(deliveries.len());
     let mut failure = None;
-    for (delivery, lock) in deliveries.into_iter().zip(locks) {
+    let mut omitted = Vec::new();
+    let with_omitted = |mut response: ManagementResponse, omitted: Vec<_>| {
+        if let Some(session) = session
+            && !omitted.is_empty()
+        {
+            response.unpublished_deferred = Some(UnpublishedDeferred {
+                binding: binding.clone(),
+                session: session.clone(),
+                registered: omitted,
+                recover_before_reply: true,
+            });
+        }
+        response
+    };
+    let mut pending = deliveries.into_iter().zip(locks);
+    while let Some((delivery, lock)) = pending.next() {
         let Some(lock) = lock else {
             failure.get_or_insert_with(|| {
                 ManagementResponse::internal(
@@ -354,9 +373,17 @@ async fn delete_staged<B: Broker>(
                 {
                     response.body = map_body(MESSAGES, Value::List(entries));
                 }
-                return Some(response);
+                // The ambiguous original may have completed; only the
+                // untouched tail (and earlier definite refusals) can unwind.
+                omitted.extend(
+                    pending.filter_map(|(delivery, lock)| {
+                        Some((delivery.sequence, lock?.token, None))
+                    }),
+                );
+                return Some(with_omitted(response, omitted));
             }
             Err(rejection) => {
+                omitted.push((delivery.sequence, lock.token, None));
                 failure.get_or_insert_with(|| {
                     ManagementResponse::from_rejection(
                         message_id.clone(),
@@ -369,9 +396,9 @@ async fn delete_staged<B: Broker>(
     }
     let failure = failure?;
     if deleted.is_empty() {
-        return Some(failure);
+        return Some(with_omitted(failure, omitted));
     }
-    Some(match encode_deliveries(&deleted) {
+    let response = match encode_deliveries(&deleted) {
         Ok(entries) => ManagementResponse::accepted(
             message_id,
             tracking_id,
@@ -382,7 +409,8 @@ async fn delete_staged<B: Broker>(
             tracking_id,
             format!("a deferred message could not be encoded: {error}"),
         ),
-    })
+    };
+    Some(with_omitted(response, omitted))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -771,7 +799,11 @@ mod tests {
                 {
                     return Err(rejection);
                 }
-                let outcome = match &kind {
+                let operation = match &kind {
+                    CommandKind::SessionDelivery(delivery) => delivery.operation(),
+                    kind => kind,
+                };
+                let outcome = match operation {
                     CommandKind::ReceiveDeferred { .. } => {
                         CommandOutcome::DeferredReceived(staged_deliveries)
                     }
@@ -1207,6 +1239,54 @@ mod tests {
         assert_eq!(*mode, ReceiveMode::PeekLock);
         assert_eq!(*first, SequenceNumber::new(7));
         assert_eq!(*ambiguous, SequenceNumber::new(8));
+
+        let broker = RecordingBroker {
+            unknown_completion: Some(SequenceNumber::new(8)),
+            ..RecordingBroker::default()
+        };
+        let mut staged: Vec<_> = (7..=9).map(|n| locked_delivery(n, n, 1_000)).collect();
+        let locks = staged
+            .iter_mut()
+            .map(|delivery| delivery.lock.take())
+            .collect();
+        let session = SessionHold::new(domain::SessionId::new("cart").unwrap(), LockToken::new(1));
+        let mut result = delete_staged(
+            MessageId::Ulong(2),
+            None,
+            &fixture_binding(&EntityPath::new("orders").unwrap()),
+            &broker,
+            staged,
+            locks,
+            Some(&session),
+        )
+        .await
+        .unwrap();
+        result.recover_omitted_deferred(&broker, &management).await;
+        assert_eq!(result.status_code, 500);
+        assert_eq!(result.body, response.body);
+        let commands = broker.commands();
+        let [
+            CommandKind::SessionDelivery(first),
+            CommandKind::SessionDelivery(ambiguous),
+            CommandKind::SessionDelivery(recovered),
+        ] = commands.as_slice()
+        else {
+            panic!("only the known, ambiguous, and definitely omitted items: {commands:?}");
+        };
+        assert!(
+            [first, ambiguous, recovered]
+                .iter()
+                .all(|delivery| delivery.hold() == &session)
+        );
+        assert!(
+            matches!(first.operation(), CommandKind::Complete { sequence, .. } if *sequence == SequenceNumber::new(7))
+        );
+        assert!(
+            matches!(ambiguous.operation(), CommandKind::Complete { sequence, .. } if *sequence == SequenceNumber::new(8))
+        );
+        assert!(
+            matches!(recovered.operation(), CommandKind::Abandon { sequence, .. } if *sequence == SequenceNumber::new(9))
+        );
     }
 
     #[tokio::test]
