@@ -226,32 +226,10 @@ impl ProtectedApplication {
     }
 
     fn original(&self, bytes: &[u8]) -> Result<DurableProposal, ApplicationError> {
-        let original = DurableProposal::decode(bytes)?;
+        let original = supported_original(bytes)?;
         self.index.check_original(&original)?;
-        let command = original.command();
-        let supported = match &command.kind {
-            CommandKind::CreateQueue { config } => !config.capacity.is_finite(),
-            CommandKind::Send {
-                envelope,
-                scheduled_enqueue_at,
-                ..
-            } => envelope.is_none() && scheduled_enqueue_at.is_none(),
-            _ => false,
-        };
-        if !supported {
-            return Err(FixtureError::Unsupported.into());
-        }
         if let DurableProposalAuthority::Bound(binding) = original.authority() {
-            if binding.kind() != EntityBindingKind::Queue
-                || binding.owner() != &command.entity
-                || binding.generation() != 1
-            {
-                return Err(FixtureError::Unsupported.into());
-            }
             self.index.verify_local_binding(binding)?;
-        }
-        if original.encode()?.as_slice() != bytes {
-            return Err(ApplicationError::Corrupt("noncanonical original"));
         }
         Ok(original)
     }
@@ -391,6 +369,35 @@ impl ProtectedApplication {
         self.require_usable()?;
         Ok(self.index.local_ready_sequences(session)?)
     }
+}
+
+pub(crate) fn supported_original(bytes: &[u8]) -> Result<DurableProposal, ApplicationError> {
+    let original = DurableProposal::decode(bytes)?;
+    let command = original.command();
+    let supported = match &command.kind {
+        CommandKind::CreateQueue { config } => !config.capacity.is_finite(),
+        CommandKind::Send {
+            envelope,
+            scheduled_enqueue_at,
+            ..
+        } => envelope.is_none() && scheduled_enqueue_at.is_none(),
+        _ => false,
+    };
+    if !supported {
+        return Err(FixtureError::Unsupported.into());
+    }
+    if let DurableProposalAuthority::Bound(binding) = original.authority() {
+        if binding.kind() != EntityBindingKind::Queue
+            || binding.owner() != &command.entity
+            || binding.generation() != 1
+        {
+            return Err(FixtureError::Unsupported.into());
+        }
+    }
+    if original.encode()?.as_slice() != bytes {
+        return Err(ApplicationError::Corrupt("noncanonical original"));
+    }
+    Ok(original)
 }
 
 fn scope_id(identity: &ConsensusIdentity, local: u64) -> Result<[u8; 32], ApplicationError> {

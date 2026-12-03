@@ -4,7 +4,7 @@ use std::{
 };
 
 use storage::{
-    Key, Mutation, StateStore, StorageError, StoreSnapshot, Value, WriteBatch,
+    ConsensusBackend, Key, Mutation, StateStore, StorageError, StoreSnapshot, Value, WriteBatch,
     encryption::{Entity, EntityKind, Error, FixtureStore, Record, Scope},
 };
 
@@ -433,5 +433,67 @@ impl StateStore for IndexStore {
 
     fn snapshot(&self) -> Result<StoreSnapshot, StorageError> {
         Err(storage_error(Error::Address))
+    }
+}
+
+/// The retained fixture's physical adapter. Higher-level owners separate F2,
+/// journal, and indexed writes; the index authority still seals every value
+/// and constrains every key to the fixed queue and log families.
+pub(super) struct RaftBackend(pub IndexStore);
+
+impl ConsensusBackend for RaftBackend {
+    fn get(&self, key: &[u8]) -> Result<Option<Value>, StorageError> {
+        if key.first() == Some(&CHECK[0]) {
+            return Ok(None);
+        }
+        self.0.get(key)
+    }
+
+    fn scan_from(
+        &self,
+        prefix: &[u8],
+        start: &[u8],
+        limit: usize,
+    ) -> Result<Vec<(Key, Value)>, StorageError> {
+        if limit == 0 || prefix.first() == Some(&CHECK[0]) {
+            return Ok(Vec::new());
+        }
+        if !prefix.is_empty() && Family::from_key(prefix).is_none() {
+            return self.0.scan_from(prefix, start, limit);
+        }
+        // HMAC token order is not logical key order. The bounded image and
+        // token-family scans must sort before applying the logical cursor.
+        let physical_prefix = prefix.first().map_or(&[][..], std::slice::from_ref);
+        self.0
+            .with_store(|store| {
+                let mut rows = Vec::new();
+                for physical in store.scan_keys(physical_prefix, 4096)? {
+                    if physical == CHECK {
+                        continue;
+                    }
+                    let (key, value) = self
+                        .0
+                        .authority
+                        .checked_row(store, &physical)?
+                        .ok_or(Error::Corrupt)?;
+                    if key.starts_with(prefix) && key.as_slice() >= start {
+                        self.0.authority.validate_companion(store, &key, &value)?;
+                        rows.push((key, value));
+                    }
+                }
+                rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                rows.truncate(limit);
+                Ok(rows)
+            })
+            .map_err(storage_error)
+    }
+
+    fn apply(&mut self, batch: WriteBatch) -> Result<(), StorageError> {
+        if batch.mutations().iter().any(|mutation| match mutation {
+            Mutation::Put { key, .. } | Mutation::Delete { key } => key.first() == Some(&CHECK[0]),
+        }) {
+            return Err(storage_error(Error::Address));
+        }
+        self.0.apply(batch)
     }
 }

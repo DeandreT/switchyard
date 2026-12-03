@@ -16,7 +16,7 @@ const VERSION: u8 = 1;
 
 /// Ephemeral authentication material supplied separately to both ends of one
 /// isolated pair. It is independent of wrapping and index secrets.
-pub struct LinkKey(hmac::Key);
+pub struct LinkKey(pub(crate) hmac::Key);
 
 impl LinkKey {
     pub fn generate() -> Result<Self, PeerError> {
@@ -29,6 +29,25 @@ impl LinkKey {
 /// Row = local voter, column = remote voter, both in configured voter order.
 pub type LinkKeys<'a> = [[Option<&'a LinkKey>; VOTERS]; VOTERS];
 const PAIRS: [(usize, usize); 3] = [(0, 1), (0, 2), (1, 2)];
+
+pub(crate) fn require_independent_keys(keys: LinkKeys<'_>) -> Result<(), PeerError> {
+    // Private generated key handles can be shared within one pair only.
+    for (i, &(left, right)) in PAIRS.iter().enumerate() {
+        let endpoints = [keys[left][right], keys[right][left]];
+        for &(other_left, other_right) in &PAIRS[..i] {
+            let other = [keys[other_left][other_right], keys[other_right][other_left]];
+            if endpoints.into_iter().flatten().any(|key| {
+                other
+                    .into_iter()
+                    .flatten()
+                    .any(|other| std::ptr::eq(key, other))
+            }) {
+                return Err(PeerError::Authentication);
+            }
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Error)]
 pub enum PeerError {
@@ -45,11 +64,11 @@ pub enum PeerError {
 }
 
 #[derive(Clone, Copy)]
-struct Claim {
-    group: [u8; 32],
-    voter: u64,
-    profile: u32,
-    epoch: [u8; 32],
+pub(crate) struct Claim {
+    pub group: [u8; 32],
+    pub voter: u64,
+    pub profile: u32,
+    pub epoch: [u8; 32],
 }
 
 impl Claim {
@@ -63,11 +82,19 @@ impl Claim {
         })
     }
 
-    fn append(self, bytes: &mut Vec<u8>) {
+    pub(crate) fn append(self, bytes: &mut Vec<u8>) {
         bytes.extend_from_slice(&self.group);
         bytes.extend_from_slice(&self.voter.to_be_bytes());
         bytes.extend_from_slice(&self.profile.to_be_bytes());
         bytes.extend_from_slice(&self.epoch);
+    }
+
+    pub(crate) fn compatible(self, other: Self) -> bool {
+        self.voter != other.voter
+            && self.group == other.group
+            && self.profile == APPLICATION_PROFILE
+            && other.profile == APPLICATION_PROFILE
+            && self.epoch == other.epoch
     }
 }
 
@@ -94,12 +121,7 @@ fn valid_hello(
 ) -> Result<(), PeerError> {
     let bytes = transcript(from, to, source, destination);
     hmac::verify(&receiver.0, &bytes, tag.as_ref()).map_err(|_| PeerError::Authentication)?;
-    if from.voter == to.voter
-        || from.group != to.group
-        || from.profile != APPLICATION_PROFILE
-        || to.profile != APPLICATION_PROFILE
-        || from.epoch != to.epoch
-    {
+    if !from.compatible(to) {
         return Err(PeerError::Incompatible);
     }
     Ok(())
@@ -163,22 +185,7 @@ impl<'a, 'keys> ProtectedPeers<'a, 'keys> {
                 return Err(PeerError::Incompatible);
             }
         }
-        // Fixture keys cannot be imported or cloned. Pointer identity is
-        // sufficient to reject accidental reuse of one generated handle.
-        for (i, &(left, right)) in PAIRS.iter().enumerate() {
-            let endpoints = [keys[left][right], keys[right][left]];
-            for &(other_left, other_right) in &PAIRS[..i] {
-                let other = [keys[other_left][other_right], keys[other_right][other_left]];
-                if endpoints.into_iter().flatten().any(|key| {
-                    other
-                        .into_iter()
-                        .flatten()
-                        .any(|other| std::ptr::eq(key, other))
-                }) {
-                    return Err(PeerError::Authentication);
-                }
-            }
-        }
+        require_independent_keys(keys)?;
         // Each end proves knowledge of its injected pairwise connection key
         // over both independently obtained challenges and both exact claims.
         for source in 0..VOTERS {

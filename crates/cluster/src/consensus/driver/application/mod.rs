@@ -3,6 +3,8 @@
 mod composition;
 mod original;
 mod projection;
+#[cfg(any(test, feature = "protected-peer-fixture"))]
+pub mod protected;
 #[cfg(test)]
 mod tests;
 mod validation;
@@ -54,6 +56,9 @@ pub enum ApplicationError {
     Indexed(#[from] domain::IndexedApplyError),
     #[error(transparent)]
     Proposal(#[from] domain::DurableProposalError),
+    #[cfg(any(test, feature = "protected-peer-fixture"))]
+    #[error(transparent)]
+    Protected(#[from] domain::index_encoding::FixtureError),
 }
 #[derive(Debug)]
 pub struct ApplicationResult {

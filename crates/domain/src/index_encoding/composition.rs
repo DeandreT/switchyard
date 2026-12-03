@@ -123,6 +123,12 @@ impl LocalApplicationIndex {
 }
 
 impl ProtectedIndexFixture {
+    /// Transfer the attached fixture to the retained application owner.
+    /// The private epoch confirmation is outside its logical image.
+    pub fn into_raft_backend(self) -> impl storage::ConsensusBackend {
+        super::store::RaftBackend(self.view)
+    }
+
     /// Compatibility tag derived from the exact verified index secret and
     /// epoch, scoped to this fixed group and queue. No index key bytes escape.
     pub fn local_peer_profile(&self, group: &[u8; 32]) -> Result<(u32, [u8; 32]), FixtureError> {

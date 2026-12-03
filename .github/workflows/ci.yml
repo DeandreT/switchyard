@@ -41,6 +41,8 @@ jobs:
           cargo test --workspace --locked -- --skip malformed_and_oversized_content_refuses_and_leaves_the_store_unchanged
       - name: Fixed-group forwarded reply loss
         run: cargo test --locked -p cluster --test consensus_forwarding_process --features consensus-driver-testkit
+      - name: Protected retained Raft feature
+        run: cargo check --locked -p cluster --features protected-peer-fixture
       - name: Build
         run: cargo build --workspace --locked
       - name: Explicit standalone queue capacity

@@ -1,9 +1,11 @@
 //! Bounded opt-in one-way TCP delivery of the pinned core's protobuf messages.
-//! Protocol identity checks are NOT authentication. No elections, peer durable
+//! Ordinary protocol identity checks are NOT authentication. No elections, peer durable
 //! acknowledgement, retry, quorum, application projection or runtime activation.
 
 mod budget;
 mod frame;
+#[cfg(any(test, feature = "protected-peer-fixture"))]
+pub(crate) mod protected;
 mod tcp;
 
 pub use budget::{TransportStatus, Usage};
@@ -84,6 +86,9 @@ pub enum TransportError {
     Limit(&'static str),
     #[error("invalid peer protocol identity")]
     Identity,
+    #[cfg(any(test, feature = "protected-peer-fixture"))]
+    #[error("protected peer authentication or compatibility failed")]
+    ProtectedPeer,
     #[error("unsupported peer frame/version/message")]
     Unsupported,
     #[error("malformed peer frame: {0}")]
