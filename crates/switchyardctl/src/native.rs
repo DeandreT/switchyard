@@ -3,6 +3,7 @@
 use std::{
     collections::HashSet,
     fs::File,
+    future::Future,
     io::{Read, Write},
     path::{Path, PathBuf},
     time::Duration,
@@ -19,12 +20,12 @@ use sha2::{Digest, Sha256};
 use tonic::{
     Request,
     metadata::{Ascii, MetadataValue},
-    transport::{Certificate, ClientTlsConfig, Endpoint},
+    transport::{Certificate, Channel, ClientTlsConfig, Endpoint},
 };
 
 const MAX_TOKEN: usize = 16 * 1024;
 const MAX_CA: usize = 1024 * 1024;
-const MAX_CURSOR: usize = 64 * 1024;
+pub(crate) const MAX_CURSOR: usize = 64 * 1024;
 const MAX_RESPONSE: usize = 1024 * 1024;
 
 #[derive(Debug, Default, Args)]
@@ -170,13 +171,13 @@ pub struct DeleteAuthority {
 #[derive(Debug, Args)]
 pub struct Paging {
     #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=100))]
-    page_size: u32,
+    pub(crate) page_size: u32,
     /// Maximum RPC pages, including empty continuing pages; exhaustion fails.
     #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=10000))]
-    max_pages: u32,
+    pub(crate) max_pages: u32,
     /// Optional base64-encoded opaque native continuation bytes.
     #[arg(long)]
-    continuation: Option<String>,
+    pub(crate) continuation: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -291,7 +292,7 @@ impl SubscriptionCommands {
     }
 }
 
-fn read_bounded(path: &Path, limit: usize, label: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn read_bounded(path: &Path, limit: usize, label: &str) -> Result<Vec<u8>, String> {
     // Nonblocking open prevents a substituted FIFO from hanging before the
     // regular-file check. No device/pipe input or unbounded read is supported.
     #[cfg(unix)]
@@ -346,7 +347,7 @@ fn authorization(bytes: &[u8]) -> Result<MetadataValue<Ascii>, String> {
     Ok(value)
 }
 
-fn request<T>(body: T, authorization: &MetadataValue<Ascii>) -> Request<T> {
+pub(crate) fn request<T>(body: T, authorization: &MetadataValue<Ascii>) -> Request<T> {
     let mut request = Request::new(body);
     request
         .metadata_mut()
@@ -384,12 +385,12 @@ fn entity_json(entity: wire::Entity) -> Value {
 
 /// A complete JSON result is buffered within this byte cap; stdout is untouched
 /// on any RPC, cursor, deadline or budget failure.
-struct Output {
+pub(crate) struct Output {
     bytes: Vec<u8>,
     limit: usize,
 }
 impl Output {
-    fn append(&mut self, bytes: &[u8]) -> Result<(), String> {
+    pub(crate) fn append(&mut self, bytes: &[u8]) -> Result<(), String> {
         if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
             return Err("output byte budget exhausted; no complete result emitted".into());
         }
@@ -411,6 +412,214 @@ impl Output {
 }
 
 pub fn run(connection: Connection, operation: Operation) -> Result<(), String> {
+    run_authenticated(
+        connection,
+        "command deadline exceeded; a submitted mutation may have completed",
+        |channel, namespace, authorization, mut output| async move {
+            let mut client =
+                EntityServiceClient::new(channel).max_decoding_message_size(MAX_RESPONSE);
+            match operation {
+                Operation::Create(kind, address, options) => {
+                    let body = wire::CreateEntityRequest {
+                        namespace,
+                        path: address.path,
+                        kind: kind.wire() as i32,
+                        subscription_topic: address.topic,
+                        subscription_name: address.name,
+                        default_ttl_millis: options.default_ttl_millis,
+                        lock_duration_millis: options.lock_duration_millis,
+                        max_delivery_count: options.max_delivery_count,
+                        max_message_bytes: options.max_message_bytes,
+                        requires_session: options.requires_session,
+                        requires_duplicate_detection: options.requires_duplicate_detection,
+                        duplicate_detection_history_millis: options
+                            .duplicate_detection_history_millis
+                            .unwrap_or(0),
+                        ..Default::default()
+                    };
+                    output.entity(
+                        client
+                            .create_entity(request(body, &authorization))
+                            .await
+                            .map_err(rpc_error)?
+                            .into_inner(),
+                    )?;
+                }
+                Operation::Get(kind, address) => {
+                    let body = wire::GetEntityRequest {
+                        namespace,
+                        path: address.path,
+                        subscription_topic: address.topic,
+                        subscription_name: address.name,
+                    };
+                    let entity = client
+                        .get_entity(request(body, &authorization))
+                        .await
+                        .map_err(rpc_error)?
+                        .into_inner();
+                    if entity.kind != kind.wire() as i32 {
+                        return Err("entity exists with a different kind than requested".into());
+                    }
+                    output.entity(entity)?;
+                }
+                Operation::Update(kind, address, options) => {
+                    use wire::update_entity_request::DefaultTtl;
+                    let default_ttl = if options.unlimited_default_ttl {
+                        Some(DefaultTtl::UnlimitedDefaultTtl(true))
+                    } else {
+                        options.default_ttl_millis.map(DefaultTtl::DefaultTtlMillis)
+                    };
+                    let body = wire::UpdateEntityRequest {
+                        namespace,
+                        path: address.path,
+                        kind: kind.wire() as i32,
+                        subscription_topic: address.topic,
+                        subscription_name: address.name,
+                        default_ttl,
+                        lock_duration_millis: options.lock_duration_millis,
+                        max_delivery_count: options.max_delivery_count,
+                        max_message_bytes: options.max_message_bytes,
+                        requires_session: options.requires_session,
+                        requires_duplicate_detection: options.requires_duplicate_detection,
+                        duplicate_detection_history_millis: options
+                            .duplicate_detection_history_millis,
+                        ..Default::default()
+                    };
+                    output.operation(
+                        client
+                            .update_entity(request(body, &authorization))
+                            .await
+                            .map_err(rpc_error)?
+                            .into_inner(),
+                    )?;
+                }
+                Operation::Generation(kind, address) => {
+                    let body = wire::GetEntityGenerationRequest {
+                        namespace,
+                        path: address.path,
+                        kind: kind.wire() as i32,
+                        subscription_topic: address.topic,
+                        subscription_name: address.name,
+                    };
+                    let result = client
+                        .get_entity_generation(request(body, &authorization))
+                        .await
+                        .map_err(rpc_error)?
+                        .into_inner();
+                    if result.generation == 0
+                        || result.listener_epoch.len() != LIFECYCLE_EPOCH_BYTES
+                    {
+                        return Err("invalid server generation response".into());
+                    }
+                    output.append(
+                        &serde_json::to_vec(&json!({
+                            "generation": result.generation,
+                            "listener_epoch": STANDARD.encode(result.listener_epoch),
+                        }))
+                        .map_err(|_| "cannot encode entity generation".to_owned())?,
+                    )?;
+                }
+                Operation::Delete(kind, address, authority) => {
+                    let mut epoch = [0; LIFECYCLE_EPOCH_BYTES + 2];
+                    let decoded = STANDARD
+                        .decode_slice(&authority.listener_epoch, &mut epoch)
+                        .map_err(|_| "invalid base64 listener epoch")?;
+                    if decoded != LIFECYCLE_EPOCH_BYTES {
+                        return Err("invalid listener epoch length".into());
+                    }
+                    let body = wire::DeleteEntityRequest {
+                        namespace,
+                        path: address.path,
+                        kind: kind.wire() as i32,
+                        subscription_topic: address.topic,
+                        subscription_name: address.name,
+                        expected_generation: Some(authority.expected_generation),
+                        listener_epoch: epoch[..decoded].to_vec(),
+                    };
+                    output.operation(
+                        client
+                            .delete_entity(request(body, &authorization))
+                            .await
+                            .map_err(rpc_error)?
+                            .into_inner(),
+                    )?;
+                }
+                Operation::List(kind, paging) => {
+                    let mut continuation = match paging.continuation {
+                        Some(encoded) if encoded.len() <= MAX_CURSOR * 4 / 3 + 4 => Some(
+                            STANDARD
+                                .decode(encoded)
+                                .map_err(|_| "invalid base64 continuation")?,
+                        ),
+                        Some(_) => return Err("continuation exceeds byte limit".into()),
+                        None => None,
+                    };
+                    let mut seen = HashSet::new();
+                    if let Some(cursor) = &continuation {
+                        check_cursor(cursor)?;
+                        seen.insert(Sha256::digest(cursor));
+                    }
+                    let mut first = true;
+                    output.append(b"{\"entities\":[")?;
+                    for page_index in 0..paging.max_pages {
+                        let body = wire::ListEntitiesRequest {
+                            namespace: namespace.clone(),
+                            page_size: paging.page_size,
+                            selection: kind.selection() as i32,
+                            continuation,
+                            ..Default::default()
+                        };
+                        let page = client
+                            .list_entities(request(body, &authorization))
+                            .await
+                            .map_err(rpc_error)?
+                            .into_inner();
+                        reject_textual_continuation(&page)?;
+                        if page.entities.len() > paging.page_size as usize {
+                            return Err("server exceeded requested page size".into());
+                        }
+                        for entity in page.entities {
+                            if !first {
+                                output.append(b",")?;
+                            }
+                            first = false;
+                            output.entity(entity)?;
+                        }
+                        continuation = page.continuation;
+                        match &continuation {
+                            None => break,
+                            Some(cursor) => {
+                                check_cursor(cursor)?;
+                                if !seen.insert(Sha256::digest(cursor)) {
+                                    return Err(
+                                        "continuation cycle detected; no complete result emitted"
+                                            .into(),
+                                    );
+                                }
+                                if page_index + 1 == paging.max_pages {
+                                    return Err(
+                                        "page budget exhausted; no complete result emitted".into(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    output.append(b"],\"continuation\":null}")?;
+                }
+            }
+            Ok(output)
+        },
+    )
+}
+
+pub(crate) fn run_authenticated<F>(
+    connection: Connection,
+    deadline_message: &'static str,
+    operation: impl FnOnce(Channel, String, MetadataValue<Ascii>, Output) -> F,
+) -> Result<(), String>
+where
+    F: Future<Output = Result<Output, String>>,
+{
     let endpoint = connection
         .endpoint
         .ok_or("--endpoint is required for native commands")?;
@@ -452,107 +661,11 @@ pub fn run(connection: Connection, operation: Operation) -> Result<(), String> {
                 .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(certificate)))
                 .map_err(|_| "cannot configure TLS trust; check CA file")?
                 .connect().await.map_err(|_| "TLS connection failed; check endpoint, trusted CA and certificate hostname")?;
-            let mut client = EntityServiceClient::new(channel).max_decoding_message_size(MAX_RESPONSE);
-            let mut output = Output { bytes: Vec::new(), limit: connection.max_output_bytes as usize };
-            match operation {
-                Operation::Create(kind, address, options) => {
-                    let body = wire::CreateEntityRequest {
-                        namespace, path: address.path, kind: kind.wire() as i32,
-                        subscription_topic: address.topic, subscription_name: address.name,
-                        default_ttl_millis: options.default_ttl_millis, lock_duration_millis: options.lock_duration_millis,
-                        max_delivery_count: options.max_delivery_count, max_message_bytes: options.max_message_bytes,
-                        requires_session: options.requires_session, requires_duplicate_detection: options.requires_duplicate_detection,
-                        duplicate_detection_history_millis: options.duplicate_detection_history_millis.unwrap_or(0), ..Default::default()
-                    };
-                    output.entity(client.create_entity(request(body, &authorization)).await.map_err(rpc_error)?.into_inner())?;
-                }
-                Operation::Get(kind, address) => {
-                    let body = wire::GetEntityRequest { namespace, path: address.path, subscription_topic: address.topic, subscription_name: address.name };
-                    let entity = client.get_entity(request(body, &authorization)).await.map_err(rpc_error)?.into_inner();
-                    if entity.kind != kind.wire() as i32 { return Err("entity exists with a different kind than requested".into()); }
-                    output.entity(entity)?;
-                }
-                Operation::Update(kind, address, options) => {
-                    use wire::update_entity_request::DefaultTtl;
-                    let default_ttl = if options.unlimited_default_ttl {
-                        Some(DefaultTtl::UnlimitedDefaultTtl(true))
-                    } else {
-                        options.default_ttl_millis.map(DefaultTtl::DefaultTtlMillis)
-                    };
-                    let body = wire::UpdateEntityRequest {
-                        namespace, path: address.path, kind: kind.wire() as i32,
-                        subscription_topic: address.topic, subscription_name: address.name,
-                        default_ttl, lock_duration_millis: options.lock_duration_millis,
-                        max_delivery_count: options.max_delivery_count, max_message_bytes: options.max_message_bytes,
-                        requires_session: options.requires_session, requires_duplicate_detection: options.requires_duplicate_detection,
-                        duplicate_detection_history_millis: options.duplicate_detection_history_millis,
-                        ..Default::default()
-                    };
-                    output.operation(client.update_entity(request(body, &authorization)).await.map_err(rpc_error)?.into_inner())?;
-                }
-                Operation::Generation(kind, address) => {
-                    let body = wire::GetEntityGenerationRequest {
-                        namespace, path: address.path, kind: kind.wire() as i32,
-                        subscription_topic: address.topic, subscription_name: address.name,
-                    };
-                    let result = client.get_entity_generation(request(body, &authorization)).await.map_err(rpc_error)?.into_inner();
-                    if result.generation == 0 || result.listener_epoch.len() != LIFECYCLE_EPOCH_BYTES {
-                        return Err("invalid server generation response".into());
-                    }
-                    output.append(&serde_json::to_vec(&json!({
-                        "generation": result.generation,
-                        "listener_epoch": STANDARD.encode(result.listener_epoch),
-                    }))
-                        .map_err(|_| "cannot encode entity generation".to_owned())?)?;
-                }
-                Operation::Delete(kind, address, authority) => {
-                    let mut epoch = [0; LIFECYCLE_EPOCH_BYTES + 2];
-                    let decoded = STANDARD.decode_slice(&authority.listener_epoch, &mut epoch)
-                        .map_err(|_| "invalid base64 listener epoch")?;
-                    if decoded != LIFECYCLE_EPOCH_BYTES {
-                        return Err("invalid listener epoch length".into());
-                    }
-                    let body = wire::DeleteEntityRequest {
-                        namespace, path: address.path, kind: kind.wire() as i32,
-                        subscription_topic: address.topic, subscription_name: address.name,
-                        expected_generation: Some(authority.expected_generation),
-                        listener_epoch: epoch[..decoded].to_vec(),
-                    };
-                    output.operation(client.delete_entity(request(body, &authorization)).await.map_err(rpc_error)?.into_inner())?;
-                }
-                Operation::List(kind, paging) => {
-                    let mut continuation = match paging.continuation {
-                        Some(encoded) if encoded.len() <= MAX_CURSOR * 4 / 3 + 4 => Some(STANDARD.decode(encoded).map_err(|_| "invalid base64 continuation")?),
-                        Some(_) => return Err("continuation exceeds byte limit".into()), None => None,
-                    };
-                    let mut seen = HashSet::new();
-                    if let Some(cursor) = &continuation { check_cursor(cursor)?; seen.insert(Sha256::digest(cursor)); }
-                    let mut first = true;
-                    output.append(b"{\"entities\":[")?;
-                    for page_index in 0..paging.max_pages {
-                        let body = wire::ListEntitiesRequest { namespace: namespace.clone(), page_size: paging.page_size, selection: kind.selection() as i32, continuation, ..Default::default() };
-                        let page = client.list_entities(request(body, &authorization)).await.map_err(rpc_error)?.into_inner();
-                        reject_textual_continuation(&page)?;
-                        if page.entities.len() > paging.page_size as usize { return Err("server exceeded requested page size".into()); }
-                        for entity in page.entities {
-                            if !first { output.append(b",")?; } first = false; output.entity(entity)?;
-                        }
-                        continuation = page.continuation;
-                        match &continuation {
-                            None => break,
-                            Some(cursor) => {
-                                check_cursor(cursor)?;
-                                if !seen.insert(Sha256::digest(cursor)) { return Err("continuation cycle detected; no complete result emitted".into()); }
-                                if page_index + 1 == paging.max_pages { return Err("page budget exhausted; no complete result emitted".into()); }
-                            }
-                        }
-                    }
-                    output.append(b"],\"continuation\":null}")?;
-                }
-            }
+            let output = Output { bytes: Vec::new(), limit: connection.max_output_bytes as usize };
+            let mut output = operation(channel, namespace, authorization, output).await?;
             output.append(b"\n")?;
             Ok::<_, String>(output.bytes)
-        }).await.map_err(|_| "command deadline exceeded; a submitted mutation may have completed".to_owned())?
+        }).await.map_err(|_| deadline_message.to_owned())?
     });
     // Tokio's DNS resolver can be a blocking OS call. After the operation's
     // deadline, runtime Drop must not wait indefinitely for that worker. This
@@ -565,7 +678,7 @@ pub fn run(connection: Connection, operation: Operation) -> Result<(), String> {
         .map_err(|_| "cannot write output".to_owned())
 }
 
-fn check_cursor(cursor: &[u8]) -> Result<(), String> {
+pub(crate) fn check_cursor(cursor: &[u8]) -> Result<(), String> {
     if cursor.len() > MAX_CURSOR {
         return Err("server continuation exceeds byte limit".into());
     }

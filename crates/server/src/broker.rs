@@ -30,6 +30,7 @@ use admin_api::{
         subscription::SubscriptionWrite,
         topic::{FiniteTopicWrite, TopicWrite},
     },
+    native_rules,
 };
 use cluster::consensus::driver::primary::{PrimaryError, PrimaryRouter};
 use domain::{
@@ -53,6 +54,7 @@ use owner_adapter::{LocalAdapter, OwnerAdapter};
 pub(crate) mod capacity_test_adapter;
 mod finite_topic;
 mod replicated_adapter;
+mod subscription_rules;
 use replicated_adapter::ReplicatedAdapter;
 
 /// Commands that may be waiting ahead of a caller's own.
@@ -101,6 +103,11 @@ enum Request {
         subscription: SubscriptionName,
         mutation: RuleMutation,
         reply: flume::Sender<Result<Vec<u8>, Refusal>>,
+    },
+    NativeSubscriptionRules {
+        scope: native_rules::Scope,
+        operation: native_rules::Operation,
+        reply: flume::Sender<Result<native_rules::Reply, native_rules::Error>>,
     },
     AdminGet {
         namespace: NamespaceName,
@@ -800,6 +807,14 @@ impl Broker {
                                 &subscription,
                                 mutation,
                             ));
+                        }
+                        Request::NativeSubscriptionRules {
+                            scope,
+                            operation,
+                            reply,
+                        } => {
+                            let _ =
+                                reply.send(proposer.native_subscription_rules(scope, operation));
                         }
                         Request::AdminGet {
                             namespace,

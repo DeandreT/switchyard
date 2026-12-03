@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod native;
+mod native_rules;
 
 use std::{path::PathBuf, process::ExitCode};
 
@@ -26,6 +27,8 @@ enum Command {
     Topic(native::EntityCommands),
     /// Native TLS named subscription administration.
     Subscription(native::SubscriptionCommands),
+    /// Native TLS subscription rule Create/Get/List/Delete.
+    Rule(native_rules::Commands),
     /// Print the native API package and implementation status.
     Compatibility,
     /// Offline maintenance of a durable store directory.
@@ -51,7 +54,7 @@ fn main() -> ExitCode {
     match arguments.command {
         Command::Compatibility => {
             println!(
-                "{PROTOBUF_PACKAGE}: HTTPS Create/Get/List queues, topics and explicit subscriptions; opted-in ordinary local Update and generation-bound Delete; namespace-root Manage JWT required (not AMQP CBS); offline store upgrade 2 to 3"
+                "{PROTOBUF_PACKAGE}: HTTPS Create/Get/List queues, topics and explicit subscriptions; opted-in ordinary local entity Update and generation-bound Delete; Create/Get/List/Delete subscription rules on the ordinary local owner; namespace-root Manage JWT required (not AMQP CBS); offline store upgrade 2 to 3"
             );
         }
         Command::Store {
@@ -70,6 +73,12 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
+        Command::Rule(command) => {
+            if let Err(error) = command.run(arguments.connection) {
+                eprintln!("switchyardctl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
         remote => {
             let operation = match remote {
                 Command::Queue(command) => command.operation(native::Kind::Queue),
