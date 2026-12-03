@@ -63,6 +63,11 @@ jobs:
           if-no-files-found: ignore
       - name: Fixed-group forwarded reply loss
         run: cargo test --locked -p cluster --test consensus_forwarding_process --features consensus-driver-testkit
+      - name: Native three-process partition and healing
+        run: |
+          cargo clippy --locked -p server --bin switchyard --test local_replicated_server --features local-partition-test-support -- -D warnings
+          cargo test --locked -p server --test local_replicated_server --features local-partition-test-support --no-run --message-format=json > "$RUNNER_TEMP/native-partition-artifact.json"
+          python3 tools/bounded_test.py --timeout 100 --stacks --cargo-artifacts "$RUNNER_TEMP/native-partition-artifact.json" --test-target local_replicated_server -- partition::native_three_process_quorum_partition_heals_losing_tail_and_fences_old_read_replies --exact --nocapture
       - name: Protected retained Raft feature
         run: |
           cargo check --locked -p cluster --features protected-peer-fixture

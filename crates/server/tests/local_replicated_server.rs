@@ -2,6 +2,9 @@
 #![cfg(target_os = "linux")]
 
 mod admin_tls;
+#[cfg(all(feature = "local-partition-test-support", debug_assertions))]
+#[path = "local_replicated_server/partition.rs"]
+mod partition;
 
 #[path = "local_replicated_server/session_renewal.rs"]
 mod session_renewal;
@@ -128,6 +131,7 @@ impl Process {
             .env("NO_COLOR", "1")
             .env("TOKIO_WORKER_THREADS", "2")
             .env_remove("SWITCHYARD_TEST_HOLD_REPLICA_OPEN")
+            .env_remove("SWITCHYARD_TEST_PARTITION_PIPE")
             .stdout(file.try_clone()?)
             .stderr(file);
         if std::env::var_os("SWITCHYARD_TRACE_RECEIVE_WITNESS").is_some() {

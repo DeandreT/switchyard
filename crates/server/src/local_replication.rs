@@ -1,5 +1,12 @@
 //! Explicit, same-host fixed-group startup. The broker only receives a router.
 
+#[cfg(all(
+    feature = "local-partition-test-support",
+    target_os = "linux",
+    debug_assertions
+))]
+mod partition;
+
 use std::{
     fs::File,
     future::pending,
@@ -127,6 +134,18 @@ impl Configuration {
             forwarding,
             directory,
         } = self;
+        #[cfg(all(
+            feature = "local-partition-test-support",
+            target_os = "linux",
+            debug_assertions
+        ))]
+        let fixture = partition::Pipe::open(local, &identity).map_err(invalid)?;
+        #[cfg(all(
+            feature = "local-partition-test-support",
+            target_os = "linux",
+            debug_assertions
+        ))]
+        let controlled = fixture.is_some();
         let listener = forwarding.bind(local).await.map_err(runtime_error)?;
         let samples = Arc::new(AtomicU64::new(0));
         let clock = PrimaryClock::new(
@@ -153,15 +172,60 @@ impl Configuration {
                     info!("replica store open held for fixture");
                     let _ = std::io::stdin().read_exact(&mut [0]);
                 }
-                ConsensusFjallStore::open(directory)
+                let open = || ConsensusFjallStore::open(directory);
+                #[cfg(all(
+                    feature = "local-partition-test-support",
+                    target_os = "linux",
+                    debug_assertions
+                ))]
+                let open = || partition::observe_store_open(controlled, open);
+                open()
             },
         )
         .await
         .map_err(runtime_error)?;
+        #[cfg(all(
+            feature = "local-partition-test-support",
+            target_os = "linux",
+            debug_assertions
+        ))]
+        let fixture = fixture.map(|pipe| {
+            eprintln!("partition fixture durable replica initialized");
+            let control = primary.network_control();
+            control.enable_process_fixture();
+            (pipe, control)
+        });
+        #[cfg(all(
+            feature = "local-partition-test-support",
+            target_os = "linux",
+            debug_assertions
+        ))]
+        let forwarded = match &fixture {
+            Some((_, control)) => listener.attach_partition(replica.clone(), control.clone()),
+            None => listener.attach(replica.clone()),
+        };
+        #[cfg(not(all(
+            feature = "local-partition-test-support",
+            target_os = "linux",
+            debug_assertions
+        )))]
         let forwarded = listener.attach(replica.clone());
         let mut running = Running {
             primary: Some(OwnerTask::spawn(|stop| {
-                run_primary(primary, replica, local, samples, stop)
+                #[cfg(all(
+                    feature = "local-partition-test-support",
+                    target_os = "linux",
+                    debug_assertions
+                ))]
+                let observation = replica.clone();
+                let run = run_primary(primary, replica, local, samples, stop);
+                #[cfg(all(
+                    feature = "local-partition-test-support",
+                    target_os = "linux",
+                    debug_assertions
+                ))]
+                let run = partition::with_controls(run, fixture, observation);
+                run
             })),
             forwarding: None,
         };
