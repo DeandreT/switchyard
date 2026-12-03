@@ -165,9 +165,10 @@ fn require_owner(
         .owners
         .get(&(namespace.clone(), entity.clone()))
         .ok_or_else(|| inconsistent(row, "session has no catalog endpoint"))?;
-    if !matches!(&owner.value.profile, Profile::Queue(config) if config.requires_session)
-        || owner.value.shadow
-        || owner.value.subscription
+    // Catalog validation has already proved each backing profile, exact
+    // parent membership and live owner head, including session subscriptions.
+    if owner.value.shadow
+        || !matches!(&owner.value.profile, Profile::Queue(config) if config.requires_session)
     {
         return Err(inconsistent(row, "session endpoint is not a session queue"));
     }

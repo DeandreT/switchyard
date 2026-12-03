@@ -23,17 +23,17 @@ pub(super) fn validate(facts: &Facts<'_>) -> Result<(), SnapshotStateError> {
             .get(&(namespace.clone(), entity.clone()))
             .ok_or_else(|| inconsistent(row.ordinal, "message has no catalog endpoint"))?;
         match &owner.value.profile {
-            Profile::Topic(_)
+            Profile::Topic(_, session_placeholders)
                 if record.state != MessageState::Scheduled
-                    || record.session_id.is_some()
+                    || (record.session_id.is_some() && !session_placeholders)
                     || record.dead_letter.is_some() =>
             {
                 return Err(inconsistent(
                     row.ordinal,
-                    "topic owns only non-session scheduled placeholders",
+                    "topic owns only supported scheduled placeholders",
                 ));
             }
-            Profile::Topic(_) => {}
+            Profile::Topic(_, _) => {}
             Profile::Queue(config) => {
                 if config.requires_session != record.session_id.is_some() {
                     return Err(inconsistent(

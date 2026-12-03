@@ -193,7 +193,7 @@ pub(super) enum Profile {
         dead_code,
         reason = "The topic profile is a shared fact for state allocation."
     )]
-    Topic(TopicConfig),
+    Topic(TopicConfig, bool),
 }
 
 pub(super) struct OwnerFacts {
@@ -310,9 +310,9 @@ impl<'a> Facts<'a> {
                 0x01 | 0x0E => {
                     let scope =
                         keys::catalog_entity_parts(key).ok_or_else(|| invalid_key(ordinal))?;
-                    let profile =
-                        if key[0] == 0x01 {
-                            Profile::Queue(codec::queue::decode(raw).map_err(|_| {
+                    let profile = if key[0] == 0x01 {
+                        Profile::Queue(codec::queue::decode_endpoint(&scope.1, raw).map_err(
+                            |_| {
                                 invalid_value(
                                     ordinal,
                                     if codec::queue::is_noncanonical(raw) {
@@ -321,12 +321,13 @@ impl<'a> Facts<'a> {
                                         "state value cannot be decoded"
                                     },
                                 )
-                            })?)
-                        } else {
-                            Profile::Topic(codec::topic::decode(raw).map_err(|_| {
-                                invalid_value(ordinal, "topic value is not canonical")
-                            })?)
-                        };
+                            },
+                        )?)
+                    } else {
+                        let (config, session_placeholders) = codec::topic::decode_profile(raw)
+                            .map_err(|_| invalid_value(ordinal, "topic value is not canonical"))?;
+                        Profile::Topic(config, session_placeholders)
+                    };
                     let shadow = scope.1.is_dead_letter_queue();
                     let subscription = scope.1.is_subscription();
                     let owner_path = scope

@@ -29,6 +29,7 @@ mod topic;
 mod topic_routing;
 mod topic_scheduling;
 mod topic_updates;
+mod transaction;
 
 use serde::de::DeserializeOwned;
 use storage::{StateStore, WriteBatch};
@@ -53,6 +54,10 @@ pub(crate) use self::incarnations::{decode_catalog_head, decode_catalog_owner};
 pub use self::peek::{MAX_PEEK_BATCH, MAX_PEEK_SCAN};
 pub use self::retirement::MAX_RETIREMENT_KEYS;
 pub(crate) use self::retirement::is_retirement_path;
+pub use self::transaction::{
+    MAX_TRANSACTION_OPERATIONS, MAX_TRANSACTION_SEND_BYTES, QueueTransaction, TransactionError,
+    TransactionOperation,
+};
 
 /// Ready entries a single receive may walk past while discarding expired
 /// messages. Bounds the work one command performs so a large backlog of
@@ -267,7 +272,8 @@ impl<S: StateStore> StateMachine<S> {
                     self.send(command, input, &mut batch)?
                 }
             }
-            CommandKind::SendContentBatch { messages } => {
+            CommandKind::SendContentBatch { messages }
+            | CommandKind::PublishSessionContent { messages } => {
                 // Every child derives before any state is read, against one
                 // shared command-wide projection budget, so one invalid or
                 // over-budget child refuses the whole batch with no effects.
@@ -277,7 +283,11 @@ impl<S: StateStore> StateMachine<S> {
                     .zip(messages)
                     .map(|(input, content)| SendInput::content(input, content))
                     .collect::<Vec<_>>();
-                self.send_inputs(command, &inputs, &mut batch)?
+                if matches!(operation, CommandKind::PublishSessionContent { .. }) {
+                    self.publish(command, &inputs, &mut batch)?
+                } else {
+                    self.send_inputs(command, &inputs, &mut batch)?
+                }
             }
             CommandKind::CancelScheduled { sequences } => {
                 if self.topic_exists(command)? {

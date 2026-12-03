@@ -527,10 +527,12 @@ dependencies = [
  "message-content",
  "postcard",
  "regex-automata",
+ "ring",
  "serde",
  "sha2",
  "sqlparser",
  "storage",
+ "tempfile",
  "testkit",
  "thiserror 2.0.19",
 ]

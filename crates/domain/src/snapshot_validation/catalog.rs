@@ -106,7 +106,7 @@ impl Catalog {
                 }
                 0x01 => {
                     let scope = entity_parts(key, row)?;
-                    let config = decode_queue(value, row)?;
+                    let config = decode_queue(&scope.1, value, row)?;
                     config
                         .validate()
                         .map_err(|_| invalid_value(row, "queue profile violates current policy"))?;
@@ -122,7 +122,7 @@ impl Catalog {
                 }
                 0x0E => {
                     let scope = entity_parts(key, row)?;
-                    let config = codec::topic::decode(value)
+                    let (config, _) = codec::topic::decode_profile(value)
                         .map_err(|_| invalid_value(row, "topic value is not canonical"))?;
                     config
                         .validate()
@@ -432,8 +432,12 @@ impl Catalog {
 }
 
 /// Same refusal details as [`decode`], through the queue-profile fence.
-fn decode_queue(raw: &[u8], row: usize) -> Result<QueueConfig, SnapshotCatalogError> {
-    codec::queue::decode(raw).map_err(|_| {
+fn decode_queue(
+    entity: &EntityPath,
+    raw: &[u8],
+    row: usize,
+) -> Result<QueueConfig, SnapshotCatalogError> {
+    codec::queue::decode_endpoint(entity, raw).map_err(|_| {
         invalid_value(
             row,
             if codec::queue::is_noncanonical(raw) {

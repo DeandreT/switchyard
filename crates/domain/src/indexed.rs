@@ -563,6 +563,7 @@ fn ordinary_deterministic_refusal(kind: &CommandKind, error: &BrokerError) -> bo
                 | C::SendBatch { .. }
                 | C::SendContent { .. }
                 | C::SendContentBatch { .. }
+                | C::PublishSessionContent { .. }
                 | C::ActivateScheduled
         ),
         E::RuleConfig(_) => matches!(
@@ -573,6 +574,7 @@ fn ordinary_deterministic_refusal(kind: &CommandKind, error: &BrokerError) -> bo
                 | C::SendBatch { .. }
                 | C::SendContent { .. }
                 | C::SendContentBatch { .. }
+                | C::PublishSessionContent { .. }
         ),
         E::MessageNotLocked { .. } => matches!(
             kind,
@@ -592,6 +594,7 @@ fn ordinary_deterministic_refusal(kind: &CommandKind, error: &BrokerError) -> bo
                 | C::SendBatch { .. }
                 | C::SendContent { .. }
                 | C::SendContentBatch { .. }
+                | C::PublishSessionContent { .. }
                 | C::ActivateScheduled
         ),
         E::LockTokenExhausted => matches!(

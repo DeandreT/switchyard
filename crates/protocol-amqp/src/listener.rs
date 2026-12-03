@@ -38,7 +38,7 @@ use crate::{
     SharedAccessAuthentication,
     authorization::ConnectionAuthorization,
     management::{ConnectionManagement, SessionRegistration},
-    parse_attachment, read_incoming_messages,
+    parse_attachment,
 };
 
 mod attachments;
@@ -837,7 +837,7 @@ async fn send_bound_delivery_pump<'a, B: Broker>(
     custody: &mut SendCustody<'a>,
     mut retirement: std::pin::Pin<&mut (impl std::future::Future<Output = SendRetirement> + Send)>,
 ) -> Result<Option<SendRetirement>, EngineError> {
-    let incoming = match read_incoming_messages(
+    let (incoming, has_session) = match crate::message::read_incoming_publication(
         delivery.message_format(),
         delivery.message(),
         delivery.encoded_message(),
@@ -854,16 +854,25 @@ async fn send_bound_delivery_pump<'a, B: Broker>(
         }
     };
 
+    let session_publication = has_session && binding.kind() == domain::EntityBindingKind::Topic;
     let (command, expected) = match incoming {
+        IncomingMessages::Single(content) if session_publication => (
+            CommandKind::PublishSessionContent {
+                messages: vec![content],
+            },
+            SendOutcome::Single,
+        ),
         IncomingMessages::Single(content) => {
             (CommandKind::SendContent { content }, SendOutcome::Single)
         }
         IncomingMessages::Batch(messages) => {
             let count = messages.len();
-            (
-                CommandKind::SendContentBatch { messages },
-                SendOutcome::Batch(count),
-            )
+            let command = if session_publication {
+                CommandKind::PublishSessionContent { messages }
+            } else {
+                CommandKind::SendContentBatch { messages }
+            };
+            (command, SendOutcome::Batch(count))
         }
     };
     custody.expected = Some(expected);

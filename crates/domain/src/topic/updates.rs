@@ -70,6 +70,7 @@ impl SubscriptionConfigUpdate {
             dead_lettering_on_filter_evaluation_exceptions: self
                 .dead_lettering_on_filter_evaluation_exceptions
                 .unwrap_or(current.dead_lettering_on_filter_evaluation_exceptions),
+            requires_session: current.requires_session,
         }
         .validate()
     }

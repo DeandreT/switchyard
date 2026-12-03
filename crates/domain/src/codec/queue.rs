@@ -4,12 +4,52 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{QueueCapacity, QueueConfig};
+use crate::{EntityPath, QueueCapacity, QueueConfig};
 
 use super::{CodecError, VALUE_FORMAT_V1};
 
 pub const VALUE_FORMAT_V2: u8 = 2;
 pub const VALUE_FORMAT_V3: u8 = 3;
+// V4 is the separate capacity-owned profile, never an ordinary queue record.
+const SESSION_SUBSCRIPTION_PROFILE: u8 = 5;
+
+#[derive(Debug)]
+pub(crate) enum EndpointProfileError {
+    Codec(CodecError),
+    WrongEndpoint,
+}
+
+fn session_subscription(entity: &EntityPath, config: &QueueConfig) -> bool {
+    entity.is_subscription() && !entity.is_dead_letter_queue() && config.requires_session
+}
+
+pub(crate) fn encode_endpoint(
+    entity: &EntityPath,
+    config: &QueueConfig,
+) -> Result<Vec<u8>, CodecError> {
+    let inner = encode(config)?;
+    if session_subscription(entity, config) {
+        let mut bytes = vec![SESSION_SUBSCRIPTION_PROFILE];
+        bytes.extend(inner);
+        Ok(bytes)
+    } else {
+        Ok(inner)
+    }
+}
+
+/// A session subscription cannot be mistaken for a legacy subscription, even
+/// by a reader that selects a backing queue directly instead of its topic.
+pub(crate) fn decode_endpoint(
+    entity: &EntityPath,
+    bytes: &[u8],
+) -> Result<QueueConfig, EndpointProfileError> {
+    let wrapped = bytes.strip_prefix(&[SESSION_SUBSCRIPTION_PROFILE]);
+    let config = decode(wrapped.unwrap_or(bytes)).map_err(EndpointProfileError::Codec)?;
+    if session_subscription(entity, &config) != wrapped.is_some() {
+        return Err(EndpointProfileError::WrongEndpoint);
+    }
+    Ok(config)
+}
 
 // Stored DTOs are frozen independently of the public configuration's serde.
 #[derive(Serialize, Deserialize)]
