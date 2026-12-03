@@ -7,8 +7,8 @@ use storage::StateStore;
 use thiserror::Error;
 
 use crate::{
-    BoundCommand, BrokerError, Command, CommandKind, CommandOutcome, EntityBinding,
-    EntityBindingKind, LockToken, QueueCapacity, SequenceNumber, Timestamp, capacity_fence,
+    BrokerError, Command, CommandKind, CommandOutcome, EntityBinding, EntityBindingKind, LockToken,
+    QueueCapacity, SequenceNumber, Timestamp, capacity_fence,
 };
 
 use self::staged::Staged;

@@ -43,9 +43,13 @@ struct Queue<S> {
 
 impl<S: StateStore> Queue<S> {
     fn new(store: S, config: QueueConfig) -> Self {
+        Self::named(store, "orders", config)
+    }
+
+    fn named(store: S, path: &str, config: QueueConfig) -> Self {
         let machine = StateMachine::new(store);
         let namespace = NamespaceName::new("tenant").unwrap();
-        let entity = EntityPath::new("orders").unwrap();
+        let entity = EntityPath::new(path).unwrap();
         machine
             .apply(&Command::new(
                 namespace.clone(),
@@ -289,25 +293,12 @@ fn ordinary_size_refusal_and_unsupported_queue_bindings_never_apply_earlier_oper
 
 #[test]
 fn a_foreign_delivery_with_the_same_lock_numbers_cannot_replace_the_retained_binding() {
-    let mut queue = Queue::new(storage::MemoryStore::default(), QueueConfig::default());
+    let store = storage::MemoryStore::default();
+    let mut queue = Queue::new(store.clone(), QueueConfig::default());
+    let mut foreign = Queue::named(store, "other-orders", QueueConfig::default());
     queue.transact(2, vec![send("primary", 1)]).unwrap();
-    let local = queue.receive(3, 1);
-    let mut foreign = Queue::new(storage::MemoryStore::default(), QueueConfig::default());
-    let namespace = NamespaceName::new("foreign").unwrap();
-    let entity = queue.binding.target().clone();
-    foreign
-        .machine
-        .apply(&Command::new(
-            namespace.clone(),
-            entity.clone(),
-            time(1),
-            CommandKind::CreateQueue {
-                config: QueueConfig::default(),
-            },
-        ))
-        .unwrap();
-    foreign.binding = foreign.machine.bind_entity(&namespace, &entity).unwrap();
     foreign.transact(2, vec![send("foreign", 1)]).unwrap();
+    let local = queue.receive(3, 1);
     let foreign_token = foreign.receive(3, 1);
     assert_eq!(
         foreign_token, local,
@@ -332,6 +323,12 @@ fn a_foreign_delivery_with_the_same_lock_numbers_cannot_replace_the_retained_bin
     assert_eq!(
         queue
             .transact(4, vec![complete(&queue.binding, 1, local)])
+            .unwrap(),
+        [CommandOutcome::Completed]
+    );
+    assert_eq!(
+        foreign
+            .transact(4, vec![complete(&foreign.binding, 1, foreign_token)])
             .unwrap(),
         [CommandOutcome::Completed]
     );
@@ -377,7 +374,15 @@ fn finite_profile_and_orphan_isolated_rows_are_refused_before_planning() {
         },
         ..Default::default()
     };
-    let mut legacy = Queue::new(storage::MemoryStore::default(), config);
+    let mut legacy = Queue::new(storage::MemoryStore::default(), QueueConfig::default());
+    legacy
+        .machine
+        .store()
+        .apply(WriteBatch::default().put(
+            domain::keys::queue_config(legacy.binding.namespace(), legacy.binding.target()),
+            domain::codec::queue::encode(&config).unwrap(),
+        ))
+        .unwrap();
     let before = legacy.image();
     assert_eq!(
         legacy.transact(0, vec![send("finite", 1)]),
@@ -402,6 +407,69 @@ fn finite_profile_and_orphan_isolated_rows_are_refused_before_planning() {
         Err(TransactionError::Owner(BrokerError::CapacityStateCorrupt))
     );
     assert_eq!(isolated.image(), before);
+}
+
+#[test]
+fn an_empty_valid_v4_capacity_owner_refuses_before_reading_clock() {
+    use domain::{
+        capacity_fence, keys,
+        retained_accounting::{CapacityOwner, RetainedUsage, keys::usage, usage_codec},
+    };
+
+    let mut queue = Queue::new(storage::MemoryStore::default(), QueueConfig::default());
+    let owner = CapacityOwner::new(
+        queue.binding.namespace().clone(),
+        queue.binding.target().clone(),
+        queue.binding.generation(),
+    )
+    .unwrap();
+    let shadow = queue
+        .machine
+        .queue_config(owner.namespace(), owner.shadow())
+        .unwrap()
+        .unwrap();
+    let finite = QueueConfig {
+        capacity: domain::QueueCapacity::Finite {
+            max_size_bytes: domain::QUEUE_CAPACITY_GRANULARITY_BYTES,
+        },
+        ..Default::default()
+    };
+    queue
+        .machine
+        .store()
+        .apply(
+            WriteBatch::default()
+                .put(
+                    keys::queue_config(owner.namespace(), owner.parent()),
+                    capacity_fence::encode_profile(&owner, owner.parent(), &finite).unwrap(),
+                )
+                .put(
+                    keys::queue_config(owner.namespace(), owner.shadow()),
+                    capacity_fence::encode_profile(&owner, owner.shadow(), &shadow).unwrap(),
+                )
+                .put(
+                    usage(&owner),
+                    usage_codec::encode(
+                        &owner,
+                        RetainedUsage::new(owner.generation(), 0, 0, 0).unwrap(),
+                    )
+                    .unwrap(),
+                )
+                .put(keys::clock(), vec![255]),
+        )
+        .unwrap();
+    assert!(matches!(
+        queue.machine.last_applied_time(),
+        Err(BrokerError::Codec(_))
+    ));
+    let before = queue.image();
+    assert_eq!(
+        queue.transact(2, vec![send("finite-v4", 1)]),
+        Err(TransactionError::Owner(
+            BrokerError::CapacityStateUnsupported
+        ))
+    );
+    assert_eq!(queue.image(), before);
 }
 
 #[derive(Clone)]
