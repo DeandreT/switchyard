@@ -253,7 +253,10 @@ pub(super) fn checked_original(
             ..
         } | CommandKind::ReleaseSession { .. }
     ) && matches!(original.authority(), DurableProposalAuthority::Bound(_));
-    if supports_queue_create_or_send(&command.kind) || named_hold {
+    if supports_queue_create_or_send(&command.kind)
+        || named_hold
+        || domain::index_encoding::ordinary_delivery_binding(&original).is_some()
+    {
         Ok(original)
     } else {
         Err(ApplicationError::InvalidProposal)

@@ -16,7 +16,10 @@ use crate::{
 };
 use codec::CHECK;
 pub use codec::IndexSecret;
-pub use composition::{LocalApplicationIndex, LocalLogView, LogFamily};
+pub use composition::{
+    LocalApplicationIndex, LocalLogView, LogFamily, admits_ordinary_delivery,
+    ordinary_delivery_binding,
+};
 use store::{Authority, IndexStore};
 
 #[derive(Debug, Error)]
@@ -29,9 +32,9 @@ pub enum FixtureError {
     Unsupported,
 }
 
-/// One fresh, fixed-generation queue. Only the duplicate and session consumers
-/// under qualification are admitted. There is no generic StateStore or log
-/// owner escape, and no index-secret rotation.
+/// One fresh, fixed-generation queue. Only the selected index consumers are
+/// admitted. There is no generic StateStore or log owner escape, and no
+/// index-secret rotation.
 pub struct ProtectedIndexFixture {
     view: IndexStore,
     writer: IndexedWriter<IndexStore>,
@@ -143,23 +146,36 @@ impl ProtectedIndexFixture {
         let command = original.command();
         if command.namespace != self.view.authority.namespace
             || command.entity != self.view.authority.entity
-            || !matches!(
-                command.kind,
-                CommandKind::CreateQueue { .. }
-                    | CommandKind::Send {
-                        scheduled_enqueue_at: None,
-                        ..
-                    }
-                    | CommandKind::ExpireDuplicateHistory
-                    | CommandKind::AcceptSession { .. }
-                    | CommandKind::ReleaseSession { .. }
-                    | CommandKind::ExpireSessionLocks
-                    | CommandKind::Receive { .. }
-            )
         {
             return Err(FixtureError::Unsupported);
         }
-        Ok(())
+        match (self.view.authority.is_composed(), &command.kind) {
+            (
+                _,
+                CommandKind::CreateQueue { .. }
+                | CommandKind::Send {
+                    scheduled_enqueue_at: None,
+                    ..
+                }
+                | CommandKind::ExpireDuplicateHistory
+                | CommandKind::AcceptSession { .. }
+                | CommandKind::ReleaseSession { .. }
+                | CommandKind::ExpireSessionLocks,
+            )
+            | (false, CommandKind::Receive { .. }) => Ok(()),
+            (true, CommandKind::Receive { .. } | CommandKind::Complete { .. }) => {
+                let binding =
+                    ordinary_delivery_binding(original).ok_or(FixtureError::Unsupported)?;
+                if admits_ordinary_delivery(&StateMachine::new(self.view.clone()), binding)
+                    .map_err(Error::from)?
+                {
+                    Ok(())
+                } else {
+                    Err(FixtureError::Unsupported)
+                }
+            }
+            _ => Err(FixtureError::Unsupported),
+        }
     }
 
     pub fn applied_index(&self) -> Result<u64, FixtureError> {

@@ -9,8 +9,8 @@ use crate::{
     transport::{FRAME_HEADER_BYTES, FrameCodec},
 };
 use domain::{
-    Command, CommandKind, CommandOutcome, IndexedApplyOutcome, IndexedWriter, QueueConfig,
-    SequenceNumber, SessionId, Timestamp, keys,
+    BoundCommand, Command, CommandKind, CommandOutcome, EntityBinding, IndexedApplyOutcome,
+    IndexedWriter, QueueConfig, SequenceNumber, SessionId, Timestamp, keys,
 };
 use raft::eraftpb::{Message, MessageType};
 use std::{path::PathBuf, time::Duration};
@@ -23,6 +23,7 @@ use tokio::{
 };
 
 mod session;
+mod settlement;
 
 const WAIT: Duration = Duration::from_secs(30);
 const MESSAGE_ID: &str = "protected-message-id";
@@ -96,6 +97,16 @@ impl Fixture {
             fresh,
         )
         .await
+    }
+
+    async fn open(&self, fresh: bool) -> [(ProtectedRaftPeer, ApplicationHandle); 3] {
+        self.group(
+            fresh,
+            array::from_fn(|_| self.index.clone()),
+            self.keys.clone(),
+        )
+        .await
+        .unwrap()
     }
 
     fn seed(&self, i: usize, index: Arc<IndexSecret>) -> Claim {
@@ -187,6 +198,49 @@ fn launch(
         handle
     });
     (tasks, handles)
+}
+
+fn bound(fixture: &Fixture, binding: &EntityBinding, time: u64, kind: CommandKind) -> Vec<u8> {
+    DurableProposal::bound(BoundCommand::new(
+        binding.clone(),
+        fixture.command(time, kind),
+    ))
+    .unwrap()
+    .encode()
+    .unwrap()
+}
+
+async fn elect(leader: &ApplicationHandle) {
+    let before = leader.driver_status().observed_last;
+    timeout(WAIT, leader.campaign().unwrap().wait())
+        .await
+        .unwrap()
+        .unwrap();
+    eventually(|| {
+        leader.driver_status().role == Role::Leader && leader.status().applied_raft > before
+    })
+    .await;
+}
+
+async fn refuse_before_persist(leader: &ApplicationHandle, proposal: Vec<u8>) {
+    let before = leader.driver_status();
+    let application = leader.status();
+    let mut receipt = leader.submit(proposal, Vec::new(), before.term).unwrap();
+    assert!(matches!(
+        timeout(WAIT, receipt.wait()).await.unwrap(),
+        Err(ApplicationError::InvalidProposal)
+    ));
+    // A subsequent driver event fences publication of the rejected proposal's
+    // storage status; reading immediately after the receipt could see old data.
+    timeout(WAIT, leader.tick().unwrap().wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(leader.driver_status().observed_last, before.observed_last);
+    let after = leader.status();
+    assert_eq!(after.projected, application.projected);
+    assert_eq!(after.projected_commit, application.projected_commit);
+    assert_eq!(after.applied_ordinal, application.applied_ordinal);
 }
 
 async fn finish(
