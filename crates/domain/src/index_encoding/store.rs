@@ -46,6 +46,41 @@ impl Authority {
         self.secret.confirmation(&self.namespace, &self.entity)
     }
 
+    pub fn verify_epoch(&self, store: &FixtureStore) -> Result<(), Error> {
+        if store.read(Record::Owner, CHECK)?.as_deref() != Some(self.confirmation().as_slice()) {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
+    pub fn verify_index_image(&self, store: &FixtureStore) -> Result<(), Error> {
+        self.inspect_index_image(store, |_, _| {})
+    }
+
+    fn inspect_index_image(
+        &self,
+        store: &FixtureStore,
+        mut inspect: impl FnMut(Key, Value),
+    ) -> Result<(), Error> {
+        self.verify_epoch(store)?;
+        for physical in store.scan_keys(b"", 4096)? {
+            let (key, value) = self.checked_row(store, &physical)?.ok_or(Error::Corrupt)?;
+            self.validate_companion(store, &key, &value)?;
+            inspect(key, value);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn verify_before_restore(&self, store: &FixtureStore) -> Result<(), Error> {
+        let logical = storage::MemoryStore::default();
+        let mut rows = WriteBatch::default();
+        self.inspect_index_image(store, |key, value| rows.push_put(key, value))?;
+        logical.apply(rows)?;
+        crate::IndexedWriter::open(logical).map_err(|_| Error::Corrupt)?;
+        Ok(())
+    }
+
     pub fn address(&self, key: &[u8]) -> Result<Record<'_>, Error> {
         if key == keys::clock() {
             return Ok(Record::Clock);
@@ -279,16 +314,7 @@ impl IndexStore {
     }
 
     pub fn validate_recovery(&self) -> Result<(), Error> {
-        self.with_store(|store| {
-            for physical in store.scan_keys(b"", 4096)? {
-                let (key, value) = self
-                    .authority
-                    .checked_row(store, &physical)?
-                    .ok_or(Error::Corrupt)?;
-                self.authority.validate_companion(store, &key, &value)?;
-            }
-            Ok(())
-        })
+        self.with_store(|store| self.authority.verify_index_image(store))
     }
 
     pub fn has_domain_rows(&self) -> Result<bool, Error> {
