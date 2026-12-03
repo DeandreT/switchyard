@@ -770,22 +770,24 @@ async fn actual_https_keyword_entity_names_reach_only_the_closed_singleton_route
         .await?
         .starts_with("HTTP/1.1 400")
     );
-    // Extra rule-route suffixes remain unsupported and retain their existing
-    // namespace-root authorization requirement; no rule adapter is installed.
+    // Rule addresses share their parent subscription's authorization, but
+    // the closed listener does not install their handler.
     let subscription = fixture::sign(fixture::claims("keyword-4"));
-    for suffix in ["Rules", "Rules/rules"] {
+    for (suffix, page) in [("Rules", "&$skip=0&$top=100"), ("Rules/rules", "")] {
         let target =
-            format!("/rules/Subscriptions/rules/{suffix}?api-version=2024-05&enrich=False");
-        assert_eq!(
+            format!("/rules/Subscriptions/rules/{suffix}?api-version=2024-05&enrich=False{page}");
+        assert!(matches!(
             route::address(&target.parse()?).unwrap(),
-            Address::Unsupported
-        );
-        assert!(
-            exchange(&node, &wire(Some(&operator), "GET", &target, "", ""))
-                .await?
-                .starts_with("HTTP/1.1 501")
-        );
-        for denied in [&subscription, &wrong, &sender, &foreign] {
+            Address::Rule { .. }
+        ));
+        for allowed in [&operator, &subscription] {
+            assert!(
+                exchange(&node, &wire(Some(allowed), "GET", &target, "", ""))
+                    .await?
+                    .starts_with("HTTP/1.1 501")
+            );
+        }
+        for denied in [&wrong, &sender, &foreign] {
             assert!(
                 exchange(&node, &wire(Some(denied), "GET", &target, "", ""))
                     .await?

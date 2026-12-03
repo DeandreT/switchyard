@@ -23,6 +23,20 @@ pub(super) type CheckedRule = (
 );
 
 impl<S: StateStore> StateMachine<S> {
+    /// Reads a named rule from the same checked catalog as enumeration.
+    pub fn rule(
+        &self,
+        namespace: &NamespaceName,
+        subscription: &EntityPath,
+        name: &RuleName,
+    ) -> Result<Option<RuleDefinition>, BrokerError> {
+        self.ensure_subscription(namespace, subscription)?;
+        Ok(self
+            .all_rules(namespace, subscription)?
+            .into_iter()
+            .find(|rule| rule.name == *name))
+    }
+
     /// Lists durable rules in canonical-name order.
     pub fn rules(
         &self,
