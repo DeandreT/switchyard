@@ -371,10 +371,16 @@ impl ProtectedApplication {
     }
 }
 
-pub(crate) fn supported_original(bytes: &[u8]) -> Result<DurableProposal, ApplicationError> {
-    let original = DurableProposal::decode(bytes)?;
-    let command = original.command();
-    let supported = match &command.kind {
+fn supported_original(bytes: &[u8]) -> Result<DurableProposal, ApplicationError> {
+    let original = canonical_queue_original(bytes)?;
+    if !supports_queue_create_or_send(&original.command().kind) {
+        return Err(FixtureError::Unsupported.into());
+    }
+    Ok(original)
+}
+
+pub(crate) fn supports_queue_create_or_send(kind: &CommandKind) -> bool {
+    match kind {
         CommandKind::CreateQueue { config } => !config.capacity.is_finite(),
         CommandKind::Send {
             envelope,
@@ -382,13 +388,14 @@ pub(crate) fn supported_original(bytes: &[u8]) -> Result<DurableProposal, Applic
             ..
         } => envelope.is_none() && scheduled_enqueue_at.is_none(),
         _ => false,
-    };
-    if !supported {
-        return Err(FixtureError::Unsupported.into());
     }
+}
+
+pub(crate) fn canonical_queue_original(bytes: &[u8]) -> Result<DurableProposal, ApplicationError> {
+    let original = DurableProposal::decode(bytes)?;
     if let DurableProposalAuthority::Bound(binding) = original.authority()
         && (binding.kind() != EntityBindingKind::Queue
-            || binding.owner() != &command.entity
+            || binding.owner() != &original.command().entity
             || binding.generation() != 1)
     {
         return Err(FixtureError::Unsupported.into());
