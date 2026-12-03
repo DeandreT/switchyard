@@ -193,37 +193,40 @@ async fn pinned_sift_management_uses_real_https_routes() {
     assert_eq!(
         observation["requests"],
         serde_json::json!([
-            ["GET", format!("/$namespaceinfo{GET}")],
-            ["GET", format!("/sift-queue{GET}")],
-            ["GET", format!("/$Resources/queues{LIST}")],
-            ["GET", format!("/$Resources/topics{LIST}")],
-            ["GET", format!("/sift-topic/subscriptions/workers{GET}")],
+            ["GET", format!("/$namespaceinfo{GET}"), 501],
+            ["GET", format!("/sift-queue{GET}"), 400],
+            ["GET", format!("/$Resources/queues{LIST}"), 400],
+            ["GET", format!("/$Resources/topics{LIST}"), 400],
             [
                 "GET",
-                format!("/sift-topic/subscriptions/workers/rules{LIST}")
+                format!("/sift-topic/subscriptions/workers{GET}"),
+                400
+            ],
+            [
+                "GET",
+                format!("/sift-topic/subscriptions/workers/rules{LIST}"),
+                400
             ],
             [
                 "PUT",
-                format!("/sift-topic/subscriptions/workers/rules/new-rule{GET}")
+                format!("/sift-topic/subscriptions/workers/rules/new-rule{GET}"),
+                415
             ],
             [
                 "DELETE",
-                format!("/sift-topic/subscriptions/workers-extra/rules/selected{GET}")
+                format!("/sift-topic/subscriptions/workers-extra/rules/selected{GET}"),
+                403
             ],
             [
                 "DELETE",
-                format!("/sift-topic/subscriptions/workers/rules/selected{GET}")
+                format!("/sift-topic/subscriptions/workers/rules/selected{GET}"),
+                200
             ],
             [
                 "DELETE",
-                format!("/sift-topic/subscriptions/workers/rules/selected{GET}")
+                format!("/sift-topic/subscriptions/workers/rules/selected{GET}"),
+                404
             ],
-        ])
-    );
-    assert_eq!(
-        observation["outcomes"],
-        serde_json::json!([
-            "501", "400", "400", "400", "400", "400", "415", "403", "success", "404"
         ])
     );
     assert_eq!(digest(&binary), sha256);

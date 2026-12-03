@@ -1,6 +1,6 @@
 //! Appended as a test-only child of the exact upstream `sift_mgmt::client` module.
 //! Only endpoint, trust and credential construction differ from stock Sift.
-use std::{env, net::Ipv4Addr, sync::Mutex, time::Duration};
+use std::{cell::RefCell, env, net::Ipv4Addr, sync::Mutex, time::Duration};
 
 use async_trait::async_trait;
 use azure_core::credentials::{AccessToken, TokenRequestOptions};
@@ -16,6 +16,18 @@ use crate::RuleFilter;
 const SOURCE: &str = "5ee62ada4ac8901d5756c73c551dd42243a07c32";
 const TOPIC: &str = "sift-topic";
 const MEMBER: &str = "workers";
+
+thread_local! {
+    static RESPONSES: RefCell<Option<Vec<(Url, u16)>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn observe_response(response: &reqwest::Response) {
+    RESPONSES.with_borrow_mut(|responses| {
+        if let Some(responses) = responses {
+            responses.push((response.url().clone(), response.status().as_u16()));
+        }
+    });
+}
 
 struct FixtureToken(String);
 
@@ -111,6 +123,7 @@ async fn actual_management_client() {
     let operator = std::sync::Arc::new(FixtureToken(env::var("SWITCHYARD_SIFT_OPERATOR").unwrap()));
     let trace = std::sync::Arc::new(Trace::default());
     let _trace = tracing::subscriber::set_default(trace.clone());
+    RESPONSES.with_borrow_mut(|responses| *responses = Some(Vec::new()));
 
     // Stock Entra construction refuses localhost before any client can send.
     assert!(matches!(
@@ -118,6 +131,7 @@ async fn actual_management_client() {
         Err(MgmtError::Authentication(_))
     ));
     assert!(trace.0.lock().unwrap().is_empty());
+    RESPONSES.with_borrow(|responses| assert!(responses.as_ref().unwrap().is_empty()));
 
     let ca = reqwest::Certificate::from_pem(env::var("SWITCHYARD_SIFT_CA_PEM").unwrap().as_bytes())
         .unwrap();
@@ -190,12 +204,20 @@ async fn actual_management_client() {
     ));
 
     let trace = trace.0.lock().unwrap();
+    let responses = RESPONSES.with_borrow_mut(|responses| responses.take().unwrap());
+    assert_eq!(trace.len(), responses.len());
     let targets: Vec<_> = trace
         .iter()
-        .map(|(method, url)| {
+        .zip(responses)
+        .map(|((method, url), (response_url, status))| {
             let url = Url::parse(url).unwrap();
+            assert_eq!(url, response_url);
             assert_eq!(url.origin(), base.origin());
-            (method, format!("{}?{}", url.path(), url.query().unwrap()))
+            (
+                method,
+                format!("{}?{}", url.path(), url.query().unwrap()),
+                status,
+            )
         })
         .collect();
     println!(
@@ -207,7 +229,6 @@ async fn actual_management_client() {
             "version": env!("CARGO_PKG_VERSION"),
             "stock_loopback": "constructor-refused",
             "requests": targets,
-            "outcomes": ["501", "400", "400", "400", "400", "400", "415", "403", "success", "404"],
         })
     );
 }

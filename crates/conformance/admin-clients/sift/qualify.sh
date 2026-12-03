@@ -40,7 +40,24 @@ perform() {
     local child="$lane/source/crates/mgmt/src/switchyard_management_gate.rs"
     test ! -e "$child"
     cp -- "$fixture/management_gate.rs" "$child"
+    python3 -I -B - "$client" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+original = path.read_bytes()
+line = b"        let status = response.status();\n"
+if original.count(line) != 1:
+    raise SystemExit("pinned Sift response observation point changed")
+hook = b"        #[cfg(test)]\n        switchyard_management_gate::observe_response(&response);\n"
+path.write_bytes(original.replace(line, line + hook))
+PY
     printf '\n#[cfg(test)]\n#[path = "switchyard_management_gate.rs"]\nmod switchyard_management_gate;\n' >> "$client"
+    local diff_status=0
+    git -C "$sift" show "$source_pin:crates/mgmt/src/client.rs" |
+        diff -u --label pinned/client.rs - --label fixture/client.rs "$client" \
+        > "$lane/sift-client-source.diff" || diff_status=$?
+    test "$diff_status" = 1
     sha256sum "$client" "$child" "$lane/source/Cargo.lock"
 
     local status=0

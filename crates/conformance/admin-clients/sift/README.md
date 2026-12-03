@@ -11,15 +11,16 @@ upstream management client and builds just `sift-mgmt` offline. The isolated
 fixture uses a private CA, a fixed loopback destination and short-lived
 fixture bearer credentials. The test calls Sift's existing `ManagementClient`
 methods, which still own URL construction, serialization, response parsing
-and error mapping. The stock Entra constructor's loopback refusal is checked
-before constructing the fixture client.
+and error mapping. The exported source diff shows the test module
+registration and the observation-only response hook. The stock Entra
+constructor's loopback refusal is checked before constructing the fixture client.
 
 The real HTTPS check expects the stored named rule to be removed only from
 the authorized subscription. It also checks namespace discovery, combined
 definition/runtime reads, rule List, Rule Create media type, a sibling Manage
-denial and the missing-rule result. The derived HTTP statuses come from
-Sift's error variants; successful Delete is reported as success and checked
-against the reopened store.
+denial and the missing-rule result. The transcript joins Sift's request
+method and target with the exact received status, including Delete's 200;
+the deletion is also checked against the reopened store.
 
 The private outputs include the executable path and SHA-256, build artifact
 inventory, tool exits, nonce-linked client request targets and results, and
