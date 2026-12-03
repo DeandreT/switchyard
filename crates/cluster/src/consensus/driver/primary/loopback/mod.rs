@@ -112,6 +112,23 @@ impl ForwardPlacement {
         })
     }
 
+    /// Reserve the actual forwarding socket before opening a fresh replica
+    /// store. The same socket is transferred to the owner by `attach`.
+    pub async fn bind(self, local: u64) -> Result<ForwardListener, ForwardError> {
+        let slot = self
+            .identity
+            .voters()
+            .iter()
+            .position(|voter| voter.id == local)
+            .ok_or(ForwardError::Placement)?;
+        let listener = TcpListener::bind(self.addresses[slot]).await?;
+        Ok(ForwardListener {
+            placement: self,
+            listener,
+            local,
+        })
+    }
+
     fn hello(&self, source: u64, target: u64) -> [u8; HELLO_BYTES] {
         let mut hello = [0; HELLO_BYTES];
         hello[..8].copy_from_slice(MAGIC);
@@ -172,19 +189,27 @@ pub struct ForwardOwner {
     mutation_forwards: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-impl ForwardOwner {
-    pub async fn bind(
-        placement: ForwardPlacement,
+/// The bound listener owns no replica or store until explicitly attached.
+#[must_use = "attach the bound forwarding listener to its replica"]
+pub struct ForwardListener {
+    placement: ForwardPlacement,
+    listener: TcpListener,
+    local: u64,
+}
+
+impl ForwardListener {
+    pub fn attach(
+        self,
         replica: PrimaryReplica,
-    ) -> Result<(Self, PrimaryRouter), ForwardError> {
-        let id = replica.0.local();
-        let slot = placement
-            .identity
-            .voters()
-            .iter()
-            .position(|voter| voter.id == id && replica.0.identity() == &placement.identity)
-            .ok_or(ForwardError::Placement)?;
-        let listener = TcpListener::bind(placement.addresses[slot]).await?;
+    ) -> Result<(ForwardOwner, PrimaryRouter), ForwardError> {
+        let Self {
+            placement,
+            listener,
+            local,
+        } = self;
+        if replica.0.local() != local || replica.0.identity() != &placement.identity {
+            return Err(ForwardError::Placement);
+        }
         let outbound = Arc::new(Semaphore::new(MAX_EXCHANGES));
         #[cfg(feature = "consensus-driver-testkit")]
         let mutation_forwards = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -199,7 +224,7 @@ impl ForwardOwner {
             }),
         };
         Ok((
-            Self {
+            ForwardOwner {
                 listener: Some(listener),
                 replica,
                 placement,
@@ -213,6 +238,18 @@ impl ForwardOwner {
             },
             router,
         ))
+    }
+}
+
+impl ForwardOwner {
+    pub async fn bind(
+        placement: ForwardPlacement,
+        replica: PrimaryReplica,
+    ) -> Result<(Self, PrimaryRouter), ForwardError> {
+        if replica.0.identity() != &placement.identity {
+            return Err(ForwardError::Placement);
+        }
+        placement.bind(replica.0.local()).await?.attach(replica)
     }
 
     /// Fault fixture only: close the socket after the next live mutation

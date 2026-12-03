@@ -7,7 +7,7 @@ mod owner;
 mod read;
 mod request;
 
-pub use loopback::{ForwardError, ForwardOwner, ForwardPlacement, ForwardReport};
+pub use loopback::{ForwardError, ForwardListener, ForwardOwner, ForwardPlacement, ForwardReport};
 pub(super) use owner::Pending;
 pub use read::{MAX_READY_SEQUENCES, MAX_TIMER_ENTITY_PAGE, ReadQuery, ReadValue, TimerEntityKind};
 pub(super) use request::Request;
