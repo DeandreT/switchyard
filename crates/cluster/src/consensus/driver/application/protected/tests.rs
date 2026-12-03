@@ -23,6 +23,7 @@ use tokio::{
 };
 
 mod provider;
+mod rotating;
 mod session;
 mod settlement;
 
@@ -115,7 +116,7 @@ impl Fixture {
             &self.identity,
             &self.entity,
             self.identity.voters()[i].id,
-            self.store(i, index).into(),
+            ProviderVoterStore::from(self.store(i, index)),
             &options(),
             ApplicationLimits::default(),
             true,

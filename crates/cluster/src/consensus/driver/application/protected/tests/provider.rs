@@ -85,7 +85,7 @@ async fn later_voter_key_refusal_preserves_retained_stores_before_recovery() {
             &fixture.identity,
             &fixture.entity,
             voter.id,
-            fixture.store(i, fixture.index.clone()).into(),
+            ProviderVoterStore::from(fixture.store(i, fixture.index.clone())),
             &options(),
             ApplicationLimits::default(),
             true,
