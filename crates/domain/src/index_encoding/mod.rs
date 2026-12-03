@@ -2,6 +2,7 @@
 //! only the selected domain consumers can observe its token order.
 
 mod codec;
+mod composition;
 mod store;
 
 use std::{path::Path, sync::Arc};
@@ -15,6 +16,7 @@ use crate::{
 };
 use codec::CHECK;
 pub use codec::IndexSecret;
+pub use composition::{LocalApplicationIndex, LocalLogView, LogFamily};
 use store::{Authority, IndexStore};
 
 #[derive(Debug, Error)]
@@ -64,12 +66,18 @@ impl ProtectedIndexFixture {
         )
     }
 
-    fn bootstrap(authority: Authority, mut storage: FixtureStore) -> Result<Self, FixtureError> {
-        storage.apply(
-            storage::WriteBatch::default().put(CHECK.to_vec(), authority.confirmation()),
-            |key| authority.address(key),
-        )?;
-        Self::open(IndexStore::new(authority, storage))
+    fn bootstrap(authority: Authority, storage: FixtureStore) -> Result<Self, FixtureError> {
+        Self::bootstrap_view(IndexStore::new(authority, storage))
+    }
+
+    fn bootstrap_view(view: IndexStore) -> Result<Self, FixtureError> {
+        view.with_store(|storage| {
+            storage.apply(
+                storage::WriteBatch::default().put(CHECK.to_vec(), view.authority.confirmation()),
+                |key| view.authority.address(key),
+            )
+        })?;
+        Self::open(view)
     }
 
     pub fn recover_fjall(
@@ -93,7 +101,10 @@ impl ProtectedIndexFixture {
     }
 
     fn recover_view(authority: Authority, storage: FixtureStore) -> Result<Self, FixtureError> {
-        let view = IndexStore::new(authority, storage);
+        Self::validate_view(IndexStore::new(authority, storage))
+    }
+
+    fn validate_view(view: IndexStore) -> Result<Self, FixtureError> {
         view.validate_recovery()?;
         let fixture = Self::open(view)?;
         // An indexed bootstrap refusal or no-op can checkpoint before any
@@ -124,6 +135,11 @@ impl ProtectedIndexFixture {
         ordinal: u64,
         original: &DurableProposal,
     ) -> Result<IndexedApplyOutcome, FixtureError> {
+        self.check_original(original)?;
+        Ok(self.writer.apply(ordinal, original)?)
+    }
+
+    pub fn check_original(&self, original: &DurableProposal) -> Result<(), FixtureError> {
         let command = original.command();
         if command.namespace != self.view.authority.namespace
             || command.entity != self.view.authority.entity
@@ -143,7 +159,7 @@ impl ProtectedIndexFixture {
         {
             return Err(FixtureError::Unsupported);
         }
-        Ok(self.writer.apply(ordinal, original)?)
+        Ok(())
     }
 
     pub fn applied_index(&self) -> Result<u64, FixtureError> {

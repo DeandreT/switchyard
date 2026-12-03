@@ -21,6 +21,7 @@ pub use rotation::{FixtureKeyProvider, ProtectedImage, RewritePage};
 // Reserved for this non-serving fixture only, not a production profile number.
 pub const PROFILE: u32 = 0x5359_4501;
 const INDEXED_PROFILE: u32 = 0x5359_4502;
+const APPLICATION_PROFILE: u32 = 0x5359_4505;
 pub(super) const MAX_EPOCHS: usize = 64;
 const MAX_ROWS: usize = 4096;
 const MAX_PHYSICAL_BYTES: usize = 32 * 1024 * 1024;
@@ -79,6 +80,12 @@ impl Scope {
     /// A separate, incompatible fixture profile for tokenized indexes.
     pub fn with_protected_indexes(mut self) -> Self {
         self.profile = INDEXED_PROFILE;
+        self
+    }
+
+    /// Isolated local journal and tokenized queue composition.
+    pub fn with_protected_application(mut self) -> Self {
+        self.profile = APPLICATION_PROFILE;
         self
     }
 }
@@ -167,11 +174,9 @@ impl FixtureStore {
     }
 
     pub fn create_fjall(path: &Path, scope: Scope, key: &WrappingKey) -> Result<Self, Error> {
-        Self::create(
-            Backend::Fjall(FjallStore::create_envelope_fixture(path, scope.profile)?),
-            scope,
-            key,
-        )
+        let native = FjallStore::create_envelope_fixture(path, scope.profile)?;
+        native.require_empty_fixture()?;
+        Self::create(Backend::Fjall(native), scope, key)
     }
 
     fn create(backend: Backend, scope: Scope, key: &WrappingKey) -> Result<Self, Error> {
@@ -346,6 +351,17 @@ impl FixtureStore {
             return Err(Error::Limit);
         }
         self.backend.scan_keys(prefix, limit).map_err(Error::from)
+    }
+
+    /// Read-only headroom check for an exclusive fixture that will publish a
+    /// whole logical operation in several separately durable phases.
+    pub fn require_headroom(&self, rows: usize, bytes: usize) -> Result<(), Error> {
+        self.check_usable()?;
+        let used: usize = self.sizes.values().sum();
+        if rows > MAX_ROWS - self.sizes.len() || bytes > MAX_PHYSICAL_BYTES - used {
+            return Err(Error::Limit);
+        }
+        Ok(())
     }
 
     pub fn apply<'a>(
