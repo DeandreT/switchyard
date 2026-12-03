@@ -221,7 +221,10 @@ impl SettlementWorkers {
                             | EngineError::RemoteDetached
                             | EngineError::Stopped
                     ),
-                    Ok(()) | Err(SettlementFailure::Unauthorized) => false,
+                    Ok(())
+                    | Err(SettlementFailure::Unauthorized | SettlementFailure::Transaction(_)) => {
+                        false
+                    }
                 },
             };
             if fault && let Some(connection_retirement) = connection_retirement {

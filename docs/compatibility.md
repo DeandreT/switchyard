@@ -515,8 +515,9 @@ TCP listener into the coordinator when its broker owns a standalone store.
 Each connection holds up to eight active transactions for up to 60 seconds
 and remembers up to 32 terminal discharge results. The declaring coordinator
 link owns discharge; work can be staged across links and AMQP sessions on
-that connection. Use unsettled, format-zero sends and transactional `Accepted`
-on ordinary peek-locked deliveries. Await staging before discharging. A
+that connection. Use unsettled, format-zero sends and unsettled transactional
+`Accepted` dispositions in receiver-settle-mode `second` on ordinary
+peek-locked deliveries. Await staging before discharging. A
 commit acknowledges the single serialized broker write; abort, expiry and
 control-link or connection closure discard undischarged work. Locks whose
 transaction did not commit remain subject to ordinary lock expiry.

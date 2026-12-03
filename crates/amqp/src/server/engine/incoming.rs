@@ -527,18 +527,27 @@ fn assemble(
             "message format changed across transfer continuations",
         ));
     }
+    let has_state = transfer.state.is_some();
     let transaction = match transfer.state {
         Some(DeliveryState::Transactional(transaction)) => Some(transaction),
         _ => None,
     };
     if let Some(partial) = &link.partial
+        && has_state
         && transaction != partial.transaction
     {
         return Err(invalid_state(
             "transaction changed across transfer continuations",
         ));
     }
-    if transfer.resume && (transaction.is_some() || link.coordinator) {
+    if transfer.resume
+        && (transaction.is_some()
+            || link.coordinator
+            || link
+                .partial
+                .as_ref()
+                .is_some_and(|partial| partial.transaction.is_some()))
+    {
         return Err(invalid_state("transactional deliveries cannot resume"));
     }
     let mut partial = match link.partial.take() {

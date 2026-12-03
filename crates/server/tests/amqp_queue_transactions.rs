@@ -389,13 +389,18 @@ impl Wire {
     }
 
     async fn complete(&mut self, id: &TransactionId, delivery: u32) -> DeliveryState {
+        self.complete_with_settlement(id, delivery, false).await;
+        self.disposition(0, Role::Sender, delivery).await
+    }
+
+    async fn complete_with_settlement(&mut self, id: &TransactionId, delivery: u32, settled: bool) {
         self.write(
             0,
             Performative::Disposition(Disposition {
                 role: Role::Receiver,
                 first: delivery,
                 last: None,
-                settled: false,
+                settled,
                 state: Some(DeliveryState::Transactional(TransactionalState {
                     id: id.clone(),
                     outcome: Some(Outcome::Accepted(Accepted)),
@@ -405,7 +410,6 @@ impl Wire {
             Vec::new(),
         )
         .await;
-        self.disposition(0, Role::Sender, delivery).await
     }
 
     async fn detach_consumer(&mut self) {
@@ -477,6 +481,7 @@ impl Wire {
             transfer.delivery_tag = None;
             transfer.message_format = None;
             transfer.more = false;
+            transfer.state = None;
             self.write(
                 channel,
                 Performative::Transfer(transfer),
@@ -575,9 +580,15 @@ fn assert_accepted(state: DeliveryState) {
 async fn qualify(provider: impl StoreProvider) {
     let store = provider.open().unwrap();
     let inspect = StateMachine::new(store.clone());
-    let node = Node::start(store).await;
+    let next = Arc::new(Mutex::new(None));
+    let node = Node::start(ObservedStore {
+        inner: store,
+        next: next.clone(),
+    })
+    .await;
     node.queue("orders");
     node.queue("other");
+    node.queue("settled");
     node.apply(
         "sessions",
         CommandKind::CreateQueue {
@@ -595,6 +606,7 @@ async fn qualify(provider: impl StoreProvider) {
     );
     node.seed("orders", "complete-me");
     node.seed("other", "do-not-complete");
+    node.seed("settled", "do-not-settle");
     let mut owner = Wire::connect(node.address, "client").await;
     owner.coordinator().await;
     owner.begin(1).await;
@@ -636,6 +648,47 @@ async fn qualify(provider: impl StoreProvider) {
         Some("amqp:transaction:unknown-id"),
     );
     owner.detach_consumer().await;
+
+    let unsupported = owner.transaction().await;
+    let delivery = owner.receive("settled").await;
+    assert_staged(
+        owner
+            .stage(
+                1,
+                ORDERS,
+                &unsupported,
+                message("rollback-unobservable-completion", 1),
+                false,
+            )
+            .await,
+        &unsupported,
+    );
+    owner
+        .complete_with_settlement(&unsupported, delivery, true)
+        .await;
+    let (Performative::Detach(detach), _) = owner.read(0).await else {
+        panic!("expected receiver refusal")
+    };
+    assert_eq!(detach.handle, CONSUMER);
+    assert_eq!(
+        detach.error.unwrap().condition.as_symbol().as_str(),
+        "amqp:invalid-field"
+    );
+    owner
+        .write(
+            0,
+            Performative::Detach(Detach {
+                handle: CONSUMER,
+                closed: true,
+                error: None,
+            }),
+            Vec::new(),
+        )
+        .await;
+    assert_rejected(
+        owner.discharge(&unsupported, false).await,
+        Some("amqp:transaction:rollback"),
+    );
 
     let pending = owner.transaction().await;
     let mut foreign = Wire::connect(node.address, "client").await;
@@ -850,6 +903,25 @@ async fn qualify(provider: impl StoreProvider) {
         Some("amqp:transaction:unknown-id"),
     );
 
+    let ambiguous = owner.transaction().await;
+    let message_with_lost_reply = message("persisted-once", 1);
+    assert_staged(
+        owner
+            .stage(
+                1,
+                ORDERS,
+                &ambiguous,
+                message_with_lost_reply.clone(),
+                false,
+            )
+            .await,
+        &ambiguous,
+    );
+    *next.lock().unwrap() = Some(ApplyAction::LoseReply);
+    let answer = owner.discharge(&ambiguous, false).await;
+    assert_rejected(answer.clone(), Some("amqp:internal-error"));
+    assert_eq!(owner.discharge(&ambiguous, false).await, answer);
+
     let closed = owner.transaction().await;
     assert_staged(
         owner
@@ -878,7 +950,11 @@ async fn qualify(provider: impl StoreProvider) {
         reopened
             .ready_sequences(&namespace(), &entity("orders"), 40)
             .unwrap(),
-        vec![SequenceNumber::new(2), SequenceNumber::new(3)]
+        vec![
+            SequenceNumber::new(2),
+            SequenceNumber::new(3),
+            SequenceNumber::new(4)
+        ]
     );
     assert!(
         reopened
@@ -892,12 +968,33 @@ async fn qualify(provider: impl StoreProvider) {
             .unwrap()
             .is_some()
     );
+    assert_eq!(
+        reopened
+            .message(&namespace(), &entity("orders"), SequenceNumber::new(4))
+            .unwrap()
+            .unwrap()
+            .envelope
+            .unwrap()
+            .as_bytes(),
+        message_with_lost_reply
+    );
+    assert!(
+        reopened
+            .message(&namespace(), &entity("settled"), SequenceNumber::new(1))
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[derive(Clone)]
-struct PausingStore<S> {
+struct ObservedStore<S> {
     inner: S,
-    next: Arc<Mutex<Option<ApplyGate>>>,
+    next: Arc<Mutex<Option<ApplyAction>>>,
+}
+
+enum ApplyAction {
+    Pause(ApplyGate),
+    LoseReply,
 }
 
 struct ApplyGate {
@@ -905,16 +1002,26 @@ struct ApplyGate {
     release: std::sync::mpsc::Receiver<()>,
 }
 
-impl<S: StateStore> StateStore for PausingStore<S> {
+impl<S: StateStore> StateStore for ObservedStore<S> {
     fn get(&self, key: &[u8]) -> Result<Option<StoredValue>, StorageError> {
         self.inner.get(key)
     }
 
     fn apply(&self, batch: WriteBatch) -> Result<(), StorageError> {
-        let gate = self.next.lock().unwrap().take();
-        if let Some(gate) = gate {
-            let _ = gate.entered.send(());
-            let _ = gate.release.recv();
+        let action = self.next.lock().unwrap().take();
+        match action {
+            Some(ApplyAction::Pause(gate)) => {
+                let _ = gate.entered.send(());
+                let _ = gate.release.recv();
+            }
+            Some(ApplyAction::LoseReply) => {
+                self.inner.apply(batch)?;
+                return Err(StorageError::Backend {
+                    operation: "report apply result",
+                    detail: "fixture deliberately lost the original result after commit".into(),
+                });
+            }
+            None => {}
         }
         self.inner.apply(batch)
     }
@@ -935,7 +1042,7 @@ impl<S: StateStore> StateStore for PausingStore<S> {
 
 async fn shutdown_drains_original(provider: impl StoreProvider) {
     let next = Arc::new(Mutex::new(None));
-    let node = Node::start(PausingStore {
+    let node = Node::start(ObservedStore {
         inner: provider.open().unwrap(),
         next: next.clone(),
     })
@@ -961,10 +1068,10 @@ async fn shutdown_drains_original(provider: impl StoreProvider) {
 
     let (entered, observed) = oneshot::channel();
     let (release, waiting) = std::sync::mpsc::channel();
-    *next.lock().unwrap() = Some(ApplyGate {
+    *next.lock().unwrap() = Some(ApplyAction::Pause(ApplyGate {
         entered,
         release: waiting,
-    });
+    }));
     client
         .control_transfer(Control::Discharge {
             id: committing,

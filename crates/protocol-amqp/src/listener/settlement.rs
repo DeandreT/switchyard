@@ -740,6 +740,10 @@ async fn settle_started_delivery<B: Broker>(
         let binding = authority.binding();
         let operation = match (delivery.lock, registration.as_ref(), &state.outcome) {
             _ if !authorized => Err(Refusal::Unauthorized),
+            // In first mode or after a settled disposition the peer cannot
+            // observe when staging finishes. Refuse the transaction instead
+            // of racing an immediately following discharge.
+            _ if confirmation.is_none() => Err(Refusal::InvalidOperation),
             (Some(lock), Some(registration), Some(Outcome::Accepted(_)))
                 if registration.session().is_none() && registration.lock_token() == lock.token =>
             {
