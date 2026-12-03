@@ -1500,6 +1500,19 @@ enum SessionLookupError {
     LockLost(&'static str),
 }
 
+async fn optional_session(
+    message: &Message,
+    entity: &EntityPath,
+    management: &ConnectionManagement,
+) -> Result<Option<SessionRegistration>, SessionLookupError> {
+    if map_value(&message.body, SESSION_ID).is_none() {
+        return Ok(None);
+    }
+    requested_session(message, entity, management)
+        .await
+        .map(Some)
+}
+
 async fn requested_session(
     message: &Message,
     entity: &EntityPath,
