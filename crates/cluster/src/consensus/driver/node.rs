@@ -349,17 +349,30 @@ impl<B: ConsensusBackend> ConsensusDriver<B> {
             match wake {
                 Wake::Application | Wake::Primary => {}
                 Wake::Event(Some(event)) => {
+                    // Check on the driver task, so this also drops TCP originals
+                    // queued just before the outgoing append closed the edge.
+                    #[cfg(feature = "consensus-driver-testkit")]
+                    if self.controls.blocked_incoming(&event) {
+                        event.reject(super::AdmissionError::Busy);
+                        continue;
+                    }
                     if self.handle.shared.begin() {
                         self.engine.status.processing = true;
                         self.publish();
                         #[cfg(feature = "consensus-driver-testkit")]
                         let append = super::testing::append_metadata(&event);
+                        #[cfg(feature = "consensus-driver-testkit")]
+                        let watched_read = self.controls.watched_read_reply(&event);
                         self.engine.process(event);
+                        self.engine.status.processing = false;
                         #[cfg(feature = "consensus-driver-testkit")]
                         if !self.engine.status.retired {
                             self.controls.observe_processed(append, &self.engine.core);
+                            if watched_read {
+                                self.publish();
+                                self.controls.note_watched_read_reply();
+                            }
                         }
-                        self.engine.status.processing = false;
                     } else {
                         event.reject(super::AdmissionError::Retired);
                     }
