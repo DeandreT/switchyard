@@ -673,6 +673,7 @@ impl Kind {
             | CommandKind::BeginEntityRetirement
             | CommandKind::ContinueEntityRetirement { .. }
             | CommandKind::SessionDelivery(_)
+            | CommandKind::ReceiveUnderSessionLock { .. }
             | CommandKind::PublishSessionContent { .. } => {
                 return Err(Error::UnsupportedCommandVersion(1));
             }

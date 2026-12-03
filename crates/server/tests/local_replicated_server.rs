@@ -6,6 +6,9 @@ mod admin_tls;
 #[path = "local_replicated_server/partition.rs"]
 mod partition;
 
+#[path = "local_replicated_server/session_renewal.rs"]
+mod session_renewal;
+
 use std::{
     error::Error,
     fs::{self, File},
@@ -800,13 +803,18 @@ fn assert_persisted(
     let CommandKind::SessionDelivery(completed) = &complete.command().kind else {
         unreachable!()
     };
-    assert!(proposals.iter().any(|proposal| {
-        proposal.authority() == complete.authority()
-            && matches!(&proposal.command().kind,
-                CommandKind::Receive { mode: ReceiveMode::PeekLock, session: Some(hold), .. }
-                if hold == completed.hold()
-            )
-    }));
+    let (bytes, _) = expected
+        .iter()
+        .zip(&proposals)
+        .find(|(_, proposal)| {
+            proposal.authority() == complete.authority()
+                && matches!(&proposal.command().kind,
+                    CommandKind::ReceiveUnderSessionLock { session, deferred_sequences: None }
+                    if session == completed.hold()
+                )
+        })
+        .expect("the bound session receive retained the completed grant");
+    assert_eq!(&bytes[4..8], &15u32.to_be_bytes());
     assert!(
         leader_log.iter().any(|bytes| matches!(
             DurableProposal::decode(bytes).unwrap().command().kind,
@@ -822,7 +830,9 @@ fn assert_persisted(
         persisted_session.lock.is_none(),
         "shutdown must clear the held grant"
     );
-    println!("three persisted projections share {common} exact applied originals, including V13");
+    println!(
+        "three persisted projections share {common} exact applied originals, including V13 and V15"
+    );
     Ok(())
 }
 

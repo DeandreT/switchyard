@@ -14,7 +14,7 @@ use amqp::{
     Source, Symbol, Uuid, Value,
 };
 use domain::{CommandKind, QueueConfig, StateMachine};
-use server::{Broker, LocalProposer, ManualClock};
+use server::{Broker, LocalProposer, ManualClock, TimerWorker};
 use storage::MemoryStore;
 use tokio::net::TcpListener;
 
@@ -25,15 +25,17 @@ use test_deadline::WAIT;
 
 /// A listener on an ephemeral port, with the queue already created.
 struct Node {
-    _broker: Broker,
+    broker: Broker,
+    clock: ManualClock,
     address: String,
 }
 
 impl Node {
     async fn start(queue: &str, config: QueueConfig) -> Result<Self, Box<dyn Error>> {
+        let clock = ManualClock::at(1_000);
         let broker = Broker::spawn(LocalProposer::new(
             StateMachine::new(MemoryStore::default()),
-            ManualClock::at(1_000),
+            clock.clone(),
         ));
         let namespace = domain::NamespaceName::new("tenant")?;
         broker.handle().submit_blocking(
@@ -52,7 +54,8 @@ impl Node {
         });
 
         Ok(Self {
-            _broker: broker,
+            broker,
+            clock,
             address,
         })
     }
@@ -569,6 +572,23 @@ async fn session_management_request(
     link_name: &str,
     body: OrderedMap<Value, Value>,
 ) -> Result<Message, Box<dyn Error>> {
+    session_management_request_with_status(
+        requests, responses, reply_to, message_id, operation, link_name, body, 200,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn session_management_request_with_status(
+    requests: &mut Sender,
+    responses: &mut Receiver,
+    reply_to: &str,
+    message_id: &str,
+    operation: &str,
+    link_name: &str,
+    body: OrderedMap<Value, Value>,
+    expected: i32,
+) -> Result<Message, Box<dyn Error>> {
     let request = Message::builder()
         .properties(Properties {
             message_id: Some(message_id.to_owned().into()),
@@ -595,7 +615,9 @@ async fn session_management_request(
             .application_properties
             .as_ref()
             .and_then(|properties| properties.get(protocol_amqp::STATUS_CODE_PROPERTY)),
-        Some(&Value::Int(200))
+        Some(&Value::Int(expected)),
+        "{operation}: {:?}",
+        response.message().application_properties
     );
     let message = response.message().clone();
     responses.accept(&response).await?;
@@ -629,6 +651,316 @@ async fn a_session_receiver_gets_only_its_session_in_order() -> Result<(), Box<d
         tokio::time::timeout(std::time::Duration::from_millis(300), receiver.recv()).await;
     assert!(starved.is_err(), "another session's message leaked through");
 
+    connection.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renewing_only_the_session_keeps_original_deliveries_settleable()
+-> Result<(), Box<dyn Error>> {
+    let node = Node::start(
+        "orders",
+        QueueConfig {
+            lock_duration_millis: 60_000,
+            ..session_queue_config()
+        },
+    )
+    .await?;
+    let mut connection = node.connect().await?;
+    let mut session = Session::begin(&mut connection).await?;
+    let mut sender = Sender::attach(&mut session, "test-sender", "orders").await?;
+    let link_name = "held-deliveries";
+    let mut receiver = Receiver::builder()
+        .name(link_name)
+        .source(session_source("orders", Some("cart-1")))
+        .attach(&mut session)
+        .await?;
+    let reply_to = "umbrella-renewal-replies";
+    let mut responses = Receiver::builder()
+        .name("umbrella-renewal-response")
+        .source("orders/$management")
+        .target(reply_to)
+        .attach(&mut session)
+        .await?;
+    let mut requests = Sender::attach(
+        &mut session,
+        "umbrella-renewal-request",
+        "orders/$management",
+    )
+    .await?;
+
+    let mut deliveries = Vec::new();
+    for expected in ["first", "second"] {
+        assert!(matches!(
+            sender.send(with_session(expected, "cart-1")).await?,
+            Outcome::Accepted(_)
+        ));
+        let delivery = tokio::time::timeout(WAIT, receiver.recv()).await??;
+        assert_eq!(text_of(delivery.message()), expected);
+        deliveries.push(delivery);
+    }
+    let session_id = (
+        Value::String(protocol_amqp::SESSION_ID.into()),
+        Value::String("cart-1".into()),
+    );
+    node.clock.set(31_000);
+    let renewed = session_management_request(
+        &mut requests,
+        &mut responses,
+        reply_to,
+        "renew-only-session",
+        protocol_amqp::RENEW_SESSION_LOCK_OPERATION,
+        link_name,
+        OrderedMap::from_iter([session_id.clone()]),
+    )
+    .await?;
+    let Body::Value(Value::Map(renew_body)) = renewed.body else {
+        panic!("the renewal response must carry an AMQP value map");
+    };
+    assert!(matches!(
+        renew_body.get(&Value::String(protocol_amqp::EXPIRATION.into())),
+        Some(Value::Timestamp(value)) if value.milliseconds() == 91_000
+    ));
+
+    node.clock.set(66_000);
+    let handle = node.broker.handle();
+    let sweep = TimerWorker::new(&handle).sweep_once()?;
+    assert_eq!((sweep.commands_failed, sweep.sessions_released), (0, 0));
+    for (index, delivery) in deliveries.iter().enumerate() {
+        let token = delivery
+            .message()
+            .delivery_annotations
+            .as_ref()
+            .and_then(|fields| fields.get(&AnnotationKey::from("x-opt-lock-token")))
+            .expect("the original delivery has a lock token");
+        // Await the broker's disposition response for each original token. A
+        // successful client-side write of an AMQP disposition is not proof.
+        session_management_request(
+            &mut requests,
+            &mut responses,
+            reply_to,
+            &format!("complete-original-{index}"),
+            protocol_amqp::UPDATE_DISPOSITION_OPERATION,
+            link_name,
+            OrderedMap::from_iter([
+                session_id.clone(),
+                (
+                    Value::String(protocol_amqp::LOCK_TOKENS.into()),
+                    Value::Array(Array::from(vec![token.clone()])),
+                ),
+                (
+                    Value::String("disposition-status".into()),
+                    Value::String("completed".into()),
+                ),
+            ]),
+        )
+        .await?;
+    }
+    assert_eq!(sweep.locks_returned_to_ready, 0);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), receiver.recv())
+            .await
+            .is_err(),
+        "a held message was delivered a second time"
+    );
+    connection.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_deferred_session_batches_can_be_retried_and_renewed() -> Result<(), Box<dyn Error>>
+{
+    let node = Node::start(
+        "orders",
+        QueueConfig {
+            lock_duration_millis: 60_000,
+            ..session_queue_config()
+        },
+    )
+    .await?;
+    let mut connection = node.connect().await?;
+    let mut session = Session::begin(&mut connection).await?;
+    let mut sender = Sender::attach(&mut session, "deferred-sender", "orders").await?;
+    let link_name = "deferred-session";
+    let mut receiver = Receiver::builder()
+        .name(link_name)
+        .source(session_source("orders", Some("cart-1")))
+        .attach(&mut session)
+        .await?;
+    let reply_to = "bounded-deferred-replies";
+    let mut responses = Receiver::builder()
+        .name("bounded-deferred-response")
+        .source("orders/$management")
+        .target(reply_to)
+        .max_message_size(Some(1_500))
+        .attach(&mut session)
+        .await?;
+    let mut requests = Sender::attach(
+        &mut session,
+        "bounded-deferred-request",
+        "orders/$management",
+    )
+    .await?;
+    let session_id = (
+        Value::String(protocol_amqp::SESSION_ID.into()),
+        Value::String("cart-1".into()),
+    );
+    let disposition = |token, status: &str| {
+        OrderedMap::from_iter([
+            session_id.clone(),
+            (
+                Value::String(protocol_amqp::LOCK_TOKENS.into()),
+                Value::Array(Array::from(vec![token])),
+            ),
+            (
+                Value::String("disposition-status".into()),
+                Value::String(status.into()),
+            ),
+        ])
+    };
+    let receive = |sequences: Vec<Value>, mode| {
+        OrderedMap::from_iter([
+            session_id.clone(),
+            (
+                Value::String("sequence-numbers".into()),
+                Value::Array(Array::from(sequences)),
+            ),
+            (
+                Value::String("receiver-settle-mode".into()),
+                Value::Uint(mode),
+            ),
+        ])
+    };
+    let mut sequences = Vec::new();
+    for i in 0..2 {
+        assert!(matches!(
+            sender
+                .send(with_session(&"x".repeat(950), "cart-1"))
+                .await?,
+            Outcome::Accepted(_)
+        ));
+        let delivery = tokio::time::timeout(WAIT, receiver.recv()).await??;
+        let sequence = delivery
+            .message()
+            .message_annotations
+            .as_ref()
+            .unwrap()
+            .get(&AnnotationKey::from("x-opt-sequence-number"))
+            .unwrap()
+            .clone();
+        let token = delivery
+            .message()
+            .delivery_annotations
+            .as_ref()
+            .unwrap()
+            .get(&AnnotationKey::from("x-opt-lock-token"))
+            .unwrap()
+            .clone();
+        sequences.push(sequence);
+        session_management_request(
+            &mut requests,
+            &mut responses,
+            reply_to,
+            &format!("defer-{i}"),
+            protocol_amqp::UPDATE_DISPOSITION_OPERATION,
+            link_name,
+            disposition(token, "defered"),
+        )
+        .await?;
+    }
+    // Both settlement modes stage a lock when measuring the reply. Each
+    // refusal must restore the same deferred set without waiting for expiry.
+    for mode in [0, 1] {
+        let refused = session_management_request_with_status(
+            &mut requests,
+            &mut responses,
+            reply_to,
+            &format!("too-large-{mode}"),
+            protocol_amqp::RECEIVE_BY_SEQUENCE_NUMBER_OPERATION,
+            link_name,
+            receive(sequences.clone(), mode),
+            403,
+        )
+        .await?;
+        assert_eq!(refused.body, Body::Value(Value::Null));
+        assert_eq!(
+            refused
+                .application_properties
+                .as_ref()
+                .unwrap()
+                .get(protocol_amqp::ERROR_CONDITION_PROPERTY),
+            Some(&Value::Symbol(Symbol::from(
+                protocol_amqp::MESSAGE_SIZE_EXCEEDED
+            )))
+        );
+    }
+    node.clock.set(31_000);
+    session_management_request(
+        &mut requests,
+        &mut responses,
+        reply_to,
+        "renew-before-retry",
+        protocol_amqp::RENEW_SESSION_LOCK_OPERATION,
+        link_name,
+        OrderedMap::from_iter([session_id.clone()]),
+    )
+    .await?;
+    let mut tokens = Vec::new();
+    for (i, sequence) in sequences.into_iter().enumerate() {
+        let response = session_management_request(
+            &mut requests,
+            &mut responses,
+            reply_to,
+            &format!("retrieve-{i}"),
+            protocol_amqp::RECEIVE_BY_SEQUENCE_NUMBER_OPERATION,
+            link_name,
+            receive(vec![sequence], 1),
+        )
+        .await?;
+        let Body::Value(Value::Map(body)) = response.body else {
+            panic!("deferred response must carry a map");
+        };
+        let Some(Value::List(entries)) = body.get(&Value::String("messages".into())) else {
+            panic!("deferred response did not contain messages");
+        };
+        let [Value::Map(delivery)] = entries.as_slice() else {
+            panic!("expected exactly one deferred delivery");
+        };
+        tokens.push(
+            delivery
+                .get(&Value::String("lock-token".into()))
+                .unwrap()
+                .clone(),
+        );
+    }
+    node.clock.set(61_000);
+    session_management_request(
+        &mut requests,
+        &mut responses,
+        reply_to,
+        "renew-deferred-session",
+        protocol_amqp::RENEW_SESSION_LOCK_OPERATION,
+        link_name,
+        OrderedMap::from_iter([session_id.clone()]),
+    )
+    .await?;
+    node.clock.set(96_000);
+    let handle = node.broker.handle();
+    let sweep = TimerWorker::new(&handle).sweep_once()?;
+    assert_eq!(sweep.commands_failed, 0);
+    assert_eq!(sweep.lock_checks_rescheduled, 2);
+    for (i, token) in tokens.into_iter().enumerate() {
+        session_management_request(
+            &mut requests,
+            &mut responses,
+            reply_to,
+            &format!("complete-deferred-{i}"),
+            protocol_amqp::UPDATE_DISPOSITION_OPERATION,
+            link_name,
+            disposition(token, "completed"),
+        )
+        .await?;
+    }
     connection.close().await?;
     Ok(())
 }

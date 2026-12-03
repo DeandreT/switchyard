@@ -61,6 +61,7 @@ fn image(
             assert_ne!(origin, DeliveryOrigin::Scheduled);
             indexes.push(keys::lock(n, endpoint, locked_until, s));
         }
+        MessageState::SessionLocked { .. } => panic!("unsupported capacity profile"),
     }
     for key in indexes {
         assert!(rows.insert(physical(key), Vec::new()).is_none());

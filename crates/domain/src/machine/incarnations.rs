@@ -359,6 +359,12 @@ impl<S: StateStore> StateMachine<S> {
             crate::CommandKind::ContinueEntityRetirement { .. } => {
                 return Err(BrokerError::InvalidEntityBinding.into());
             }
+            crate::CommandKind::ReceiveUnderSessionLock { .. }
+                if binding.target() != binding.owner()
+                    || binding.kind() == EntityBindingKind::Topic =>
+            {
+                return Err(BrokerError::InvalidEntityBinding.into());
+            }
             _ => {}
         }
         crate::capacity_fence::check_bound_profile(
@@ -370,15 +376,11 @@ impl<S: StateStore> StateMachine<S> {
             // A matching live head with no exact profile is a broken catalog,
             // not an expected stale start that indexed apply can checkpoint.
             self.validate_binding_for(binding, BrokerError::EntityMetadataCorrupt)?;
-            crate::capacity_fence::check_command(
-                self.store(),
-                &command.namespace,
-                &command.entity,
-            )?;
-            return self.prepare_command(command, Some(binding));
+        } else {
+            self.validate_binding(binding)?;
         }
-        self.validate_binding(binding)?;
-        self.prepare(command)
+        crate::capacity_fence::check_command(self.store(), &command.namespace, &command.entity)?;
+        self.prepare_command(command, Some(binding))
     }
 }
 

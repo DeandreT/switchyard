@@ -172,19 +172,32 @@ macro_rules! observe {
     }};
 }
 
+#[derive(Clone, Copy)]
+enum Scenario {
+    Management,
+    RuleCreate,
+    RuleList,
+}
+
 #[tokio::test]
 #[ignore = "requires the task-owned Switchyard HTTPS listener and identity"]
 async fn actual_management_client() {
-    exercise(false).await;
+    exercise(Scenario::Management).await;
 }
 
 #[tokio::test]
 #[ignore = "requires the task-owned Switchyard HTTPS listener and identity"]
 async fn actual_rule_create_media_type() {
-    exercise(true).await;
+    exercise(Scenario::RuleCreate).await;
 }
 
-async fn exercise(create_only: bool) {
+#[tokio::test]
+#[ignore = "requires the task-owned Switchyard HTTPS listener and identity"]
+async fn actual_rule_list() {
+    exercise(Scenario::RuleList).await;
+}
+
+async fn exercise(scenario: Scenario) {
     let base = Url::parse(&env::var("SWITCHYARD_SIFT_ENDPOINT").unwrap()).unwrap();
     assert_eq!(base.scheme(), "https");
     assert_eq!(base.host_str(), Some("localhost"));
@@ -250,28 +263,36 @@ async fn exercise(create_only: bool) {
     };
 
     let mut mismatches = Vec::new();
-    if !create_only {
+    if matches!(scenario, Scenario::Management) {
         observe_management_routes(&client, &member, &mut mismatches).await;
     }
-    let new_rule = RuleProperties {
-        topic: TOPIC.into(),
-        subscription: MEMBER.into(),
-        name: "new-rule".into(),
-        filter: RuleFilter::True,
-        action: None,
+    let create_observation = match scenario {
+        Scenario::RuleList => {
+            observe_paged_rules(&member, &mut mismatches).await;
+            None
+        }
+        Scenario::Management | Scenario::RuleCreate => {
+            let new_rule = RuleProperties {
+                topic: TOPIC.into(),
+                subscription: MEMBER.into(),
+                name: "new-rule".into(),
+                filter: RuleFilter::True,
+                action: None,
+            };
+            // This only identifies the stock shape; the public call constructs the PUT.
+            let body = crate::write::rule_body(&new_rule);
+            let create = member.create_rule(&new_rule).await;
+            // The rule adapter emits this XML error; earlier route and header
+            // validation use the generic HTTPS response, also with status 400.
+            let reached_rule_decoder = matches!(
+                &create,
+                Err(MgmtError::BadRequest { detail })
+                    if detail == "<Error><Code>400</Code><Detail>invalid rule request</Detail></Error>"
+            );
+            check("create-rule", create, reached_rule_decoder, &mut mismatches);
+            Some((body, reached_rule_decoder))
+        }
     };
-    // Use the pinned serializer only to identify the stock request shape.
-    // The public method below independently constructs and sends the PUT.
-    let pinned_body = crate::write::rule_body(&new_rule);
-    let create = member.create_rule(&new_rule).await;
-    // The rule adapter emits this XML error; earlier route and header
-    // validation use the generic HTTPS response, also with status 400.
-    let reached_rule_decoder = matches!(
-        &create,
-        Err(MgmtError::BadRequest { detail })
-            if detail == "<Error><Code>400</Code><Detail>invalid rule request</Detail></Error>"
-    );
-    check("create-rule", create, reached_rule_decoder, &mut mismatches);
 
     let trace = trace.0.lock().unwrap();
     let responses = RESPONSES.with_borrow_mut(|responses| responses.take().unwrap());
@@ -290,21 +311,24 @@ async fn exercise(create_only: bool) {
             )
         })
         .collect();
-    println!(
-        "SWITCHYARD_SIFT_OBSERVATION {}",
-        serde_json::json!({
-            "schema": 1,
-            "nonce": nonce,
-            "source": SOURCE,
-            "version": env!("CARGO_PKG_VERSION"),
-            "stock_loopback": "constructor-refused",
-            "requests": targets,
-            "pinned_create_content_type": super::ATOM_CONTENT_TYPE,
-            "pinned_create_xml_declaration": pinned_body.starts_with("<?xml version=\"1.0\" encoding=\"utf-8\"?>"),
-            "pinned_create_empty_rule_action": pinned_body.contains("i:type=\"EmptyRuleAction\""),
-            "create_reached_rule_decoder": reached_rule_decoder,
-        })
-    );
+    let mut observation = serde_json::json!({
+        "schema": 1,
+        "nonce": nonce,
+        "source": SOURCE,
+        "version": env!("CARGO_PKG_VERSION"),
+        "stock_loopback": "constructor-refused",
+        "requests": targets,
+    });
+    if let Some((body, reached_rule_decoder)) = create_observation {
+        observation["pinned_create_content_type"] = super::ATOM_CONTENT_TYPE.into();
+        observation["pinned_create_xml_declaration"] = body
+            .starts_with("<?xml version=\"1.0\" encoding=\"utf-8\"?>")
+            .into();
+        observation["pinned_create_empty_rule_action"] =
+            body.contains("i:type=\"EmptyRuleAction\"").into();
+        observation["create_reached_rule_decoder"] = reached_rule_decoder.into();
+    }
+    println!("SWITCHYARD_SIFT_OBSERVATION {observation}");
     assert!(
         mismatches.is_empty(),
         "unexpected Sift results: {mismatches:?}"
@@ -366,10 +390,58 @@ async fn observe_management_routes(
         client.get_subscription(TOPIC, MEMBER),
         Err(MgmtError::BadRequest { .. })
     );
+    let result = member.list_rules(TOPIC, MEMBER).await;
+    let expected = result.as_ref().is_ok_and(|rules| {
+        matches!(rules.as_slice(), [rule]
+        if rule.properties.name == "$Default" && matches!(rule.properties.filter, RuleFilter::True))
+    });
+    check("list-rules", result, expected, mismatches);
+}
+
+async fn observe_paged_rules(member: &ManagementClient, mismatches: &mut Vec<&'static str>) {
     observe!(
         mismatches,
-        "list-rules",
-        member.list_rules(TOPIC, MEMBER),
-        Err(MgmtError::BadRequest { .. })
+        "list-sibling-rules",
+        member.list_rules(TOPIC, "workers-extra"),
+        Err(MgmtError::Forbidden { .. })
     );
+    let result = member.list_rules(TOPIC, MEMBER).await;
+    let expected = result.as_ref().is_ok_and(|rules| {
+        let [default, middle @ .., last] = rules.as_slice() else {
+            return false;
+        };
+        let correct_path = rules.iter().all(|rule| {
+            rule.properties.topic == TOPIC
+                && rule.properties.subscription == MEMBER
+                && rule.created_at.is_some()
+        });
+        let fillers = middle.iter().take(98).enumerate().all(|(index, rule)| {
+            rule.properties.name == format!("r{index:03}")
+                && matches!(rule.properties.filter, RuleFilter::False)
+                && rule.properties.action.is_none()
+        });
+        correct_path
+            && middle.len() == 99
+            && default.properties.name == "$Default"
+            && matches!(default.properties.filter, RuleFilter::True)
+            && default.properties.action.is_none()
+            && fillers
+            && middle[98].properties.name == "selected"
+            && matches!(middle[98].properties.filter, RuleFilter::False)
+            && last.properties.name == "z-paged"
+            && matches!(&last.properties.filter, RuleFilter::Sql { expression } if expression == "score < 7")
+            && last.properties.action.as_deref() == Some("SET user.tag = 'a&b'")
+    });
+    if let Ok(rules) = &result {
+        eprintln!(
+            "SWITCHYARD_SIFT_RULE_LIST {}",
+            serde_json::json!({
+                "count": rules.len(),
+                "first": rules.first().map(|rule| &rule.properties.name),
+                "last": rules.last().map(|rule| &rule.properties.name),
+                "verified_typed_rules": expected,
+            })
+        );
+    }
+    check("list-paged-rules", result, expected, mismatches);
 }

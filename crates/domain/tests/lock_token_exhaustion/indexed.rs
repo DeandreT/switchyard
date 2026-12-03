@@ -158,10 +158,19 @@ pub(super) fn indexed<P: StoreProvider>(provider: P) -> TestResult {
             &DurableProposal::unbound(command(
                 15,
                 &session_entity,
-                send_kind("session", None, Some(id()))
+                CommandKind::SendBatch {
+                    messages: ["session-deferred", "session-ready"]
+                        .into_iter()
+                        .map(|message_id| MessageInput {
+                            message_id: message_id.to_owned(),
+                            session_id: Some(id()),
+                            ..MessageInput::default()
+                        })
+                        .collect(),
+                },
             ))
         )?,
-        IndexedApplyOutcome::Applied(CommandOutcome::Sent { .. })
+        IndexedApplyOutcome::Applied(CommandOutcome::BatchSent { .. })
     ));
     let IndexedApplyOutcome::Applied(outcome) = writer.apply(
         7,
@@ -171,6 +180,33 @@ pub(super) fn indexed<P: StoreProvider>(provider: P) -> TestResult {
         panic!("expected session bootstrap hold")
     };
     let held = accepted(outcome);
+    let IndexedApplyOutcome::Applied(outcome) = writer.apply(
+        8,
+        &DurableProposal::unbound(command(
+            17,
+            &session_entity,
+            take(ReceiveMode::PeekLock, Some(held.hold())),
+        )),
+    )?
+    else {
+        panic!("expected a held session delivery");
+    };
+    let deferred = delivery(outcome);
+    assert_eq!(
+        writer.apply(
+            9,
+            &DurableProposal::unbound(command(
+                18,
+                &session_entity,
+                CommandKind::Defer {
+                    sequence: deferred.sequence,
+                    lock_token: deferred.lock.unwrap().token,
+                    replacement_envelope: None,
+                },
+            )),
+        )?,
+        IndexedApplyOutcome::Applied(CommandOutcome::Deferred)
+    );
     let machine = StateMachine::new(store.clone());
     let binding = machine.bind_entity(&namespace, &entity)?;
     let session_binding = machine.bind_entity(&namespace, &session_entity)?;
@@ -192,18 +228,36 @@ pub(super) fn indexed<P: StoreProvider>(provider: P) -> TestResult {
     assert_eq!(original_metadata.len(), 2);
     let mut latest = None;
     for (index, target, retained, kind) in [
-        (8, &entity, &binding, take(ReceiveMode::PeekLock, None)),
+        (10, &entity, &binding, take(ReceiveMode::PeekLock, None)),
         (
-            9,
+            11,
             &entity,
             &binding,
             retrieve(vec![original.sequence], ReceiveMode::PeekLock, None),
         ),
         (
-            10,
+            12,
             &session_entity,
             &session_binding,
             accept(Some(SessionId::new("empty")?)),
+        ),
+        (
+            13,
+            &session_entity,
+            &session_binding,
+            CommandKind::ReceiveUnderSessionLock {
+                session: held.hold(),
+                deferred_sequences: None,
+            },
+        ),
+        (
+            14,
+            &session_entity,
+            &session_binding,
+            CommandKind::ReceiveUnderSessionLock {
+                session: held.hold(),
+                deferred_sequences: Some(vec![deferred.sequence]),
+            },
         ),
     ] {
         let proposal = DurableProposal::bound(BoundCommand::new(
@@ -270,7 +324,7 @@ pub(super) fn indexed<P: StoreProvider>(provider: P) -> TestResult {
     })?;
     probe.deny.store(true, Ordering::SeqCst);
     assert_eq!(
-        writer.apply(10, &latest.unwrap())?,
+        writer.apply(14, &latest.unwrap())?,
         IndexedApplyOutcome::AlreadyApplied
     );
     probe.deny.store(false, Ordering::SeqCst);
@@ -282,17 +336,17 @@ pub(super) fn indexed<P: StoreProvider>(provider: P) -> TestResult {
     let corrupt = store.snapshot()?;
     assert_eq!(
         writer.apply(
-            11,
+            15,
             &DurableProposal::unbound(command(21, &entity, take(ReceiveMode::PeekLock, None)))
         ),
         Err(IndexedApplyError::Domain(BrokerError::Codec(error)))
     );
-    assert_eq!(writer.applied_index()?, 10);
+    assert_eq!(writer.applied_index()?, 14);
     assert_eq!(store.snapshot()?, corrupt);
     store.apply(WriteBatch::default().put(key, original_raw))?;
     assert_eq!(store.snapshot()?, after);
     let IndexedApplyOutcome::Applied(outcome) = writer.apply(
-        11,
+        15,
         &DurableProposal::unbound(command(
             22,
             &entity,
@@ -305,7 +359,7 @@ pub(super) fn indexed<P: StoreProvider>(provider: P) -> TestResult {
     assert_eq!(delivery(outcome).sequence, SequenceNumber::new(2));
     assert!(matches!(
         writer.apply(
-            12,
+            16,
             &DurableProposal::unbound(command(
                 23,
                 &entity,
@@ -316,7 +370,7 @@ pub(super) fn indexed<P: StoreProvider>(provider: P) -> TestResult {
     ));
     assert_eq!(
         writer.apply(
-            13,
+            17,
             &DurableProposal::unbound(command(
                 24,
                 &session_entity,

@@ -87,6 +87,13 @@ pub struct StateMachine<S> {
     capacity: Option<capacity::TransitionContext>,
 }
 
+struct HeldDelivery {
+    record: MessageRecord,
+    check_at: Timestamp,
+    origin: DeliveryOrigin,
+    session_deadline: Option<Timestamp>,
+}
+
 // Only the post-reader creation guards mint capacity origins; public callers erase them.
 #[derive(Debug)]
 pub(crate) enum PreparationFailure {
@@ -181,7 +188,10 @@ impl<S: StateStore> StateMachine<S> {
         command: &Command,
     ) -> Result<(CommandOutcome, WriteBatch), PreparationFailure> {
         crate::capacity_fence::check_command(&self.store, &command.namespace, &command.entity)?;
-        if matches!(command.kind, CommandKind::BeginEntityRetirement) {
+        if matches!(
+            command.kind,
+            CommandKind::BeginEntityRetirement | CommandKind::ReceiveUnderSessionLock { .. }
+        ) {
             return Err(BrokerError::InvalidEntityBinding.into());
         }
         self.prepare_unfenced(command)
@@ -380,6 +390,26 @@ impl<S: StateStore> StateMachine<S> {
                 session.as_ref(),
                 &mut batch,
             )?,
+            CommandKind::ReceiveUnderSessionLock {
+                session,
+                deferred_sequences,
+            } => match deferred_sequences {
+                Some(sequences) => self.receive_deferred(
+                    command,
+                    sequences,
+                    ReceiveMode::PeekLock,
+                    None,
+                    Some(session),
+                    &mut batch,
+                )?,
+                None => self.receive(
+                    command,
+                    ReceiveMode::PeekLock,
+                    None,
+                    Some(session),
+                    &mut batch,
+                )?,
+            },
             CommandKind::DeadLetter {
                 sequence,
                 lock_token,
@@ -815,11 +845,9 @@ impl<S: StateStore> StateMachine<S> {
 
         // A session receiver only ever sees its own session's messages, and only
         // for as long as it holds the session.
+        let session_lock = self.receiving_session_lock(command, session)?;
         let ready_prefix = match session {
-            Some(hold) => {
-                self.held_session(command, hold)?;
-                keys::session_ready_prefix(namespace, entity, &hold.session_id)
-            }
+            Some(hold) => keys::session_ready_prefix(namespace, entity, &hold.session_id),
             None => keys::ready_prefix(namespace, entity),
         };
         let ready = self.store.scan_prefix(&ready_prefix, MAX_RECEIVE_SCAN)?;
@@ -850,14 +878,14 @@ impl<S: StateStore> StateMachine<S> {
 
                     let lock_duration_millis =
                         lock_duration_millis.unwrap_or(config.lock_duration_millis);
-                    let locked_until = command
-                        .issued_at
-                        .saturating_add_millis(lock_duration_millis);
-                    record.state = MessageState::Locked {
+                    let lock = Self::take_delivery_lock(
+                        command,
+                        &mut record,
                         token,
-                        locked_until,
-                        origin: DeliveryOrigin::Ready,
-                    };
+                        lock_duration_millis,
+                        DeliveryOrigin::Ready,
+                        session_lock,
+                    );
 
                     batch.push_delete(ready_key.clone());
                     // TTL does not invalidate a live lock. The expiry index is
@@ -871,18 +899,14 @@ impl<S: StateStore> StateMachine<S> {
                         codec::message::encode(&record)?,
                     );
                     batch.push_put(
-                        keys::lock(namespace, entity, locked_until, sequence),
+                        keys::lock(namespace, entity, lock.locked_until, sequence),
                         Vec::new(),
                     );
                     batch.push_put(
                         keys::queue_counters(namespace, entity),
                         codec::encode(&counters)?,
                     );
-                    Some(DeliveryLock {
-                        token,
-                        locked_until,
-                        lock_duration_millis,
-                    })
+                    Some(lock)
                 }
                 // At-most-once: the deletion commits before the transfer, so a
                 // client that never receives the reply loses this delivery.
@@ -922,13 +946,15 @@ impl<S: StateStore> StateMachine<S> {
         lock_token: LockToken,
         batch: &mut WriteBatch,
     ) -> Result<CommandOutcome, BrokerError> {
-        let (record, locked_until, _) = self.held_lock(command, sequence, lock_token)?;
+        let HeldDelivery {
+            record, check_at, ..
+        } = self.held_lock(command, sequence, lock_token)?;
         let namespace = &command.namespace;
         let entity = &command.entity;
         self.fence_retired_target(namespace, entity)?;
 
         batch.push_delete(keys::message(namespace, entity, sequence));
-        batch.push_delete(keys::lock(namespace, entity, locked_until, sequence));
+        batch.push_delete(keys::lock(namespace, entity, check_at, sequence));
         if let Some(expires_at) = record.expires_at {
             batch.push_delete(keys::expiry(namespace, entity, expires_at, sequence));
         }
@@ -944,7 +970,12 @@ impl<S: StateStore> StateMachine<S> {
         batch: &mut WriteBatch,
     ) -> Result<CommandOutcome, BrokerError> {
         let config = self.load_config(command)?;
-        let (mut record, locked_until, origin) = self.held_lock(command, sequence, lock_token)?;
+        let HeldDelivery {
+            mut record,
+            check_at,
+            origin,
+            ..
+        } = self.held_lock(command, sequence, lock_token)?;
         rewrite.apply(&config, &mut record)?;
 
         #[cfg(feature = "capacity-conservation-test-support")]
@@ -971,7 +1002,7 @@ impl<S: StateStore> StateMachine<S> {
             });
         }
 
-        self.return_unsettled(command, record, locked_until, origin, batch)?;
+        self.return_unsettled(command, record, check_at, origin, batch)?;
         Ok(CommandOutcome::Abandoned {
             dead_lettered: false,
         })
@@ -992,7 +1023,7 @@ impl<S: StateStore> StateMachine<S> {
             return Err(BrokerError::DeadLetterQueueIsReserved);
         }
         let config = self.load_config(command)?;
-        let (mut record, _, _) = self.held_lock(command, sequence, lock_token)?;
+        let HeldDelivery { mut record, .. } = self.held_lock(command, sequence, lock_token)?;
         rewrite.apply(&config, &mut record)?;
         #[cfg(feature = "capacity-conservation-test-support")]
         self.prove_capacity_rewrite(&command.entity, &record)?;
@@ -1141,7 +1172,7 @@ impl<S: StateStore> StateMachine<S> {
         session: &SessionHold,
         batch: &mut WriteBatch,
     ) -> Result<CommandOutcome, BrokerError> {
-        let record = self.held_session(command, session)?;
+        let (record, _) = self.held_session(command, session)?;
         self.clear_session_lock(command, &session.session_id, record, batch)?;
         Ok(CommandOutcome::SessionReleased)
     }
@@ -1154,13 +1185,10 @@ impl<S: StateStore> StateMachine<S> {
         batch: &mut WriteBatch,
     ) -> Result<CommandOutcome, BrokerError> {
         let config = self.load_config(command)?;
-        let mut record = self.held_session(command, session)?;
+        let (mut record, previous) = self.held_session(command, session)?;
         let namespace = &command.namespace;
         let entity = &command.entity;
 
-        let previous = record.lock.ok_or(BrokerError::SessionLockNotHeld {
-            session_id: session.session_id.clone(),
-        })?;
         let locked_until = command
             .issued_at
             .saturating_add_millis(lock_duration_millis.unwrap_or(config.lock_duration_millis));
@@ -1196,8 +1224,20 @@ impl<S: StateStore> StateMachine<S> {
         batch: &mut WriteBatch,
     ) -> Result<CommandOutcome, BrokerError> {
         let config = self.load_config(command)?;
-        let (mut record, previous_locked_until, origin) =
-            self.held_lock(command, sequence, lock_token)?;
+        let HeldDelivery {
+            mut record,
+            check_at,
+            origin,
+            session_deadline,
+        } = self.held_lock(command, sequence, lock_token)?;
+        if let Some(locked_until) = session_deadline {
+            // A message renewal cannot extend the grant or create a second
+            // lease. Report the authoritative deadline to legacy callers.
+            return Ok(CommandOutcome::LockRenewed {
+                locked_until,
+                lock_duration_millis: locked_until.as_millis() - command.issued_at.as_millis(),
+            });
+        }
         let lock_duration_millis = lock_duration_millis.unwrap_or(config.lock_duration_millis);
         let locked_until = command
             .issued_at
@@ -1211,7 +1251,7 @@ impl<S: StateStore> StateMachine<S> {
         batch.push_delete(keys::lock(
             &command.namespace,
             &command.entity,
-            previous_locked_until,
+            check_at,
             sequence,
         ));
         batch.push_put(
@@ -1235,7 +1275,7 @@ impl<S: StateStore> StateMachine<S> {
         state: &[u8],
         batch: &mut WriteBatch,
     ) -> Result<CommandOutcome, BrokerError> {
-        let mut record = self.held_session(command, session)?;
+        let (mut record, _) = self.held_session(command, session)?;
         record.state = state.to_vec();
         batch.push_put(
             keys::session(&command.namespace, &command.entity, &session.session_id),
@@ -1249,7 +1289,7 @@ impl<S: StateStore> StateMachine<S> {
         command: &Command,
         session: &SessionHold,
     ) -> Result<CommandOutcome, BrokerError> {
-        let record = self.held_session(command, session)?;
+        let (record, _) = self.held_session(command, session)?;
         Ok(CommandOutcome::SessionState(record.state))
     }
 
@@ -1283,7 +1323,8 @@ impl<S: StateStore> StateMachine<S> {
     }
 
     /// Drops a session's lock while keeping its state, which outlives any one
-    /// receiver. Messages locked inside the session keep their own locks.
+    /// receiver. Settlement immediately loses authority; the message lock
+    /// timer reaps remaining deliveries at their indexed checks.
     fn clear_session_lock(
         &self,
         command: &Command,
@@ -1314,7 +1355,7 @@ impl<S: StateStore> StateMachine<S> {
         &self,
         command: &Command,
         session: &SessionHold,
-    ) -> Result<SessionRecord, BrokerError> {
+    ) -> Result<(SessionRecord, SessionLock), BrokerError> {
         let record = self.load_session(command, &session.session_id)?;
         let lock = record.lock.ok_or_else(|| BrokerError::SessionLockNotHeld {
             session_id: session.session_id.clone(),
@@ -1331,7 +1372,56 @@ impl<S: StateStore> StateMachine<S> {
             });
         }
         self.fence_retired_target(&command.namespace, &command.entity)?;
-        Ok(record)
+        Ok((record, lock))
+    }
+
+    fn receiving_session_lock(
+        &self,
+        command: &Command,
+        session: Option<&SessionHold>,
+    ) -> Result<Option<SessionLock>, BrokerError> {
+        let Some(hold) = session else {
+            return Ok(None);
+        };
+        let (_, lock) = self.held_session(command, hold)?;
+        Ok(matches!(command.kind, CommandKind::ReceiveUnderSessionLock { .. }).then_some(lock))
+    }
+
+    fn take_delivery_lock(
+        command: &Command,
+        record: &mut MessageRecord,
+        token: LockToken,
+        lock_duration_millis: u64,
+        origin: DeliveryOrigin,
+        session_lock: Option<SessionLock>,
+    ) -> DeliveryLock {
+        if let Some(grant) = session_lock {
+            record.state = MessageState::SessionLocked {
+                token,
+                check_at: grant.locked_until,
+                origin,
+                session_token: grant.token,
+            };
+            return DeliveryLock {
+                token,
+                locked_until: grant.locked_until,
+                lock_duration_millis: grant.locked_until.as_millis()
+                    - command.issued_at.as_millis(),
+            };
+        }
+        let locked_until = command
+            .issued_at
+            .saturating_add_millis(lock_duration_millis);
+        record.state = MessageState::Locked {
+            token,
+            locked_until,
+            origin,
+        };
+        DeliveryLock {
+            token,
+            locked_until,
+            lock_duration_millis,
+        }
     }
 
     // ---- shared transitions ------------------------------------------------
@@ -1343,11 +1433,11 @@ impl<S: StateStore> StateMachine<S> {
         command: &Command,
         sequence: SequenceNumber,
         lock_token: LockToken,
-    ) -> Result<(MessageRecord, Timestamp, DeliveryOrigin), BrokerError> {
+    ) -> Result<HeldDelivery, BrokerError> {
         let session = if let CommandKind::SessionDelivery(delivery) = &command.kind {
             require_session_agreement(&self.load_config(command)?, true)?;
-            self.held_session(command, delivery.hold())?;
-            Some(delivery.hold())
+            let (_, grant) = self.held_session(command, delivery.hold())?;
+            Some((delivery.hold(), grant))
         } else {
             None
         };
@@ -1367,14 +1457,45 @@ impl<S: StateStore> StateMachine<S> {
                         locked_until,
                     });
                 }
-                if let Some(hold) = session
+                if let Some((hold, _)) = session
                     && record.session_id.as_ref() != Some(&hold.session_id)
                 {
                     return Err(BrokerError::SessionLockNotHeld {
                         session_id: hold.session_id.clone(),
                     });
                 }
-                Ok((record, locked_until, origin))
+                Ok(HeldDelivery {
+                    record,
+                    check_at: locked_until,
+                    origin,
+                    session_deadline: None,
+                })
+            }
+            MessageState::SessionLocked {
+                token,
+                check_at,
+                origin,
+                session_token,
+            } => {
+                let (hold, grant) = session.ok_or(BrokerError::SessionRequired)?;
+                if record.session_id.as_ref() != Some(&hold.session_id)
+                    || session_token != hold.token
+                {
+                    return Err(BrokerError::SessionLockNotHeld {
+                        session_id: hold.session_id.clone(),
+                    });
+                }
+                if token != lock_token {
+                    return Err(BrokerError::LockTokenMismatch { sequence });
+                }
+                // `held_session` checked the actual deadline, not the index's
+                // earlier check. Return the latter so settlement removes it.
+                Ok(HeldDelivery {
+                    record,
+                    check_at,
+                    origin,
+                    session_deadline: Some(grant.locked_until),
+                })
             }
             _ => Err(BrokerError::MessageNotLocked { sequence }),
         }
@@ -1472,7 +1593,11 @@ impl<S: StateStore> StateMachine<S> {
             MessageState::Deferred => {
                 batch.push_delete(keys::deferred(namespace, entity, sequence));
             }
-            MessageState::Locked { locked_until, .. } => {
+            MessageState::Locked { locked_until, .. }
+            | MessageState::SessionLocked {
+                check_at: locked_until,
+                ..
+            } => {
                 batch.push_delete(keys::lock(namespace, entity, locked_until, sequence));
             }
             MessageState::Scheduled => {

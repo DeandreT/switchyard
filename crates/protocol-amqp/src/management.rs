@@ -148,14 +148,33 @@ struct ManagedDeliverySelection {
     request_response: Option<RequestResponseDeliveryRegistration>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 struct RequestResponseDelivery {
     managed: ManagedDelivery,
     registration: RequestResponseDeliveryRegistration,
     /// A protocol-local deadline. Domain timestamps may come from a replay or
     /// test clock, so they are never compared with this process's wall clock.
     expires_at: Instant,
+    /// One retained horizon per original session grant. A replaced grant's
+    /// metadata can still reach the broker for its exact stale-hold refusal;
+    /// it cannot change that grant's authority or the replacement's horizon.
+    session_registration: Option<Arc<StdMutex<SessionTokenHorizon>>>,
 }
+
+impl PartialEq for RequestResponseDelivery {
+    fn eq(&self, other: &Self) -> bool {
+        self.managed == other.managed
+            && self.registration == other.registration
+            && self.expires_at == other.expires_at
+            && match (&self.session_registration, &other.session_registration) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for RequestResponseDelivery {}
 
 fn request_response_deadline(now: Instant, lock_duration_millis: u64) -> Instant {
     now.checked_add(Duration::from_millis(lock_duration_millis))
@@ -169,7 +188,68 @@ fn purge_request_response_deliveries(
     deliveries: &mut HashMap<RequestResponseDeliveryKey, RequestResponseDelivery>,
     now: Instant,
 ) {
-    deliveries.retain(|_, delivery| delivery.expires_at > now);
+    deliveries.retain(|_, delivery| match &delivery.session_registration {
+        Some(registration) => {
+            let horizon = registration
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            horizon.renewals_in_flight != 0 || horizon.until > now
+        }
+        None => delivery.expires_at > now,
+    });
+}
+
+#[derive(Debug)]
+struct SessionTokenHorizon {
+    until: Instant,
+    renewals_in_flight: usize,
+}
+
+impl SessionTokenHorizon {
+    fn new(now: Instant) -> Self {
+        Self {
+            until: request_response_deadline(now, domain::MAX_LOCK_DURATION_MILLIS),
+            renewals_in_flight: 0,
+        }
+    }
+}
+
+struct PendingSessionRenewal {
+    horizon: Arc<StdMutex<SessionTokenHorizon>>,
+    may_have_renewed: bool,
+}
+
+impl PendingSessionRenewal {
+    fn start(horizon: &Arc<StdMutex<SessionTokenHorizon>>) -> Self {
+        horizon
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .renewals_in_flight += 1;
+        Self {
+            horizon: Arc::clone(horizon),
+            may_have_renewed: true,
+        }
+    }
+
+    fn finish(mut self, may_have_renewed: bool) {
+        self.may_have_renewed = may_have_renewed;
+    }
+}
+
+impl Drop for PendingSessionRenewal {
+    fn drop(&mut self) {
+        let mut horizon = self
+            .horizon
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Until the original outcome is observed, a renewal might already
+        // have committed. Keeping local metadata never grants broker authority.
+        if self.may_have_renewed {
+            horizon.until =
+                request_response_deadline(Instant::now(), domain::MAX_LOCK_DURATION_MILLIS);
+        }
+        horizon.renewals_in_flight -= 1;
+    }
 }
 
 fn definitive_message_lock_loss(rejection: &BrokerRejection) -> bool {
@@ -215,7 +295,9 @@ pub(crate) struct SessionRegistration {
     entity: EntityPath,
     hold: SessionHold,
     binding: domain::EntityBinding,
-    identity: Arc<()>,
+    // Also carries the conservative local retention horizon for deferred
+    // tokens; absolute broker timestamps need not use the process clock.
+    identity: Arc<StdMutex<SessionTokenHorizon>>,
 }
 
 impl PartialEq for SessionRegistration {
@@ -376,7 +458,7 @@ impl ConnectionManagement {
         entity: EntityPath,
         delivery: Delivery,
         binding: domain::EntityBinding,
-        session: Option<SessionHold>,
+        session: Option<&SessionRegistration>,
         now: Instant,
     ) -> RequestResponseDeliveryRegistration {
         let sequence = delivery.sequence;
@@ -399,10 +481,12 @@ impl ConnectionManagement {
                     entity,
                     sequence,
                     binding,
-                    session,
+                    session: session.map(|registration| registration.hold.clone()),
                 },
                 registration: registration.clone(),
                 expires_at: request_response_deadline(now, lock.lock_duration_millis),
+                session_registration: session
+                    .map(|registration| Arc::clone(&registration.identity)),
             },
         );
         registration
@@ -585,7 +669,7 @@ impl ConnectionManagement {
             entity: claim.entity.clone(),
             hold,
             binding,
-            identity: Arc::clone(&claim.identity),
+            identity: Arc::new(StdMutex::new(SessionTokenHorizon::new(Instant::now()))),
         };
         sessions.insert(claim.link_name.clone(), registration.clone());
         claims.remove(&claim.link_name);
@@ -861,7 +945,9 @@ pub(crate) async fn serve_management_requests_with_sender<B: Broker>(
                     custody.close = Some(native_operation(receiver.close_with_error(unauthorized_error(
                         "the management link's authorization has expired",
                     ))));
-                    finish_request_with_retirement(&mut custody, &receiver, Ok(Ok(Some(exit))), notice.as_ref()).await?;
+                    finish_request_with_retirement(
+                        &mut custody, &receiver, Ok(Ok(Some(exit))), notice.as_ref(), async |_| {},
+                    ).await?;
                 }
                 return Ok(());
             },
@@ -893,6 +979,7 @@ pub(crate) async fn serve_management_requests_with_sender<B: Broker>(
                         &receiver,
                         Ok(Ok(Some(exit))),
                         notice.as_ref(),
+                        async |_| {},
                     )
                     .await?;
                 }
@@ -920,20 +1007,29 @@ pub(crate) async fn serve_management_requests_with_sender<B: Broker>(
                 unauthorized_error("the management link's authorization has expired"),
             )));
         }
-        if finish_request_with_retirement(&mut custody, &receiver, result, notice.as_ref())
-            .await?
-            .is_some()
+        let actual = &broker;
+        let registry = management.as_ref();
+        if finish_request_with_retirement(
+            &mut custody,
+            &receiver,
+            result,
+            notice.as_ref(),
+            move |unpublished| async move { unpublished.abandon(actual, registry).await },
+        )
+        .await?
+        .is_some()
         {
             return Ok(());
         }
     }
 }
 
-async fn finish_request_with_retirement(
+async fn finish_request_with_retirement<R: Future<Output = ()> + Send>(
     custody: &mut RequestCustody<'_>,
     receiver: &Receiver,
     primary: std::thread::Result<Result<Option<ManagementRetirement>, ManagementError>>,
     retirement: Option<&ConnectionRetirementRequest>,
+    recover: impl FnOnce(deferred::UnpublishedDeferred) -> R,
 ) -> Result<Option<ManagementRetirement>, ManagementError> {
     if matches!(&primary, Err(_) | Ok(Err(_)))
         && let Some(retirement) = retirement
@@ -954,10 +1050,18 @@ async fn finish_request_with_retirement(
     } else {
         None
     };
-    let cleanup_panic = cleanup
+    let mut cleanup_panic = cleanup
         .err()
         .or_else(|| custody.take_cleanup_panic())
         .or(diagnostics);
+    if let Some(unpublished) = custody.take_unpublished_deferred()
+        && let Err(payload) = AssertUnwindSafe(recover(unpublished)).catch_unwind().await
+    {
+        if let Some(retirement) = retirement {
+            retirement.request();
+        }
+        cleanup_panic.get_or_insert(payload);
+    }
     finish_pump(primary, cleanup_panic, custody.take_native_error())
 }
 
@@ -1037,7 +1141,10 @@ async fn management_request_pump<'a, B: Broker>(
     );
     #[cfg(test)]
     custody::pump_checkpoint(PumpPoint::RequestResponse).await;
-    let response = custody.response.as_ref().unwrap();
+    let response = custody.response.as_mut().unwrap();
+    response
+        .recover_omitted_deferred(request_broker.actual(), management)
+        .await;
     debug!(correlation_id = ?response.correlation_id, %reply_to, status_code = response.status_code, "management request processed");
     custody.native = Some(native_operation(receiver.accept(delivery)));
     if let Some(exit) = observe_or_retire(
@@ -1053,15 +1160,20 @@ async fn management_request_pump<'a, B: Broker>(
     if let Some(error) = custody.take_native_error() {
         return Err(error.into());
     }
+    let mut wire_response = custody.response.as_ref().unwrap().clone();
+    wire_response.unpublished_deferred = None;
     let routed = tokio::select! {
         biased;
         exit = retirement.as_mut() => return Ok(Some(exit)),
         () = custody::pump_fault(PumpPoint::RequestRouting) => unreachable!("management fault checkpoint panics"),
-        routed = management.route_response(&reply_to, custody.response.as_ref().unwrap().clone()) => routed,
+        routed = management.route_response(&reply_to, wire_response) => routed,
     };
     if routed.is_err() {
         debug!(%reply_to, "management reply route disappeared");
     } else {
+        // Once the reply owner takes custody there is no definite basis to
+        // roll back these locks, even if the wire outcome later becomes unknown.
+        custody.response.as_mut().unwrap().unpublished_deferred = None;
         debug!(%reply_to, "management response routed");
     }
     Ok(None)
@@ -1196,7 +1308,7 @@ async fn process_bounded_request<B: Broker>(
     reply_route: ReplyRoute,
 ) -> ManagementResponse {
     let encoded = amqp::encode_message(message).expect("test request encodes");
-    process_encoded_request(
+    let mut response = process_encoded_request(
         message,
         &encoded,
         message_id,
@@ -1207,7 +1319,9 @@ async fn process_bounded_request<B: Broker>(
         authorization,
         reply_route,
     )
-    .await
+    .await;
+    response.recover_omitted_deferred(broker, management).await;
+    response
 }
 
 /// The original delivery bytes are borrowed through the same request future.
@@ -1574,7 +1688,8 @@ async fn renew_session_lock<B: Broker>(
         Ok(session) => session,
         Err(error) => return session_lookup_response(message_id, tracking_id, error),
     };
-    match broker
+    let renewal = PendingSessionRenewal::start(&session.identity);
+    let result = broker
         .submit_bound(
             session.binding,
             CommandKind::RenewSessionLock {
@@ -1582,8 +1697,13 @@ async fn renew_session_lock<B: Broker>(
                 lock_duration_millis: None,
             },
         )
-        .await
-    {
+        .await;
+    renewal.finish(matches!(
+        result,
+        Ok(CommandOutcome::SessionLockRenewed { .. })
+            | Err(BrokerRejection::MutationOutcomeUnknown)
+    ));
+    match result {
         Ok(CommandOutcome::SessionLockRenewed { locked_until }) => ManagementResponse::accepted(
             message_id,
             tracking_id,

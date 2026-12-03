@@ -332,6 +332,11 @@ fn companions(
             locked_until,
             origin,
             ..
+        }
+        | MessageState::SessionLocked {
+            check_at: locked_until,
+            origin,
+            ..
         } if *origin != DeliveryOrigin::Scheduled => {
             Ok(vec![keys::lock(n, endpoint, *locked_until, s)])
         }

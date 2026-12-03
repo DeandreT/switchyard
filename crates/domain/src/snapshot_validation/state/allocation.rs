@@ -66,7 +66,8 @@ pub(super) fn validate(facts: &Facts<'_>) -> Result<(), SnapshotCompleteStateErr
                     }
                 }
                 match &record.state {
-                    MessageState::Locked { token, .. } => Some(*token),
+                    MessageState::Locked { token, .. }
+                    | MessageState::SessionLocked { token, .. } => Some(*token),
                     _ => None,
                 }
             }

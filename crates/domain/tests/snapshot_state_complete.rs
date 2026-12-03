@@ -319,7 +319,11 @@ fn indexes(ns: &NamespaceName, entity: &EntityPath, record: &MessageRecord) -> V
             }
             result
         }
-        MessageState::Locked { locked_until, .. } => {
+        MessageState::Locked { locked_until, .. }
+        | MessageState::SessionLocked {
+            check_at: locked_until,
+            ..
+        } => {
             vec![keys::lock(ns, entity, locked_until, seq)]
         }
         MessageState::Deferred => vec![keys::deferred(ns, entity, seq)],

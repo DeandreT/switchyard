@@ -6,9 +6,8 @@
 //! session with no record is unlocked and holds no state.
 //!
 //! A session lock is exclusive — one receiver owns the session until it releases
-//! the lock or the deadline elapses. It is separate from the per-message locks a
-//! receiver takes inside the session: releasing a session does not settle the
-//! messages already locked in it, which keep their own deadlines.
+//! the lock or the deadline elapses. New AMQP PeekLock deliveries share that
+//! grant's deadline. Legacy receives keep their independent message deadline.
 
 use serde::{Deserialize, Serialize};
 

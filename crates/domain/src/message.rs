@@ -138,6 +138,13 @@ pub enum MessageState {
         locked_until: Timestamp,
         origin: DeliveryOrigin,
     },
+    SessionLocked {
+        token: LockToken,
+        /// The next ordered expiry check, possibly behind the live deadline.
+        check_at: Timestamp,
+        origin: DeliveryOrigin,
+        session_token: LockToken,
+    },
 }
 
 /// The protocol-native representation of a message.
