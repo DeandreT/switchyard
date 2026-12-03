@@ -447,6 +447,22 @@ fn durable_child_retirement_preserves_siblings_and_topic_retirement_cascades_exa
     let child = topic.subscription(&child_name).unwrap();
     let sibling = topic.subscription(&sibling_name).unwrap();
     let near_child = near_topic.subscription(&child_name).unwrap();
+    let near_shadow = near_child.dead_letter_queue().unwrap();
+    let namespace = tenant();
+    let neighbor_rows = |image: &StoreSnapshot| {
+        image
+            .entries()
+            .iter()
+            .filter(|(key, _)| {
+                [&near_topic, &near_child, &near_shadow]
+                    .into_iter()
+                    .any(|path| {
+                        keys::entity_scope_parts(key) == Some((namespace.as_str(), path.as_str()))
+                    })
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
     let config = TopicConfig {
         requires_duplicate_detection: true,
         ..TopicConfig::default()
@@ -526,9 +542,15 @@ fn durable_child_retirement_preserves_siblings_and_topic_retirement_cascades_exa
     );
     run(&machine, &topic, send("fresh child", None, false));
     let locked = receive(&machine, &child, None);
-    for id in 0..80 {
-        run(&machine, &topic, send(&format!("pending-{id}"), None, true));
+    run(&machine, &topic, send("scheduled", None, true));
+    for id in 0..16 {
+        run(
+            &machine,
+            &topic,
+            send(&format!("child-backlog-{id}"), None, false),
+        );
     }
+    let neighbors_before = neighbor_rows(&machine.store().snapshot().unwrap());
     assert_eq!(
         begin(&machine, &old_topic).unwrap(),
         CommandOutcome::EntityRetirementStarted { generation: 1 }
@@ -550,15 +572,42 @@ fn durable_child_retirement_preserves_siblings_and_topic_retirement_cascades_exa
         machine.retirement_generation(&tenant(), &child).unwrap(),
         None
     );
+    let hidden = machine.store().snapshot().unwrap();
+    let initial_work = owned_rows(&hidden, &namespace, &topic);
+    let job_key = initial_work
+        .iter()
+        .find(|key| key.first() == Some(&0x14))
+        .unwrap();
+    let initial_job = machine.store().get(job_key).unwrap().unwrap();
     assert_eq!(step(&machine, &topic, 1), (MAX_RETIREMENT_KEYS, false));
+    // This page exhausts the topic's own rows but only partly cleans the first
+    // subscription. The pending job's only mutable field is its owner cursor.
+    let partial = machine.store().snapshot().unwrap();
+    let advanced_job = machine.store().get(job_key).unwrap().unwrap();
+    assert_ne!(advanced_job, initial_job);
+    let is_cleanup_key = |key: &Key| matches!(key.first(), Some(0x03..=0x0d | 0x10));
+    assert!(
+        !owned_rows(&partial, &namespace, &topic)
+            .iter()
+            .any(is_cleanup_key)
+    );
+    assert!(
+        owned_rows(&partial, &namespace, &child)
+            .iter()
+            .any(is_cleanup_key)
+    );
     drop(machine);
 
     let machine = StateMachine::new(provider.open().unwrap());
+    assert_eq!(machine.store().snapshot().unwrap(), partial);
+    assert_eq!(machine.store().get(job_key).unwrap(), Some(advanced_job));
     finish(&machine, &topic);
     for owner in [&topic, &child, &sibling] {
         assert_only_tombstones(&machine, owner);
     }
-    validate_complete_state(machine.store().snapshot().unwrap().entries()).unwrap();
+    let cleaned = machine.store().snapshot().unwrap();
+    validate_complete_state(cleaned.entries()).unwrap();
+    assert_eq!(neighbor_rows(&cleaned), neighbors_before);
     assert_eq!(
         machine.subscriptions(&tenant(), &near_topic, 32).unwrap(),
         vec![near_child.clone()]
@@ -568,6 +617,10 @@ fn durable_child_retirement_preserves_siblings_and_topic_retirement_cascades_exa
     run(&machine, &topic, create(&child_name));
     assert_eq!(bind(&machine, &topic).generation(), 2);
     assert_eq!(bind(&machine, &child).generation(), 3);
+    assert_eq!(
+        machine.validate_binding(&old_topic),
+        Err(BrokerError::StaleEntityBinding)
+    );
     assert_eq!(machine.rules(&tenant(), &child, 0, 32).unwrap().len(), 1);
     let CommandOutcome::Published { sequences, .. } =
         run(&machine, &topic, send("original", None, false))
