@@ -416,7 +416,7 @@ def main():
         save(output, "run", {"head": args.head, "started_utc": started, "finished_utc": now(),
                              "timeout_seconds": TOTAL_SECONDS, "exit": status,
                              "interrupted_by": interrupted_by})
-    print(f"Verified both administration pins; evidence: {output / 'verified.json'}")
+    print(f"Verified both administration pins; evidence: {output / 'verified'}")
 
 
 if __name__ == "__main__":

@@ -32,9 +32,9 @@ collections and the tested enriched singleton reads refuse; no runtime metrics
 are implied by the marked definition feed. Each fixture checks its selected
 durable effects or absence after joining its original owner.
 
-Keep `run.json`, command exits and logs, `source.json`, `archives.json`,
-`native-artifacts.json`, `prelaunch.json`, and `verified.json` with the approved
-output DLLs. A successful `verified.json` requires each exact test's natural
+Keep `run`, command exits and logs, `source`, `archives`, `native-artifacts`,
+`prelaunch`, and `verified` with the approved output DLLs. These receipt files
+contain JSON. The verifier requires each exact test's natural
 success, actual HTTPS response statuses and request order, and matching
 nonce-bound launch, loaded assembly, completion and child exit records. This
 qualification is opt-in, separate from Sift, the AMQP data matrix, and general
