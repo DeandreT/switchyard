@@ -176,7 +176,7 @@ async fn native_usage(
             ))
             .await?
             .into_inner();
-        assert_eq!(listed.entities, [got.clone()]);
+        assert_eq!(listed.entities.as_slice(), std::slice::from_ref(&got));
         println!(
             "SWITCHYARD_FINITE_GRPC path={} limit_bytes={:?} usage_bytes={:?}",
             got.path, got.max_size_bytes, got.used_logical_bytes,
