@@ -151,9 +151,10 @@ placement and is unauthenticated. Production refuses this opt-in. The profile
 does not reopen existing group stores or enable standalone capacity or
 retirement.
 
-Signaling a process retires client admission and joins its original protocol
-work before stopping the timer and broker. The forwarding and Raft owners
-stay live through that drain. Forwarding is then retired and joined, followed
+Signaling a process retires client admission and fences the timer between
+broker calls. An already-started timer call retains its original result.
+Protocol work drains before the timer and broker join. The forwarding and
+Raft owners stay live through that drain. Forwarding is then retired and joined, followed
 by the replica, its peer transport, and the store. All stages draw from the
 same `--shutdown-timeout-secs` deadline; an expired stage causes the existing
 status-3 exit, without claiming that later stages ran.

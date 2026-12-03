@@ -174,6 +174,11 @@ impl TimerThread {
         Self { latch, thread }
     }
 
+    /// Clone the admission signal without transferring the timer's join handle.
+    pub fn retirement_handle(&self) -> Arc<Shutdown> {
+        Arc::clone(&self.latch)
+    }
+
     /// Signals the thread and waits for it on a blocking thread, so a sweep
     /// still waiting on the broker does not hold an executor thread.
     pub async fn stop(self) {

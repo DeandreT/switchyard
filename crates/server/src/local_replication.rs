@@ -282,18 +282,35 @@ async fn run_primary(
     samples: Arc<AtomicU64>,
     stop: oneshot::Receiver<()>,
 ) -> OwnerResult {
-    let early = tokio::select! {
-        _ = stop => false,
-        _ = owner.run() => true,
+    // Ask the same live driver to retire rather than canceling and reentering
+    // its transport pump. The owner processes the fence and joins its receipts.
+    let (requested, report) = tokio::select! {
+        biased;
+        outcome = async {
+            let mut run = std::pin::pin!(owner.run());
+            tokio::select! {
+                biased;
+                _ = stop => {
+                    debug!(local, "local replica retirement requested");
+                    replica.retire();
+                    (true, run.await)
+                }
+                report = &mut run => (false, report),
+            }
+        } => outcome,
         never = observe_primary(&replica, local) => match never {},
     };
-    let report = owner.finish().await;
+    debug!(
+        local,
+        ?report,
+        "local replica driver and peer transport joined"
+    );
     let status = replica.driver_status();
     let result = match owner.error() {
         Some(error) => Err(runtime_error(error)),
-        None if early || report.panics != 0 || report.listener_errors != 0 => Err(runtime_error(
-            "replica stopped serving or peer transport failed",
-        )),
+        None if !requested || report.panics != 0 || report.listener_errors != 0 => Err(
+            runtime_error("replica stopped serving or peer transport failed"),
+        ),
         None => Ok(()),
     };
     tokio::task::spawn_blocking(move || drop(owner))

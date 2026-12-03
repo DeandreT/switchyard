@@ -10,9 +10,6 @@ use std::{
     time::Duration,
 };
 
-#[cfg(debug_assertions)]
-use std::sync::Arc;
-
 use admin_api::atom::https::{
     Configuration as AtomConfiguration, HttpsListener, Retirement as AtomRetirement,
 };
@@ -24,15 +21,15 @@ use protocol_amqp::{
     tls_server_config,
 };
 use rustls::ServerConfig;
+#[cfg(debug_assertions)]
+use server::TimerWorker;
 use server::{
     AdminListenerService, AdminRetirement, AdminTlsConfig, Broker, BrokerHandle,
     DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_SWEEP_INTERVAL, LocalProposer, NodeState,
-    SHUTDOWN_EXPIRED_EXIT_CODE, ShutdownBudget, ShutdownExpired, ShutdownStage, ShutdownTrigger,
-    StartupError, StorageChoice, SystemClock, TimerThread, serve_all_transports,
+    SHUTDOWN_EXPIRED_EXIT_CODE, Shutdown, ShutdownBudget, ShutdownExpired, ShutdownStage,
+    ShutdownTrigger, StartupError, StorageChoice, SystemClock, TimerThread, serve_all_transports,
     shut_down_all_transports, stop_timer_and_broker,
 };
-#[cfg(debug_assertions)]
-use server::{Shutdown, TimerWorker};
 use tokio::time::Instant;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
@@ -696,15 +693,17 @@ fn run() -> Result<(), StartupError> {
         };
         #[cfg(feature = "workload-tls")]
         let mut service = prepared_amqp.into_service(listener, arguments.transport);
+        let timer_retirement = timer.as_ref().map(TimerThread::retirement_handle);
         let (stop_signals, stopped) = tokio::sync::oneshot::channel();
         let signal_task = tokio::spawn({
             let trigger = trigger.clone();
             let retirement = service.retirement_handle();
             let admin_retirement = admin.as_ref().map(AdminListenerService::retirement_handle);
             let atom_retirement = atom.as_ref().map(HttpsListener::retirement_handle);
+            let timer_retirement = timer_retirement.clone();
             async move {
                 tokio::select! {
-                    () = forward_signals(signals, trigger, retirement, admin_retirement, atom_retirement) => {},
+                    () = forward_signals(signals, trigger, retirement, admin_retirement, atom_retirement, timer_retirement.as_deref()) => {},
                     _ = stopped => {},
                 }
             }
@@ -732,6 +731,7 @@ fn run() -> Result<(), StartupError> {
         };
         let started = trigger.started().unwrap_or_else(Instant::now);
         let budget = ShutdownBudget::new(started, shutdown_timeout);
+        if let Some(timer) = timer_retirement.as_ref() { timer.signal(); }
         service.retirement_handle().request();
         if let Some(admin) = admin.as_ref() { admin.retirement_handle().request(); }
         if let Some(atom) = atom.as_ref() { atom.retirement_handle().request(); }
@@ -819,6 +819,8 @@ fn spawn_timer(handle: BrokerHandle, interval: Duration) -> io::Result<TimerThre
         .and_then(|millis| millis.parse().ok())
         .map(Duration::from_millis)
     {
+        use std::sync::Arc;
+
         let latch = Arc::new(Shutdown::default());
         let thread = std::thread::Builder::new()
             .name(String::from("switchyard-timer"))
@@ -900,9 +902,13 @@ async fn forward_signals(
     retirement: AmqpListenerRetirement,
     admin_retirement: Option<AdminRetirement>,
     atom_retirement: Option<AtomRetirement>,
+    timer: Option<&Shutdown>,
 ) {
     while let Some(signal) = signals.next().await {
         if trigger.request() {
+            if let Some(timer) = timer {
+                timer.signal();
+            }
             info!(signal = %signal, "shutting down");
             retirement.request();
             if let Some(admin) = admin_retirement.as_ref() {
