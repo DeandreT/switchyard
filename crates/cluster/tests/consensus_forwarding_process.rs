@@ -435,10 +435,11 @@ impl Process {
     async fn stop(mut self) -> Result<Value> {
         let done = self.command(Control::Stop).await?;
         assert_eq!(done["stopped"], true);
-        assert!(
-            timeout(CONTROL_TIMEOUT, self.child.wait())
-                .await??
-                .success()
+        let status = timeout(CONTROL_TIMEOUT, self.child.wait()).await??;
+        assert!(status.success());
+        println!(
+            "joined voter {} (pid {}): {status}; {done}",
+            self.id, self.pid
         );
         Ok(done)
     }
@@ -464,8 +465,12 @@ fn originals(path: PathBuf) -> Result<Vec<Vec<u8>>> {
 
 #[tokio::test]
 async fn follower_forwards_v13_and_consistent_read_across_three_processes() -> Result<()> {
-    let directory = tempfile::tempdir()?;
+    let directory = tempfile::Builder::new()
+        .prefix("switchyard-forwarding-")
+        .disable_cleanup(std::env::var_os("SWITCHYARD_RETAIN_FORWARDING_FIXTURE").is_some())
+        .tempdir()?;
     let root = directory.path();
+    println!("forwarding fixture: {}", root.display());
     let sockets: [_; 6] = std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").unwrap());
     let config = Config {
         root: root.to_path_buf(),
@@ -515,7 +520,13 @@ async fn follower_forwards_v13_and_consistent_read_across_three_processes() -> R
         assert_eq!(leader.command(Control::LoseReply).await?, "armed");
         assert_eq!(ingress.command(Control::ObserveUnknown).await?, "unknown");
         for process in [&mut leader, &mut ingress, &mut other] {
-            let status = process.until(|status| status["ordinal"] >= 6).await?;
+            let status = process
+                .until(|status| {
+                    status["ordinal"]
+                        .as_u64()
+                        .is_some_and(|ordinal| ordinal >= 6)
+                })
+                .await?;
             assert_eq!(status["ordinal"], 6);
             assert_eq!(status["samples"], if process.id == 1 { 6 } else { 0 });
         }
