@@ -156,7 +156,7 @@ fn durable_inventory_and_corruption_refuse_without_logical_writes() {
         ("unknown key", unrelated_key),
         ("plaintext", b"not an envelope".to_vec()),
     ] {
-        let raw = FjallStore::recover_envelope_fixture(dir.path()).unwrap();
+        let raw = FjallStore::recover_envelope_fixture(dir.path(), PROFILE).unwrap();
         raw.apply(WriteBatch::default().put(b"a".to_vec(), bytes.clone()))
             .unwrap();
         let inventory = raw.fixture_inventory().unwrap();
@@ -168,7 +168,7 @@ fn durable_inventory_and_corruption_refuse_without_logical_writes() {
         } else {
             assert!(matches!(result, Err(Error::Corrupt)), "{name}");
         }
-        let raw = FjallStore::recover_envelope_fixture(dir.path()).unwrap();
+        let raw = FjallStore::recover_envelope_fixture(dir.path(), PROFILE).unwrap();
         assert_eq!(raw.get(b"a").unwrap(), Some(bytes));
         assert_eq!(raw.fixture_inventory().unwrap(), inventory);
     }
