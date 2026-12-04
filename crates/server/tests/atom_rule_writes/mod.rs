@@ -309,7 +309,14 @@ async fn real_https_update_only_replaces_the_existing_sql_default() {
         let invalid_sql = DEFAULT_SQL.replace(NEW_SQL, "user.region =");
         let parameter =
             DEFAULT_SQL.replace("<Parameters/>", "<Parameters><Value>7</Value></Parameters>");
-        let action = DEFAULT_SQL.replace("</Filter>", "</Filter><Action/>");
+        let action = DEFAULT_SQL.replace(
+            "</Filter>",
+            concat!(
+                "</Filter>",
+                r#"<Action xmlns:i="http://www.w3.org/2001/XMLSchema-instance" i:type="SqlRuleAction">"#,
+                "<SqlExpression>SET user.tag = 'updated'</SqlExpression><Parameters/></Action>",
+            ),
+        );
         let wrong_name = DEFAULT_SQL.replace("$Default", "other");
         let conditional = "Content-Type: application/atom+xml\r\nIf-Match: \"other\"\r\n";
         for (target, who, headers, body, status) in [
@@ -350,10 +357,14 @@ async fn real_https_update_only_replaces_the_existing_sql_default() {
             DEFAULT_SQL,
         )
         .await;
-        assert!(
-            reply.starts_with("HTTP/1.1 200 ") && reply.contains(NEW_SQL),
-            "{reply}"
-        );
+        assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+        let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+        let entry = roxmltree::Document::parse(body).unwrap();
+        let expression = entry
+            .descendants()
+            .find(|node| node.has_tag_name("SqlExpression"))
+            .and_then(|node| node.text());
+        assert_eq!(expression, Some(NEW_SQL));
         retire.request();
     };
     tokio::time::timeout(IO_LIMIT, async {
