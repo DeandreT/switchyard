@@ -198,17 +198,23 @@ fn assert_filtered_rule(
     assert!(rule.action.is_none());
 }
 
-async fn publish_region_pair(address: std::net::SocketAddr) {
+pub(super) async fn publish_region_pair(
+    address: std::net::SocketAddr,
+    topic: &str,
+    target: &str,
+    matched: &str,
+) {
     let mut connection = ClientConnection::builder()
-        .container_id("atom-initial-filter")
+        .container_id("atom-filter")
         .open(format!("amqp://{address}").as_str())
         .await
         .unwrap();
     let mut session = ClientSession::begin(&mut connection).await.unwrap();
-    let mut sender = ClientSender::attach(&mut session, "publisher", "events")
+    let mut sender = ClientSender::attach(&mut session, "publisher", topic)
         .await
         .unwrap();
-    for region in ["east", "west"] {
+    let nonmatch = if matched == "east" { "west" } else { "east" };
+    for region in [nonmatch, matched] {
         let message = Message::builder()
             .properties(Properties {
                 message_id: Some(region.into()),
@@ -226,14 +232,13 @@ async fn publish_region_pair(address: std::net::SocketAddr) {
             Outcome::Accepted(_)
         ));
     }
-    let mut receiver =
-        ClientReceiver::attach(&mut session, "filtered", "events/subscriptions/filtered")
-            .await
-            .unwrap();
+    let mut receiver = ClientReceiver::attach(&mut session, "filtered", target)
+        .await
+        .unwrap();
     let delivery = receiver.recv().await.unwrap();
     assert_eq!(
         delivery.message().body,
-        Body::Data(vec![b"west".to_vec().into()])
+        Body::Data(vec![matched.as_bytes().to_vec().into()])
     );
     receiver.accept(&delivery).await.unwrap();
     assert!(
@@ -294,9 +299,12 @@ async fn initial_sql_is_atomic_on_real_https_and_routes_on_loopback_amqp() {
         let reply = exchange(&client, port, "PUT", put, "operator", media, &body).await;
         assert!(reply.starts_with("HTTP/1.1 409 "), "{reply}");
         assert_eq!(store.snapshot().unwrap(), created);
-        tokio::time::timeout(IO_LIMIT, publish_region_pair(address))
-            .await
-            .unwrap();
+        tokio::time::timeout(
+            IO_LIMIT,
+            publish_region_pair(address, "events", "events/subscriptions/filtered", "west"),
+        )
+        .await
+        .unwrap();
         amqp_retirement.request();
         https_retirement.request();
     };

@@ -23,7 +23,9 @@ fixture credentials. It selects the two approved pins: Service Bus
 7.21.0/Core 1.62.0 (`2024-05`) and Service Bus 7.20.2/Core 1.60.0 (`2021-05`).
 The ordinary local Fjall fixtures cover queue/topic/subscription definition
 Create, Get, Update and opted-in Delete, and rule Create/Get/List/Delete with
-typed values. Rule List exercises a real `100 + 1` boundary. The isolated
+typed values. Rule Update replaces an existing actionless SQL `$Default`
+and checks routing on that subscription. Rule List exercises a real
+`100 + 1` boundary. The isolated
 finite topic fixtures cover Create/Get/Update and the explicit `definition-only`
 topic List, with exact native quota/empty usage and durable reopened profiles.
 Stock definition and runtime collections are separate SDK calls: queues and

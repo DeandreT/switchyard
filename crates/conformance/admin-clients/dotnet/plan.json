@@ -103,7 +103,7 @@
     "test": "rule_writes::pinned_clients_create_delete_stored_rules_over_real_loopback_https",
     "env": "SWITCHYARD_ATOM_RULE_WRITE_SDK_ARGS",
     "observation": "RULE_WRITE",
-    "reopened": "Typed correlation and false rule, recreated $Default, no refused or deleted rules, and unchanged sibling default.",
+    "reopened": "Typed correlation and false rule, recreated $Default, no refused or deleted rules, unchanged sibling defaults, and the replaced SQL $Default with matching-only AMQP delivery settled in the same fixture.",
     "values": {"final_rules": ["$Default", "correlation", "false-rule"]},
     "wire": [
       ["GetRuleAsync", "GET read", "{rules}/$default", "&enrich=False", 200],
@@ -120,8 +120,16 @@
       ["DeleteRuleAsync (again)", "DELETE empty", "{rules}/z-selected", "", 404],
       ["DeleteRuleAsync", "DELETE empty", "{rules}/$default", "", 200],
       ["GetRuleAsync (deleted)", "GET read", "{rules}/$default", "&enrich=False", 404],
+      ["UpdateRuleAsync (missing default)", "PUT replace", "{rules}/$default", "", 404],
       ["CreateRuleAsync (default)", "PUT start", "{rules}/$default", "", 201],
-      ["GetRulesAsync", "GET read", "{rules}", "&enrich=False&$skip=0&$top=100", 200]
+      ["GetRulesAsync", "GET read", "{rules}", "&enrich=False&$skip=0&$top=100", 200],
+      ["CreateSubscriptionAsync (initial SQL)", "PUT start", "/sdk-rule-update-{pin}/subscriptions/filtered", "", 201],
+      ["GetRuleAsync (old SQL)", "GET read", "/sdk-rule-update-{pin}/subscriptions/filtered/rules/$default", "&enrich=False", 200],
+      ["CreateRuleAsync (existing default)", "PUT start", "/sdk-rule-update-{pin}/subscriptions/filtered/rules/$default", "", 409],
+      ["UpdateRuleAsync (invalid SQL)", "PUT replace", "/sdk-rule-update-{pin}/subscriptions/filtered/rules/$default", "", 400],
+      ["GetRuleAsync (unchanged SQL)", "GET read", "/sdk-rule-update-{pin}/subscriptions/filtered/rules/$default", "&enrich=False", 200],
+      ["UpdateRuleAsync (replace SQL)", "PUT replace", "/sdk-rule-update-{pin}/subscriptions/filtered/rules/$default", "", 200],
+      ["GetRuleAsync (replacement SQL)", "GET read", "/sdk-rule-update-{pin}/subscriptions/filtered/rules/$default", "&enrich=False", 200]
     ]
   },
   "finite-topic-definitions": {

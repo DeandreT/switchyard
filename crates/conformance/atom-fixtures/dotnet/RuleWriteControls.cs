@@ -15,10 +15,15 @@ internal static class RuleWriteControls
         const string correlationRule = "correlation";
         const string falseRule = "false-rule";
         string catalog = $"/{topic}/subscriptions/{subscription}/rules";
+        string updateTopic = $"sdk-rule-update-{inputs.Selector}";
+        const string filtered = "filtered";
+        string filteredPath = $"/{updateTopic}/subscriptions/{filtered}";
+        string updatedRulePath = filteredPath + "/rules/$default";
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        using var loopback = new DefinitionLoopback(16, catalog, catalog + "/" + defaultRule,
+        using var loopback = new DefinitionLoopback(24, catalog, catalog + "/" + defaultRule,
             catalog + "/" + sql, catalog + "/" + correlationRule, catalog + "/" + falseRule,
-            catalog + "/bad-sql", catalog + "/bad-action", catalog + "/parameterized");
+            catalog + "/bad-sql", catalog + "/bad-action", catalog + "/parameterized",
+            filteredPath, updatedRulePath);
         var admin = loopback.Admin;
         var token = deadline.Token;
         var statuses = new List<int>();
@@ -58,7 +63,8 @@ internal static class RuleWriteControls
             return page.Values.ToArray();
         }
 
-        Require((await Get(defaultRule)).Filter is TrueRuleFilter, "stored default rule missing");
+        var originalDefault = await Get(defaultRule);
+        Require(originalDefault.Filter is TrueRuleFilter, "stored default rule missing");
         const string expression = "score < 7";
         const string action = "SET user.tag = 'a&b'";
         var sqlOptions = new CreateRuleOptions(sql, new SqlRuleFilter(expression)) { Action = new SqlRuleAction(action) };
@@ -100,6 +106,9 @@ internal static class RuleWriteControls
         await Delete(defaultRule);
         statuses.Add(await Refused(() => admin.GetRuleAsync(topic, subscription, defaultRule, token),
             404, ServiceBusFailureReason.MessagingEntityNotFound));
+        originalDefault.Filter = new SqlRuleFilter("user.region = 'east'");
+        statuses.Add(await Refused(() => admin.UpdateRuleAsync(topic, subscription, originalDefault, token),
+            404, ServiceBusFailureReason.MessagingEntityNotFound));
         Require((await Create(new CreateRuleOptions(defaultRule, new TrueRuleFilter()))).Filter is TrueRuleFilter,
             "default rule recreation did not return match-all");
         var after = await List();
@@ -108,25 +117,62 @@ internal static class RuleWriteControls
             "Delete or recreation altered unrelated rules");
         CheckCorrelation(after[1]);
 
+        const string west = "user.region = 'west'";
+        const string east = "user.region = 'east'";
+        statuses.Add((await admin.CreateSubscriptionAsync(new CreateSubscriptionOptions(updateTopic, filtered),
+            new CreateRuleOptions(defaultRule, new SqlRuleFilter(west)), token)).GetRawResponse().Status);
+        async Task<RuleProperties> ReadFiltered()
+        {
+            var result = await admin.GetRuleAsync(updateTopic, filtered, defaultRule, token);
+            statuses.Add(result.GetRawResponse().Status);
+            return result.Value;
+        }
+        var original = await ReadFiltered();
+        CheckDefaultSql(original, west);
+        statuses.Add(await Refused(() => admin.CreateRuleAsync(updateTopic, filtered,
+            new CreateRuleOptions(defaultRule, new SqlRuleFilter(east)), token),
+            409, ServiceBusFailureReason.MessagingEntityAlreadyExists));
+        original.Filter = new SqlRuleFilter("user.region =");
+        statuses.Add(await Refused(() => admin.UpdateRuleAsync(updateTopic, filtered, original, token), 400));
+        var unchanged = await ReadFiltered();
+        CheckDefaultSql(unchanged, west);
+        unchanged.Filter = new SqlRuleFilter(east);
+        var replaced = await admin.UpdateRuleAsync(updateTopic, filtered, unchanged, token);
+        statuses.Add(replaced.GetRawResponse().Status);
+        CheckDefaultSql(replaced.Value, east);
+        var readback = await ReadFiltered();
+        CheckDefaultSql(readback, east);
+
         string query = $"api-version={inputs.ApiVersion}";
         string get = $"GET read {query}&enrich=False";
         string put = $"PUT start {query}";
+        string replace = $"PUT replace {query}";
         string delete = $"DELETE empty {query}";
         string pageGet = get + "&$skip=0&$top=100";
         Require(loopback.Requests.SequenceEqual(new[] { get, put, put, get, put, put, put, put, put,
-                pageGet, delete, delete, delete, get, put, pageGet })
+                pageGet, delete, delete, delete, get, replace, put, pageGet,
+                put, get, put, replace, get, replace, get })
             && loopback.Paths.SequenceEqual(new[] {
                 catalog + "/$default", catalog + "/z-selected", catalog + "/z-selected", catalog + "/z-selected",
                 catalog + "/bad-sql", catalog + "/bad-action", catalog + "/parameterized",
                 catalog + "/correlation", catalog + "/false-rule", catalog, catalog + "/z-selected",
-                catalog + "/z-selected", catalog + "/$default", catalog + "/$default", catalog + "/$default", catalog,
-            }), "unexpected rule Create/Delete wire transcript");
+                catalog + "/z-selected", catalog + "/$default", catalog + "/$default",
+                catalog + "/$default", catalog + "/$default", catalog,
+            }.Concat(new[] { filteredPath }.Concat(Enumerable.Repeat(updatedRulePath, 6)))),
+            "unexpected rule Create/Update/Delete wire transcript");
         Console.WriteLine("SWITCHYARD_ATOM_RULE_WRITE_OBSERVATION " + JsonSerializer.Serialize(new
         {
             schema = 1, nonce = Environment.GetEnvironmentVariable("SWITCHYARD_SDK_NONCE"),
             selector = inputs.Selector, requests = loopback.Requests, paths = loopback.Paths, statuses,
             final_rules = after.Select(rule => rule.Name).ToArray(),
         }));
+    }
+
+    private static void CheckDefaultSql(RuleProperties rule, string expression)
+    {
+        Require(rule.Name == "$Default" && rule.Filter is SqlRuleFilter sql
+            && sql.SqlExpression == expression && sql.Parameters.Count == 0 && rule.Action is null,
+            "default rule was not the requested actionless SQL predicate");
     }
 
     private static void CheckSql(RuleProperties rule, string name, string expression, string action)

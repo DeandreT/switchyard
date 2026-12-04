@@ -387,6 +387,11 @@ async fn pinned_clients_create_get_and_update_on_real_loopback_https() {
 }
 
 async fn run_pinned_clients(mut fixture: Fixture, mode: &'static str) {
+    serve_pinned_clients(&mut fixture, mode).await;
+    fixture.finish().await;
+}
+
+async fn serve_pinned_clients(fixture: &mut Fixture, mode: &'static str) {
     let args_variable = match mode {
         "topic-definitions" => "SWITCHYARD_ATOM_TOPIC_SDK_ARGS",
         "subscription-definitions" | "subscription-delete" => {
@@ -415,7 +420,6 @@ async fn run_pinned_clients(mut fixture: Fixture, mode: &'static str) {
         retirement.request();
     };
     tokio::join!(fixture.listener.serve(), clients);
-    fixture.finish().await;
 }
 
 const TOPIC_BODY: &str = concat!(

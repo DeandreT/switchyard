@@ -6,7 +6,7 @@ mod xml;
 use std::future::Future;
 
 use domain::{EntityPath, NamespaceName, RuleDefinition, RuleName, SubscriptionName};
-pub use writes::{RuleCreate, RuleMutation, RuleWriteBackend, RuleWrites};
+pub use writes::{RuleCreate, RuleMutation, RuleWriteBackend, RuleWrites, rule_entry};
 
 use super::https::{
     Address, AuthorizedHead, AuthorizedRequest, BodyMode, Handler, HandlerFuture, Profile, Refusal,
