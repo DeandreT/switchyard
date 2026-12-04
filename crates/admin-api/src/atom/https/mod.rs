@@ -502,10 +502,20 @@ impl Boundary {
             return Err(Refusal::Unauthenticated);
         }
         // Profile decisions (and every trusted handler callback) follow auth.
-        let profile = route::profile(&parts.uri, &address, &parts.method)?;
+        let mut profile = route::profile(&parts.uri, &address, &parts.method)?;
+        if profile == Profile::RuleCreate && parts.headers.contains_key(header::IF_MATCH) {
+            let mut condition = parts.headers.get_all(header::IF_MATCH).iter();
+            match (condition.next(), condition.next()) {
+                (Some(value), None) if value.as_bytes() == b"*" => profile = Profile::RuleUpdate,
+                _ => return Err(Refusal::Invalid),
+            }
+        }
         if matches!(
             profile,
-            Profile::DefinitionDelete | Profile::RuleCreate | Profile::RuleDelete
+            Profile::DefinitionDelete
+                | Profile::RuleCreate
+                | Profile::RuleUpdate
+                | Profile::RuleDelete
         ) && [
             "if-match",
             "if-none-match",
@@ -517,8 +527,10 @@ impl Boundary {
             "servicebus-dlq-supplementaryauthorization",
         ]
         .into_iter()
-        .any(|name| parts.headers.contains_key(name))
-        {
+        .any(|name| {
+            (profile != Profile::RuleUpdate || name != "if-match")
+                && parts.headers.contains_key(name)
+        }) {
             return Err(Refusal::Invalid);
         }
         let queue_replace = if profile == Profile::DefinitionWrite {

@@ -52,6 +52,7 @@ pub enum Profile {
     RuleGet,
     RuleList { skip: u32, limit: u32 },
     RuleCreate,
+    RuleUpdate,
     RuleDelete,
     RuntimeUnavailable,
     Unsupported,

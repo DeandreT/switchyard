@@ -100,8 +100,7 @@ impl<S: StateStore, C: Clock> LocalProposer<S, C> {
         binding: &EntityBinding,
         kind: CommandKind,
     ) -> Result<BoundCommand, ProposeError> {
-        self.check_binding(binding)?;
-        let issued_at = self.stamp()?;
+        let issued_at = self.stamp_bound(binding)?;
         let command = Command::new(
             binding.namespace().clone(),
             binding.target().clone(),
@@ -109,6 +108,11 @@ impl<S: StateStore, C: Clock> LocalProposer<S, C> {
             kind,
         );
         Ok(BoundCommand::new(binding.clone(), command))
+    }
+
+    pub(crate) fn stamp_bound(&self, binding: &EntityBinding) -> Result<Timestamp, ProposeError> {
+        self.check_binding(binding)?;
+        self.stamp()
     }
 
     pub(crate) fn propose_queue_transaction(

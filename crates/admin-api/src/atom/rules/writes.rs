@@ -1,8 +1,8 @@
 use std::future::Future;
 
 use domain::{
-    EntityPath, NamespaceName, RuleDefinition, RuleFilter, RuleName, SqlRuleAction,
-    SubscriptionName, Timestamp,
+    DEFAULT_RULE_NAME, EntityPath, NamespaceName, RuleDefinition, RuleFilter, RuleName,
+    SqlRuleAction, SqlRuleFilter, SubscriptionName, Timestamp,
 };
 use hyper::StatusCode;
 
@@ -12,10 +12,14 @@ use crate::atom::https::{
     Reply,
 };
 
-/// One rule mutation. Create is insert-only; no update profile is exposed.
+/// One mutation under the exact subscription's Manage grant.
 pub enum RuleMutation {
     Create {
         definition: Box<RuleCreate>,
+        reply_bytes: usize,
+    },
+    UpdateDefaultSql {
+        filter: SqlRuleFilter,
         reply_bytes: usize,
     },
     Delete(RuleName),
@@ -36,13 +40,16 @@ impl RuleCreate {
             action: self.action.clone(),
             created_at,
         };
-        xml::document(&[rule], false, limit)
+        rule_entry(&rule, limit)
     }
 }
 
+pub fn rule_entry(rule: &RuleDefinition, limit: usize) -> Result<Vec<u8>, Refusal> {
+    xml::document(std::slice::from_ref(rule), false, limit)
+}
+
 pub trait RuleWriteBackend: Send + Sync + 'static {
-    /// For Create, return the prepared Atom entry after commit. For Delete,
-    /// return an empty body after commit.
+    /// Return a prepared Atom entry after Create or Update, and an empty body after Delete.
     fn mutate_rule(
         &self,
         namespace: NamespaceName,
@@ -69,7 +76,7 @@ impl<H, B> RuleWrites<H, B> {
 
     fn selected(head: &AuthorizedHead) -> Option<BodyMode> {
         match head.profile() {
-            Profile::RuleCreate => Some(BodyMode::Bytes),
+            Profile::RuleCreate | Profile::RuleUpdate => Some(BodyMode::Bytes),
             Profile::RuleDelete => Some(BodyMode::Empty),
             _ => None,
         }
@@ -104,20 +111,44 @@ impl<H: Handler, B: RuleWriteBackend> Handler for RuleWrites<H, B> {
             else {
                 return Err(Refusal::Internal);
             };
-            let (mutation, create) = if head.profile() == Profile::RuleCreate {
-                let definition = match input::create(request.body(), name) {
-                    Ok(definition) => definition,
-                    Err(refusal) => return xml::error(refusal),
-                };
-                (
-                    RuleMutation::Create {
-                        definition: Box::new(definition),
-                        reply_bytes: head.reply_bytes(),
-                    },
-                    true,
-                )
-            } else {
-                (RuleMutation::Delete(name.clone()), false)
+            let parse = || input::create(request.body(), name);
+            let (mutation, status) = match head.profile() {
+                Profile::RuleCreate => {
+                    let definition = match parse() {
+                        Ok(definition) => definition,
+                        Err(refusal) => return xml::error(refusal),
+                    };
+                    (
+                        RuleMutation::Create {
+                            definition: Box::new(definition),
+                            reply_bytes: head.reply_bytes(),
+                        },
+                        StatusCode::CREATED,
+                    )
+                }
+                Profile::RuleUpdate => {
+                    if name.as_str() != DEFAULT_RULE_NAME {
+                        return xml::error(Refusal::Unsupported);
+                    }
+                    let filter = match parse() {
+                        Ok(RuleCreate {
+                            filter: RuleFilter::Sql(filter),
+                            action: None,
+                            ..
+                        }) => filter,
+                        Ok(_) => return xml::error(Refusal::Unsupported),
+                        Err(refusal) => return xml::error(refusal),
+                    };
+                    (
+                        RuleMutation::UpdateDefaultSql {
+                            filter,
+                            reply_bytes: head.reply_bytes(),
+                        },
+                        StatusCode::OK,
+                    )
+                }
+                Profile::RuleDelete => (RuleMutation::Delete(name.clone()), StatusCode::OK),
+                _ => return Err(Refusal::Internal),
             };
             #[cfg(feature = "workload-tls")]
             if head
@@ -137,8 +168,10 @@ impl<H: Handler, B: RuleWriteBackend> Handler for RuleWrites<H, B> {
                 )
                 .await
             {
-                Ok(body) if create => Ok(Reply::definition(StatusCode::CREATED, body)),
-                Ok(body) if body.is_empty() => Ok(Reply::new(StatusCode::OK, body)),
+                Ok(body) if head.profile() != Profile::RuleDelete => {
+                    Ok(Reply::definition(status, body))
+                }
+                Ok(body) if body.is_empty() => Ok(Reply::new(status, body)),
                 Ok(_) => Err(Refusal::Internal),
                 Err(failure) => xml::error(failure),
             }

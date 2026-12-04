@@ -8,8 +8,9 @@ use storage::{StateStore, WriteBatch};
 use std::sync::Arc;
 
 use crate::{
-    BrokerError, Command, CommandOutcome, EntityPath, MAX_RULE_PAGE, MAX_SUBSCRIPTION_RULES,
-    MAX_TOPIC_SQL_RULES, NamespaceName, RuleDefinition, RuleFilter, RuleName, SqlProgram, codec,
+    BrokerError, Command, CommandOutcome, DEFAULT_RULE_NAME, EntityBinding, EntityBindingKind,
+    EntityPath, MAX_RULE_PAGE, MAX_SUBSCRIPTION_RULES, MAX_TOPIC_SQL_RULES, NamespaceName,
+    RuleDefinition, RuleFilter, RuleName, SqlProgram, Timestamp, codec,
     identifier::SUBSCRIPTION_PATH_SEGMENT, keys,
 };
 
@@ -23,6 +24,53 @@ pub(super) type CheckedRule = (
 );
 
 impl<S: StateStore> StateMachine<S> {
+    /// Replace the existing actionless SQL default in one ordinary local batch.
+    /// The caller owns the store exclusively and prepares the reply from the
+    /// same retained rule before applying this replacement.
+    pub fn replace_local_default_sql_rule(
+        &self,
+        binding: &EntityBinding,
+        replacement: &RuleDefinition,
+        issued_at: Timestamp,
+    ) -> Result<(), BrokerError> {
+        let (namespace, subscription) = (binding.namespace(), binding.target());
+        if binding.kind() != EntityBindingKind::Subscription || subscription != binding.owner() {
+            return Err(BrokerError::InvalidEntityBinding);
+        }
+        let RuleFilter::Sql(filter) = &replacement.filter else {
+            return Err(BrokerError::InvalidEntityBinding);
+        };
+        if replacement.name.as_str() != DEFAULT_RULE_NAME || replacement.action.is_some() {
+            return Err(BrokerError::InvalidEntityBinding);
+        }
+        crate::capacity_fence::check_bound_profile(self.store(), namespace, subscription)?;
+        self.validate_binding(binding)?;
+        crate::capacity_fence::check_command(self.store(), namespace, subscription)?;
+        self.check_issued_at(issued_at)?;
+        filter.compile()?;
+
+        let key = keys::subscription_rule(namespace, subscription, &replacement.name);
+        let bytes = self
+            .store()
+            .get(&key)?
+            .ok_or_else(|| BrokerError::RuleNotFound {
+                name: replacement.name.clone(),
+            })?;
+        let current = codec::rule::decode(&bytes)?;
+        // The replacement keeps the identity and quota class of the old row.
+        if current.name.display_name() != replacement.name.display_name()
+            || current.created_at != replacement.created_at
+            || current.action.is_some()
+            || !matches!(current.filter, RuleFilter::Sql(_))
+        {
+            return Err(BrokerError::InvalidEntityBinding);
+        }
+        let mut batch = WriteBatch::default().put(key, codec::rule::encode(replacement)?);
+        Self::stage_applied_time(issued_at, &mut batch)?;
+        self.store().apply(batch)?;
+        Ok(())
+    }
+
     /// Reads a checked subscription rule catalog for administration. Proves
     /// scalar encoding before selecting any page; representability on a
     /// specific wire protocol is the adapter's decision.

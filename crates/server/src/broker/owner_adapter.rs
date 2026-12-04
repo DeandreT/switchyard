@@ -1,6 +1,7 @@
 //! Private drivers for the one Broker owner loop. No public trait injection.
 
-use domain::BrokerError;
+use admin_api::atom::rules::rule_entry;
+use domain::{BrokerError, DEFAULT_RULE_NAME, RuleFilter};
 
 use super::admin_retirement::CleanupScan;
 use super::*;
@@ -445,6 +446,27 @@ impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
                 if outcome != CommandOutcome::RuleCreated {
                     return Err(Refusal::Internal);
                 }
+                Ok(reply)
+            }
+            RuleMutation::UpdateDefaultSql {
+                filter,
+                reply_bytes,
+            } => {
+                let mut rule = machine
+                    .admin_rule_catalog(namespace, &member.path)
+                    .map_err(|_| Refusal::Internal)?
+                    .into_iter()
+                    .find(|rule| rule.name.as_str() == DEFAULT_RULE_NAME)
+                    .ok_or(Refusal::NotFound)?;
+                if rule.action.is_some() || !matches!(rule.filter, RuleFilter::Sql(_)) {
+                    return Err(Refusal::Unsupported);
+                }
+                let issued_at = self.0.stamp_bound(&binding).map_err(rule_write_refusal)?;
+                rule.filter = RuleFilter::Sql(filter);
+                let reply = rule_entry(&rule, reply_bytes)?;
+                machine
+                    .replace_local_default_sql_rule(&binding, &rule, issued_at)
+                    .map_err(|error| rule_write_refusal(error.into()))?;
                 Ok(reply)
             }
             RuleMutation::Delete(name) => {
