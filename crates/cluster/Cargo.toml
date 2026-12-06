@@ -9,6 +9,8 @@ repository.workspace = true
 [features]
 # Local fault fixtures only; never enables server startup or peer trust.
 consensus-driver-testkit = []
+# Passive observations for the ordinary native success fixture; no fault controls.
+consensus-publication-observation = []
 capacity-conservation-test-support = ["domain/capacity-conservation-test-support"]
 protected-application-fixture = ["domain/protected-index-fixture"]
 protected-peer-fixture = ["protected-application-fixture", "dep:ring"]

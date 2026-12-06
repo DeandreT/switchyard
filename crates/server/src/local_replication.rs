@@ -7,6 +7,9 @@
 ))]
 mod partition;
 
+#[cfg(all(test, target_os = "linux"))]
+mod native_publication;
+
 use std::{
     fs::File,
     future::pending,

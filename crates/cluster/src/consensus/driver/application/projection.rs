@@ -136,6 +136,12 @@ impl Projection {
                         "next original was already applied",
                     ));
                 }
+                #[cfg(feature = "consensus-publication-observation")]
+                if term == entry.term {
+                    tracing::debug!(target: "switchyard_publication", event = "indexed_apply",
+                        voter = store.local_id(), term = entry.term, index = entry.index, ordinal = *n,
+                        queue_created = matches!(&outcome, IndexedApplyOutcome::Applied(domain::CommandOutcome::QueueCreated)));
+                }
                 self.a = *n;
                 self.r = entry.index;
                 self.max_applied_time = self.max_applied_time.max(proposal.command().issued_at);
