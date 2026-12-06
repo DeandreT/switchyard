@@ -77,7 +77,7 @@ impl<B: ConsensusBackend> Engine<B> {
     fn observe(&mut self) -> Result<(), DriverError> {
         let hs = self.core.store().hard_state()?;
         #[cfg(feature = "consensus-publication-observation")]
-        if hs.commit > self.status.observed_commit {
+        if hs.commit > self.status.observed_commit && super::publication_observation::record() {
             tracing::debug!(target: "switchyard_publication", event = "durable_commit",
                 voter = self.core.raft.id, term = self.core.raft.term, index = hs.commit,
                 leader = self.core.raft.leader_id);
@@ -235,9 +235,10 @@ impl<B: ConsensusBackend> Engine<B> {
                         if before < index && index == committed
                             && raft.state == StateRole::Leader && raft.term == term
                             && raft.prs().get(peer).is_some_and(|progress| progress.matched == index)
+                            && super::publication_observation::record()
                         {
                             tracing::debug!(target: "switchyard_publication", event = "response_committed",
-                                voter = raft.id, peer, term, index);
+                                voter = raft.id, peer, term, index, previous_commit = before);
                         }
                     }
                     // All later local admissions see the actual core's new role
@@ -294,8 +295,10 @@ impl<B: ConsensusBackend> Engine<B> {
                 for entry in ready.entries().iter().filter(|entry| {
                     entry.index > self.status.observed_last && !entry.data.is_empty()
                 }) {
-                    tracing::debug!(target: "switchyard_publication", event = "persisted_append",
-                        voter = self.core.raft.id, term = entry.term, index = entry.index);
+                    if super::publication_observation::record() {
+                        tracing::debug!(target: "switchyard_publication", event = "persisted_append",
+                            voter = self.core.raft.id, term = entry.term, index = entry.index);
+                    }
                 }
             }
             self.status.ready_persisted = self.status.ready_persisted.saturating_add(1);
@@ -397,6 +400,7 @@ impl<B: ConsensusBackend> Engine<B> {
             #[cfg(feature = "consensus-publication-observation")]
             if message.get_msg_type() == raft::eraftpb::MessageType::MsgAppendResponse
                 && !message.reject
+                && super::publication_observation::record()
             {
                 tracing::debug!(target: "switchyard_publication", event = "response_staged",
                     voter = message.from, peer = message.to, term = message.term, index = message.index);

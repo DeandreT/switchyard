@@ -132,12 +132,14 @@ impl Original {
                 &value.outcome,
                 domain::IndexedApplyOutcome::Applied(domain::CommandOutcome::QueueCreated)
             )
-            && tracing::enabled!(target: "switchyard_publication", tracing::Level::DEBUG)
+            && super::super::publication_observation::record()
         {
             let (term, index, ordinal) = (value.term, value.raft_index, value.application_ordinal);
             tracing::debug!(target: "switchyard_publication", event = "publish_result", term, index, ordinal);
             let delivered = reply.send(result).is_ok();
-            tracing::debug!(target: "switchyard_publication", event = "result_sent", term, index, ordinal, delivered);
+            if super::super::publication_observation::record() {
+                tracing::debug!(target: "switchyard_publication", event = "result_sent", term, index, ordinal, delivered);
+            }
             return delivered;
         }
         reply.send(result).is_ok()

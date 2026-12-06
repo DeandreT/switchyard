@@ -557,6 +557,18 @@ impl ForwardRouter {
         );
         let reply_kind = (!receipt.is_disabled()).then(|| response.kind());
         let result = response.into_result(work, self.placement.identity.namespace());
+        #[cfg(feature = "consensus-publication-observation")]
+        if let Ok(Reply::Mutation(value)) = &result
+            && matches!(
+                &value.outcome,
+                domain::IndexedApplyOutcome::Applied(domain::CommandOutcome::QueueCreated)
+            )
+            && super::super::publication_observation::record()
+        {
+            debug!(target: "switchyard_publication", event = "forwarded_reply",
+                voter = self.replica.0.local(), peer = target, term = value.term,
+                index = value.raft_index, ordinal = value.application_ordinal);
+        }
         if !receipt.is_disabled() {
             if let Ok(Reply::Mutation(value)) = &result {
                 debug!(target: "switchyard_receipt", term = value.term, index = value.raft_index,

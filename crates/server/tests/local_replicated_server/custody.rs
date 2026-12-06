@@ -81,6 +81,9 @@ fn copy_store_files(source: &Path, target: &Path) -> io::Result<()> {
 
 impl Drop for Process {
     fn drop(&mut self) {
+        if self.graceful_only {
+            return;
+        }
         finish_child(&mut self.child, &self.log, &self.store, io::stderr());
     }
 }
@@ -135,6 +138,7 @@ mod tests {
                 store: root.path().join("store-3"),
                 amqp: "127.0.0.1:0".parse()?,
                 admin: "127.0.0.1:0".parse()?,
+                graceful_only: false,
             };
             let (status, _) = process.wait_for_follower_shutdown(&mut receipt).await?;
             assert_eq!(status.code(), Some(1));
@@ -192,6 +196,7 @@ mod tests {
             store: root.path().join("store-1"),
             amqp: "127.0.0.1:0".parse()?,
             admin: "127.0.0.1:0".parse()?,
+            graceful_only: false,
         };
         fs::write(&process.log, "original log\n")?;
         let (status, log) = process.wait().await?;

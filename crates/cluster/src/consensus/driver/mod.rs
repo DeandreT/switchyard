@@ -7,6 +7,8 @@ mod engine;
 mod input;
 mod node;
 pub mod primary;
+#[cfg(feature = "consensus-publication-observation")]
+mod publication_observation;
 #[cfg(test)]
 mod tests;
 

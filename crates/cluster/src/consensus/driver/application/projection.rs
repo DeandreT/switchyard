@@ -137,7 +137,7 @@ impl Projection {
                     ));
                 }
                 #[cfg(feature = "consensus-publication-observation")]
-                if term == entry.term {
+                if term == entry.term && super::super::publication_observation::record() {
                     tracing::debug!(target: "switchyard_publication", event = "indexed_apply",
                         voter = store.local_id(), term = entry.term, index = entry.index, ordinal = *n,
                         queue_created = matches!(&outcome, IndexedApplyOutcome::Applied(domain::CommandOutcome::QueueCreated)));
