@@ -1037,7 +1037,11 @@ fn admitted_create_applies_once_after_its_observer_drops() {
     assert_eq!(machine.queue_config(namespace, &queue).unwrap(), None);
 
     let proof = (0..4)
-        .find_map(|_| owner.turn(&store, create.term, true).unwrap())
+        .find_map(|_| {
+            let proof = owner.turn(&store, create.term, true).unwrap();
+            assert_eq!(shared.pool.usage(), (1, charge));
+            proof
+        })
         .expect("the committed Create must reach its applied prefix");
     assert_eq!(proof.raft, create.index);
     owner.publish(proof, create.term, true);
