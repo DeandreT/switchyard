@@ -170,7 +170,10 @@ impl Trace {
         assert_eq!(number(durable, "leader"), Some(leader));
         let (publish, publication) = unique("publish_result", &same);
         assert_eq!(number(publication, "ordinal"), Some(ordinal));
-        let (client, _) = unique("client_ok", &|_| true);
+        let (client, response) = unique("client_ok", &|_| true);
+        let ingress = number(response, "ingress").unwrap();
+        assert!(VOTERS.contains(&ingress));
+        assert_ne!(ingress, leader, "Create did not cross the forwarding link");
         // The oneshot send can wake its borrower before the result_sent event.
         assert!(publish < sent && publish < client);
         assert!(leader_append < stepped);
@@ -247,7 +250,10 @@ fn verify_retained(
             .read_committed(ordinal, 1)?
             .pop()
             .ok_or("missing projection")?;
-        assert_eq!(projected.payload(), entry.data.as_ref());
+        assert!(
+            projected.payload() == entry.data.as_ref(),
+            "projected original does not match the committed entry"
+        );
         let machine = StateMachine::new(applied);
         assert_eq!(
             machine
@@ -257,7 +263,7 @@ fn verify_retained(
         );
         let bytes = (entry.data.to_vec(), entry.context.to_vec());
         match &original {
-            Some(previous) => assert_eq!(&bytes, previous, "different retained originals"),
+            Some(previous) => assert!(&bytes == previous, "different retained originals"),
             None => original = Some(bytes),
         }
         println!(
@@ -265,6 +271,50 @@ fn verify_retained(
         );
     }
     Ok(())
+}
+
+async fn join_brokers_and_owners(
+    owners: Vec<(Broker, Running)>,
+    broker_joins: &mut Vec<JoinHandle<()>>,
+    runtime_joins: &mut Vec<JoinHandle<OwnerResult>>,
+) -> Result {
+    let deadline = Instant::now() + WAIT;
+    let (brokers, mut owners): (Vec<_>, Vec<_>) = owners.into_iter().unzip();
+    broker_joins.extend(
+        brokers
+            .into_iter()
+            .map(|broker| tokio::task::spawn_blocking(move || drop(broker))),
+    );
+    let mut first_failure: Result = Ok(());
+    for task in broker_joins.iter_mut() {
+        first_failure = first_failure.and(join_before(deadline, task).await);
+    }
+    // Keep untaken handles in the caller if a deadline expires. Use the same
+    // normal owner stop protocol; no process signals or forced store close.
+    let phases: [fn(&mut Running) -> Option<OwnerTask>; 2] = [
+        |owner: &mut Running| owner.forwarding.take(),
+        |owner: &mut Running| owner.primary.take(),
+    ];
+    for phase in phases {
+        let start = runtime_joins.len();
+        for owner in &mut owners {
+            if let Some(OwnerTask { stop, task }) = phase(owner) {
+                let _ = stop.send(());
+                runtime_joins.push(task);
+            }
+        }
+        for task in &mut runtime_joins[start..] {
+            let result = join_before(deadline, task)
+                .await
+                .and_then(|result| result.map_err(Into::into));
+            first_failure = first_failure.and(result);
+        }
+    }
+    first_failure
+}
+
+async fn join_before<T>(deadline: Instant, task: &mut JoinHandle<T>) -> Result<T> {
+    Ok(tokio::time::timeout_at(deadline, task).await??)
 }
 
 #[tokio::test]
@@ -315,6 +365,8 @@ async fn native_create_publishes_after_observed_durable_majority_and_apply() -> 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let mut owners = Vec::new();
+    let mut admin_drained = true;
+    let mut live_admin = None;
     let mutation: Result = async {
         for (voter, reserved) in VOTERS.into_iter().zip(slots) {
             drop(reserved);
@@ -338,7 +390,7 @@ async fn native_create_publishes_after_observed_durable_majority_and_apply() -> 
             AdminListenerService::new(listener, admin, broker.handle(), namespace, WAIT);
         let retire = service.retirement_handle();
         let (_, result) = tokio::join!(service.serve(), async {
-            let result: Result = async {
+            let result = timeout(WAIT, async {
                 let mut client = admin_tls::client(address, &pem, "localhost").await?;
                 let request = wire::CreateEntityRequest {
                     namespace: "tenant".into(),
@@ -351,32 +403,45 @@ async fn native_create_publishes_after_observed_durable_majority_and_apply() -> 
                     .create_entity(admin_tls::request(request, &grant))
                     .await?
                     .into_inner();
-                if entity.path != QUEUE || entity.kind != wire::EntityKind::Queue as i32 {
+                if entity.namespace != "tenant"
+                    || entity.path != QUEUE
+                    || entity.kind != wire::EntityKind::Queue as i32
+                {
                     return Err("native Create did not return the requested entity".into());
                 }
                 tracing::debug!(target: "switchyard_publication", event = "client_ok", ingress);
-                Ok(())
-            }
+                Ok::<(), Box<dyn std::error::Error>>(())
+            })
             .await;
             retire.request();
             result
         });
-        service.finish().await;
+        if timeout(WAIT, service.finish()).await.is_err() {
+            admin_drained = false;
+            live_admin = Some(service);
+            return Err("native listener did not join within its drain budget".into());
+        }
         if let Some(error) = service.take_failure() {
             return Err(error.into());
         }
-        result?;
+        result??;
         trace.wait(Trace::all_applied).await
     }
     .await;
 
-    let budget = ShutdownBudget::new(Instant::now(), WAIT);
-    let mut joined = Ok(());
-    for (broker, mut owner) in owners {
-        tokio::task::spawn_blocking(move || drop(broker)).await?;
-        joined = joined.and(owner.finish(&budget).await?);
+    let mut broker_joins = Vec::new();
+    let mut runtime_joins = Vec::new();
+    let joined = join_brokers_and_owners(owners, &mut broker_joins, &mut runtime_joins).await;
+    if !admin_drained || joined.is_err() {
+        let retained = root.keep();
+        eprintln!(
+            "publication fixture retained without verified closure: {}",
+            retained.display()
+        );
+        joined?;
+        return mutation;
     }
-    joined?;
+    drop(live_admin);
     mutation?;
     let proof = trace.verify();
     verify_retained(root.path(), &identity, proof)?;
