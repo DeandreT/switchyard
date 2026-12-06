@@ -1007,6 +1007,62 @@ fn committed_image_exhaustion_retires_whole_engine_not_a_business_refusal() {
     }
 }
 
+#[test]
+fn admitted_create_applies_once_after_its_observer_drops() {
+    use super::projection::Policy;
+
+    let config = domain::QueueConfig {
+        requires_session: true,
+        ..Default::default()
+    };
+    let create = entry(1, Some(CommandKind::CreateQueue { config }));
+    // Seed the already-admitted, committed entry; no serving owner is needed.
+    let (hub, store, projection) = seeded(fixture(false).0, std::slice::from_ref(&create));
+    let shared = projection.shared.clone();
+    let mut owner = Policy::Committed(Box::new(projection));
+    let charge = limits().original_charge().unwrap();
+    let (original, receipt) = Original::new(
+        create.data.to_vec(),
+        create.context.to_vec(),
+        create.term,
+        shared.pool.reserve(charge).unwrap(),
+    );
+    owner.track(original, create.index).unwrap();
+    drop(receipt);
+    assert_eq!(shared.pool.usage(), (1, charge));
+
+    let machine = domain::StateMachine::new(hub.readonly());
+    let namespace = store.identity().namespace();
+    let queue = EntityPath::new("q").unwrap();
+    assert_eq!(machine.queue_config(namespace, &queue).unwrap(), None);
+
+    let proof = (0..4)
+        .find_map(|_| owner.turn(&store, create.term, true).unwrap())
+        .expect("the committed Create must reach its applied prefix");
+    assert_eq!(proof.raft, create.index);
+    owner.publish(proof, create.term, true);
+
+    let status = shared.status.lock().unwrap().clone();
+    assert_eq!(
+        (
+            status.applied_raft,
+            status.applied_ordinal,
+            status.projected,
+            status.projected_commit,
+        ),
+        (create.index, 1, 1, 1)
+    );
+    assert_eq!(
+        machine.queue_config(namespace, &queue).unwrap(),
+        Some(config)
+    );
+    assert_eq!(shared.pool.usage(), (0, 0));
+
+    let applied = hub.image().unwrap();
+    assert!(owner.turn(&store, create.term, true).unwrap().is_none());
+    assert_eq!(hub.image().unwrap(), applied);
+}
+
 #[tokio::test]
 async fn fenced_and_dropped_original_keeps_credit_until_actual_prefix_or_close() {
     let charge = limits().original_charge().unwrap();
