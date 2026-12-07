@@ -9,7 +9,7 @@ pub(super) fn record() -> bool {
     if !tracing::enabled!(target: "switchyard_publication", tracing::Level::DEBUG) {
         return false;
     }
-    match EVENTS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+    match EVENTS.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
         (count <= MAX_EVENTS).then_some(count + 1)
     }) {
         Ok(MAX_EVENTS) => {
