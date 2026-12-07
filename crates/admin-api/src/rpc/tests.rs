@@ -933,12 +933,29 @@ async fn errors_are_classified_without_exposing_backend_or_request_details() {
         (BackendErrorKind::Internal, Code::Internal),
     ] {
         backend.0.lock().unwrap().failure = Some(kind);
-        safe(
-            rpc.create_entity(authorized(create(wire::EntityKind::Queue)))
-                .await
-                .unwrap_err(),
-            code,
-        );
+        let prior_calls = backend.calls().len();
+        let status = rpc
+            .create_entity(authorized(create(wire::EntityKind::Queue)))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            &backend.calls()[prior_calls..],
+            [Call::Create(..)]
+        ));
+        match kind {
+            BackendErrorKind::Unavailable => {
+                assert_eq!(status.message(), "entity backend unavailable");
+            }
+            BackendErrorKind::MutationOutcomeUnknown => assert_eq!(
+                status.message(),
+                "mutation may have committed or applied; do not automatically resubmit"
+            ),
+            BackendErrorKind::Internal => {
+                assert_eq!(status.message(), "entity operation failed");
+            }
+            _ => {}
+        }
+        safe(status, code);
         safe(rpc.get_entity(authorized(get())).await.unwrap_err(), code);
         safe(
             rpc.list_entities(authorized(list())).await.unwrap_err(),
