@@ -1,14 +1,27 @@
 //! One healthy original across three ordinary server processes.
 
-use std::io::Read;
+use std::{collections::BTreeMap, io::Read};
 
 use super::*;
 
 const VOTERS: [u64; 3] = [1, 2, 3];
 const QUEUE: &str = "healthy-create";
 const LOG_BYTES: u64 = 64 * 1024;
-const VOTER_LOG_FILTER: &str = "off,server::shutdown=info,switchyard=info,switchyard::local_replication=debug,\
+const VOTER_LOG_FILTER: &str = "off,server::shutdown=info,server::admin_listener=debug,switchyard=info,switchyard::local_replication=debug,\
      fjall::db=info,fjall::keyspace=debug,switchyard_publication=debug";
+const PUBLICATION_EVENTS: [&str; 11] = [
+    "startup_store_opened",
+    "startup_primary_bound",
+    "durable_commit",
+    "persisted_append",
+    "response_staged",
+    "response_committed",
+    "indexed_apply",
+    "publish_result",
+    "result_sent",
+    "forwarded_reply",
+    "observation_limit",
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Position {
@@ -72,7 +85,7 @@ async fn observe<T>(nodes: &mut [Process], select: impl Fn(&[String]) -> Option<
     .await?
 }
 
-fn startup_leader(logs: &[String]) -> Option<u64> {
+fn startup_leader(logs: &[String]) -> Option<(u64, u64)> {
     let initial = |log: &str| {
         let line = log
             .lines()
@@ -84,7 +97,114 @@ fn startup_leader(logs: &[String]) -> Option<u64> {
     (term > 0
         && VOTERS.contains(&leader)
         && logs.iter().all(|log| initial(log) == Some((term, leader))))
-    .then_some(leader)
+    .then_some((term, leader))
+}
+
+fn diagnostic_kind(line: &str) -> Option<&'static str> {
+    let (_, record) = line.split_once(' ')?;
+    let (level, body) = record.trim_start().split_once(' ')?;
+    if level != "DEBUG" {
+        return None;
+    }
+    match body {
+        "native administration broker stopped" => Some("admin_broker_stopped"),
+        "native administration quorum request unavailable" => Some("admin_quorum_unavailable"),
+        _ if body.starts_with("local replica changed leadership ") => Some("epoch"),
+        _ => PUBLICATION_EVENTS
+            .into_iter()
+            .find(|kind| event(body, kind)),
+    }
+}
+
+fn report_record(context: &str, voter: u64, kind: &str, count: usize, line: usize, record: &str) {
+    // Never carry a raw field value into libtest output. Roles and flags
+    // are allowlisted; all other values are parsed as bounded integers.
+    let mut fields = Vec::new();
+    for key in [
+        "voter",
+        "term",
+        "index",
+        "ordinal",
+        "peer",
+        "leader",
+        "commit",
+        "applied",
+        "previous_commit",
+    ] {
+        if let Some(value) = log_field(record, key) {
+            fields.push(format!("{key}={value}"));
+        }
+    }
+    for flag in [
+        "role=Leader",
+        "role=Follower",
+        "role=Candidate",
+        "role=PreCandidate",
+        "queue_created=true",
+        "queue_created=false",
+        "delivered=true",
+        "delivered=false",
+    ] {
+        if record.split_ascii_whitespace().any(|field| field == flag) {
+            fields.push(flag.to_owned());
+        }
+    }
+    eprintln!(
+        "publication_diagnostic context={context} voter_file={voter} kind={kind} count={count} line={} {}",
+        line + 1,
+        fields.join(" ")
+    );
+}
+
+fn report_gate(logs: &[String], term: u64, leader: u64, ingress: u64) {
+    eprintln!("publication_route startup_term={term} startup_leader={leader} ingress={ingress}");
+    for (voter, log) in VOTERS.into_iter().zip(logs) {
+        for kind in ["durable_commit", "epoch"] {
+            if let Some((line, record)) = log
+                .lines()
+                .enumerate()
+                .filter(|(_, record)| diagnostic_kind(record) == Some(kind))
+                .last()
+            {
+                report_record("gate_latest", voter, kind, 1, line, record);
+            }
+        }
+    }
+}
+
+fn report_voter_failure(voter: u64, node: &Process) -> std::io::Result<()> {
+    let mut bytes = Vec::new();
+    File::open(&node.log)?
+        .take(LOG_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    let truncated = bytes.len() as u64 > LOG_BYTES;
+    bytes.truncate(LOG_BYTES as usize);
+    // Join can fail while a voter is still writing. Report only complete
+    // lines in the bounded prefix and explicitly mark omitted bytes.
+    let complete = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let incomplete_line = complete != bytes.len();
+    let log = String::from_utf8_lossy(&bytes[..complete]);
+    let mut kinds = BTreeMap::new();
+    for (line, record) in log.lines().enumerate() {
+        if let Some(kind) = diagnostic_kind(record) {
+            let (_, last, count) = kinds.entry(kind).or_insert(((line, record), None, 0));
+            if *count != 0 {
+                *last = Some((line, record));
+            }
+            *count += 1;
+        }
+    }
+    eprintln!(
+        "publication_voter_diagnostics voter_file={voter} kinds={} prefix_truncated={truncated} incomplete_line={incomplete_line}",
+        kinds.len()
+    );
+    for (kind, ((line, record), last, count)) in kinds {
+        report_record("failure_first", voter, kind, count, line, record);
+        if let Some((line, record)) = last {
+            report_record("failure_last", voter, kind, count, line, record);
+        }
+    }
+    Ok(())
 }
 
 fn completed_observation(logs: &[String], ingress: u64) -> Option<()> {
@@ -317,26 +437,29 @@ fn verify_retained(nodes: &[Process], identity: &ConsensusIdentity, position: Po
         let projected = applied
             .get(usize::try_from(ordinal)?)
             .ok_or("missing applied original")?;
-        assert!(
+        require(
             projected == &bytes,
-            "F0/F1 do not contain the exact F2 original"
-        );
+            "F0/F1 do not contain the exact F2 original",
+        )?;
         let proposal = DurableProposal::decode(&bytes)?;
         let command = proposal.command();
         let CommandKind::CreateQueue { config } = &command.kind else {
             return Err("retained original is not a native Create".into());
         };
-        assert_eq!(&command.namespace, identity.namespace());
-        assert_eq!(command.entity.as_str(), QUEUE);
-        assert_eq!(
+        require(
+            &command.namespace == identity.namespace() && command.entity.as_str() == QUEUE,
+            "retained native Create has the wrong entity",
+        )?;
+        require(
             state
                 .queue_config(&command.namespace, &command.entity)?
-                .as_ref(),
-            Some(config)
-        );
+                .as_ref()
+                == Some(config),
+            "retained queue configuration differs from the original Create",
+        )?;
         let exact = (bytes, entry.context.to_vec());
         match &original {
-            Some(previous) => assert!(&exact == previous, "retained originals differ"),
+            Some(previous) => require(&exact == previous, "retained originals differ")?,
             None => original = Some(exact),
         }
         println!(
@@ -388,10 +511,14 @@ async fn native_create_publishes_after_observed_durable_majority_and_apply() -> 
             println!("publication_start voter={voter} pid={}", node.child.id());
             nodes.push(node);
         }
-        let leader = observe(&mut nodes, startup_leader)
-            .await
-            .map_err(|error| format!("replica startup observation failed: {error}"))?;
-        let ingress = VOTERS.into_iter().find(|&voter| voter != leader).unwrap();
+        let ingress = observe(&mut nodes, |logs| {
+            let (term, leader) = startup_leader(logs)?;
+            let ingress = VOTERS.into_iter().find(|&voter| voter != leader)?;
+            report_gate(logs, term, leader, ingress);
+            Some(ingress)
+        })
+        .await
+        .map_err(|error| format!("replica startup observation failed: {error}"))?;
         let address = nodes[(ingress - 1) as usize].admin;
         let token = admin_tls::sign(admin_tls::claims("operator"));
         let reply = timeout(WAIT, async {
@@ -422,23 +549,40 @@ async fn native_create_publishes_after_observed_durable_majority_and_apply() -> 
         "failed_fixture_cleanup"
     };
     let joined = close_group(&mut nodes, phase).await;
-    if observed.is_err() || joined.is_err() {
-        let retained = root.keep();
-        eprintln!("publication attempt retained at {}", retained.display());
-        if let Err(error) = &observed {
-            eprintln!("publication observation failed: {error}");
+    if let Err(error) = &observed {
+        eprintln!("publication observation failed: {error}");
+        if let Ok(originals) = &joined {
+            eprintln!(
+                "publication cleanup collected {} voter waits",
+                originals.len()
+            );
         }
-        joined?;
-        observed?;
-        return Err("publication fixture did not qualify".into());
     }
-    let position = observed?;
-    let closed = joined?;
-    assert_eq!(closed.len(), 3);
-    for (status, log) in &closed {
-        assert_shutdown(*status, log);
+    if let Err(error) = &joined {
+        eprintln!("publication cleanup failed: {error}");
     }
-    verify_retained(&nodes, &identity, position)?;
+    let verified = observed.and_then(|position| {
+        let closed = joined?;
+        require(closed.len() == 3, "missing closed voter")?;
+        for (status, log) in &closed {
+            verify_shutdown(*status, log)?;
+        }
+        verify_retained(&nodes, &identity, position)?;
+        Ok(position)
+    });
+    let position = match verified {
+        Ok(position) => position,
+        Err(error) => {
+            let retained = root.keep();
+            eprintln!("publication attempt retained at {}", retained.display());
+            for (voter, node) in VOTERS.into_iter().zip(&nodes) {
+                if report_voter_failure(voter, node).is_err() {
+                    eprintln!("publication_voter_diagnostics voter_file={voter} log=unavailable");
+                }
+            }
+            return Err(error);
+        }
+    };
     if std::env::var_os("SWITCHYARD_RETAIN_LOCAL_SERVER_FIXTURE").is_none() {
         root.close()?;
     }

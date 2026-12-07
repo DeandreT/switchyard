@@ -293,8 +293,10 @@ fn log_field(line: &str, key: &str) -> Option<u64> {
         .ok()
 }
 
-fn assert_shutdown(status: ExitStatus, log: &str) -> &str {
-    assert!(status.success(), "{status}:\n{log}");
+fn verify_shutdown(status: ExitStatus, log: &str) -> Result<&str> {
+    if !status.success() {
+        return Err(format!("voter shutdown exited with {status}").into());
+    }
     let mut previous = None;
     for needle in [
         "shutdown stage finished stage=listener-admission",
@@ -307,19 +309,30 @@ fn assert_shutdown(status: ExitStatus, log: &str) -> &str {
         "shutdown stage finished stage=replica",
         SHUTDOWN_COMPLETE,
     ] {
-        assert_eq!(log.matches(needle).count(), 1, "{needle}:\n{log}");
-        let position = log.find(needle);
-        assert!(position > previous, "{needle}:\n{log}");
-        previous = position;
+        let mut matching = log.match_indices(needle);
+        let (position, _) = matching
+            .next()
+            .ok_or_else(|| format!("missing shutdown marker: {needle}"))?;
+        if matching.next().is_some() || previous.is_some_and(|before| before >= position) {
+            return Err(format!("duplicate or out-of-order shutdown marker: {needle}").into());
+        }
+        previous = Some(position);
     }
     let completed = log
         .lines()
         .find(|line| line.contains(SHUTDOWN_COMPLETE))
-        .unwrap();
-    assert!(log_field(completed, "elapsed_millis").unwrap() < SHUTDOWN_SECONDS * 1000);
+        .ok_or("missing shutdown completion")?;
+    let elapsed = log_field(completed, "elapsed_millis").ok_or("missing shutdown duration")?;
+    if elapsed >= SHUTDOWN_SECONDS * 1000 {
+        return Err("shutdown completion did not record a duration within the budget".into());
+    }
     log.lines()
         .find(|line| line.contains(REPLICA_JOINED))
-        .unwrap()
+        .ok_or_else(|| "missing local replica join".into())
+}
+
+fn assert_shutdown(status: ExitStatus, log: &str) -> &str {
+    verify_shutdown(status, log).unwrap_or_else(|error| panic!("{error}:\n{log}"))
 }
 
 fn write_admin_identity(path: &Path) -> Result<String> {
