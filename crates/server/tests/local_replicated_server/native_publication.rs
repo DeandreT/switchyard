@@ -159,8 +159,9 @@ fn report_record(context: &str, voter: u64, kind: &str, count: usize, line: usiz
 fn report_gate(logs: &[String], term: u64, leader: u64, ingress: u64) {
     eprintln!("publication_route startup_term={term} startup_leader={leader} ingress={ingress}");
     for (voter, log) in VOTERS.into_iter().zip(logs) {
+        let complete = log.rsplit_once('\n').map_or("", |(prefix, _)| prefix);
         for kind in ["durable_commit", "epoch"] {
-            if let Some((line, record)) = log
+            if let Some((line, record)) = complete
                 .lines()
                 .enumerate()
                 .filter(|(_, record)| diagnostic_kind(record) == Some(kind))
