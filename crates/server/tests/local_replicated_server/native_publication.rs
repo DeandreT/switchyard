@@ -379,7 +379,9 @@ async fn native_create_publishes_after_observed_durable_majority_and_apply() -> 
             println!("publication_start voter={voter} pid={}", node.child.id());
             nodes.push(node);
         }
-        let leader = observe(&mut nodes, startup_leader).await?;
+        let leader = observe(&mut nodes, startup_leader)
+            .await
+            .map_err(|error| format!("replica startup observation failed: {error}"))?;
         let ingress = VOTERS.into_iter().find(|&voter| voter != leader).unwrap();
         let address = nodes[(ingress - 1) as usize].admin;
         let token = admin_tls::sign(admin_tls::claims("operator"));
@@ -406,6 +408,9 @@ async fn native_create_publishes_after_observed_durable_majority_and_apply() -> 
     if observed.is_err() || joined.is_err() {
         let retained = root.keep();
         eprintln!("publication attempt retained at {}", retained.display());
+        if let Err(error) = &observed {
+            eprintln!("publication observation failed: {error}");
+        }
         joined?;
         observed?;
         return Err("publication fixture did not qualify".into());
