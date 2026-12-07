@@ -84,3 +84,106 @@ fn indexed_queue_create_reports_queue_created() {
     });
     assert_eq!(*outcomes.lock().unwrap(), ["queue created"]);
 }
+
+#[test]
+fn guarded_application_error_publishes_typed_unknown_before_cleanup() {
+    use crate::consensus::{
+        ConsensusIdentity, Voter,
+        driver::{
+            AdmissionError, DriverError, DriverOptions, Failure,
+            application::{ApplicationLimits, Hub, Policy, projection::Projection, validation},
+            engine::Engine,
+        },
+    };
+    use raft::eraftpb::{Entry, HardState};
+    use storage::{ConsensusMemoryStore, StorageError};
+    use tokio::sync::oneshot::error::TryRecvError;
+
+    let namespace = NamespaceName::new("tenant").unwrap();
+    let proposal = DurableProposal::unbound(Command::new(
+        namespace.clone(),
+        EntityPath::new("q").unwrap(),
+        Timestamp::from_millis(1),
+        CommandKind::CreateQueue {
+            config: QueueConfig::default(),
+        },
+    ));
+    let data = proposal.encode().unwrap();
+    let context = vec![9; 32];
+    let identity = ConsensusIdentity::new(
+        "application".into(),
+        "typed-unknown".into(),
+        namespace,
+        std::array::from_fn(|i| Voter {
+            id: i as u64 + 1,
+            endpoint: ([127, 0, 0, 1], 35101 + i as u16).into(),
+        }),
+    )
+    .unwrap();
+    let limits = ApplicationLimits::default();
+    let options = DriverOptions::default();
+    let charge = limits.original_charge().unwrap();
+    let hub = Hub::new(Box::new(ConsensusMemoryStore::default()), limits);
+    let pool = Pool::new(1, charge);
+    let shared = Shared::new(pool.clone());
+    let validated = validation::open(&hub, identity.clone(), 1, options.retained, true).unwrap();
+    let (mut store, projection) = Projection::new(validated, shared).unwrap();
+    // Seed the state after admission and commit, with application still pending.
+    store
+        .persist(
+            &[Entry {
+                index: 1,
+                term: 1,
+                data: data.clone().into(),
+                context: context.clone().into(),
+                ..Default::default()
+            }],
+            Some(&HardState {
+                term: 1,
+                vote: 1,
+                commit: 1,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    let codec = options.validate(&identity, 1).unwrap();
+    let mut engine = Engine::new_with_policy(
+        store,
+        options,
+        codec,
+        Policy::Committed(Box::new(projection)),
+    )
+    .unwrap();
+    let (original, mut receipt) = Original::new(data, context, 1, pool.reserve(charge).unwrap());
+    engine.application.track(original, 1).unwrap();
+    let receiver = receipt.receiver.as_mut().unwrap();
+    assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+    assert_eq!(pool.usage(), (1, charge));
+    assert!(engine.application_work());
+
+    let returned_error: Result<(), DriverError> = Err(DriverError::Application(
+        ApplicationError::Storage(StorageError::Backend {
+            operation: "indexed apply",
+            detail: "precomputed error value".into(),
+        }),
+    ));
+    assert_eq!(
+        engine.guarded(|_| returned_error),
+        Err(AdmissionError::Failed)
+    );
+    assert!(engine.status.retired && !engine.status.accepting_proposals);
+    assert_eq!(engine.status.failure, Some(Failure::Application));
+    // Receipt::wait maps a closed sender to Unknown too; require the actual message.
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(Err(ApplicationError::Unknown))
+    ));
+
+    engine.application_turn();
+    assert_eq!(engine.status.applied, 0);
+    assert!(matches!(receiver.try_recv(), Err(TryRecvError::Closed)));
+    drop(receipt);
+    assert_eq!(pool.usage(), (1, charge), "owner still holds the original");
+    engine.application.stop();
+    assert_eq!(pool.usage(), (0, 0));
+}
