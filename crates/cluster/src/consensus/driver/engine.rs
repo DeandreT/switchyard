@@ -76,6 +76,12 @@ impl<B: ConsensusBackend> Engine<B> {
     }
     fn observe(&mut self) -> Result<(), DriverError> {
         let hs = self.core.store().hard_state()?;
+        #[cfg(feature = "consensus-publication-observation")]
+        if hs.commit > self.status.observed_commit && super::publication_observation::record() {
+            tracing::debug!(target: "switchyard_publication", event = "durable_commit",
+                voter = self.core.raft.id, term = self.core.raft.term, index = hs.commit,
+                leader = self.core.raft.leader_id);
+        }
         self.status.observed_vote = hs.vote;
         self.status.observed_commit = hs.commit;
         self.status.observed_last = self.core.store().last_index()?;
@@ -214,7 +220,27 @@ impl<B: ConsensusBackend> Engine<B> {
                     engine.status.last_peer_term = message.term;
                     engine.status.last_peer_index = message.index;
                     engine.status.last_peer_kind = message.msg_type.value();
+                    #[cfg(feature = "consensus-publication-observation")]
+                    let response = (message.get_msg_type() == raft::eraftpb::MessageType::MsgAppendResponse
+                        && !message.reject
+                        && engine.core.raft.state == StateRole::Leader
+                        && message.term == engine.core.raft.term)
+                        .then(|| (message.from, message.term, message.index,
+                            engine.core.raft.raft_log.committed));
                     engine.core.step(message)?;
+                    #[cfg(feature = "consensus-publication-observation")]
+                    if let Some((peer, term, index, before)) = response {
+                        let raft = &engine.core.raft;
+                        let committed = raft.raft_log.committed;
+                        if before < index && index == committed
+                            && raft.state == StateRole::Leader && raft.term == term
+                            && raft.prs().get(peer).is_some_and(|progress| progress.matched == index)
+                            && super::publication_observation::record()
+                        {
+                            tracing::debug!(target: "switchyard_publication", event = "response_committed",
+                                voter = raft.id, peer, term, index, previous_commit = before);
+                        }
+                    }
                     // All later local admissions see the actual core's new role
                     // and term; no cached leader capability survives this step.
                     engine.persist_ready()
@@ -263,6 +289,18 @@ impl<B: ConsensusBackend> Engine<B> {
             // Even leader messages permitted before fsync are held here. The
             // store performs its real atomic SyncAll, irrespective of must_sync.
             self.core.mut_store().persist(ready.entries(), ready.hs())?;
+            #[cfg(feature = "consensus-publication-observation")]
+            if tracing::enabled!(target: "switchyard_publication", tracing::Level::DEBUG) {
+                let ready = self.ready.as_ref().expect("persisted Ready");
+                for entry in ready.entries().iter().filter(|entry| {
+                    entry.index > self.status.observed_last && !entry.data.is_empty()
+                }) {
+                    if super::publication_observation::record() {
+                        tracing::debug!(target: "switchyard_publication", event = "persisted_append",
+                            voter = self.core.raft.id, term = entry.term, index = entry.index);
+                    }
+                }
+            }
             self.status.ready_persisted = self.status.ready_persisted.saturating_add(1);
             let ready = self.ready.as_mut().expect("persisted Ready");
             let read_states = ready.take_read_states();
@@ -358,6 +396,14 @@ impl<B: ConsensusBackend> Engine<B> {
                 || self.outbox_bytes + size > self.options.max_outbound_bytes
             {
                 return Err(DriverError::Bound("Ready outbox"));
+            }
+            #[cfg(feature = "consensus-publication-observation")]
+            if message.get_msg_type() == raft::eraftpb::MessageType::MsgAppendResponse
+                && !message.reject
+                && super::publication_observation::record()
+            {
+                tracing::debug!(target: "switchyard_publication", event = "response_staged",
+                    voter = message.from, peer = message.to, term = message.term, index = message.index);
             }
             self.outbox_bytes += size;
             self.outbox.push_back(message);

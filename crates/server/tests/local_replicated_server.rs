@@ -6,6 +6,8 @@ mod admin_tls;
 mod custody;
 #[path = "local_replicated_server/endpoints.rs"]
 mod endpoints;
+#[path = "local_replicated_server/native_publication.rs"]
+mod native_publication;
 #[cfg(all(feature = "local-partition-test-support", debug_assertions))]
 #[path = "local_replicated_server/partition.rs"]
 mod partition;
@@ -78,10 +80,31 @@ struct Process {
     admin: SocketAddr,
     store: PathBuf,
     log: PathBuf,
+    graceful_only: bool,
 }
 
 impl Process {
     fn start_with(
+        root: &Path,
+        voter: usize,
+        endpoints: &[SocketAddr; 12],
+        voters: &[Json],
+        configure: impl FnOnce(&mut Command),
+    ) -> Result<Self> {
+        Self::start_with_default_timers(root, voter, endpoints, voters, |command| {
+            configure(command);
+            if !command
+                .get_args()
+                .any(|arg| arg == "--sweep-interval-millis")
+            {
+                // In the consumer fixture only voter 3's timer should tick.
+                let sweep = if voter == 3 { "1000" } else { "120000" };
+                command.args(["--sweep-interval-millis", sweep]);
+            }
+        })
+    }
+
+    fn start_with_default_timers(
         root: &Path,
         voter: usize,
         endpoints: &[SocketAddr; 12],
@@ -161,9 +184,6 @@ impl Process {
         let amqp = endpoints[4 * (voter - 1) + 2];
         let admin = endpoints[4 * (voter - 1) + 3];
         let file = File::create(&log)?;
-        // Elect with the first two voters before starting voter 3. During
-        // this fixture only voter 3's timer should ever tick.
-        let sweep = if voter == 3 { "1000" } else { "120000" };
         let mut command = Command::new(env!("CARGO_BIN_EXE_switchyard"));
         command
             .args([
@@ -219,12 +239,6 @@ impl Process {
                 .env("SWITCHYARD_TRACE_RECEIVE_ENTITY", "orders");
         }
         configure(&mut command);
-        if !command
-            .get_args()
-            .any(|arg| arg == "--sweep-interval-millis")
-        {
-            command.args(["--sweep-interval-millis", sweep]);
-        }
         let child = command.spawn()?;
         Ok(Self {
             child,
@@ -232,6 +246,7 @@ impl Process {
             admin,
             store,
             log,
+            graceful_only: false,
         })
     }
 
@@ -278,8 +293,10 @@ fn log_field(line: &str, key: &str) -> Option<u64> {
         .ok()
 }
 
-fn assert_shutdown(status: ExitStatus, log: &str) -> &str {
-    assert!(status.success(), "{status}:\n{log}");
+fn verify_shutdown(status: ExitStatus, log: &str) -> Result<&str> {
+    if !status.success() {
+        return Err(format!("voter shutdown exited with {status}").into());
+    }
     let mut previous = None;
     for needle in [
         "shutdown stage finished stage=listener-admission",
@@ -292,19 +309,30 @@ fn assert_shutdown(status: ExitStatus, log: &str) -> &str {
         "shutdown stage finished stage=replica",
         SHUTDOWN_COMPLETE,
     ] {
-        assert_eq!(log.matches(needle).count(), 1, "{needle}:\n{log}");
-        let position = log.find(needle);
-        assert!(position > previous, "{needle}:\n{log}");
-        previous = position;
+        let mut matching = log.match_indices(needle);
+        let (position, _) = matching
+            .next()
+            .ok_or_else(|| format!("missing shutdown marker: {needle}"))?;
+        if matching.next().is_some() || previous.is_some_and(|before| before >= position) {
+            return Err(format!("duplicate or out-of-order shutdown marker: {needle}").into());
+        }
+        previous = Some(position);
     }
     let completed = log
         .lines()
         .find(|line| line.contains(SHUTDOWN_COMPLETE))
-        .unwrap();
-    assert!(log_field(completed, "elapsed_millis").unwrap() < SHUTDOWN_SECONDS * 1000);
+        .ok_or("missing shutdown completion")?;
+    let elapsed = log_field(completed, "elapsed_millis").ok_or("missing shutdown duration")?;
+    if elapsed >= SHUTDOWN_SECONDS * 1000 {
+        return Err("shutdown completion did not record a duration within the budget".into());
+    }
     log.lines()
         .find(|line| line.contains(REPLICA_JOINED))
-        .unwrap()
+        .ok_or_else(|| "missing local replica join".into())
+}
+
+fn assert_shutdown(status: ExitStatus, log: &str) -> &str {
+    verify_shutdown(status, log).unwrap_or_else(|error| panic!("{error}:\n{log}"))
 }
 
 fn write_admin_identity(path: &Path) -> Result<String> {

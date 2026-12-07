@@ -154,7 +154,12 @@ impl PrimaryOwner {
     ) -> Result<(Self, PrimaryReplica), DriverError> {
         let (owner, handle) =
             ApplicationOwner::bind(identity, local, options, limits, fresh, factory).await?;
-        Ok(Self::with_clock(owner, handle, clock))
+        let primary = Self::with_clock(owner, handle, clock);
+        #[cfg(feature = "consensus-publication-observation")]
+        if fresh && super::publication_observation::record() {
+            tracing::debug!(target: "switchyard_publication", event = "startup_primary_bound", voter = local);
+        }
+        Ok(primary)
     }
 
     fn with_clock(

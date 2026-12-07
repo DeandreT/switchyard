@@ -41,6 +41,7 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 amqp = { workspace = true, features = ["test-client"] }
 base64.workspace = true
+cluster = { workspace = true, features = ["consensus-publication-observation"] }
 fjall.workspace = true
 hmac.workspace = true
 rcgen.workspace = true

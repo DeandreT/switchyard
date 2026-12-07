@@ -92,7 +92,7 @@ impl Original {
             .take()
         {
             if self.receipt_trace.is_disabled() {
-                let _ = reply.send(result);
+                Self::send_result(reply, result);
                 return;
             }
             let ordinal = result.as_ref().ok().map(|value| value.application_ordinal);
@@ -113,13 +113,36 @@ impl Original {
                 },
                 Err(_) => "no receipt",
             };
-            let delivered = reply.send(result).is_ok();
+            let delivered = Self::send_result(reply, result);
             self.receipt_trace.in_scope(|| {
                 tracing::debug!(target: "switchyard_receipt", term = self.term,
                     index = self.index.load(Ordering::Acquire), ?ordinal, outcome, frontier, delivered,
                     "original completion");
             });
         }
+    }
+
+    fn send_result(
+        reply: oneshot::Sender<Result<ApplicationResult, ApplicationError>>,
+        result: Result<ApplicationResult, ApplicationError>,
+    ) -> bool {
+        #[cfg(feature = "consensus-publication-observation")]
+        if let Ok(value) = &result
+            && matches!(
+                &value.outcome,
+                domain::IndexedApplyOutcome::Applied(domain::CommandOutcome::QueueCreated)
+            )
+            && super::super::publication_observation::record()
+        {
+            let (term, index, ordinal) = (value.term, value.raft_index, value.application_ordinal);
+            tracing::debug!(target: "switchyard_publication", event = "publish_result", term, index, ordinal);
+            let delivered = reply.send(result).is_ok();
+            if super::super::publication_observation::record() {
+                tracing::debug!(target: "switchyard_publication", event = "result_sent", term, index, ordinal, delivered);
+            }
+            return delivered;
+        }
+        reply.send(result).is_ok()
     }
 }
 
