@@ -10,7 +10,7 @@ tested behavior within their stated scope.
 | --- | --- |
 | Official .NET | Eight opt-in experimental Memory/Fjall × TCP/WSS gates: declared-current ServiceBus 7.21.0 / Core 1.62.0 and previous 7.20.2 / 1.60.0, not latest. Isolated locked graphs/roots; approved ServiceBus/Core, output and nonce-bound loaded-file bytes; completion after async disposal. |
 | Rust AMQP | Broader protocol end-to-end suites, not official-SDK substitutes. |
-| Pinned Sift | Source-only Atom fixture pin; no execution gate. |
+| Pinned Sift | In addition to source-derived Atom fixtures, an [opt-in gate](../crates/conformance/admin-clients/sift/README.md#pinned-sift-management-gate) runs pinned management methods over loopback HTTPS with fixture Bearer credentials and observes HTTP 501 for `/$namespaceinfo`. The source shows a separate blocker for stock SAS `Connect`: it sends `SharedAccessSignature`, which the ordinary Atom listener rejects at authentication because it requires a Bearer JWT. Stock Sift Send/Receive and desktop startup are unqualified. |
 
 .NET gates cover queue/batch send, prefetch/settlement, receive-delete, envelopes,
 renew/abandon/defer/peek, DLQ, sessions/state, duplicates, scheduling/cancellation,
