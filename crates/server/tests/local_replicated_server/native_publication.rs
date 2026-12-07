@@ -7,6 +7,8 @@ use super::*;
 const VOTERS: [u64; 3] = [1, 2, 3];
 const QUEUE: &str = "healthy-create";
 const LOG_BYTES: u64 = 64 * 1024;
+const VOTER_LOG_FILTER: &str = "off,server::shutdown=info,switchyard=info,switchyard::local_replication=debug,\
+     fjall::db=info,fjall::keyspace=debug,switchyard_publication=debug";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Position {
@@ -369,12 +371,19 @@ async fn native_create_publishes_after_observed_durable_majority_and_apply() -> 
     let mut nodes = Vec::new();
     let observed: Result<_> = async {
         for voter in 1..=3 {
-            let mut node = Process::start_with_default_timers(root.path(), voter, endpoints, &voters, |command| {
-                command.env("RUST_LOG", "off,server::shutdown=info,switchyard=info,switchyard_publication=debug")
-                    .env_remove("SWITCHYARD_TRACE_RECEIVE_LINK")
-                    .env_remove("SWITCHYARD_TRACE_RECEIVE_ENTITY")
-                    .env_remove("SWITCHYARD_TRACE_SESSION_QUEUE_CREATE");
-            })?;
+            let mut node = Process::start_with_default_timers(
+                root.path(),
+                voter,
+                endpoints,
+                &voters,
+                |command| {
+                    command
+                        .env("RUST_LOG", VOTER_LOG_FILTER)
+                        .env_remove("SWITCHYARD_TRACE_RECEIVE_LINK")
+                        .env_remove("SWITCHYARD_TRACE_RECEIVE_ENTITY")
+                        .env_remove("SWITCHYARD_TRACE_SESSION_QUEUE_CREATE");
+                },
+            )?;
             node.graceful_only = true;
             println!("publication_start voter={voter} pid={}", node.child.id());
             nodes.push(node);
@@ -387,17 +396,25 @@ async fn native_create_publishes_after_observed_durable_majority_and_apply() -> 
         let token = admin_tls::sign(admin_tls::claims("operator"));
         let reply = timeout(WAIT, async {
             let mut admin = admin_tls::client(address, &cert, "localhost").await?;
-            let response = admin.create_entity(admin_tls::request(create(QUEUE), &token)).await?;
+            let response = admin
+                .create_entity(admin_tls::request(create(QUEUE), &token))
+                .await?;
             Ok::<_, Box<dyn Error>>(response)
-        }).await??.into_inner();
-        if reply.namespace != NAMESPACE || reply.path != QUEUE || reply.kind != EntityKind::Queue as i32 {
+        })
+        .await??
+        .into_inner();
+        if reply.namespace != NAMESPACE
+            || reply.path != QUEUE
+            || reply.kind != EntityKind::Queue as i32
+        {
             return Err("native Create returned the wrong entity".into());
         }
         println!("publication_client status=OK ingress={ingress}");
         observe(&mut nodes, |logs| completed_observation(logs, ingress)).await?;
         let logs = nodes.iter().map(read_log).collect::<Result<Vec<_>>>()?;
         verify_trace(&logs, ingress)
-    }.await;
+    }
+    .await;
 
     let phase = if observed.is_ok() {
         "after_convergence"

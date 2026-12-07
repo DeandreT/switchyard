@@ -376,7 +376,12 @@ impl ApplicationOwner {
         let retention = options.retained;
         let (driver, handle) =
             ConsensusDriver::bind_with_store(identity.clone(), local, options.clone(), || {
-                let hub = Hub::new(factory()?, limits);
+                let backend = factory()?;
+                #[cfg(feature = "consensus-publication-observation")]
+                if fresh && super::publication_observation::record() {
+                    tracing::debug!(target: "switchyard_publication", event = "startup_store_opened", voter = local);
+                }
+                let hub = Hub::new(backend, limits);
                 let validated = validation::open(&hub, expected, local, retention, fresh)?;
                 let (store, mut projection) =
                     projection::Projection::new(validated, shared_factory)?;
