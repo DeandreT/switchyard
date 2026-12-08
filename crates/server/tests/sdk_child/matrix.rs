@@ -154,13 +154,50 @@ pub async fn finish<S: StateStore>(
     Ok(())
 }
 
-#[cfg(test)]
+// The SDK child reaper and socket identity observation are Linux-only.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use super::super::{child, require_success};
     use super::*;
     use domain::{QueueConfig, StateMachine};
+    use rustix::{
+        fs::fstat,
+        io::{FdFlags, fcntl_getfd},
+        net::sockopt::socket_acceptconn,
+        process::{Pid, WaitId, WaitIdOptions, waitid},
+    };
     use server::{LocalProposer, SystemClock};
+    use std::{fs, net::SocketAddr, path::PathBuf, process::Command};
     use storage::MemoryStore;
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpSocket};
+
+    fn listener_at(address: SocketAddr) -> TcpListener {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_reuseport(true).unwrap();
+        socket.bind(address).unwrap();
+        socket.listen(1).unwrap()
+    }
+
+    fn socket_identity(socket: &TcpListener) -> PathBuf {
+        assert!(fcntl_getfd(socket).unwrap().contains(FdFlags::CLOEXEC));
+        PathBuf::from(format!("socket:[{}]", fstat(socket).unwrap().st_ino))
+    }
+
+    fn owns_socket(identity: &Path) -> io::Result<bool> {
+        // Inspect this process's descriptor table without holding a new
+        // reference. Match the socket inode, including any duplicated fd.
+        // A sibling's fork can hold a transient reference until exec; that
+        // isn't a listener descriptor retained by this fixture's process.
+        for entry in fs::read_dir("/proc/self/fd")? {
+            match fs::read_link(entry?.path()) {
+                Ok(target) if target == identity => return Ok(true),
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(false)
+    }
 
     async fn failed_child_still_joins<S: StateStore>(store: S, directory: Option<&Path>) {
         let broker = Broker::spawn(LocalProposer::new(
@@ -178,24 +215,64 @@ mod tests {
             )
             .unwrap();
         assert!(!store.snapshot().unwrap().entries().is_empty());
-        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = listener_at("127.0.0.1:0".parse().unwrap());
         let address = socket.local_addr().unwrap();
+        let original = socket_identity(&socket);
+        // Keep another listener at the address across cleanup. This models a
+        // reused address without racing a rebind against other test threads.
+        let other = listener_at(address);
+        let replacement = socket_identity(&other);
+        assert_ne!(original, replacement);
+        assert!(owns_socket(&original).unwrap());
+        assert!(owns_socket(&replacement).unwrap());
         let mut service = protocol_amqp::AmqpListener::new(
             broker.handle(),
             NamespaceName::new("tenant").unwrap(),
         )
         .into_tcp_service(socket);
         let timer = Timer::start(broker.handle()).unwrap();
-        let child = serve(&mut service, async {
-            Err::<(), _>(io::Error::other("controlled child failure"))
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "printf '%s\\n' \"$$\"; exit 23"]);
+        let mut output = None;
+        let failed = serve(&mut service, async {
+            let observed = child::run(
+                command,
+                child::Limits {
+                    deadline: Duration::from_secs(5),
+                    stream_bytes: 1024,
+                },
+            )
+            .await?;
+            let result = require_success("custody control", &observed);
+            output = Some(observed);
+            result
         })
         .await;
-        assert!(child.is_err());
         quiesce(service, timer).await.unwrap();
+        assert!(failed.is_err());
+        let output = output.unwrap();
+        assert_eq!(output.status.code(), Some(23));
+        let pid = std::str::from_utf8(&output.stdout).unwrap().trim();
+        let pid = Pid::from_raw(pid.parse().unwrap()).unwrap();
         assert!(
-            std::net::TcpStream::connect(address).is_err(),
-            "original listener socket closed"
+            matches!(
+                waitid(
+                    WaitId::Pid(pid),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOHANG
+                ),
+                Err(rustix::io::Errno::CHILD)
+            ),
+            "original failed child was reaped"
         );
+        assert!(
+            !owns_socket(&original).unwrap(),
+            "a descriptor for the original listener {original:?} remains open"
+        );
+        assert!(owns_socket(&replacement).unwrap());
+        // Query the replacement itself: a TCP probe through SO_REUSEPORT
+        // could be routed to a sibling child's transient pre-exec copy.
+        assert_eq!(other.local_addr().unwrap(), address);
+        assert!(socket_acceptconn(&other).unwrap());
         finish(broker, store, directory).await.unwrap();
     }
 
