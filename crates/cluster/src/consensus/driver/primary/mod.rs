@@ -272,15 +272,19 @@ impl PrimaryRouter {
         deadline: Instant,
     ) -> Result<ApplicationResult, PrimaryError> {
         self.check_namespace(namespace)?;
-        let trace = trace_session_create(namespace, &entity, &kind);
+        let trace = queue_create_trace(namespace, &entity, &kind);
         let mutation = self.mutate(Intent::Named(entity, kind), deadline);
-        if trace {
-            mutation
-                .instrument(tracing::debug_span!(target: "switchyard_receipt", "native_session_queue_create"))
-                .await
-        } else {
-            mutation.await
-        }
+        let span = match trace {
+            Some(QueueCreateTrace::Session) => {
+                tracing::debug_span!(target: "switchyard_receipt", "native_session_queue_create")
+            }
+            #[cfg(feature = "consensus-publication-observation")]
+            Some(QueueCreateTrace::Publication) => {
+                tracing::debug_span!(target: "switchyard_receipt", "native_publication_queue_create")
+            }
+            None => return mutation.await,
+        };
+        mutation.instrument(span).await
     }
 
     pub async fn propose_bound(
@@ -369,16 +373,35 @@ impl PrimaryRouter {
     }
 }
 
-fn trace_session_create(
+enum QueueCreateTrace {
+    Session,
+    #[cfg(feature = "consensus-publication-observation")]
+    Publication,
+}
+
+fn queue_create_trace(
     namespace: &NamespaceName,
     entity: &EntityPath,
     kind: &CommandKind,
-) -> bool {
-    matches!(kind, CommandKind::CreateQueue { .. })
-        && namespace.as_str() == "tenant"
-        && entity.as_str() == "sessions"
-        && tracing::enabled!(target: "switchyard_receipt", tracing::Level::DEBUG)
+) -> Option<QueueCreateTrace> {
+    if !matches!(kind, CommandKind::CreateQueue { .. })
+        || namespace.as_str() != "tenant"
+        || !tracing::enabled!(target: "switchyard_receipt", tracing::Level::DEBUG)
+    {
+        return None;
+    }
+    if entity.as_str() == "sessions"
         && std::env::var_os("SWITCHYARD_TRACE_SESSION_QUEUE_CREATE").is_some()
+    {
+        return Some(QueueCreateTrace::Session);
+    }
+    #[cfg(feature = "consensus-publication-observation")]
+    if entity.as_str() == "healthy-create"
+        && std::env::var_os("SWITCHYARD_TRACE_PUBLICATION_QUEUE_CREATE").is_some()
+    {
+        return Some(QueueCreateTrace::Publication);
+    }
+    None
 }
 
 async fn attempt_local(

@@ -53,6 +53,15 @@ impl Pending {
                     return Err(DriverError::Bound("ReadIndex outside durable commit"));
                 }
                 waiting.index = Some(state.index);
+                #[cfg(feature = "consensus-publication-observation")]
+                if super::super::publication_observation::is_create_trace(
+                    &waiting.request.receipt_trace,
+                ) {
+                    waiting.request.receipt_trace.in_scope(|| {
+                        tracing::debug!(target: "switchyard_receipt", read_index = state.index,
+                            durable_commit, "owner confirmed ReadIndex");
+                    });
+                }
             }
             // A timed-out/canceled request can still complete in the core.
             // Its unique context is never used for a later request.
@@ -149,6 +158,14 @@ impl<B: ConsensusBackend> Engine<B> {
         let mut context = [0; 16];
         context[..8].copy_from_slice(&term.to_be_bytes());
         context[8..].copy_from_slice(&self.primary.sequence.to_be_bytes());
+        #[cfg(feature = "consensus-publication-observation")]
+        if super::super::publication_observation::is_create_trace(&request.receipt_trace) {
+            request.receipt_trace.in_scope(|| {
+                tracing::debug!(target: "switchyard_receipt", voter = self.core.raft.id, term,
+                    committed = self.core.raft.raft_log.committed, applied = self.core.raft.raft_log.applied,
+                    "owner queued ReadIndex");
+            });
+        }
         self.primary.waiting.push(Waiting {
             context,
             index: None,
