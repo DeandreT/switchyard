@@ -28,17 +28,25 @@ Production startup remains refused.
 
 ## Attaching assets to a GitHub Release
 
-For a separately approved preview, use an existing version tag containing the
-packaging workflow. On `main`, manually run **Linux release package** with that
-tag. It resolves the tag to its commit, builds that commit, and verifies the
-downloaded archive on a separate Ubuntu 24.04 x86-64 runner. The build job's
-output is staging; the PR variant uses a `-ci` version and is not for release.
+For a separately approved preview, select an existing version tag (for
+example `v0.1.0-alpha.1` for workspace version `0.1.0`) and an existing draft
+Release for it. On `main`, manually run **Linux release package** with the tag
+and the draft's numeric Release ID from GitHub's Releases API. Leaving the
+ID blank only builds and verifies. The workflow resolves the tag to its
+commit, builds that commit, and verifies the downloaded archive on a separate
+Ubuntu 24.04 x86-64 runner. PR archives use a `-ci` version and are not for
+release.
 
-After both jobs pass, download the staged archive and `SHA256SUMS`, verify the
-checksum, and confirm that the Release's tag still resolves to the commit in
-`BUILD-INFO.txt`. Attach both files to the existing draft Release for that tag
-in GitHub. If either name already exists, stop and reconcile instead of
-replacing it. For a prerelease, mark the draft as a prerelease before separately
-authorized publication. Draft attachment is independent of the Release event;
-attach before publishing so immutable releases can be used. The workflow has
-no Release write permission and does not create tags or publish releases.
+The attachment job uses the verified archive and `SHA256SUMS` as data. It
+checks that the selected Release is still a draft for the exact tag and that
+the tag still resolves to the commit in the archive. It skips existing
+byte-identical assets and uploads only missing ones; a name collision or
+unverifiable digest stops the job without replacement. After a partial
+upload, rerun only the failed attachment job in the same workflow run to reuse
+the original verified files. A fresh build may produce different bytes.
+Do not retarget or publish the draft while attachment is in progress.
+
+GitHub Release events do not drive this job, so attachment works before
+publication, including for a draft prerelease. Verify both attachments
+before separately authorized publication, especially with immutable
+Releases enabled. The workflow does not create or publish a Release or tag.
