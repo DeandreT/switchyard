@@ -1,0 +1,161 @@
+name: Linux release package
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/release-package.yml'
+      - 'tools/package_release.py'
+      - 'tools/attach_release.py'
+      - 'tools/tests/test_attach_release.py'
+      - 'tools/release/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/config.toml'
+      - 'rust-toolchain.toml'
+      - 'LICENSE'
+      - 'crates/**'
+      - 'proto/**'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to package (does not publish a GitHub Release)
+        type: string
+        required: true
+      release_id:
+        description: Existing draft Release ID to attach to; leave blank to build and verify only
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      artifact_id: ${{ steps.archive.outputs.artifact-id }}
+    steps:
+      - name: Resolve source commit
+        id: source
+        env:
+          TAG: ${{ inputs.tag }}
+          RELEASE_ID: ${{ inputs.release_id }}
+        run: |
+          set -euo pipefail
+          commit=$GITHUB_SHA
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            [[ -z $RELEASE_ID || $RELEASE_ID =~ ^[1-9][0-9]*$ ]] ||
+              { echo 'Use a numeric draft Release ID.' >&2; exit 1; }
+            [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]] ||
+              { echo 'Use an existing vMAJOR.MINOR.PATCH[-prerelease] tag.' >&2; exit 1; }
+            ref="refs/tags/$TAG"
+            refs=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}")
+            commit=$(awk -v ref="$ref" '$2 == ref { direct=$1 } $2 == ref "^{}" { peeled=$1 }
+              END { print peeled ? peeled : direct }' <<<"$refs")
+          fi
+          [[ $commit =~ ^[0-9a-f]{40}$ ]]
+          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
+          printf 'Selected commit: %s\n' "$commit"
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: release-tools
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ steps.source.outputs.commit }}
+          path: build-source
+          persist-credentials: false
+      - name: Install pinned build prerequisites
+        working-directory: build-source
+        run: |
+          rustup toolchain install --no-self-update --no-update
+          sudo apt-get update && sudo apt-get install --yes protobuf-compiler
+      - name: Build the distribution
+        working-directory: build-source
+        env:
+          SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          tag_args=()
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then tag_args=(--tag "$TAG"); fi
+          python3 -B ../release-tools/tools/package_release.py build --commit "$SOURCE_COMMIT" \
+            --target "$RUNNER_TEMP/release-target" --output "$RUNNER_TEMP/dist" \
+            --evidence "$RUNNER_TEMP/build-evidence" "${tag_args[@]}"
+      - name: Stage distribution for clean-runner verification
+        id: archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: switchyard-x86_64-unknown-linux-gnu-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+      - name: Retain original compiler artifact records
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-build-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/build-evidence/cargo.jsonl
+          if-no-files-found: warn
+
+  verify:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha256: ${{ steps.check.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          path: ${{ runner.temp }}/dist
+          merge-multiple: true
+      - name: Check attachment decisions without GitHub writes
+        run: PYTHONPATH=tools python3 -B -m unittest discover -s tools/tests -p test_attach_release.py
+      - name: Verify and run both extracted executables
+        id: check
+        run: |
+          python3 -B tools/package_release.py verify "$RUNNER_TEMP/dist"
+          read -r sha256 _ < "$RUNNER_TEMP/dist/SHA256SUMS"
+          [[ $sha256 =~ ^[0-9a-f]{64}$ ]]
+          printf 'sha256=%s\n' "$sha256" >> "$GITHUB_OUTPUT"
+
+  attach:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_id != ''
+    needs: [build, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    concurrency:
+      group: switchyard-release-assets-${{ inputs.release_id }}
+      cancel-in-progress: false
+    steps:
+      # The trusted workflow revision supplies the uploader. No tag checkout,
+      # compiler, or executable from the archive runs with Release permission.
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          path: ${{ runner.temp }}/dist
+          merge-multiple: true
+      - name: Attach to the existing draft Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          TAG: ${{ inputs.tag }}
+          SOURCE_COMMIT: ${{ needs.build.outputs.commit }}
+          VERIFIED_SHA256: ${{ needs.verify.outputs.sha256 }}
+        run: |
+          python3 -B tools/attach_release.py --repo "$GITHUB_REPOSITORY" \
+            --release-id "$RELEASE_ID" --tag "$TAG" --commit "$SOURCE_COMMIT" \
+            --verified-sha256 "$VERIFIED_SHA256" "$RUNNER_TEMP/dist"

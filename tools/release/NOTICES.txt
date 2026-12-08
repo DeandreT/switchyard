@@ -1,0 +1,27 @@
+Switchyard is independent of Microsoft. Azure and Azure Service Bus are
+Microsoft trademarks.
+
+See LICENSE for Switchyard's license, DEPENDENCY-LICENSES.txt for Rust
+dependency declarations and source links, and licenses/ for distributed
+dependency notices and the Rust standard library's copyright and licenses.
+
+Supplemental attribution for crates whose published packages omit a standalone
+notice (license texts for Apache-2.0 and MIT are in licenses/rust):
+
+fxhash 0.2.1 — Copyright 2015 The Rust Project Developers; Apache-2.0 OR MIT.
+raft-proto 0.7.0 — Copyright 2019, 2020 TiKV Project Authors; Apache-2.0.
+serde_amqp 0.14.1 — Copyright (c) Minghua Wu; MIT OR Apache-2.0.
+tonic-prost 0.14.9 — Copyright 2025 gRPC authors; MIT.
+yasna 0.5.2 — Copyright 2016 Masaki Hara and 2017 Fortanix, Inc.;
+MIT OR Apache-2.0.
+
+varint-rs 2.2.1 — Copyright (C) 2026 Leon Davis <hey@leon.ski>.
+Permission to use, copy, modify, and/or distribute this software for any purpose
+with or without fee is hereby granted.
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
+AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
+OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
