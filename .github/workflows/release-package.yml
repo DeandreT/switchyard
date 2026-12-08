@@ -1,0 +1,95 @@
+name: Linux release package
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/release-package.yml'
+      - 'tools/package_release.py'
+      - 'tools/release/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/config.toml'
+      - 'rust-toolchain.toml'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to package (does not publish a GitHub Release)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - name: Resolve source commit
+        id: source
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          commit=$GITHUB_SHA
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]] ||
+              { echo 'Use an existing vMAJOR.MINOR.PATCH[-prerelease] tag.' >&2; exit 1; }
+            ref="refs/tags/$TAG"
+            refs=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}")
+            commit=$(awk -v ref="$ref" '$2 == ref { direct=$1 } $2 == ref "^{}" { peeled=$1 }
+              END { print peeled ? peeled : direct }' <<<"$refs")
+          fi
+          [[ $commit =~ ^[0-9a-f]{40}$ ]]
+          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
+          printf 'Selected commit: %s\n' "$commit"
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ steps.source.outputs.commit }}
+          persist-credentials: false
+      - name: Install pinned build prerequisites
+        run: |
+          rustup toolchain install --no-self-update --no-update
+          sudo apt-get update && sudo apt-get install --yes protobuf-compiler
+      - name: Build the distribution
+        env:
+          SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          tag_args=()
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then tag_args=(--tag "$TAG"); fi
+          python3 -B tools/package_release.py build --commit "$SOURCE_COMMIT" \
+            --target "$RUNNER_TEMP/release-target" --output "$RUNNER_TEMP/dist" \
+            --evidence "$RUNNER_TEMP/build-evidence" "${tag_args[@]}"
+      - name: Stage distribution for clean-runner verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: switchyard-x86_64-unknown-linux-gnu
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+      - name: Retain original compiler artifact records
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-build-evidence
+          path: ${{ runner.temp }}/build-evidence/cargo.jsonl
+          if-no-files-found: warn
+
+  verify:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.build.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: switchyard-x86_64-unknown-linux-gnu
+          path: ${{ runner.temp }}/dist
+      - name: Verify and run both extracted executables
+        run: python3 -B tools/package_release.py verify "$RUNNER_TEMP/dist"
