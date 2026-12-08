@@ -30,12 +30,14 @@ Production startup remains refused.
 
 For a separately approved preview, select an existing version tag (for
 example `v0.1.0-alpha.1` for workspace version `0.1.0`) and an existing draft
-Release for it. On `main`, manually run **Linux release package** with the tag
-and the draft's numeric Release ID from GitHub's Releases API. Leaving the
-ID blank only builds and verifies. The workflow resolves the tag to its
-commit, builds that commit, and verifies the downloaded archive on a separate
-Ubuntu 24.04 x86-64 runner. PR archives use a `-ci` version and are not for
-release.
+Release for it. The tagged source must contain `LICENSE` and the package
+instructions and notices under `tools/release/`; earlier commits without
+these files are not supported. On `main`, manually run **Linux release
+package** with the tag and the draft's numeric Release ID from GitHub's
+Releases API. Leaving the ID blank only builds and verifies. The workflow
+resolves the tag to its commit, builds that commit, and verifies the downloaded
+archive on a separate Ubuntu 24.04 x86-64 runner. PR archives use a `-ci`
+version and are not for release.
 
 The attachment job uses the verified archive and `SHA256SUMS` as data. It
 checks that the selected Release is still a draft for the exact tag and that

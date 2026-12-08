@@ -139,6 +139,9 @@ def package(args):
     if args.tag:
         match = re.fullmatch(TAG, args.tag)
         require(match and match[1] == base_version, "Tag must match the workspace version (suffix allowed)")
+    documents = ("LICENSE", "tools/release/README.md", "tools/release/NOTICES.txt")
+    for document in documents:
+        require(Path(document).is_file(), f"Selected source must include {document}")
     version = args.tag or f"v{base_version}-ci.g{source[:12]}"
     name = f"switchyard-{version}-{TARGET}"
     args.output.mkdir()
@@ -149,9 +152,8 @@ def package(args):
         for binary, path in binaries.items():
             shutil.copyfile(path, root / binary)
             (root / binary).chmod(0o755)
-        shutil.copyfile("LICENSE", root / "LICENSE")
-        shutil.copyfile("tools/release/README.md", root / "README.md")
-        shutil.copyfile("tools/release/NOTICES.txt", root / "NOTICES.txt")
+        for document in map(Path, documents):
+            shutil.copyfile(document, root / document.name)
         licenses(root)
         info = [f"Version: {version}", f"Commit: {source}", f"Target: {TARGET}",
                 f"Builder: {output('getconf', 'GNU_LIBC_VERSION').strip()}",

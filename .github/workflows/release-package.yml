@@ -115,6 +115,7 @@ jobs:
         with:
           artifact-ids: ${{ needs.build.outputs.artifact_id }}
           path: ${{ runner.temp }}/dist
+          merge-multiple: true
       - name: Check attachment decisions without GitHub writes
         run: PYTHONPATH=tools python3 -B -m unittest discover -s tools/tests -p test_attach_release.py
       - name: Verify and run both extracted executables
@@ -146,6 +147,7 @@ jobs:
         with:
           artifact-ids: ${{ needs.build.outputs.artifact_id }}
           path: ${{ runner.temp }}/dist
+          merge-multiple: true
       - name: Attach to the existing draft Release
         env:
           GH_TOKEN: ${{ github.token }}
