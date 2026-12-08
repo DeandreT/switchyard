@@ -8,7 +8,7 @@ const VOTERS: [u64; 3] = [1, 2, 3];
 const QUEUE: &str = "healthy-create";
 const LOG_BYTES: u64 = 64 * 1024;
 const VOTER_LOG_FILTER: &str = "off,server::shutdown=info,server::admin_listener=debug,switchyard=info,switchyard::local_replication=debug,\
-     fjall::db=info,fjall::keyspace=debug,switchyard_publication=debug";
+     fjall::db=info,fjall::keyspace=debug,switchyard_publication=debug,switchyard_receipt=debug";
 const PUBLICATION_EVENTS: [&str; 11] = [
     "startup_store_opened",
     "startup_primary_bound",
@@ -110,13 +110,124 @@ fn diagnostic_kind(line: &str) -> Option<&'static str> {
         "native administration broker stopped" => Some("admin_broker_stopped"),
         "native administration quorum request unavailable" => Some("admin_quorum_unavailable"),
         _ if body.starts_with("local replica changed leadership ") => Some("epoch"),
-        _ => PUBLICATION_EVENTS
-            .into_iter()
-            .find(|kind| event(body, kind)),
+        _ => {
+            if let Some(body) = body
+                .strip_prefix("native_publication_queue_create: ")
+                .or_else(|| body.strip_prefix("forwarded_publication_queue_create: "))
+                && let Some(kind) = create_trace_kind(body)
+            {
+                return Some(kind);
+            }
+            PUBLICATION_EVENTS
+                .into_iter()
+                .find(|kind| event(body, kind))
+        }
     }
 }
 
-fn report_record(context: &str, voter: u64, kind: &str, count: usize, line: usize, record: &str) {
+fn create_trace_kind(body: &str) -> Option<&'static str> {
+    // Only fixed messages and refusal labels; never print the span or raw fields.
+    const MESSAGES: &[(&str, &str)] = &[
+        (
+            "mutation deadline expired before routing",
+            "create_deadline_before_route",
+        ),
+        ("no ingress forwarding slot", "create_ingress_no_slot"),
+        (
+            "ingress deadline expired before candidate selection",
+            "create_ingress_deadline",
+        ),
+        ("ingress routing", "create_route"),
+        (
+            "ingress deadline expired before next candidate",
+            "create_candidate_deadline",
+        ),
+        ("ingress selected candidate", "create_candidate"),
+        ("ingress candidate rerouted", "create_candidate_rerouted"),
+        ("ingress candidate terminal", "create_candidate_terminal"),
+        (
+            "ingress candidates exhausted",
+            "create_candidates_exhausted",
+        ),
+        ("forwarding deadline before READY", "create_ready_deadline"),
+        (
+            "forwarding refused or closed before READY",
+            "create_ready_refused",
+        ),
+        (
+            "ingress deadline expired after READY before handoff",
+            "create_deadline_after_ready",
+        ),
+        ("forwarding handoff", "create_handoff"),
+        ("forwarded request written", "create_frame_written"),
+        ("local owner dispatch", "create_owner_dispatch"),
+        (
+            "local replica retired before enqueue",
+            "create_owner_retired",
+        ),
+        (
+            "owner ingress could not reserve an original slot",
+            "create_owner_no_slot",
+        ),
+        (
+            "owner ingress rejected enqueue",
+            "create_owner_enqueue_refused",
+        ),
+        ("owner dequeued request", "create_owner_dequeued"),
+        ("owner queued ReadIndex", "create_read_index_queued"),
+        ("owner confirmed ReadIndex", "create_read_index_confirmed"),
+        ("owner rejected admission", "create_owner_rejected"),
+        (
+            "admission wait ended without reply",
+            "create_admission_wait_ended",
+        ),
+        ("owner won admission gate", "create_admission_won"),
+        ("original completion", "create_original_completion"),
+        (
+            "owner persisted proposal and offered receipt",
+            "create_receipt_offered",
+        ),
+        (
+            "admitted receipt wait ended without indexed result",
+            "create_receipt_wait_ended",
+        ),
+        (
+            "forwarding borrower closed before reply",
+            "create_borrower_closed",
+        ),
+        (
+            "owner reply encoding failed",
+            "create_reply_encoding_failed",
+        ),
+        (
+            "owner reply write completed",
+            "create_reply_write_completed",
+        ),
+        ("ingress reply deadline", "create_reply_deadline"),
+        ("ingress reply I/O or decode failure", "create_reply_failed"),
+        ("ingress received terminal reply", "create_terminal_reply"),
+        ("ingress received indexed reply", "create_indexed_reply"),
+    ];
+    if let Some(fields) = body.strip_prefix("primary admission boundary ") {
+        let reason = fields.strip_prefix("reason=\"")?.split_once('"')?.0;
+        return Some(match reason {
+            "expired or canceled before ReadIndex" => "create_expired_before_read_index",
+            "term or role changed before ReadIndex" => "create_epoch_before_read_index",
+            "no current-term commit" => "create_no_current_term_commit",
+            "ReadIndex queue full" => "create_read_index_queue_full",
+            "term or role changed after ReadIndex" => "create_epoch_after_read_index",
+            "expired or canceled before append" => "create_expired_before_append",
+            "Raft dropped proposal before append" => "create_proposal_dropped",
+            _ => return None,
+        });
+    }
+    MESSAGES.iter().find_map(|&(message, kind)| {
+        let suffix = body.strip_prefix(message)?;
+        (suffix.is_empty() || suffix.starts_with(' ')).then_some(kind)
+    })
+}
+
+fn diagnostic_fields(kind: &str, record: &str) -> Vec<String> {
     // Never carry a raw field value into libtest output. Roles and flags
     // are allowlisted; all other values are parsed as bounded integers.
     let mut fields = Vec::new();
@@ -130,6 +241,15 @@ fn report_record(context: &str, voter: u64, kind: &str, count: usize, line: usiz
         "commit",
         "applied",
         "previous_commit",
+        "target",
+        "requested_term",
+        "committed",
+        "pending_reads",
+        "read_limit",
+        "read_index",
+        "durable_commit",
+        "previous_index",
+        "remaining_ns",
     ] {
         if let Some(value) = log_field(record, key) {
             fields.push(format!("{key}={value}"));
@@ -144,16 +264,145 @@ fn report_record(context: &str, voter: u64, kind: &str, count: usize, line: usiz
         "queue_created=false",
         "delivered=true",
         "delivered=false",
+        "local=true",
+        "local=false",
+        "deadline_expired=true",
+        "deadline_expired=false",
+        "unknown=true",
+        "unknown=false",
+        "error_kind=None",
+        "kind=ConnectionRefused",
+        "kind=ConnectionReset",
+        "kind=TimedOut",
+        "kind=UnexpectedEof",
+        "kind=InvalidData",
+        "error_kind=Some(BrokenPipe)",
+        "error_kind=Some(ConnectionReset)",
+        "error_kind=Some(TimedOut)",
     ] {
         if record.split_ascii_whitespace().any(|field| field == flag) {
             fields.push(flag.to_owned());
         }
     }
+    let labels: &[(&str, &str, &[&str])] = match kind {
+        "create_terminal_reply" => &[(
+            "reply",
+            " reply_kind=Some(\"",
+            &[
+                "pre-admission redirect",
+                "pre-admission unavailable",
+                "unknown",
+                "request refused",
+                "indexed refusal",
+                "mutation receipt",
+                "consistent read",
+            ],
+        )],
+        "create_original_completion" => &[
+            (
+                "outcome",
+                " outcome=\"",
+                &[
+                    "queue created",
+                    "applied",
+                    "indexed refusal",
+                    "already applied",
+                    "no receipt",
+                ],
+            ),
+            (
+                "frontier",
+                " frontier=\"",
+                &[
+                    "driver refusal",
+                    "already retired",
+                    "leadership fence",
+                    "owner retired",
+                    "applied prefix without indexed completion",
+                    "indexed completion fenced",
+                    "indexed completion did not match original",
+                    "indexed completion",
+                ],
+            ),
+        ],
+        _ => &[],
+    };
+    for &(key, prefix, allowed) in labels {
+        if let Some((_, field)) = record.split_once(prefix)
+            && let Some((value, _)) = field.split_once('"')
+            && allowed.contains(&value)
+        {
+            fields.push(format!("{key}=\"{value}\""));
+        }
+    }
+    fields
+}
+
+fn report_record(context: &str, voter: u64, kind: &str, count: usize, line: usize, record: &str) {
+    let fields = diagnostic_fields(kind, record);
     eprintln!(
         "publication_diagnostic context={context} voter_file={voter} kind={kind} count={count} line={} {}",
         line + 1,
         fields.join(" ")
     );
+}
+
+#[test]
+fn create_refusal_diagnostics_follow_the_voter_log_format() -> Result {
+    let log = tempfile::NamedTempFile::new()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_target(false)
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(log.reopen()?))
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::debug_span!(target: "switchyard_receipt", "forwarded_publication_queue_create")
+            .in_scope(|| {
+                tracing::debug!(target: "switchyard_receipt", reason = "no current-term commit",
+                    voter = 2u64, term = 1u64, context = "private", "primary admission boundary");
+                tracing::debug!(target: "switchyard_receipt", term = 1u64, index = 2u64,
+                    outcome = "no receipt", frontier = "leadership fence", delivered = true,
+                    "original completion");
+                tracing::debug!(target: "switchyard_publication", event = "result_sent",
+                    term = 1u64, index = 2u64, ordinal = 1u64, delivered = true);
+            });
+        tracing::debug_span!(target: "switchyard_receipt", "native_publication_queue_create")
+            .in_scope(|| {
+                tracing::debug!(target: "switchyard_receipt", target = 2u64,
+                    reply_kind = ?Some("pre-admission unavailable"), "ingress received terminal reply");
+                tracing::debug!(target: "switchyard_publication", event = "forwarded_reply",
+                    voter = 1u64, peer = 2u64, term = 1u64, index = 2u64, ordinal = 1u64);
+            });
+        tracing::debug_span!(target: "switchyard_receipt", "forwarded_session_queue_create")
+            .in_scope(|| {
+                tracing::debug!(target: "switchyard_receipt", voter = 3u64, "owner dequeued request");
+            });
+    });
+    let records = fs::read_to_string(log.path())?;
+    assert_eq!(
+        records
+            .lines()
+            .filter_map(|record| {
+                let kind = diagnostic_kind(record)?;
+                Some((kind, diagnostic_fields(kind, record).join(" ")))
+            })
+            .collect::<Vec<_>>(),
+        [
+            ("create_no_current_term_commit", "voter=2 term=1".into()),
+            (
+                "create_original_completion",
+                "term=1 index=2 delivered=true outcome=\"no receipt\" frontier=\"leadership fence\"".into()
+            ),
+            ("result_sent", "term=1 index=2 ordinal=1 delivered=true".into()),
+            (
+                "create_terminal_reply",
+                "target=2 reply=\"pre-admission unavailable\"".into()
+            ),
+            ("forwarded_reply", "voter=1 term=1 index=2 ordinal=1 peer=2".into()),
+        ]
+    );
+    Ok(())
 }
 
 fn report_gate(logs: &[String], term: u64, leader: u64, ingress: u64) {
@@ -505,7 +754,8 @@ async fn native_create_publishes_after_observed_durable_majority_and_apply() -> 
                         .env("RUST_LOG", VOTER_LOG_FILTER)
                         .env_remove("SWITCHYARD_TRACE_RECEIVE_LINK")
                         .env_remove("SWITCHYARD_TRACE_RECEIVE_ENTITY")
-                        .env_remove("SWITCHYARD_TRACE_SESSION_QUEUE_CREATE");
+                        .env_remove("SWITCHYARD_TRACE_SESSION_QUEUE_CREATE")
+                        .env("SWITCHYARD_TRACE_PUBLICATION_QUEUE_CREATE", "1");
                 },
             )?;
             node.graceful_only = true;

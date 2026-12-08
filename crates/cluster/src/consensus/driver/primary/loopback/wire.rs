@@ -13,7 +13,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::super::{
-    ApplicationResult, AttemptError, PrimaryError, ReadQuery, ReadResult, ReadValue, Reply, Work,
+    ApplicationResult, AttemptError, PrimaryError, QueueCreateTrace, ReadQuery, ReadResult,
+    ReadValue, Reply, Work, queue_create_trace,
 };
 
 pub(super) const REQUEST_BYTES: usize = domain::MAX_DURABLE_PROPOSAL_BYTES + 128;
@@ -28,7 +29,7 @@ pub(super) enum Request {
 pub(super) enum ReceiptTrace {
     None,
     Receive,
-    SessionQueueCreate,
+    QueueCreate(QueueCreateTrace),
 }
 
 impl Request {
@@ -80,12 +81,10 @@ impl Request {
                 let command = proposal.command();
                 let trace = if receive {
                     ReceiptTrace::Receive
-                } else if super::super::trace_session_create(
-                    &command.namespace,
-                    &command.entity,
-                    &command.kind,
-                ) {
-                    ReceiptTrace::SessionQueueCreate
+                } else if let Some(trace) =
+                    queue_create_trace(&command.namespace, &command.entity, &command.kind)
+                {
+                    ReceiptTrace::QueueCreate(trace)
                 } else {
                     ReceiptTrace::None
                 };

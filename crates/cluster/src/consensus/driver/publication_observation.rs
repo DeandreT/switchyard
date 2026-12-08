@@ -5,6 +5,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const MAX_EVENTS: usize = 128;
 static EVENTS: AtomicUsize = AtomicUsize::new(0);
 
+pub(super) fn is_create_trace(span: &tracing::Span) -> bool {
+    span.metadata().is_some_and(|meta| {
+        matches!(
+            meta.name(),
+            "native_publication_queue_create" | "forwarded_publication_queue_create"
+        )
+    })
+}
+
 pub(super) fn record() -> bool {
     if !tracing::enabled!(target: "switchyard_publication", tracing::Level::DEBUG) {
         return false;

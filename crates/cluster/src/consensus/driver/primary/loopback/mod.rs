@@ -17,8 +17,8 @@ use tokio::{
 use tracing::{Instrument, Span, debug};
 
 use super::{
-    AttemptError, PrimaryError, PrimaryReplica, PrimaryRouter, Reply, Role, Target, Work,
-    attempt_local,
+    AttemptError, PrimaryError, PrimaryReplica, PrimaryRouter, QueueCreateTrace, Reply, Role,
+    Target, Work, attempt_local,
 };
 use crate::consensus::ConsensusIdentity;
 #[cfg(feature = "consensus-driver-testkit")]
@@ -384,7 +384,8 @@ impl ForwardRouter {
         let status = self.replica.driver_status();
         if trace {
             debug!(target: "switchyard_receipt", voter = ingress, role = ?status.role,
-                term = status.term, leader = status.leader_id, ?deadline, "ingress routing");
+                term = status.term, leader = status.leader_id, commit = status.observed_commit,
+                applied = status.applied, ?deadline, "ingress routing");
         }
         let mut order = [0, 1, 2];
         order.sort_by_key(|&slot| {
@@ -487,7 +488,7 @@ impl ForwardRouter {
             return Err(AttemptError::Terminal(PrimaryError::Unavailable));
         }
         if !receipt.is_disabled() {
-            debug!(target: "switchyard_receipt", ingress = ?stream.local_addr(),
+            debug!(target: "switchyard_receipt", target, ingress = ?stream.local_addr(),
                 owner = ?stream.peer_addr(), remaining_ns = remaining, "forwarding handoff");
         }
         #[cfg(feature = "consensus-driver-testkit")]
@@ -514,7 +515,7 @@ impl ForwardRouter {
             stream.write_u64(remaining).await?;
             wire::send(&mut stream, bytes).await?;
             if !receipt.is_disabled() {
-                debug!(target: "switchyard_receipt", "forwarded request written");
+                debug!(target: "switchyard_receipt", target, "forwarded request written");
             }
             #[cfg(feature = "consensus-driver-testkit")]
             trace_link(
@@ -574,7 +575,7 @@ impl ForwardRouter {
                 debug!(target: "switchyard_receipt", term = value.term, index = value.raft_index,
                     ordinal = value.application_ordinal, "ingress received indexed reply");
             } else {
-                debug!(target: "switchyard_receipt", ?reply_kind, "ingress received terminal reply");
+                debug!(target: "switchyard_receipt", target, ?reply_kind, "ingress received terminal reply");
             }
         }
         result
@@ -652,11 +653,15 @@ async fn incoming(
                     voter = replica.0.local(), ingress = ?stream.peer_addr(),
                     owner = ?stream.local_addr()
                 ),
-                wire::ReceiptTrace::SessionQueueCreate => tracing::debug_span!(
+                wire::ReceiptTrace::QueueCreate(QueueCreateTrace::Session) => tracing::debug_span!(
                     target: "switchyard_receipt", "forwarded_session_queue_create",
                     voter = replica.0.local(), ingress = ?stream.peer_addr(),
                     owner = ?stream.local_addr()
                 ),
+                #[cfg(feature = "consensus-publication-observation")]
+                wire::ReceiptTrace::QueueCreate(QueueCreateTrace::Publication) => {
+                    tracing::debug_span!(target: "switchyard_receipt", "forwarded_publication_queue_create")
+                }
             };
             let failed = match work {
                 Work::Read(_) => PrimaryError::Unavailable,
