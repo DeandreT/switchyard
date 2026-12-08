@@ -114,8 +114,9 @@ fn diagnostic_kind(line: &str) -> Option<&'static str> {
             if let Some(body) = body
                 .strip_prefix("native_publication_queue_create: ")
                 .or_else(|| body.strip_prefix("forwarded_publication_queue_create: "))
+                && let Some(kind) = create_trace_kind(body)
             {
-                return create_trace_kind(body);
+                return Some(kind);
             }
             PUBLICATION_EVENTS
                 .into_iter()
@@ -181,6 +182,7 @@ fn create_trace_kind(body: &str) -> Option<&'static str> {
             "create_admission_wait_ended",
         ),
         ("owner won admission gate", "create_admission_won"),
+        ("original completion", "create_original_completion"),
         (
             "owner persisted proposal and offered receipt",
             "create_receipt_offered",
@@ -274,25 +276,63 @@ fn diagnostic_fields(kind: &str, record: &str) -> Vec<String> {
         "kind=TimedOut",
         "kind=UnexpectedEof",
         "kind=InvalidData",
+        "error_kind=Some(BrokenPipe)",
+        "error_kind=Some(ConnectionReset)",
+        "error_kind=Some(TimedOut)",
     ] {
         if record.split_ascii_whitespace().any(|field| field == flag) {
             fields.push(flag.to_owned());
         }
     }
-    if kind == "create_terminal_reply" {
-        for reply in [
-            "pre-admission redirect",
-            "pre-admission unavailable",
-            "unknown",
-            "request refused",
-            "indexed refusal",
-            "mutation receipt",
-            "consistent read",
-        ] {
-            if record.ends_with(&format!("reply_kind=Some(\"{reply}\")")) {
-                fields.push(format!("reply=\"{reply}\""));
-                break;
-            }
+    let labels: &[(&str, &str, &[&str])] = match kind {
+        "create_terminal_reply" => &[(
+            "reply",
+            " reply_kind=Some(\"",
+            &[
+                "pre-admission redirect",
+                "pre-admission unavailable",
+                "unknown",
+                "request refused",
+                "indexed refusal",
+                "mutation receipt",
+                "consistent read",
+            ],
+        )],
+        "create_original_completion" => &[
+            (
+                "outcome",
+                " outcome=\"",
+                &[
+                    "queue created",
+                    "applied",
+                    "indexed refusal",
+                    "already applied",
+                    "no receipt",
+                ],
+            ),
+            (
+                "frontier",
+                " frontier=\"",
+                &[
+                    "driver refusal",
+                    "already retired",
+                    "leadership fence",
+                    "owner retired",
+                    "applied prefix without indexed completion",
+                    "indexed completion fenced",
+                    "indexed completion did not match original",
+                    "indexed completion",
+                ],
+            ),
+        ],
+        _ => &[],
+    };
+    for &(key, prefix, allowed) in labels {
+        if let Some((_, field)) = record.split_once(prefix)
+            && let Some((value, _)) = field.split_once('"')
+            && allowed.contains(&value)
+        {
+            fields.push(format!("{key}=\"{value}\""));
         }
     }
     fields
@@ -321,11 +361,18 @@ fn create_refusal_diagnostics_follow_the_voter_log_format() -> Result {
             .in_scope(|| {
                 tracing::debug!(target: "switchyard_receipt", reason = "no current-term commit",
                     voter = 2u64, term = 1u64, context = "private", "primary admission boundary");
+                tracing::debug!(target: "switchyard_receipt", term = 1u64, index = 2u64,
+                    outcome = "no receipt", frontier = "leadership fence", delivered = true,
+                    "original completion");
+                tracing::debug!(target: "switchyard_publication", event = "result_sent",
+                    term = 1u64, index = 2u64, ordinal = 1u64, delivered = true);
             });
         tracing::debug_span!(target: "switchyard_receipt", "native_publication_queue_create")
             .in_scope(|| {
                 tracing::debug!(target: "switchyard_receipt", target = 2u64,
                     reply_kind = ?Some("pre-admission unavailable"), "ingress received terminal reply");
+                tracing::debug!(target: "switchyard_publication", event = "forwarded_reply",
+                    voter = 1u64, peer = 2u64, term = 1u64, index = 2u64, ordinal = 1u64);
             });
         tracing::debug_span!(target: "switchyard_receipt", "forwarded_session_queue_create")
             .in_scope(|| {
@@ -344,9 +391,15 @@ fn create_refusal_diagnostics_follow_the_voter_log_format() -> Result {
         [
             ("create_no_current_term_commit", "voter=2 term=1".into()),
             (
+                "create_original_completion",
+                "term=1 index=2 delivered=true outcome=\"no receipt\" frontier=\"leadership fence\"".into()
+            ),
+            ("result_sent", "term=1 index=2 ordinal=1 delivered=true".into()),
+            (
                 "create_terminal_reply",
                 "target=2 reply=\"pre-admission unavailable\"".into()
             ),
+            ("forwarded_reply", "voter=1 term=1 index=2 ordinal=1 peer=2".into()),
         ]
     );
     Ok(())
