@@ -63,7 +63,7 @@ use endpoints::EndpointLease;
 mod restart_setup;
 use restart_setup::{
     create_restart_queue, finish_failed_restart_group, replica_fixture, restart_command,
-    start_restart_group,
+    retain_fixture, start_restart_group,
 };
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -955,7 +955,7 @@ async fn assert_reopened_catalog(
 }
 
 async fn qualify_reopen() -> Result {
-    let fixture = replica_fixture("switchyard-replicated-reopen-")?;
+    let mut fixture = replica_fixture("switchyard-replicated-reopen-")?;
     let root = fixture.path();
     println!("local replicated restart fixture: {}", root.display());
     let cert = write_admin_identity(root)?;
@@ -1144,6 +1144,7 @@ async fn qualify_reopen() -> Result {
         }
     }
     assert_eq!((sent, completed), (1, 1));
+    fixture.disable_cleanup(retain_fixture());
     Ok(())
 }
 
@@ -1184,7 +1185,7 @@ async fn receive_restarted_message(amqp: SocketAddr) -> Result {
 #[tokio::test]
 async fn reopen_refuses_another_voters_store_before_logical_writes() -> Result {
     timeout(Duration::from_secs(75), async {
-        let fixture = replica_fixture("switchyard-replicated-reopen-refusal-")?;
+        let mut fixture = replica_fixture("switchyard-replicated-reopen-refusal-")?;
         let root = fixture.path();
         println!(
             "local replicated reopen refusal fixture: {}",
@@ -1220,16 +1221,14 @@ async fn reopen_refuses_another_voters_store_before_logical_writes() -> Result {
             "voter 1 wrong-store reopen exited {status}; voter 2 retained all {} logical rows",
             before.len()
         );
+        fixture.disable_cleanup(retain_fixture());
         Ok(())
     })
     .await?
 }
 
 async fn qualify() -> Result {
-    let root = tempfile::Builder::new()
-        .prefix("switchyard-local-server-")
-        .disable_cleanup(std::env::var_os("SWITCHYARD_RETAIN_LOCAL_SERVER_FIXTURE").is_some())
-        .tempdir()?;
+    let mut root = replica_fixture("switchyard-local-server-")?;
     let path = root.path();
     println!("local replicated server fixture: {}", path.display());
     let cert = write_admin_identity(path)?;
@@ -1385,5 +1384,7 @@ async fn qualify() -> Result {
         ],
         leader,
         leader_samples,
-    )
+    )?;
+    root.disable_cleanup(retain_fixture());
+    Ok(())
 }

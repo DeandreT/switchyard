@@ -22,7 +22,9 @@ async fn follower_renews_and_completes_original_session_delivery_on_three_stores
         fixture.path().display()
     );
     timeout(Duration::from_secs(75), qualify_session(fixture.path())).await??;
-    fixture.close()?;
+    if !retain_fixture() {
+        fixture.close()?;
+    }
     Ok(())
 }
 

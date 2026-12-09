@@ -11,10 +11,14 @@ use tonic::{Code, transport::Channel};
 use super::{EndpointLease, voter_placement};
 use super::{Process, Result, WAIT, admin_tls, create};
 
+pub(super) fn retain_fixture() -> bool {
+    std::env::var_os("SWITCHYARD_RETAIN_LOCAL_SERVER_FIXTURE").is_some()
+}
+
 pub(super) fn replica_fixture(prefix: &str) -> std::io::Result<tempfile::TempDir> {
     tempfile::Builder::new()
         .prefix(prefix)
-        .disable_cleanup(std::env::var_os("SWITCHYARD_RETAIN_LOCAL_SERVER_FIXTURE").is_some())
+        .disable_cleanup(true)
         .tempdir()
 }
 
@@ -187,7 +191,7 @@ async fn signal_while_replica_open_is_held(
 pub(super) async fn released_replica_open() -> Result {
     use storage::{ConsensusBackend, ConsensusFjallStore};
 
-    let root = replica_fixture("switchyard-released-replica-open-")?;
+    let mut root = replica_fixture("switchyard-released-replica-open-")?;
     let blank = ConsensusFjallStore::open(root.path().join("store-1"))?;
     assert!(blank.scan_from(b"", b"", 1)?.is_empty());
     drop(blank);
@@ -215,12 +219,13 @@ pub(super) async fn released_replica_open() -> Result {
             .iter()
             .any(|(key, _)| key[0] == 0xf2)
     );
+    root.disable_cleanup(retain_fixture());
     Ok(())
 }
 
 #[cfg(debug_assertions)]
 pub(super) async fn held_replica_open() -> Result {
-    let root = replica_fixture("switchyard-held-replica-open-")?;
+    let mut root = replica_fixture("switchyard-held-replica-open-")?;
     assert!(!root.path().join("store-1").exists());
     println!(
         "held startup fixture: {}; absent store",
@@ -256,5 +261,6 @@ pub(super) async fn held_replica_open() -> Result {
     assert!(!log.contains("accepting AMQP connections"), "{log}");
     assert!(!log.contains("shutdown complete"), "{log}");
     assert!(!process.store.exists(), "{log}");
+    root.disable_cleanup(retain_fixture());
     Ok(())
 }

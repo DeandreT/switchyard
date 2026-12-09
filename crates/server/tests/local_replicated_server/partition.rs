@@ -17,6 +17,8 @@ use super::*;
 mod native_crash_recovery;
 #[path = "native_reply_boundaries.rs"]
 mod native_reply_boundaries;
+#[path = "old_term_create_replay.rs"]
+mod old_term_create_replay;
 
 const GROUP_TIME: Duration = Duration::from_secs(75);
 const CHILD_LOG_TAIL: u64 = 8192;
@@ -168,13 +170,23 @@ impl VoterProcess {
         phase: &str,
         accepts: impl Fn(&Status) -> bool,
     ) -> Result<Status> {
+        self.await_status_interval(phase, Duration::from_millis(50), accepts)
+            .await
+    }
+
+    async fn await_status_interval(
+        &mut self,
+        phase: &str,
+        interval: Duration,
+        accepts: impl Fn(&Status) -> bool,
+    ) -> Result<Status> {
         let waited = timeout(WAIT, async {
             loop {
                 let status = self.set(b'?', 0).await?;
                 if accepts(&status) {
                     return Ok(status);
                 }
-                sleep(Duration::from_millis(50)).await;
+                sleep(interval).await;
             }
         })
         .await;
@@ -211,7 +223,9 @@ impl Drop for VoterProcess {
     }
 }
 
-async fn partition(nodes: &mut [VoterProcess; 3], solo: usize) -> Result {
+async fn partition(nodes: &mut [VoterProcess], solo: usize) -> Result {
+    assert_eq!(nodes.len(), 3);
+    assert!(solo < 3);
     for (index, node) in nodes.iter_mut().enumerate() {
         let mask = if index == solo {
             0b111 ^ (1 << solo)
@@ -223,7 +237,7 @@ async fn partition(nodes: &mut [VoterProcess; 3], solo: usize) -> Result {
     Ok(())
 }
 
-async fn heal(nodes: &mut [VoterProcess; 3]) -> Result {
+async fn heal(nodes: &mut [VoterProcess]) -> Result {
     for node in nodes {
         node.set(b'b', 0).await?;
     }
@@ -262,10 +276,7 @@ async fn native_three_process_quorum_partition_heals_losing_tail_and_fences_old_
 }
 
 async fn qualify_partition() -> Result {
-    let root = tempfile::Builder::new()
-        .prefix("switchyard-native-partition-")
-        .disable_cleanup(std::env::var_os("SWITCHYARD_RETAIN_LOCAL_SERVER_FIXTURE").is_some())
-        .tempdir()?;
+    let mut root = replica_fixture("switchyard-native-partition-")?;
     println!("partition fixture: {}", root.path().display());
     let cert = write_admin_identity(root.path())?;
     let token = admin_tls::sign(admin_tls::claims("operator"));
@@ -646,5 +657,6 @@ async fn qualify_partition() -> Result {
             losing_index
         );
     }
+    root.disable_cleanup(retain_fixture());
     Ok(())
 }

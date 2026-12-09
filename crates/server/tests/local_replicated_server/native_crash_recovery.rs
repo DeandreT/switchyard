@@ -529,7 +529,9 @@ async fn qualify(root: &Path) -> Result {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn committed_native_create_recovers_on_startup_and_rejoins() -> Result {
-    let fixture = Fixture(replica_fixture("switchyard-native-crash-recovery-")?);
+    let mut fixture = Fixture(replica_fixture("switchyard-native-crash-recovery-")?);
     println!("native_crash_fixture stores={}", fixture.0.path().display());
-    timeout(FIXTURE_WINDOW, qualify(fixture.0.path())).await?
+    timeout(FIXTURE_WINDOW, qualify(fixture.0.path())).await??;
+    fixture.0.disable_cleanup(retain());
+    Ok(())
 }
