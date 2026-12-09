@@ -8,6 +8,8 @@ use std::os::unix::process::ExitStatusExt;
 const QUEUE: &str = "native-crash-recovery";
 const LOCK_MILLIS: u64 = 45_000;
 const FIXTURE_WINDOW: Duration = Duration::from_secs(150);
+// Both waits and the pause share each voter's 256 commands over 75 seconds.
+const PIPE_POLL_INTERVAL: Duration = Duration::from_millis(300);
 
 struct Fixture(tempfile::TempDir);
 
@@ -46,7 +48,7 @@ async fn fresh_baseline(voters: &mut [(usize, VoterProcess)]) -> Result<Status> 
             {
                 return Ok(first);
             }
-            sleep(Duration::from_millis(50)).await;
+            sleep(PIPE_POLL_INTERVAL).await;
         }
     })
     .await
@@ -141,7 +143,7 @@ async fn crash_after_commit(
             {
                 return Ok::<_, Box<dyn Error>>(());
             }
-            sleep(Duration::from_millis(50)).await;
+            sleep(PIPE_POLL_INTERVAL).await;
         }
     });
     tokio::select! {
@@ -285,6 +287,45 @@ async fn read_recovered(process: &Process, cert: &str, token: &str) -> Result<wi
         Ok(queue)
     })
     .await?
+}
+
+async fn wait_rejoined_prefix(voters: [&Process; 3], minimum: u64) -> Result<u64> {
+    timeout(WAIT, async {
+        loop {
+            let [a, b, c] = voters.map(|voter| -> Result<_> {
+                let log = fs::read_to_string(&voter.log)?;
+                let leadership = log
+                    .lines()
+                    .rev()
+                    .find(|line| line.contains("local replica changed leadership"));
+                let applied = log
+                    .lines()
+                    .rev()
+                    .find(|line| line.contains("local replicated apply advanced"))
+                    .and_then(|line| log_field(line, "applied"));
+                Ok(leadership.zip(applied).and_then(|(line, applied)| {
+                    Some((
+                        log_field(line, "term")?,
+                        log_field(line, "leader")?,
+                        applied,
+                    ))
+                }))
+            });
+            let (a, b, c) = (a?, b?, c?);
+            if let Some((term, leader, applied)) = a
+                && term > 0
+                && leader > 0
+                && applied >= minimum
+                && a == b
+                && a == c
+            {
+                return Ok(applied);
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|error| format!("common rejoined prefix: {error}"))?
 }
 
 fn inspect_recovered(
@@ -453,8 +494,11 @@ async fn qualify(root: &Path) -> Result {
     let mut rejoined = reopen(root, c, endpoints).await?;
     wait_locally_applied(&mut rejoined, frontier).await?;
     assert_eq!(read_recovered(&rejoined, &cert, &token).await?, majority);
+    // Quorum reads work as soon as a majority catches up. Before closing
+    // stores, also wait for the third voter to apply any later election entries.
+    let rejoined_frontier = wait_rejoined_prefix([&first, &second, &rejoined], frontier).await?;
     println!(
-        "native_crash_rejoin voter={c} term={term} index={index} applied_through={frontier} get=OK list=OK"
+        "native_crash_rejoin voter={c} term={term} index={index} applied_through={rejoined_frontier} get=OK list=OK"
     );
     orderly_stop(
         "after-rejoin",
