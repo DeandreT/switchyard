@@ -13,6 +13,9 @@ use storage::ConsensusMemoryStore;
 
 use super::*;
 
+#[path = "native_reply_boundaries.rs"]
+mod native_reply_boundaries;
+
 const GROUP_TIME: Duration = Duration::from_secs(75);
 const CHILD_LOG_TAIL: u64 = 8192;
 
@@ -39,17 +42,30 @@ struct VoterProcess {
 }
 
 impl VoterProcess {
-    fn start(
+    async fn start(
         path: &Path,
         index: usize,
         endpoints: &[SocketAddr; 12],
         voters: &[Json],
     ) -> Result<Self> {
+        Self::start_with(path, index, endpoints, voters, |command| {
+            command.args(["--sweep-interval-millis", "120000"]);
+        })
+        .await
+    }
+
+    async fn start_with(
+        path: &Path,
+        index: usize,
+        endpoints: &[SocketAddr; 12],
+        voters: &[Json],
+        configure: impl FnOnce(&mut Command),
+    ) -> Result<Self> {
         let mut process = Process::start_with(path, index + 1, endpoints, voters, |command| {
             command
-                .args(["--sweep-interval-millis", "120000"])
                 .env("SWITCHYARD_TEST_PARTITION_PIPE", "1")
                 .stdin(Stdio::piped());
+            configure(command);
         })?;
         let input = process
             .child
@@ -62,7 +78,20 @@ impl VoterProcess {
             next: 1,
         };
         let pid = voter.process.child.id();
-        let executable = fs::read_link(format!("/proc/{pid}/exe"))?;
+        let exe_link = format!("/proc/{pid}/exe");
+        let harness = std::env::current_exe()?;
+        // A freshly spawned child can still have the test harness executable.
+        let executable = timeout(WAIT, async {
+            loop {
+                let executable = fs::read_link(&exe_link)?;
+                if executable != harness {
+                    return Ok::<_, std::io::Error>(executable);
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .map_err(|error| format!("waiting for switchyard pid={pid} to exec: {error}"))??;
         assert_eq!(
             executable,
             fs::canonicalize(env!("CARGO_BIN_EXE_switchyard"))?
@@ -241,9 +270,9 @@ async fn qualify_partition() -> Result {
     let lease = EndpointLease::reserve()?;
     let endpoints = lease.addresses();
     let voters = voter_placement(endpoints);
-    let mut one = VoterProcess::start(root.path(), 0, endpoints, &voters)?;
+    let mut one = VoterProcess::start(root.path(), 0, endpoints, &voters).await?;
     one.ready().await?;
-    let mut two = VoterProcess::start(root.path(), 1, endpoints, &voters)?;
+    let mut two = VoterProcess::start(root.path(), 1, endpoints, &voters).await?;
     two.ready().await?;
     let initial = one
         .await_status("elect first pair", |s| {
@@ -252,7 +281,7 @@ async fn qualify_partition() -> Result {
         .await?;
     let original = usize::try_from(initial.leader)? - 1;
     assert!(original < 2);
-    let mut three = VoterProcess::start(root.path(), 2, endpoints, &voters)?;
+    let mut three = VoterProcess::start(root.path(), 2, endpoints, &voters).await?;
     three.ready().await?;
     let mut nodes = [one, two, three];
     for node in &mut nodes {

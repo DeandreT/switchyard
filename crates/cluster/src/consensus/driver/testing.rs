@@ -208,6 +208,8 @@ struct State {
 #[derive(Default)]
 struct ProcessFaults {
     active: bool,
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    native_create_reply_loss: Option<u64>,
     partition_on_create: Option<[u64; 3]>,
     tail: Option<(u64, u64)>,
     drop_campaign: bool,
@@ -322,6 +324,26 @@ impl NetworkControl {
     }
     pub fn enable_process_fixture(&self) {
         self.state.lock().expect("test links").process.active = true;
+    }
+
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    pub fn arm_native_create_reply_loss(&self, ingress: u64) -> bool {
+        let mut state = self.state.lock().expect("test links");
+        if !state.process.active || state.process.native_create_reply_loss.is_some() {
+            return false;
+        }
+        state.process.native_create_reply_loss = Some(ingress);
+        true
+    }
+
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    pub(super) fn take_native_create_reply_loss(&self, ingress: u64) -> bool {
+        let mut state = self.state.lock().expect("test links");
+        if state.process.native_create_reply_loss != Some(ingress) {
+            return false;
+        }
+        state.process.native_create_reply_loss = None;
+        true
     }
     /// Cut both directions at the first append of the fixture's actual native
     /// create. The driver stages these messages only after persisting Ready.
