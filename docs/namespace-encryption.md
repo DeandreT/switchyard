@@ -210,12 +210,26 @@ persisted active wrapping version for this profile. Unequal versions or
 profiles refuse admission. Existing nonrotating peers and stores keep
 their original profile and compatibility field.
 
-On retained restart the group accepts per-voter rotation operations without
-taking custody of a wrapping key. After validating every store and authenticating
-the group, it verifies each retained control tag and stages every new wrapped
-writer key before publishing any writer epoch or replaying committed work.
-A refused operation leaves every store unchanged. Each writer epoch is
-published atomically in its own directory; a disk failure can interrupt the set.
+The [operation-only opener][rotating-reopen] accepts per-voter rotation
+operations without taking custody of a wrapping key. After validating every
+store and authenticating all voters, the group verifies each retained control
+tag again and stages every new wrapped writer key. If an operation is refused
+during staging, the group publishes no writer epochs and does not replay
+committed work. Once staging succeeds for all voters, the group publishes each
+epoch atomically in its own directory before replay begins. A disk failure
+during publication can leave earlier directories updated.
+
+The [operation-only group test][rotating-test] in [#530] reopens stopped voters
+in the same process with the same in-memory `IndexSecret`. A late wrapping
+refusal leaves all three stores' `meta` and `records` entries unchanged in that
+test. The storage-only mixed-version exchange in [#529] checks reopen in both
+directions with local fixture wrapping keys. Neither qualifies a protected-index
+reopen after process exit, external key custody, or serving startup.
+
+[rotating-reopen]: ../crates/cluster/src/consensus/driver/application/protected/rotating.rs
+[rotating-test]: ../crates/cluster/src/consensus/driver/application/protected/tests/rotating.rs
+[#529]: https://github.com/DeandreT/switchyard/issues/529
+[#530]: https://github.com/DeandreT/switchyard/issues/530
 
 ## Threat Model
 
@@ -342,15 +356,22 @@ with it. Old references remain readable during bounded, restartable
 re-encryption: authenticate old bytes, write equivalent bytes under the active
 version, and preserve logical order and replay/frontier identity. Serialize
 with other writers; interruption must leave a readable mix or fail closed if a
-required key is absent. Rewrap the unchanged index secret as necessary; ordinary
-data rotation does not reorder keys. Changing the index secret requires a
+required key is absent. Ordinary data rotation preserves the index secret and
+its epoch, so it does not reorder keys. Changing the index secret requires a
 separate coordinated profile/epoch rebuild and replay fence; no mixed index
 epochs or unbounded dual scans.
 
-A same-scope restore needs matching profile, namespace, logical store identity,
-and all versions referenced by retained rows, logs, and indexes. Missing keys,
-wrong scope or failed validation refuse before publication. No old version may
-be destroyed while still needed by a live store, retained image or archive.
+A same-scope restore needs matching profile, namespace, and logical store
+identity, plus the exact wrapping capability for all required versions,
+including those needed by retained inventory and the active rotation control.
+A new process cannot use a retained protected index without the same
+independently supplied index secret and its version. The wrapped data-key
+inventory and authenticated index-epoch record do not recover that secret.
+The fixture's [`IndexSecret`](../crates/domain/src/index_encoding/codec.rs) API
+has no import path; generating a new secret with the same version does not
+reopen the old index. Missing keys, wrong scope or failed validation refuse
+before publication. No old version may be destroyed while still needed by a
+live store, retained image or archive.
 Restored writers take a fresh data key as above. Local protected-image tests may
 use pretrusted artifacts and fixture keys; that does not qualify external backup,
 key custody, or production activation.
