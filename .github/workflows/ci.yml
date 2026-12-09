@@ -80,6 +80,12 @@ jobs:
           set -o pipefail
           run_boundary postcommit_forwarded_create_reply_loss_is_native_unknown
           run_boundary cancelled_native_create_applies_once_after_waiter_drops
+          selector=partition::native_crash_recovery::committed_native_create_recovers_on_startup_and_rejoins
+          log="$RUNNER_TEMP/native-crash-recovery.log"
+          SWITCHYARD_RETAIN_LOCAL_SERVER_FIXTURE=1 python3 tools/bounded_test.py --timeout 180 --stacks --cargo-artifacts "$RUNNER_TEMP/native-partition-artifact.json" --test-target local_replicated_server -- "$selector" --exact --nocapture 2>&1 | tee "$log"
+          test "$(grep -Fxc "test $selector ... ok" "$log")" = 1
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
+          test "$(grep -c '^native_crash_agreement ' "$log")" = 1
       - name: Retain failed native Create boundary logs
         if: failure()
         uses: actions/upload-artifact@v4
@@ -88,6 +94,9 @@ jobs:
           path: |
             /tmp/switchyard-native-reply-boundary-*/voter-*.log
             /tmp/switchyard-native-reply-boundary-*/store-*/
+            /tmp/switchyard-native-crash-recovery-*/voter-*.log
+            /tmp/switchyard-native-crash-recovery-*/store-*/
+            /tmp/switchyard-native-crash-recovery-*/store-inspection-*/
           include-hidden-files: true
           if-no-files-found: ignore
       - name: Native Create persistence boundary

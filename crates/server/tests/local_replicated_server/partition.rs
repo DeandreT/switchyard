@@ -13,6 +13,8 @@ use storage::ConsensusMemoryStore;
 
 use super::*;
 
+#[path = "native_crash_recovery.rs"]
+mod native_crash_recovery;
 #[path = "native_reply_boundaries.rs"]
 mod native_reply_boundaries;
 
