@@ -267,9 +267,9 @@ fn mixed_version_files_reopen_in_both_directions_with_operation_only_custody() {
     let source = root.path().join("source");
     let restored = root.path().join("restored");
     let mut keys = BTreeMap::from([
-        (1, WrappingKey::test_key(1, [1; 32])),
-        (2, WrappingKey::test_key(2, [2; 32])),
-        (3, WrappingKey::test_key(3, [3; 32])),
+        (1, WrappingKey::test_key(1, &[1; 32]).unwrap()),
+        (2, WrappingKey::test_key(2, &[2; 32]).unwrap()),
+        (3, WrappingKey::test_key(3, &[3; 32]).unwrap()),
     ]);
     let mut local = FixtureStore::create_rotating_fjall(&source, scope(), &keys, 1).unwrap();
     let mut writes = WriteBatch::default();

@@ -37,7 +37,8 @@ futures-util = { workspace = true, features = ["std", "async-await"] }
 ring.workspace = true
 serde_json.workspace = true
 slog = "2.8"
-storage = { workspace = true, features = ["namespace-envelope-fixture"] }
+storage = { workspace = true, features = ["namespace-envelope-fixture-test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-std", "process"] }
 tracing-subscriber.workspace = true
+zeroize = "=1.9.0"

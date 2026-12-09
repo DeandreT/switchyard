@@ -226,8 +226,15 @@ test. The storage-only mixed-version exchange in [#529] checks reopen in both
 directions with local fixture wrapping keys. Neither qualifies a protected-index
 reopen after process exit, external key custody, or serving startup.
 
+The [cold-reopen fixture][cold-reopen] independently holds disposable key
+material across a writer process's exit. A new process supplies it to the
+same rotating profile's operation-only opener and reads the retained session
+index without resubmitting the send. This demonstrates the non-serving
+caller-held path; external custody and serving startup remain separate.
+
 [rotating-reopen]: ../crates/cluster/src/consensus/driver/application/protected/rotating.rs
 [rotating-test]: ../crates/cluster/src/consensus/driver/application/protected/tests/rotating.rs
+[cold-reopen]: ../crates/cluster/src/consensus/driver/application/protected/tests/cold_reopen.rs
 [#529]: https://github.com/DeandreT/switchyard/issues/529
 [#530]: https://github.com/DeandreT/switchyard/issues/530
 
@@ -367,11 +374,14 @@ including those needed by retained inventory and the active rotation control.
 A new process cannot use a retained protected index without the same
 independently supplied index secret and its version. The wrapped data-key
 inventory and authenticated index-epoch record do not recover that secret.
-The fixture's [`IndexSecret`](../crates/domain/src/index_encoding/codec.rs) API
-has no import path; generating a new secret with the same version does not
-reopen the old index. Missing keys, wrong scope or failed validation refuse
-before publication. No old version may be destroyed while still needed by a
-live store, retained image or archive.
+The non-serving [`IndexSecret::from_key_material`](../crates/domain/src/index_encoding/codec.rs)
+constructor accepts 32 key bytes and a nonzero version already held by the
+fixture caller. Use the same bytes and version at create and reopen. There is
+no export or loader: if the caller did not independently retain the original
+material, generating another secret at the same version cannot reopen that
+index. Missing keys, wrong scope or failed validation refuse before
+publication. No old version may be destroyed while still needed by a live
+store, retained image or archive.
 Restored writers take a fresh data key as above. Local protected-image tests may
 use pretrusted artifacts and fixture keys; that does not qualify external backup,
 key custody, or production activation.

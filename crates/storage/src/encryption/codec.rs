@@ -93,12 +93,17 @@ pub struct WrappingKey {
 }
 
 impl WrappingKey {
-    #[cfg(test)]
-    pub(super) fn test_key(version: u64, material: [u8; 32]) -> Self {
-        Self {
-            version,
-            material: Zeroizing::new(material),
+    /// Reconstruct a disposable test key across exec. Not a custody adapter.
+    #[cfg(any(test, feature = "namespace-envelope-fixture-test-support"))]
+    #[doc(hidden)]
+    pub fn test_key(version: u64, material: &[u8; 32]) -> Result<Self, Error> {
+        if version == 0 {
+            return Err(Error::Corrupt);
         }
+        Ok(Self {
+            version,
+            material: Zeroizing::new(*material),
+        })
     }
 
     /// Generates an ephemeral, process-held fixture key. There is no key
