@@ -98,8 +98,8 @@ async fn rotating_group_cold_reopen_with_caller_held_index_material() {
     event("fixture", "parent", json!({"path": root}));
     let sockets: [_; 3] = array::from_fn(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
     let mut ports = [0; 6];
-    for (dst, socket) in ports.chunks_exact_mut(2).zip(&sockets) {
-        dst.copy_from_slice(&socket.local_addr().unwrap().port().to_be_bytes());
+    for (dst, socket) in ports.as_chunks_mut::<2>().0.iter_mut().zip(&sockets) {
+        *dst = socket.local_addr().unwrap().port().to_be_bytes();
     }
     let mut material = Zeroizing::new([0; MATERIAL_BYTES]);
     SystemRandom::new().fill(&mut *material).unwrap();
@@ -174,6 +174,13 @@ async fn open_in_child(fresh: bool) {
     .unwrap();
     let entity = EntityPath::new("orders").unwrap();
     let paths: [PathBuf; 3] = array::from_fn(|i| PathBuf::from(format!("voter-{i}")));
+    let before = if fresh {
+        assert!(paths.iter().all(|path| !path.exists()));
+        None
+    } else {
+        assert!(paths.iter().all(|path| path.is_dir()));
+        Some(paths.each_ref().map(|path| image(path)))
+    };
     let operations = versions.each_ref().map(FixtureKeyOperations);
     let reopen = |candidate: Arc<IndexSecret>| {
         reopen_rotating_group_with_provider(
@@ -192,8 +199,27 @@ async fn open_in_child(fresh: bool) {
             links.clone(),
         )
     };
-    let owners = if fresh {
-        assert!(paths.iter().all(|path| !path.exists()));
+    let owners = if let Some(before) = &before {
+        let wrong_key = Arc::new(IndexSecret::generate(INDEX_VERSION).unwrap());
+        for (label, candidate) in [
+            ("wrong-key", wrong_key),
+            ("wrong-version", wrong_version.unwrap()),
+        ] {
+            assert!(matches!(
+                reopen(candidate).await,
+                Err(DriverError::Application(ApplicationError::Protected(
+                    FixtureError::Envelope(EnvelopeError::Corrupt)
+                )))
+            ));
+            assert!(*before == paths.each_ref().map(|path| image(path)));
+            event(
+                "refused",
+                stage,
+                json!({"case": label, "images_unchanged": true}),
+            );
+        }
+        reopen(index.clone()).await.unwrap()
+    } else {
         bind_rotating_group(
             identity.clone(),
             entity.clone(),
@@ -208,28 +234,6 @@ async fn open_in_child(fresh: bool) {
         )
         .await
         .unwrap()
-    } else {
-        assert!(paths.iter().all(|path| path.is_dir()));
-        let before = paths.each_ref().map(|path| image(path));
-        let wrong_key = Arc::new(IndexSecret::generate(INDEX_VERSION).unwrap());
-        for (label, candidate) in [
-            ("wrong-key", wrong_key),
-            ("wrong-version", wrong_version.unwrap()),
-        ] {
-            assert!(matches!(
-                reopen(candidate).await,
-                Err(DriverError::Application(ApplicationError::Protected(
-                    FixtureError::Envelope(EnvelopeError::Corrupt)
-                )))
-            ));
-            assert!(before == paths.each_ref().map(|path| image(path)));
-            event(
-                "refused",
-                stage,
-                json!({"case": label, "images_unchanged": true}),
-            );
-        }
-        reopen(index.clone()).await.unwrap()
     };
     let session = SessionId::new(SESSION).unwrap();
     let peers = if fresh {
@@ -291,7 +295,12 @@ async fn open_in_child(fresh: bool) {
         SequenceNumber::new(1),
     );
     let group = identity.fingerprint();
-    for ((peer, voter), path) in peers.into_iter().zip(identity.voters()).zip(paths) {
+    for (i, ((peer, voter), path)) in peers
+        .into_iter()
+        .zip(identity.voters())
+        .zip(paths)
+        .enumerate()
+    {
         assert_eq!(peer.0.local, voter.id);
         assert_eq!(peer.0.identity.fingerprint(), group);
         let view = peer.0.hub.readonly();
@@ -316,10 +325,16 @@ async fn open_in_child(fresh: bool) {
             vec![(ready.clone(), vec![])]
         );
         drop((view, peer));
-        assert!(image(&path).metadata.contains(&(
+        let after = image(&path);
+        assert!(after.metadata.contains(&(
             b"format_version".to_vec(),
             ROTATING_APPLICATION_PROFILE.to_be_bytes().to_vec(),
         )));
+        if let Some(before) = &before {
+            // Epoch activation adds inventory metadata. The index and applied
+            // records must already have been present before the cold reopen.
+            assert!(before[i].records == after.records);
+        }
         event(
             "retained-index",
             stage,
@@ -329,6 +344,9 @@ async fn open_in_child(fresh: bool) {
                 "applied_ordinal": 2, "session_ready_sequence": 1, "original_sha256": original_sha256,
             }),
         );
+    }
+    if before.is_some() {
+        event("reopen-no-replay", stage, json!({"records_unchanged": 3}));
     }
     event(
         "child-complete",
