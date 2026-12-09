@@ -25,6 +25,34 @@ fn retain() -> bool {
     std::env::var_os("SWITCHYARD_RETAIN_LOCAL_SERVER_FIXTURE").is_some()
 }
 
+async fn fresh_baseline(voters: &mut [(usize, VoterProcess)]) -> Result<Status> {
+    let [(_, a), (_, b), (_, c)] = voters else {
+        unreachable!("exactly three fresh voters");
+    };
+    timeout(WAIT, async {
+        loop {
+            let (first, second, third) =
+                tokio::try_join!(a.set(b'?', 0), b.set(b'?', 0), c.set(b'?', 0))?;
+            // A startup election can supersede any sample before the other
+            // voters catch up. Compare fresh samples from the same round.
+            if first.term > 0
+                && (1..=3).contains(&first.leader)
+                && first.commit > 0
+                && [&first, &second, &third].iter().all(|s| {
+                    (s.term, s.leader, s.commit) == (first.term, first.leader, first.commit)
+                        && s.applied >= s.commit
+                        && s.last == s.commit
+                })
+            {
+                return Ok(first);
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|error| format!("common fresh prefix: {error}"))?
+}
+
 async fn orderly_stop(phase: &str, voters: &mut [(usize, &mut Process)]) -> Result {
     let deadline = Instant::now() + Duration::from_secs(SHUTDOWN_SECONDS);
     let mut result = Ok(());
@@ -82,8 +110,11 @@ async fn crash_after_commit(
             && s.commit == before
             && s.applied == before
     };
-    assert!(unchanged(&owner.set(b'A', 1).await?));
-    assert!(unchanged(&follower.set(b'A', 1).await?));
+    let (owner_status, follower_status) =
+        tokio::try_join!(owner.set(b'A', 1), follower.set(b'A', 1))?;
+    if !unchanged(&owner_status) || !unchanged(&follower_status) {
+        return Err("fresh prefix changed before issuing the paused Create".into());
+    }
     let mut request = create(QUEUE);
     request.lock_duration_millis = Some(LOCK_MILLIS);
     let original = admin.create_entity(admin_tls::request(request, token));
@@ -95,20 +126,28 @@ async fn crash_after_commit(
             && s.commit == index
             && s.applied == before
     };
-    let both = async {
-        tokio::try_join!(
-            owner.await_status("leader durably committed before apply", |s| {
-                s.role == "Leader" && committed(s)
-            }),
-            follower.await_status("surviving follower durably committed before apply", |s| {
-                s.role == "Follower" && committed(s)
-            }),
-        )
-    };
+    let both = timeout(WAIT, async {
+        loop {
+            let (leader, replica) = tokio::try_join!(owner.set(b'?', 0), follower.set(b'?', 0))?;
+            // One Create was sent. A later election invalidates this crash
+            // boundary; do not wait for its old term or submit another RPC.
+            if leader.term > term || replica.term > term {
+                return Err("election superseded the paused Create commit witness".into());
+            }
+            if leader.role == "Leader"
+                && replica.role == "Follower"
+                && committed(&leader)
+                && committed(&replica)
+            {
+                return Ok::<_, Box<dyn Error>>(());
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    });
     tokio::select! {
         biased;
         reply = &mut original => return Err(format!("Create ended before both commit witnesses: {reply:?}").into()),
-        result = both => result?,
+        result = both => result.map_err(|error| format!("both commit witnesses: {error}"))??,
     };
     // Send both kills before waiting for either exit; never release either pipe.
     let kill_owner = owner.process.child.kill();
@@ -329,22 +368,7 @@ async fn qualify(root: &Path) -> Result {
     for (_, node) in &mut voters {
         node.ready().await?;
     }
-    let baseline = voters[0]
-        .1
-        .await_status("fresh applied baseline", |s| {
-            s.leader != 0 && s.commit > 0 && s.last == s.commit && s.applied == s.commit
-        })
-        .await?;
-    for (_, node) in &mut voters {
-        node.await_status("common fresh prefix", |s| {
-            s.term == baseline.term
-                && s.leader == baseline.leader
-                && s.last == baseline.commit
-                && s.commit == baseline.commit
-                && s.applied == baseline.commit
-        })
-        .await?;
-    }
+    let baseline = fresh_baseline(&mut voters).await?;
     // Label the actual elected owner A; C is a caught-up follower, whatever its ID.
     voters.rotate_left(usize::try_from(baseline.leader)? - 1);
     let (c, mut third) = voters.pop().expect("third voter");
