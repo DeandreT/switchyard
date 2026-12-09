@@ -85,14 +85,11 @@ impl ConsensusBackend for Backend {
         if let Some(original) = original
             && let Some(mut pipe) = self.control.take()
         {
-            let marker = writeln!(
-                io::stderr().lock(),
-                "native persistence held after SyncAll term={} index={} sha256={}",
-                original.term,
-                original.index,
-                original.digest
+            let marker = format!(
+                "native persistence held after SyncAll term={} index={} sha256={}\n",
+                original.term, original.index, original.digest
             );
-            let detail = match marker {
+            let detail = match io::stderr().lock().write_all(marker.as_bytes()) {
                 Ok(()) => wait_for_failure(&mut pipe),
                 Err(_) => "fixture could not report the held append",
             };

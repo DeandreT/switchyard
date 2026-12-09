@@ -405,6 +405,19 @@ impl<B: ConsensusBackend> Engine<B> {
                 tracing::debug!(target: "switchyard_publication", event = "response_staged",
                     voter = message.from, peer = message.to, term = message.term, index = message.index);
             }
+            #[cfg(all(
+                feature = "consensus-driver-testkit",
+                target_os = "linux",
+                debug_assertions
+            ))]
+            if tracing::enabled!(target: "switchyard_native_persistence", tracing::Level::DEBUG)
+                && message.get_msg_type() == raft::eraftpb::MessageType::MsgAppend
+            {
+                for entry in message.get_entries() {
+                    tracing::debug!(target: "switchyard_native_persistence", event = "append_staged",
+                        voter = message.from, peer = message.to, term = entry.term, index = entry.index);
+                }
+            }
             self.outbox_bytes += size;
             self.outbox.push_back(message);
         }

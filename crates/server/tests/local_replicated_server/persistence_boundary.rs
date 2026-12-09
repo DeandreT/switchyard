@@ -51,10 +51,16 @@ async fn submit_once(
         "native persistence client submit count=1 voter={voter} queue={NAMESPACE}/{NATIVE_PERSISTENCE_CREATE_QUEUE}"
     );
     let mut reply = std::pin::pin!(admin.create_entity(admin_tls::request(create, &token)));
+    let held_line = observe(std::slice::from_mut(owner), |logs| {
+        logs[0]
+            .split_inclusive('\n')
+            .find(|line| line.starts_with(HELD) && line.ends_with('\n'))
+            .map(|line| line.trim_end().to_owned())
+    });
     let held = tokio::select! {
         biased;
         reply = &mut reply => return Err(format!("native Create completed before persistence release: {reply:?}").into()),
-        held = owner.wait_log(|line| line.starts_with(HELD)) => held?,
+        held = held_line => held?,
     };
     let original = HeldAppend {
         voter,
@@ -69,6 +75,10 @@ async fn submit_once(
     require(
         original.term == term,
         "held append has a different term than the selected leader",
+    )?;
+    require(
+        original.digest.len() == 64 && original.digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "invalid held original digest",
     )?;
     if let Ok(result) = timeout(Duration::from_millis(100), &mut reply).await {
         return Err(
@@ -176,6 +186,15 @@ fn verify_closed(
         assert!((1..held.index).contains(&commit));
         if voter == held.voter {
             assert_eq!(last, held.index);
+            assert!(
+                log.lines().any(|line| {
+                    event(line, "append_staged")
+                        && log_field(line, "voter") == Some(voter)
+                        && log_field(line, "term") == Some(held.term)
+                        && log_field(line, "index").is_some_and(|index| index < held.index)
+                }),
+                "fixture did not observe startup append staging"
+            );
         }
         assert!(
             (1..=64).contains(&last),
@@ -231,6 +250,7 @@ fn verify_closed(
         );
         assert!(!log.lines().any(|line| {
             [
+                "append_staged",
                 "indexed_apply",
                 "publish_result",
                 "result_sent",
@@ -279,7 +299,10 @@ async fn native_create_reports_unknown_after_local_persistence_error() -> Result
                 &voters,
                 |command| {
                     command
-                        .env("RUST_LOG", VOTER_LOG_FILTER)
+                        .env(
+                            "RUST_LOG",
+                            format!("{VOTER_LOG_FILTER},switchyard_native_persistence=debug"),
+                        )
                         .env("SWITCHYARD_TEST_NATIVE_PERSISTENCE_PIPE", "1")
                         .stdin(Stdio::piped());
                 },
@@ -303,7 +326,7 @@ async fn native_create_reports_unknown_after_local_persistence_error() -> Result
         root.close()?;
     }
     println!(
-        "native persistence verified voter={} term={} index={} sha256={} persisted_voters=1 applied_voters=0",
+        "native persistence verified voter={} term={} index={} sha256={} persisted_voters=1 staged_voters=0 applied_voters=0",
         held.voter, held.term, held.index, held.digest
     );
     Ok(())

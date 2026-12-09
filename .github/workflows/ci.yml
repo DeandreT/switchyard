@@ -69,7 +69,12 @@ jobs:
           cargo test --locked -p server --test local_replicated_server --features local-partition-test-support --no-run --message-format=json > "$RUNNER_TEMP/native-partition-artifact.json"
           python3 tools/bounded_test.py --timeout 100 --stacks --cargo-artifacts "$RUNNER_TEMP/native-partition-artifact.json" --test-target local_replicated_server -- partition::native_three_process_quorum_partition_heals_losing_tail_and_fences_old_read_replies --exact --nocapture
       - name: Native Create persistence boundary
-        run: python3 tools/bounded_test.py --timeout 85 --stacks --cargo-artifacts "$RUNNER_TEMP/native-partition-artifact.json" --test-target local_replicated_server -- native_publication::persistence_boundary::native_create_reports_unknown_after_local_persistence_error --exact --nocapture
+        shell: bash
+        run: |
+          selector=native_publication::persistence_boundary::native_create_reports_unknown_after_local_persistence_error
+          python3 tools/bounded_test.py --timeout 10 --cargo-artifacts "$RUNNER_TEMP/native-partition-artifact.json" --test-target local_replicated_server -- "$selector" --exact --list | tee "$RUNNER_TEMP/native-persistence-selector.txt"
+          test "$(grep -Fxc "$selector: test" "$RUNNER_TEMP/native-persistence-selector.txt")" = 1
+          python3 tools/bounded_test.py --timeout 85 --stacks --cargo-artifacts "$RUNNER_TEMP/native-partition-artifact.json" --test-target local_replicated_server -- "$selector" --exact --nocapture
       - name: Retain failed native persistence logs
         if: failure()
         uses: actions/upload-artifact@v4
