@@ -251,8 +251,16 @@ impl Process {
         })
     }
 
-    async fn wait_log(&mut self, mut predicate: impl FnMut(&str) -> bool) -> Result<String> {
-        timeout(WAIT, async {
+    async fn wait_log(&mut self, predicate: impl FnMut(&str) -> bool) -> Result<String> {
+        self.wait_log_within(WAIT, predicate).await
+    }
+
+    async fn wait_log_within(
+        &mut self,
+        wait: Duration,
+        mut predicate: impl FnMut(&str) -> bool,
+    ) -> Result<String> {
+        timeout(wait, async {
             loop {
                 let log = fs::read_to_string(&self.log)?;
                 if let Some(line) = log.lines().find(|line| predicate(line)) {
@@ -1282,20 +1290,18 @@ async fn qualify() -> Result {
     // Complete timer work before adding a session queue or running the
     // settlement traffic. Each extra queue and shadow adds five originals
     // per sweep; an early sweep may visit orders before its message is due.
-    timeout(
-        Duration::from_secs(15),
-        timer_delivery(&mut session, &mut sender),
-    )
-    .await
-    .map_err(|_| "timer phase did not finish within its 15-second budget")??;
+    let timer_wait = Duration::from_secs(15);
+    timeout(timer_wait, timer_delivery(&mut session, &mut sender))
+        .await
+        .map_err(|_| "timer phase did not finish within its 15-second budget")??;
     ingress
-        .wait_log(|line| {
+        .wait_log_within(timer_wait, |line| {
             line.contains("sweep applied timer work")
                 && log_field(line, "scheduled_activated") == Some(1)
         })
         .await?;
     ingress
-        .wait_log(|line| {
+        .wait_log_within(timer_wait, |line| {
             line.contains("sweep applied timer work")
                 && log_field(line, "messages_dead_lettered") == Some(1)
         })
