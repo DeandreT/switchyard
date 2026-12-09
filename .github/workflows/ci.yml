@@ -74,7 +74,8 @@ jobs:
           selector=native_publication::persistence_boundary::native_create_reports_unknown_after_local_persistence_error
           python3 tools/bounded_test.py --timeout 10 --cargo-artifacts "$RUNNER_TEMP/native-partition-artifact.json" --test-target local_replicated_server -- "$selector" --exact --list | tee "$RUNNER_TEMP/native-persistence-selector.txt"
           test "$(grep -Fxc "$selector: test" "$RUNNER_TEMP/native-persistence-selector.txt")" = 1
-          python3 tools/bounded_test.py --timeout 85 --stacks --cargo-artifacts "$RUNNER_TEMP/native-partition-artifact.json" --test-target local_replicated_server -- "$selector" --exact --nocapture
+          python3 tools/bounded_test.py --timeout 85 --stacks --cargo-artifacts "$RUNNER_TEMP/native-partition-artifact.json" --test-target local_replicated_server -- "$selector" --exact --nocapture | tee "$RUNNER_TEMP/native-persistence-run.txt"
+          test "$(grep -c '^native persistence verified ' "$RUNNER_TEMP/native-persistence-run.txt")" = 1
       - name: Retain failed native persistence logs
         if: failure()
         uses: actions/upload-artifact@v4

@@ -298,7 +298,10 @@ async fn native_create_reports_unknown_after_local_persistence_error() -> Result
                 endpoints,
                 &voters,
                 |command| {
+                    // Keep background catalog reads outside the bounded run so
+                    // they cannot take the only original credit from the Create.
                     command
+                        .args(["--sweep-interval-millis", "120000"])
                         .env(
                             "RUST_LOG",
                             format!("{VOTER_LOG_FILTER},switchyard_native_persistence=debug"),
