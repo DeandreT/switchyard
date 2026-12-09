@@ -96,6 +96,9 @@ impl Configuration {
                 "client listeners require explicit IPv4 loopback addresses",
             ));
         }
+        if admin == Some(listen) && listen.port() != 0 {
+            return Err(invalid("client listeners must use distinct addresses"));
+        }
         let mut bytes = Vec::new();
         File::open(path)
             .and_then(|file| file.take(MAX_PLACEMENT_BYTES + 1).read_to_end(&mut bytes))
@@ -502,6 +505,165 @@ mod tests {
         assert!(config.start(Duration::from_secs(10)).await.is_err());
         assert!(!directory.exists());
         drop(forward);
+    }
+
+    #[test]
+    fn load_refuses_invalid_placement_voters_and_colliding_listeners() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("must-not-exist");
+        let namespace = NamespaceName::new("tenant").unwrap();
+        let listen: SocketAddr = "127.0.0.1:45672".parse().unwrap();
+        let admin: SocketAddr = "127.0.0.1:45673".parse().unwrap();
+
+        let write_placement = |name: &str, content: &str| {
+            let path = root.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            path
+        };
+
+        let valid_json = r#"{
+            "cluster": "fixture",
+            "group": "orders",
+            "local": 1,
+            "voters": [
+                {"id": 1, "raft": "127.0.0.1:45001", "forward": "127.0.0.1:45002"},
+                {"id": 2, "raft": "127.0.0.1:45011", "forward": "127.0.0.1:45012"},
+                {"id": 3, "raft": "127.0.0.1:45021", "forward": "127.0.0.1:45022"}
+            ]
+        }"#;
+        let valid_path = write_placement("valid.json", valid_json);
+        assert!(
+            Configuration::load(
+                &valid_path,
+                3,
+                data_dir.clone(),
+                namespace.clone(),
+                listen,
+                Some(admin),
+                false,
+            )
+            .is_ok()
+        );
+
+        // Wrong voter counts (1, 2, 4, 5) are refused.
+        for voters in [0, 1, 2, 4, 5] {
+            assert!(matches!(
+                Configuration::load(
+                    &valid_path,
+                    voters,
+                    data_dir.clone(),
+                    namespace.clone(),
+                    listen,
+                    Some(admin),
+                    false,
+                ),
+                Err(StartupError::LocalReplicationConfiguration(_))
+            ));
+        }
+
+        // Missing placement file is refused.
+        assert!(matches!(
+            Configuration::load(
+                &root.path().join("missing.json"),
+                3,
+                data_dir.clone(),
+                namespace.clone(),
+                listen,
+                Some(admin),
+                false,
+            ),
+            Err(StartupError::LocalReplicationConfiguration(_))
+        ));
+
+        // Non-loopback listeners, duplicate client listeners, and peer-port collisions are refused.
+        for (bad_listen, bad_admin) in [
+            ("0.0.0.0:45672".parse().unwrap(), Some(admin)),
+            (listen, Some("0.0.0.0:45673".parse().unwrap())),
+            (listen, Some(listen)),
+            ("127.0.0.1:45001".parse().unwrap(), Some(admin)),
+            (listen, Some("127.0.0.1:45012".parse().unwrap())),
+        ] {
+            assert!(matches!(
+                Configuration::load(
+                    &valid_path,
+                    3,
+                    data_dir.clone(),
+                    namespace.clone(),
+                    bad_listen,
+                    bad_admin,
+                    false,
+                ),
+                Err(StartupError::LocalReplicationConfiguration(_))
+            ));
+        }
+
+        // Invalid placement contents: fewer than 3 voters, duplicate voter ID,
+        // voter ID 0, local absent from placement, unknown field, oversized file.
+        let oversized = " ".repeat((MAX_PLACEMENT_BYTES + 1) as usize);
+        let invalid_cases = [
+            (
+                "two-voters.json",
+                r#"{"cluster":"fixture","group":"orders","local":1,"voters":[
+                    {"id":1,"raft":"127.0.0.1:45001","forward":"127.0.0.1:45002"},
+                    {"id":2,"raft":"127.0.0.1:45011","forward":"127.0.0.1:45012"}
+                ]}"#,
+            ),
+            (
+                "duplicate-id.json",
+                r#"{"cluster":"fixture","group":"orders","local":1,"voters":[
+                    {"id":1,"raft":"127.0.0.1:45001","forward":"127.0.0.1:45002"},
+                    {"id":1,"raft":"127.0.0.1:45011","forward":"127.0.0.1:45012"},
+                    {"id":3,"raft":"127.0.0.1:45021","forward":"127.0.0.1:45022"}
+                ]}"#,
+            ),
+            (
+                "zero-id.json",
+                r#"{"cluster":"fixture","group":"orders","local":1,"voters":[
+                    {"id":0,"raft":"127.0.0.1:45001","forward":"127.0.0.1:45002"},
+                    {"id":1,"raft":"127.0.0.1:45011","forward":"127.0.0.1:45012"},
+                    {"id":3,"raft":"127.0.0.1:45021","forward":"127.0.0.1:45022"}
+                ]}"#,
+            ),
+            (
+                "missing-local.json",
+                r#"{"cluster":"fixture","group":"orders","local":9,"voters":[
+                    {"id":1,"raft":"127.0.0.1:45001","forward":"127.0.0.1:45002"},
+                    {"id":2,"raft":"127.0.0.1:45011","forward":"127.0.0.1:45012"},
+                    {"id":3,"raft":"127.0.0.1:45021","forward":"127.0.0.1:45022"}
+                ]}"#,
+            ),
+            (
+                "unknown-field.json",
+                r#"{"cluster":"fixture","group":"orders","local":1,"extra":true,"voters":[
+                    {"id":1,"raft":"127.0.0.1:45001","forward":"127.0.0.1:45002"},
+                    {"id":2,"raft":"127.0.0.1:45011","forward":"127.0.0.1:45012"},
+                    {"id":3,"raft":"127.0.0.1:45021","forward":"127.0.0.1:45022"}
+                ]}"#,
+            ),
+            ("oversized.json", oversized.as_str()),
+        ];
+        for (name, body) in invalid_cases {
+            let path = write_placement(name, body);
+            assert!(
+                matches!(
+                    Configuration::load(
+                        &path,
+                        3,
+                        data_dir.clone(),
+                        namespace.clone(),
+                        listen,
+                        Some(admin),
+                        false,
+                    ),
+                    Err(StartupError::LocalReplicationConfiguration(_))
+                ),
+                "{name} must be refused"
+            );
+        }
+        assert!(
+            !data_dir.exists(),
+            "refused placement validation must never create a store directory"
+        );
     }
 
     #[tokio::test(start_paused = true)]

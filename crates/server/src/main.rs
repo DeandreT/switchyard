@@ -614,37 +614,17 @@ fn run() -> Result<(), StartupError> {
     let trigger = ShutdownTrigger::default();
 
     let served = runtime.block_on(async {
-        // Registered before the listener exists, so a signal during startup
-        // waits for the listener rather than killing the process outright.
+        // Registered before any replica or client listener exists, so a signal
+        // during startup waits for the original owner rather than killing the
+        // process outright.
         let mut signals =
             ProcessSignals::register().map_err(|error| StartupError::Runtime(error.to_string()))?;
-        let listener = tokio::net::TcpListener::bind(listen)
-            .await
-            .map_err(|error| StartupError::Listen {
-                address: listen.to_string(),
-                detail: error.to_string(),
-            })?;
-        let address = listener.local_addr().unwrap_or(listen);
-        // Bind all sockets before starting any transport's serving tasks.
-        // A later bind failure drops earlier sockets, with no detached service.
-        let admin_bound = match (arguments.admin_listen, admin_config) {
-            (Some(address), Some(config)) => {
-                let socket = tokio::net::TcpListener::bind(address).await.map_err(|error| StartupError::Listen { address: address.to_string(), detail: error.to_string() })?;
-                Some((socket, config))
-            },
-            _ => None,
-        };
-        let atom_bound = match (arguments.atom_listen, atom_config) {
-            (Some(address), Some(config)) => {
-                let socket = tokio::net::TcpListener::bind(address).await.map_err(|_| StartupError::AtomConfiguration("could not bind listener"))?;
-                info!(address = %socket.local_addr().map_err(|error| StartupError::Runtime(error.to_string()))?, "Atom HTTPS listener bound");
-                Some((socket, config))
-            },
-            _ => None,
-        };
+        let replicated_startup = local.is_some();
         let handle = if let Some(config) = local {
+            // Validate, open/recover storage, and start the sole immutable
+            // replication owner before any client socket binds or listens.
             // Native open can block. Keep its original task and observe
-            // signals while it owns the stores and bound sockets.
+            // signals while it owns the stores and peer sockets.
             let runtime = tokio::runtime::Handle::current();
             let mut startup = tokio::task::spawn_blocking(move || {
                 runtime.block_on(config.start(shutdown_timeout))
@@ -666,14 +646,56 @@ fn run() -> Result<(), StartupError> {
             let handle = owner.handle();
             broker = Some(owner);
             replication = Some(owners);
-            if trigger.started().is_none() {
-                timer = Some(spawn_timer(handle.clone(), sweep_interval)
-                    .map_err(|error| StartupError::Runtime(error.to_string()))?);
+            if trigger.started().is_some() {
+                // Signal arrived during replica startup before any client
+                // socket bound or timer started. Retire broker and replica
+                // under the same budget without binding client listeners.
+                let started = trigger.started().unwrap_or_else(Instant::now);
+                let budget = ShutdownBudget::new(started, shutdown_timeout);
+                if let Err(expired) = stop_timer_and_broker(&budget, &mut timer, &mut broker).await {
+                    abandon_shutdown(expired, shutdown_timeout);
+                }
+                let owners = finish_replication(&budget, &mut replication, shutdown_timeout).await;
+                info!(
+                    elapsed_millis =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "shutdown complete"
+                );
+                return owners;
             }
             handle
         } else {
             broker.as_ref().expect("standalone broker was started").handle()
         };
+        let listener = tokio::net::TcpListener::bind(listen)
+            .await
+            .map_err(|error| StartupError::Listen {
+                address: listen.to_string(),
+                detail: error.to_string(),
+            })?;
+        let address = listener.local_addr().unwrap_or(listen);
+        // Bind all client sockets only after the owner is ready and before
+        // starting any transport's serving tasks. A later bind failure drops
+        // earlier sockets, with no detached service.
+        let admin_bound = match (arguments.admin_listen, admin_config) {
+            (Some(address), Some(config)) => {
+                let socket = tokio::net::TcpListener::bind(address).await.map_err(|error| StartupError::Listen { address: address.to_string(), detail: error.to_string() })?;
+                Some((socket, config))
+            },
+            _ => None,
+        };
+        let atom_bound = match (arguments.atom_listen, atom_config) {
+            (Some(address), Some(config)) => {
+                let socket = tokio::net::TcpListener::bind(address).await.map_err(|_| StartupError::AtomConfiguration("could not bind listener"))?;
+                info!(address = %socket.local_addr().map_err(|error| StartupError::Runtime(error.to_string()))?, "Atom HTTPS listener bound");
+                Some((socket, config))
+            },
+            _ => None,
+        };
+        if replicated_startup {
+            timer = Some(spawn_timer(handle.clone(), sweep_interval)
+                .map_err(|error| StartupError::Runtime(error.to_string()))?);
+        }
         #[cfg(feature = "workload-tls")]
         broker_slot
             .set(handle.clone())
@@ -683,8 +705,10 @@ fn run() -> Result<(), StartupError> {
         let mut admin = admin_bound.map(|(socket, config)| AdminListenerService::new(socket, config, handle.clone(), namespace.clone(), Duration::from_secs(arguments.admission_timeout_secs.get())));
         if let Some(service) = &admin { info!(address = %service.local_addr().map_err(|error| StartupError::Runtime(error.to_string()))?, "native administration TLS listener bound; authenticated RPC required for readiness"); }
         let mut atom = atom_bound.map(|(socket, config)| HttpsListener::with_handler(socket, config,
-            std::sync::Arc::new(admin_api::atom::subscription::SubscriptionDefinitions::new(
-                namespace.clone(), handle.clone(), server::classify_admin_error,
+            std::sync::Arc::new(ScopedAtomHandler(
+                admin_api::atom::subscription::SubscriptionDefinitions::new(
+                    namespace.clone(), handle.clone(), server::classify_admin_error,
+                ),
             ))));
         if atom.is_some() { info!("Atom HTTPS boundary bound; ordinary queue, topic and subscription definitions"); }
         if trigger.started().is_none() {
@@ -810,6 +834,28 @@ fn run() -> Result<(), StartupError> {
         }
     }
     served
+}
+
+struct ScopedAtomHandler<H>(H);
+
+impl<H: admin_api::atom::https::Handler> admin_api::atom::https::Handler for ScopedAtomHandler<H> {
+    fn select(
+        &self,
+        head: &admin_api::atom::https::AuthorizedHead,
+    ) -> Result<admin_api::atom::https::BodyMode, admin_api::atom::https::Refusal> {
+        self.0.select(head)
+    }
+
+    fn handle(
+        &self,
+        request: admin_api::atom::https::AuthorizedRequest,
+    ) -> admin_api::atom::https::HandlerFuture<'_> {
+        let control = server::RequestControl::with_deadline(request.head().deadline());
+        Box::pin(server::with_request_control(
+            control,
+            self.0.handle(request),
+        ))
+    }
 }
 
 async fn finish_replication(

@@ -19,6 +19,7 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex, RwLock},
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use admin_api::{
@@ -32,12 +33,14 @@ use admin_api::{
     },
     native_rules,
 };
-use cluster::consensus::driver::primary::{PrimaryError, PrimaryRouter};
+use cluster::consensus::driver::primary::{MAX_READY_SEQUENCES, PrimaryError, PrimaryRouter};
 use domain::{
     AdminCatalogCursor, AdminCatalogEntry, AdminCatalogKind, AdminCatalogPage, CommandKind,
     CommandOutcome, EntityBinding, EntityBindingKind, EntityPath, NamespaceName, QueueConfig,
-    QueueTransaction, RuleDefinition, SubscriptionConfig, SubscriptionName, Timestamp, TopicConfig,
+    QueueTransaction, RuleDefinition, SequenceNumber, SubscriptionConfig, SubscriptionName,
+    Timestamp, TopicConfig,
 };
+use protocol_amqp::RequestControl;
 use storage::StateStore;
 use thiserror::Error;
 use tokio::sync::Notify;
@@ -55,7 +58,22 @@ pub(crate) mod capacity_test_adapter;
 mod finite_topic;
 mod replicated_adapter;
 mod subscription_rules;
+pub use replicated_adapter::DEFAULT_REPLICATED_REQUEST_TIMEOUT;
 use replicated_adapter::ReplicatedAdapter;
+
+tokio::task_local! {
+    static CALL_CONTEXT: RequestControl;
+}
+
+/// Runs `future` with a caller-originated [`RequestControl`] active for any
+/// [`BrokerHandle`] calls made on this task (for example across trait
+/// boundaries such as `EntityBackend` or Atom handlers).
+pub async fn with_request_control<F: std::future::Future>(
+    control: RequestControl,
+    future: F,
+) -> F::Output {
+    CALL_CONTEXT.scope(control, future).await
+}
 
 /// Commands that may be waiting ahead of a caller's own.
 ///
@@ -63,6 +81,20 @@ use replicated_adapter::ReplicatedAdapter;
 /// queue makes senders wait, which is the backpressure the protocol edge turns
 /// into flow control.
 const COMMAND_QUEUE_DEPTH: usize = 1_024;
+
+struct QueuedRequest {
+    request: Request,
+    control: RequestControl,
+}
+
+impl QueuedRequest {
+    fn stop() -> Self {
+        Self {
+            request: Request::Stop,
+            control: RequestControl::new(),
+        }
+    }
+}
 
 enum Request {
     FiniteTopicWrite {
@@ -140,6 +172,12 @@ enum Request {
         namespace: NamespaceName,
         entity: EntityPath,
         reply: flume::Sender<Result<EntityBinding, ProposeError>>,
+    },
+    ReadySequences {
+        namespace: NamespaceName,
+        entity: EntityPath,
+        limit: usize,
+        reply: flume::Sender<Result<Vec<SequenceNumber>, ProposeError>>,
     },
     ApplyBound {
         binding: EntityBinding,
@@ -286,6 +324,7 @@ pub struct BrokerHandle {
     retirement_namespace: Option<NamespaceName>,
     supports_queue_transactions: bool,
     allows_native_admin_create: bool,
+    default_request_timeout: Option<Duration>,
 }
 
 /// The one request sender every handle shares, emptied when the broker stops.
@@ -299,15 +338,15 @@ pub struct BrokerHandle {
 /// still buffered in it are freed and their callers see
 /// [`SubmitError::BrokerStopped`].
 #[derive(Debug)]
-struct RequestSlot(RwLock<Option<flume::Sender<Request>>>);
+struct RequestSlot(RwLock<Option<flume::Sender<QueuedRequest>>>);
 
 impl RequestSlot {
-    fn sender(&self) -> Option<flume::Sender<Request>> {
+    fn sender(&self) -> Option<flume::Sender<QueuedRequest>> {
         // A poisoned slot reports a stopped broker rather than guessing.
         self.0.read().ok().and_then(|sender| sender.clone())
     }
 
-    fn take(&self) -> Option<flume::Sender<Request>> {
+    fn take(&self) -> Option<flume::Sender<QueuedRequest>> {
         match self.0.write() {
             Ok(mut sender) => sender.take(),
             Err(poisoned) => poisoned.into_inner().take(),
@@ -320,21 +359,112 @@ impl BrokerHandle {
         self.allows_native_admin_create
     }
 
+    fn current_control(&self, explicit: Option<RequestControl>) -> RequestControl {
+        let base = explicit
+            .or_else(|| CALL_CONTEXT.try_with(Clone::clone).ok())
+            .unwrap_or_default();
+        match self.default_request_timeout {
+            Some(timeout) => base.with_default_timeout(timeout),
+            None => base,
+        }
+    }
+
     /// Queues `request`, dropping the borrowed sender before the caller waits
     /// for its reply; see [`RequestSlot`].
     async fn enqueue(&self, request: Request) -> Result<(), SubmitError> {
-        let requests = self.requests.sender().ok_or(SubmitError::BrokerStopped)?;
-        requests
-            .send_async(request)
-            .await
-            .map_err(|_| SubmitError::BrokerStopped)
+        let control = self.current_control(None);
+        self.enqueue_with_control(request, control).await
     }
 
-    fn enqueue_blocking(&self, request: Request) -> Result<(), SubmitError> {
+    async fn enqueue_with_control(
+        &self,
+        request: Request,
+        control: RequestControl,
+    ) -> Result<(), SubmitError> {
+        let is_stop = matches!(request, Request::Stop);
+        if !is_stop && (control.is_cancelled() || control.is_expired()) {
+            return Err(SubmitError::Propose(ProposeError::Primary(
+                PrimaryError::Unavailable,
+            )));
+        }
         let requests = self.requests.sender().ok_or(SubmitError::BrokerStopped)?;
-        requests
-            .send(request)
-            .map_err(|_| SubmitError::BrokerStopped)
+        let deadline = (!is_stop).then(|| control.deadline()).flatten();
+        let watcher = control.clone();
+        let queued = QueuedRequest { request, control };
+        if is_stop {
+            return requests
+                .send_async(queued)
+                .await
+                .map_err(|_| SubmitError::BrokerStopped);
+        }
+        let send = requests.send_async(queued);
+        match deadline {
+            Some(deadline) => {
+                tokio::select! {
+                    biased;
+                    () = watcher.cancelled() => Err(SubmitError::Propose(ProposeError::Primary(
+                        PrimaryError::Unavailable,
+                    ))),
+                    result = tokio::time::timeout_at(deadline, send) => match result {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(_)) => Err(SubmitError::BrokerStopped),
+                        Err(_) => Err(SubmitError::Propose(ProposeError::Primary(
+                            PrimaryError::Unavailable,
+                        ))),
+                    },
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    () = watcher.cancelled() => Err(SubmitError::Propose(ProposeError::Primary(
+                        PrimaryError::Unavailable,
+                    ))),
+                    result = send => result.map_err(|_| SubmitError::BrokerStopped),
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn enqueue_blocking(&self, request: Request) -> Result<(), SubmitError> {
+        let control = self.current_control(None);
+        self.enqueue_blocking_with_control(request, control)
+    }
+
+    fn enqueue_blocking_with_control(
+        &self,
+        request: Request,
+        control: RequestControl,
+    ) -> Result<(), SubmitError> {
+        let is_stop = matches!(request, Request::Stop);
+        if !is_stop && (control.is_cancelled() || control.is_expired()) {
+            return Err(SubmitError::Propose(ProposeError::Primary(
+                PrimaryError::Unavailable,
+            )));
+        }
+        let requests = self.requests.sender().ok_or(SubmitError::BrokerStopped)?;
+        let queued = QueuedRequest { request, control };
+        if is_stop {
+            return requests
+                .send(queued)
+                .map_err(|_| SubmitError::BrokerStopped);
+        }
+        match queued.control.deadline() {
+            Some(deadline) => {
+                requests
+                    .send_deadline(queued, deadline.into_std())
+                    .map_err(|error| match error {
+                        flume::SendTimeoutError::Timeout(_) => {
+                            SubmitError::Propose(ProposeError::Primary(PrimaryError::Unavailable))
+                        }
+                        flume::SendTimeoutError::Disconnected(_) => SubmitError::BrokerStopped,
+                    })
+            }
+            None => requests
+                .send(queued)
+                .map_err(|_| SubmitError::BrokerStopped),
+        }
     }
 
     pub(crate) async fn atom_queue_write(
@@ -409,16 +539,20 @@ impl BrokerHandle {
         subscription: SubscriptionName,
         query: RuleQuery,
     ) -> Result<Vec<RuleDefinition>, Refusal> {
+        let control = self.current_control(None);
         let (reply, result) = flume::bounded(1);
-        self.enqueue(Request::AtomRuleRead {
-            namespace,
-            topic,
-            subscription,
-            query,
-            reply,
-        })
+        self.enqueue_with_control(
+            Request::AtomRuleRead {
+                namespace,
+                topic,
+                subscription,
+                query,
+                reply,
+            },
+            control.clone(),
+        )
         .await
-        .map_err(|_| Refusal::Retiring)?;
+        .map_err(|error| atom_enqueue_refusal(error, &control))?;
         result.recv_async().await.map_err(|_| Refusal::Retiring)?
     }
 
@@ -429,16 +563,20 @@ impl BrokerHandle {
         subscription: SubscriptionName,
         mutation: RuleMutation,
     ) -> Result<Vec<u8>, Refusal> {
+        let control = self.current_control(None);
         let (reply, result) = flume::bounded(1);
-        self.enqueue(Request::AtomRuleWrite {
-            namespace,
-            topic,
-            subscription,
-            mutation,
-            reply,
-        })
+        self.enqueue_with_control(
+            Request::AtomRuleWrite {
+                namespace,
+                topic,
+                subscription,
+                mutation,
+                reply,
+            },
+            control.clone(),
+        )
         .await
-        .map_err(|_| Refusal::Retiring)?;
+        .map_err(|error| atom_enqueue_refusal(error, &control))?;
         result.recv_async().await.map_err(|_| Refusal::Retiring)?
     }
 
@@ -447,14 +585,29 @@ impl BrokerHandle {
         namespace: NamespaceName,
         target: EntityTarget,
     ) -> Result<Option<AdminCatalogEntry>, AdminError> {
+        let control = self.current_control(None);
+        self.admin_get_with_control(namespace, target, control)
+            .await
+    }
+
+    pub(crate) async fn admin_get_with_control(
+        &self,
+        namespace: NamespaceName,
+        target: EntityTarget,
+        control: RequestControl,
+    ) -> Result<Option<AdminCatalogEntry>, AdminError> {
+        let control = self.current_control(Some(control));
         let (reply, result) = flume::bounded(1);
-        self.enqueue(Request::AdminGet {
-            namespace,
-            target,
-            reply,
-        })
+        self.enqueue_with_control(
+            Request::AdminGet {
+                namespace,
+                target,
+                reply,
+            },
+            control,
+        )
         .await
-        .map_err(|_| ServiceError::Backend(SubmitError::BrokerStopped))?;
+        .map_err(ServiceError::Backend)?;
         result
             .recv_async()
             .await
@@ -468,16 +621,33 @@ impl BrokerHandle {
         after: Option<AdminCatalogCursor>,
         limit: usize,
     ) -> Result<AdminCatalogPage, AdminError> {
+        let control = self.current_control(None);
+        self.admin_list_with_control(namespace, kind, after, limit, control)
+            .await
+    }
+
+    pub(crate) async fn admin_list_with_control(
+        &self,
+        namespace: NamespaceName,
+        kind: AdminCatalogKind,
+        after: Option<AdminCatalogCursor>,
+        limit: usize,
+        control: RequestControl,
+    ) -> Result<AdminCatalogPage, AdminError> {
+        let control = self.current_control(Some(control));
         let (reply, result) = flume::bounded(1);
-        self.enqueue(Request::AdminList {
-            namespace,
-            kind,
-            after,
-            limit,
-            reply,
-        })
+        self.enqueue_with_control(
+            Request::AdminList {
+                namespace,
+                kind,
+                after,
+                limit,
+                reply,
+            },
+            control,
+        )
         .await
-        .map_err(|_| ServiceError::Backend(SubmitError::BrokerStopped))?;
+        .map_err(ServiceError::Backend)?;
         result
             .recv_async()
             .await
@@ -495,13 +665,29 @@ impl BrokerHandle {
         entity: EntityPath,
         kind: CommandKind,
     ) -> Result<CommandOutcome, SubmitError> {
+        let control = self.current_control(None);
+        self.submit_blocking_with_control(namespace, entity, kind, control)
+    }
+
+    /// Applies a command on a blocking thread under a caller-originated [`RequestControl`].
+    pub fn submit_blocking_with_control(
+        &self,
+        namespace: NamespaceName,
+        entity: EntityPath,
+        kind: CommandKind,
+        control: RequestControl,
+    ) -> Result<CommandOutcome, SubmitError> {
+        let control = self.current_control(Some(control));
         let (reply, outcome) = flume::bounded(1);
-        self.enqueue_blocking(Request::Apply {
-            namespace,
-            entity,
-            kind: Box::new(kind),
-            reply,
-        })?;
+        self.enqueue_blocking_with_control(
+            Request::Apply {
+                namespace,
+                entity,
+                kind: Box::new(kind),
+                reply,
+            },
+            control,
+        )?;
         outcome
             .recv()
             .map_err(|_| SubmitError::BrokerStopped)?
@@ -515,15 +701,32 @@ impl BrokerHandle {
         entity: EntityPath,
         kind: CommandKind,
     ) -> Result<CommandOutcome, SubmitError> {
+        let control = self.current_control(None);
+        self.submit_with_control(namespace, entity, kind, control)
+            .await
+    }
+
+    /// Applies a command under a caller-originated monotonic deadline and
+    /// pre-admission cancellation gate.
+    pub async fn submit_with_control(
+        &self,
+        namespace: NamespaceName,
+        entity: EntityPath,
+        kind: CommandKind,
+        control: RequestControl,
+    ) -> Result<CommandOutcome, SubmitError> {
+        let control = self.current_control(Some(control));
         let (reply, outcome) = flume::bounded(1);
-        self.enqueue(Request::Apply {
-            namespace,
-            entity,
-            kind: Box::new(kind),
-            reply,
-        })
-        .await
-        .map_err(|_| SubmitError::BrokerStopped)?;
+        self.enqueue_with_control(
+            Request::Apply {
+                namespace,
+                entity,
+                kind: Box::new(kind),
+                reply,
+            },
+            control,
+        )
+        .await?;
         outcome
             .recv_async()
             .await
@@ -537,12 +740,27 @@ impl BrokerHandle {
         namespace: NamespaceName,
         entity: EntityPath,
     ) -> Result<EntityBinding, SubmitError> {
+        let control = self.current_control(None);
+        self.bind_entity_blocking_with_control(namespace, entity, control)
+    }
+
+    /// Resolves a live entity binding on a blocking thread under [`RequestControl`].
+    pub fn bind_entity_blocking_with_control(
+        &self,
+        namespace: NamespaceName,
+        entity: EntityPath,
+        control: RequestControl,
+    ) -> Result<EntityBinding, SubmitError> {
+        let control = self.current_control(Some(control));
         let (reply, binding) = flume::bounded(1);
-        self.enqueue_blocking(Request::Bind {
-            namespace,
-            entity,
-            reply,
-        })?;
+        self.enqueue_blocking_with_control(
+            Request::Bind {
+                namespace,
+                entity,
+                reply,
+            },
+            control,
+        )?;
         binding
             .recv()
             .map_err(|_| SubmitError::BrokerStopped)?
@@ -555,17 +773,96 @@ impl BrokerHandle {
         namespace: NamespaceName,
         entity: EntityPath,
     ) -> Result<EntityBinding, SubmitError> {
+        let control = self.current_control(None);
+        self.bind_entity_with_control(namespace, entity, control)
+            .await
+    }
+
+    /// Resolves a live entity binding under a caller-originated [`RequestControl`].
+    pub async fn bind_entity_with_control(
+        &self,
+        namespace: NamespaceName,
+        entity: EntityPath,
+        control: RequestControl,
+    ) -> Result<EntityBinding, SubmitError> {
+        let control = self.current_control(Some(control));
         let (reply, binding) = flume::bounded(1);
-        self.enqueue(Request::Bind {
-            namespace,
-            entity,
-            reply,
-        })
-        .await
-        .map_err(|_| SubmitError::BrokerStopped)?;
+        self.enqueue_with_control(
+            Request::Bind {
+                namespace,
+                entity,
+                reply,
+            },
+            control,
+        )
+        .await?;
         binding
             .recv_async()
             .await
+            .map_err(|_| SubmitError::BrokerStopped)?
+            .map_err(SubmitError::Propose)
+    }
+
+    /// Probes ready sequence numbers through the owner's consistent read path
+    /// without acquiring any message locks or sampling the primary clock.
+    pub async fn ready_sequences(
+        &self,
+        namespace: NamespaceName,
+        entity: EntityPath,
+        limit: usize,
+    ) -> Result<Vec<SequenceNumber>, SubmitError> {
+        let control = self.current_control(None);
+        self.ready_sequences_with_control(namespace, entity, limit, control)
+            .await
+    }
+
+    /// Probes ready sequence numbers under a caller-originated [`RequestControl`].
+    pub async fn ready_sequences_with_control(
+        &self,
+        namespace: NamespaceName,
+        entity: EntityPath,
+        limit: usize,
+        control: RequestControl,
+    ) -> Result<Vec<SequenceNumber>, SubmitError> {
+        let control = self.current_control(Some(control));
+        let (reply, sequences) = flume::bounded(1);
+        self.enqueue_with_control(
+            Request::ReadySequences {
+                namespace,
+                entity,
+                limit,
+                reply,
+            },
+            control,
+        )
+        .await?;
+        sequences
+            .recv_async()
+            .await
+            .map_err(|_| SubmitError::BrokerStopped)?
+            .map_err(SubmitError::Propose)
+    }
+
+    /// Probes ready sequence numbers on a blocking thread without acquiring locks.
+    pub fn ready_sequences_blocking(
+        &self,
+        namespace: NamespaceName,
+        entity: EntityPath,
+        limit: usize,
+    ) -> Result<Vec<SequenceNumber>, SubmitError> {
+        let control = self.current_control(None);
+        let (reply, sequences) = flume::bounded(1);
+        self.enqueue_blocking_with_control(
+            Request::ReadySequences {
+                namespace,
+                entity,
+                limit,
+                reply,
+            },
+            control,
+        )?;
+        sequences
+            .recv()
             .map_err(|_| SubmitError::BrokerStopped)?
             .map_err(SubmitError::Propose)
     }
@@ -576,13 +873,28 @@ impl BrokerHandle {
         binding: EntityBinding,
         kind: CommandKind,
     ) -> Result<CommandOutcome, SubmitError> {
+        let control = self.current_control(None);
+        self.submit_bound_blocking_with_control(binding, kind, control)
+    }
+
+    /// Applies a bound command on a blocking thread under [`RequestControl`].
+    pub fn submit_bound_blocking_with_control(
+        &self,
+        binding: EntityBinding,
+        kind: CommandKind,
+        control: RequestControl,
+    ) -> Result<CommandOutcome, SubmitError> {
+        let control = self.current_control(Some(control));
         let (reply, outcome) = flume::bounded(1);
-        self.enqueue_blocking(Request::ApplyBound {
-            binding,
-            kind: Box::new(kind),
-            reply,
-            receipt_trace: tracing::Span::none(),
-        })?;
+        self.enqueue_blocking_with_control(
+            Request::ApplyBound {
+                binding,
+                kind: Box::new(kind),
+                reply,
+                receipt_trace: tracing::Span::none(),
+            },
+            control,
+        )?;
         outcome
             .recv()
             .map_err(|_| SubmitError::BrokerStopped)?
@@ -595,19 +907,33 @@ impl BrokerHandle {
         binding: EntityBinding,
         kind: CommandKind,
     ) -> Result<CommandOutcome, SubmitError> {
+        let control = self.current_control(None);
+        self.submit_bound_with_control(binding, kind, control).await
+    }
+
+    /// Applies a bound command under a caller-originated [`RequestControl`].
+    pub async fn submit_bound_with_control(
+        &self,
+        binding: EntityBinding,
+        kind: CommandKind,
+        control: RequestControl,
+    ) -> Result<CommandOutcome, SubmitError> {
+        let control = self.current_control(Some(control));
         let (reply, outcome) = flume::bounded(1);
         let receipt_trace = match kind {
             CommandKind::Receive { .. } => tracing::Span::current(),
             _ => tracing::Span::none(),
         };
-        self.enqueue(Request::ApplyBound {
-            binding,
-            kind: Box::new(kind),
-            reply,
-            receipt_trace,
-        })
-        .await
-        .map_err(|_| SubmitError::BrokerStopped)?;
+        self.enqueue_with_control(
+            Request::ApplyBound {
+                binding,
+                kind: Box::new(kind),
+                reply,
+                receipt_trace,
+            },
+            control,
+        )
+        .await?;
         outcome
             .recv_async()
             .await
@@ -617,8 +943,18 @@ impl BrokerHandle {
 
     /// The highest timestamp the machine has applied.
     pub fn last_applied_blocking(&self) -> Result<Timestamp, SubmitError> {
+        let control = self.current_control(None);
+        self.last_applied_blocking_with_control(control)
+    }
+
+    /// The highest timestamp the machine has applied, under [`RequestControl`].
+    pub fn last_applied_blocking_with_control(
+        &self,
+        control: RequestControl,
+    ) -> Result<Timestamp, SubmitError> {
+        let control = self.current_control(Some(control));
         let (reply, applied) = flume::bounded(1);
-        self.enqueue_blocking(Request::LastApplied { reply })?;
+        self.enqueue_blocking_with_control(Request::LastApplied { reply }, control)?;
         applied
             .recv()
             .map_err(|_| SubmitError::BrokerStopped)?
@@ -650,12 +986,27 @@ impl BrokerHandle {
         after: Option<&(NamespaceName, EntityPath)>,
         limit: usize,
     ) -> Result<Vec<(NamespaceName, EntityPath)>, SubmitError> {
+        let control = self.current_control(None);
+        self.queues_after_blocking_with_control(after, limit, control)
+    }
+
+    /// Queues strictly after `after`, up to `limit`, under [`RequestControl`].
+    pub fn queues_after_blocking_with_control(
+        &self,
+        after: Option<&(NamespaceName, EntityPath)>,
+        limit: usize,
+        control: RequestControl,
+    ) -> Result<Vec<(NamespaceName, EntityPath)>, SubmitError> {
+        let control = self.current_control(Some(control));
         let (reply, queues) = flume::bounded(1);
-        self.enqueue_blocking(Request::ListQueues {
-            after: after.cloned(),
-            limit,
-            reply,
-        })?;
+        self.enqueue_blocking_with_control(
+            Request::ListQueues {
+                after: after.cloned(),
+                limit,
+                reply,
+            },
+            control,
+        )?;
         queues
             .recv()
             .map_err(|_| SubmitError::BrokerStopped)?
@@ -668,12 +1019,27 @@ impl BrokerHandle {
         after: Option<&(NamespaceName, EntityPath)>,
         limit: usize,
     ) -> Result<Vec<(NamespaceName, EntityPath)>, SubmitError> {
+        let control = self.current_control(None);
+        self.topics_after_blocking_with_control(after, limit, control)
+    }
+
+    /// Topics strictly after `after`, up to `limit`, under [`RequestControl`].
+    pub fn topics_after_blocking_with_control(
+        &self,
+        after: Option<&(NamespaceName, EntityPath)>,
+        limit: usize,
+        control: RequestControl,
+    ) -> Result<Vec<(NamespaceName, EntityPath)>, SubmitError> {
+        let control = self.current_control(Some(control));
         let (reply, topics) = flume::bounded(1);
-        self.enqueue_blocking(Request::ListTopics {
-            after: after.cloned(),
-            limit,
-            reply,
-        })?;
+        self.enqueue_blocking_with_control(
+            Request::ListTopics {
+                after: after.cloned(),
+                limit,
+                reply,
+            },
+            control,
+        )?;
         topics
             .recv()
             .map_err(|_| SubmitError::BrokerStopped)?
@@ -721,7 +1087,8 @@ impl Broker {
     fn spawn_core(mut proposer: impl OwnerAdapter, mut cleanup: Option<Cleanup>) -> Self {
         let supports_queue_transactions = proposer.supports_queue_transactions();
         let allows_native_admin_create = proposer.allows_native_admin_create();
-        let (requests, incoming) = flume::bounded::<Request>(COMMAND_QUEUE_DEPTH);
+        let default_request_timeout = proposer.default_request_timeout();
+        let (requests, incoming) = flume::bounded::<QueuedRequest>(COMMAND_QUEUE_DEPTH);
         let watchers = Arc::new(Watchers::default());
         let watching = Arc::clone(&watchers);
         let retirement_namespace = cleanup.as_ref().map(|cleanup| cleanup.namespace().clone());
@@ -729,9 +1096,9 @@ impl Broker {
             .name(String::from("switchyard-broker"))
             .spawn(move || {
                 loop {
-                    let request = match cleanup.as_mut() {
+                    let QueuedRequest { request, control } = match cleanup.as_mut() {
                         Some(cleanup) => match cleanup.receive(&incoming) {
-                            Ok(Some(request)) => request,
+                            Ok(Some(queued)) => queued,
                             Ok(None) => {
                                 cleanup.run_due(&mut proposer);
                                 continue;
@@ -739,7 +1106,7 @@ impl Broker {
                             Err(_) => break,
                         },
                         None => match incoming.recv() {
-                            Ok(request) => request,
+                            Ok(queued) => queued,
                             Err(_) => break,
                         },
                     };
@@ -750,8 +1117,12 @@ impl Broker {
                             write,
                             reply,
                         } => {
-                            let _ =
-                                reply.send(proposer.write_finite_topic(&namespace, &path, write));
+                            let result = if !control.try_admit() {
+                                Err(pre_admission_admin_error())
+                            } else {
+                                proposer.write_finite_topic(&namespace, &path, write)
+                            };
+                            let _ = reply.send(result);
                         }
                         Request::AtomQueueWrite {
                             namespace,
@@ -759,7 +1130,12 @@ impl Broker {
                             write,
                             reply,
                         } => {
-                            let _ = reply.send(proposer.atom_queue_write(&namespace, &path, write));
+                            let result = if !control.try_admit() {
+                                Err(pre_admission_admin_error())
+                            } else {
+                                proposer.atom_queue_write(&namespace, &path, write)
+                            };
+                            let _ = reply.send(result);
                         }
                         Request::AtomTopicWrite {
                             namespace,
@@ -767,7 +1143,12 @@ impl Broker {
                             write,
                             reply,
                         } => {
-                            let _ = reply.send(proposer.atom_topic_write(&namespace, &path, write));
+                            let result = if !control.try_admit() {
+                                Err(pre_admission_admin_error())
+                            } else {
+                                proposer.atom_topic_write(&namespace, &path, write)
+                            };
+                            let _ = reply.send(result);
                         }
                         Request::AtomSubscriptionWrite {
                             namespace,
@@ -776,9 +1157,12 @@ impl Broker {
                             write,
                             reply,
                         } => {
-                            let _ = reply.send(
-                                proposer.atom_subscription_write(&namespace, &topic, name, write),
-                            );
+                            let result = if !control.try_admit() {
+                                Err(pre_admission_admin_error())
+                            } else {
+                                proposer.atom_subscription_write(&namespace, &topic, name, write)
+                            };
+                            let _ = reply.send(result);
                         }
                         Request::AtomRuleRead {
                             namespace,
@@ -787,12 +1171,12 @@ impl Broker {
                             query,
                             reply,
                         } => {
-                            let _ = reply.send(proposer.atom_rule_read(
-                                &namespace,
-                                &topic,
-                                &subscription,
-                                query,
-                            ));
+                            let result = if control.is_cancelled() || control.is_expired() {
+                                Err(pre_admission_atom_refusal(&control))
+                            } else {
+                                proposer.atom_rule_read(&namespace, &topic, &subscription, query)
+                            };
+                            let _ = reply.send(result);
                         }
                         Request::AtomRuleWrite {
                             namespace,
@@ -801,20 +1185,39 @@ impl Broker {
                             mutation,
                             reply,
                         } => {
-                            let _ = reply.send(proposer.atom_rule_write(
-                                &namespace,
-                                &topic,
-                                &subscription,
-                                mutation,
-                            ));
+                            let result = if !control.try_admit() {
+                                Err(pre_admission_atom_refusal(&control))
+                            } else {
+                                proposer.atom_rule_write(
+                                    &namespace,
+                                    &topic,
+                                    &subscription,
+                                    mutation,
+                                )
+                            };
+                            let _ = reply.send(result);
                         }
                         Request::NativeSubscriptionRules {
                             scope,
                             operation,
                             reply,
                         } => {
-                            let _ =
-                                reply.send(proposer.native_subscription_rules(scope, operation));
+                            let is_read = matches!(
+                                operation,
+                                native_rules::Operation::Get(_)
+                                    | native_rules::Operation::List { .. }
+                            );
+                            let admitted = if is_read {
+                                !(control.is_cancelled() || control.is_expired())
+                            } else {
+                                control.try_admit()
+                            };
+                            let result = if !admitted {
+                                Err(native_rules::Error::Unavailable)
+                            } else {
+                                proposer.native_subscription_rules(scope, operation)
+                            };
+                            let _ = reply.send(result);
                         }
                         Request::AdminGet {
                             namespace,
@@ -823,7 +1226,11 @@ impl Broker {
                         } => {
                             // Both queue/topic probes are inside this one owner
                             // turn; no queued mutation can run between them.
-                            let entry = proposer.admin_get(&namespace, target);
+                            let entry = if control.is_cancelled() || control.is_expired() {
+                                Err(pre_admission_admin_error())
+                            } else {
+                                proposer.admin_get_with_context(&namespace, target, &control)
+                            };
                             let _ = reply.send(entry);
                         }
                         Request::AdminList {
@@ -833,7 +1240,17 @@ impl Broker {
                             limit,
                             reply,
                         } => {
-                            let page = proposer.admin_list(&namespace, kind, after.as_ref(), limit);
+                            let page = if control.is_cancelled() || control.is_expired() {
+                                Err(pre_admission_admin_error())
+                            } else {
+                                proposer.admin_list_with_context(
+                                    &namespace,
+                                    kind,
+                                    after.as_ref(),
+                                    limit,
+                                    &control,
+                                )
+                            };
                             let _ = reply.send(page);
                         }
                         Request::NativeEntityUpdate {
@@ -842,8 +1259,11 @@ impl Broker {
                             command,
                             reply,
                         } => {
-                            let result =
-                                admin_retirement::update(&mut proposer, &namespace, path, *command);
+                            let result = if !control.try_admit() {
+                                Err(pre_admission_admin_error())
+                            } else {
+                                admin_retirement::update(&mut proposer, &namespace, path, *command)
+                            };
                             let _ = reply.send(result);
                         }
                         Request::AdminRetire {
@@ -851,18 +1271,25 @@ impl Broker {
                             binding,
                             reply,
                         } => {
-                            let result =
+                            let result = if !control.try_admit() {
+                                Err(RetirementError::Propose(PrimaryError::Unavailable.into()))
+                            } else {
                                 Cleanup::authorize(cleanup.as_ref(), expected_kind, &binding)
-                                    .and_then(|()| proposer.admin_retire(binding));
+                                    .and_then(|()| proposer.admin_retire(binding))
+                            };
                             let _ = reply.send(result);
                         }
                         Request::AdminRetirementStatus { receipt, reply } => {
-                            let result = Cleanup::authorize(
-                                cleanup.as_ref(),
-                                receipt.binding().kind(),
-                                receipt.binding(),
-                            )
-                            .and_then(|()| proposer.admin_retirement_status(receipt));
+                            let result = if control.is_cancelled() || control.is_expired() {
+                                Err(RetirementError::Propose(PrimaryError::Unavailable.into()))
+                            } else {
+                                Cleanup::authorize(
+                                    cleanup.as_ref(),
+                                    receipt.binding().kind(),
+                                    receipt.binding(),
+                                )
+                                .and_then(|()| proposer.admin_retirement_status(receipt))
+                            };
                             let _ = reply.send(result);
                         }
                         Request::Bind {
@@ -870,7 +1297,27 @@ impl Broker {
                             entity,
                             reply,
                         } => {
-                            let _ = reply.send(proposer.bind_entity(&namespace, &entity));
+                            let result = if control.is_cancelled() || control.is_expired() {
+                                Err(PrimaryError::Unavailable.into())
+                            } else {
+                                proposer.bind_entity_with_context(&namespace, &entity, &control)
+                            };
+                            let _ = reply.send(result);
+                        }
+                        Request::ReadySequences {
+                            namespace,
+                            entity,
+                            limit,
+                            reply,
+                        } => {
+                            let result = if control.is_cancelled() || control.is_expired() {
+                                Err(PrimaryError::Unavailable.into())
+                            } else {
+                                proposer.ready_sequences_with_context(
+                                    &namespace, &entity, limit, &control,
+                                )
+                            };
+                            let _ = reply.send(result);
                         }
                         Request::ApplyBound {
                             binding,
@@ -878,8 +1325,13 @@ impl Broker {
                             reply,
                             receipt_trace,
                         } => {
-                            let outcome =
-                                receipt_trace.in_scope(|| proposer.propose_bound(&binding, *kind));
+                            let outcome = if !control.try_admit() {
+                                Err(PrimaryError::Unavailable.into())
+                            } else {
+                                receipt_trace.in_scope(|| {
+                                    proposer.propose_bound_with_context(&binding, *kind, &control)
+                                })
+                            };
                             if let Ok(outcome) = outcome.as_ref() {
                                 watching.notify_outcome(
                                     binding.namespace(),
@@ -890,18 +1342,27 @@ impl Broker {
                             let _ = reply.send(outcome);
                         }
                         Request::ApplyQueueTransaction { transaction, reply } => {
-                            let binding = transaction.binding().clone();
-                            let result = proposer.propose_queue_transaction(transaction);
-                            let result = result.map(|outcomes| {
-                                if outcomes.iter().any(makes_deliverable) {
-                                    watching.notify(binding.namespace(), binding.target());
-                                }
-                            });
+                            let result = if !control.try_admit() {
+                                Err(pre_admission_broker_rejection(&control))
+                            } else {
+                                let binding = transaction.binding().clone();
+                                proposer
+                                    .propose_queue_transaction(transaction)
+                                    .map(|outcomes| {
+                                        if outcomes.iter().any(makes_deliverable) {
+                                            watching.notify(binding.namespace(), binding.target());
+                                        }
+                                    })
+                            };
                             let _ = reply.send(result);
                         }
                         Request::ValidateQueueTransactionBinding { binding, reply } => {
-                            let _ =
-                                reply.send(proposer.validate_queue_transaction_binding(&binding));
+                            let result = if control.is_cancelled() || control.is_expired() {
+                                Err(pre_admission_broker_rejection(&control))
+                            } else {
+                                proposer.validate_queue_transaction_binding(&binding)
+                            };
+                            let _ = reply.send(result);
                         }
                         Request::Apply {
                             namespace,
@@ -909,7 +1370,11 @@ impl Broker {
                             kind,
                             reply,
                         } => {
-                            let outcome = proposer.propose(&namespace, &entity, *kind);
+                            let outcome = if !control.try_admit() {
+                                Err(PrimaryError::Unavailable.into())
+                            } else {
+                                proposer.propose_with_context(&namespace, &entity, *kind, &control)
+                            };
                             if let Ok(outcome) = outcome.as_ref() {
                                 watching.notify_outcome(&namespace, &entity, outcome);
                             }
@@ -922,17 +1387,32 @@ impl Broker {
                             limit,
                             reply,
                         } => {
-                            let _ = reply.send(proposer.queues_after(after.as_ref(), limit));
+                            let result = if control.is_cancelled() || control.is_expired() {
+                                Err(PrimaryError::Unavailable.into())
+                            } else {
+                                proposer.queues_after_with_context(after.as_ref(), limit, &control)
+                            };
+                            let _ = reply.send(result);
                         }
                         Request::ListTopics {
                             after,
                             limit,
                             reply,
                         } => {
-                            let _ = reply.send(proposer.topics_after(after.as_ref(), limit));
+                            let result = if control.is_cancelled() || control.is_expired() {
+                                Err(PrimaryError::Unavailable.into())
+                            } else {
+                                proposer.topics_after_with_context(after.as_ref(), limit, &control)
+                            };
+                            let _ = reply.send(result);
                         }
                         Request::LastApplied { reply } => {
-                            let _ = reply.send(proposer.last_applied_time());
+                            let result = if control.is_cancelled() || control.is_expired() {
+                                Err(PrimaryError::Unavailable.into())
+                            } else {
+                                proposer.last_applied_time_with_context(&control)
+                            };
+                            let _ = reply.send(result);
                         }
                         Request::Stop => break,
                     }
@@ -951,6 +1431,7 @@ impl Broker {
                 retirement_namespace,
                 supports_queue_transactions,
                 allows_native_admin_create,
+                default_request_timeout,
             },
             owner: Some(owner),
         }
@@ -975,11 +1456,65 @@ impl Drop for Broker {
     /// rather than left waiting on outstanding handles.
     fn drop(&mut self) {
         if let Some(requests) = self.handle.requests.take() {
-            let _ = requests.send(Request::Stop);
+            let _ = requests.send(QueuedRequest::stop());
         }
         if let Some(owner) = self.owner.take() {
             let _ = owner.join();
         }
+    }
+}
+
+fn pre_admission_admin_error() -> AdminError {
+    ServiceError::Backend(SubmitError::Propose(ProposeError::Primary(
+        PrimaryError::Unavailable,
+    )))
+}
+
+fn pre_admission_atom_refusal(control: &RequestControl) -> Refusal {
+    if control.is_cancelled() {
+        Refusal::Retiring
+    } else {
+        Refusal::Deadline
+    }
+}
+
+fn atom_enqueue_refusal(error: SubmitError, control: &RequestControl) -> Refusal {
+    match error {
+        SubmitError::BrokerStopped => Refusal::Retiring,
+        SubmitError::Propose(_) => pre_admission_atom_refusal(control),
+    }
+}
+
+fn pre_admission_broker_rejection(control: &RequestControl) -> protocol_amqp::BrokerRejection {
+    if control.is_cancelled() {
+        protocol_amqp::BrokerRejection::RequestRetired
+    } else {
+        protocol_amqp::BrokerRejection::QuorumUnavailable
+    }
+}
+
+fn normalize_bound_command(kind: CommandKind) -> CommandKind {
+    // Serving creates session-owned locks. Historic V1 receives are still
+    // applied verbatim by the domain/replay path.
+    match kind {
+        CommandKind::Receive {
+            mode: domain::ReceiveMode::PeekLock,
+            session: Some(session),
+            lock_duration_millis: None,
+        } => CommandKind::ReceiveUnderSessionLock {
+            session,
+            deferred_sequences: None,
+        },
+        CommandKind::ReceiveDeferred {
+            sequences,
+            mode: domain::ReceiveMode::PeekLock,
+            session: Some(session),
+            lock_duration_millis: None,
+        } => CommandKind::ReceiveUnderSessionLock {
+            session,
+            deferred_sequences: Some(sequences),
+        },
+        kind => kind,
     }
 }
 
@@ -1037,36 +1572,41 @@ impl protocol_amqp::Broker for BrokerHandle {
             .map_err(protocol_rejection)
     }
 
+    async fn bind_entity_with_control(
+        &self,
+        namespace: NamespaceName,
+        entity: EntityPath,
+        control: RequestControl,
+    ) -> Result<EntityBinding, protocol_amqp::BrokerRejection> {
+        BrokerHandle::bind_entity_with_control(self, namespace, entity, control.clone())
+            .await
+            .map_err(|error| protocol_rejection_with_control(error, &control))
+    }
+
     async fn submit_bound(
         &self,
         binding: EntityBinding,
         kind: CommandKind,
     ) -> Result<CommandOutcome, protocol_amqp::BrokerRejection> {
-        // Serving creates session-owned locks. Historic V1 receives are still
-        // applied verbatim by the domain/replay path.
-        let kind = match kind {
-            CommandKind::Receive {
-                mode: domain::ReceiveMode::PeekLock,
-                session: Some(session),
-                lock_duration_millis: None,
-            } => CommandKind::ReceiveUnderSessionLock {
-                session,
-                deferred_sequences: None,
-            },
-            CommandKind::ReceiveDeferred {
-                sequences,
-                mode: domain::ReceiveMode::PeekLock,
-                session: Some(session),
-                lock_duration_millis: None,
-            } => CommandKind::ReceiveUnderSessionLock {
-                session,
-                deferred_sequences: Some(sequences),
-            },
-            kind => kind,
-        };
-        BrokerHandle::submit_bound(self, binding, kind)
+        BrokerHandle::submit_bound(self, binding, normalize_bound_command(kind))
             .await
             .map_err(protocol_rejection)
+    }
+
+    async fn submit_bound_with_control(
+        &self,
+        binding: EntityBinding,
+        kind: CommandKind,
+        control: RequestControl,
+    ) -> Result<CommandOutcome, protocol_amqp::BrokerRejection> {
+        BrokerHandle::submit_bound_with_control(
+            self,
+            binding,
+            normalize_bound_command(kind),
+            control.clone(),
+        )
+        .await
+        .map_err(|error| protocol_rejection_with_control(error, &control))
     }
 
     fn deliverable(
@@ -1087,6 +1627,33 @@ impl protocol_amqp::Broker for BrokerHandle {
             .await
             .map_err(protocol_rejection)
     }
+
+    async fn submit_with_control(
+        &self,
+        namespace: NamespaceName,
+        entity: EntityPath,
+        kind: CommandKind,
+        control: RequestControl,
+    ) -> Result<CommandOutcome, protocol_amqp::BrokerRejection> {
+        BrokerHandle::submit_with_control(self, namespace, entity, kind, control.clone())
+            .await
+            .map_err(|error| protocol_rejection_with_control(error, &control))
+    }
+}
+
+fn protocol_rejection_with_control(
+    error: SubmitError,
+    control: &RequestControl,
+) -> protocol_amqp::BrokerRejection {
+    if control.is_cancelled()
+        && matches!(
+            error,
+            SubmitError::Propose(ProposeError::Primary(PrimaryError::Unavailable))
+        )
+    {
+        return protocol_amqp::BrokerRejection::RequestRetired;
+    }
+    protocol_rejection(error)
 }
 
 fn protocol_rejection(error: SubmitError) -> protocol_amqp::BrokerRejection {
@@ -1122,7 +1689,7 @@ pub enum SubmitError {
 mod tests {
     use std::collections::BTreeSet;
 
-    use domain::{QueueConfig, SequenceNumber, StateMachine};
+    use domain::StateMachine;
     use storage::MemoryStore;
 
     use super::*;
@@ -1523,10 +2090,13 @@ mod tests {
                 .requests
                 .sender()
                 .unwrap()
-                .try_send(Request::Bind {
-                    namespace: names().0,
-                    entity: names().1,
-                    reply,
+                .try_send(QueuedRequest {
+                    request: Request::Bind {
+                        namespace: names().0,
+                        entity: names().1,
+                        reply,
+                    },
+                    control: RequestControl::new(),
                 })
                 .unwrap();
         }
@@ -1588,7 +2158,7 @@ mod tests {
             .requests
             .sender()
             .unwrap()
-            .send(Request::Stop)
+            .send(QueuedRequest::stop())
             .unwrap();
         let behind = enqueue_queue(&handle, "behind");
         resume.send(()).unwrap();
@@ -1665,7 +2235,7 @@ mod tests {
             .requests
             .sender()
             .unwrap()
-            .send(Request::Stop)
+            .send(QueuedRequest::stop())
             .unwrap();
         let waiter = tokio::spawn({
             let handle = handle.clone();
@@ -1735,5 +2305,192 @@ mod tests {
     #[test]
     fn fjall_queued_stop_preserves_only_work_ahead() {
         queued_stop(testkit::DurableProvider::temporary().unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pre_admission_cancelled_and_expired_queued_requests_never_stamp_or_apply() {
+        use std::sync::atomic::Ordering;
+
+        let store = MemoryStore::default();
+        let (broker, entered, resume, calls) = paused_broker(store.clone());
+        let handle = broker.handle();
+        let first = enqueue_queue(&handle, "first");
+        entered.recv_timeout(crate::test_deadline::WAIT).unwrap();
+
+        // Queue one mutation and cancel it BEFORE dequeue; queue another whose
+        // monotonic deadline expires BEFORE dequeue.
+        let cancelled = RequestControl::new();
+        let cancelled_call = tokio::spawn({
+            let handle = handle.clone();
+            let control = cancelled.clone();
+            async move {
+                handle
+                    .submit_with_control(
+                        names().0,
+                        EntityPath::new("cancelled-in-queue").unwrap(),
+                        CommandKind::CreateQueue {
+                            config: QueueConfig::default(),
+                        },
+                        control,
+                    )
+                    .await
+            }
+        });
+        let expiring_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+        let expiring = RequestControl::with_deadline(expiring_deadline);
+        let expired_call = tokio::spawn({
+            let handle = handle.clone();
+            async move {
+                handle
+                    .submit_with_control(
+                        names().0,
+                        EntityPath::new("expired-in-queue").unwrap(),
+                        CommandKind::CreateQueue {
+                            config: QueueConfig::default(),
+                        },
+                        expiring,
+                    )
+                    .await
+            }
+        });
+
+        let wait_deadline = std::time::Instant::now() + crate::test_deadline::WAIT;
+        while handle.requests.sender().map_or(0, |sender| sender.len()) < 2 {
+            assert!(std::time::Instant::now() < wait_deadline);
+            tokio::task::yield_now().await;
+        }
+        assert!(cancelled.cancel_before_admission());
+        tokio::time::sleep_until(expiring_deadline + Duration::from_millis(10)).await;
+        resume.send(()).unwrap();
+
+        assert_eq!(
+            first.recv_timeout(crate::test_deadline::WAIT).unwrap(),
+            Ok(CommandOutcome::QueueCreated)
+        );
+        assert_eq!(
+            cancelled_call.await.unwrap(),
+            Err(SubmitError::Propose(ProposeError::Primary(
+                PrimaryError::Unavailable
+            )))
+        );
+        assert_eq!(
+            expired_call.await.unwrap(),
+            Err(SubmitError::Propose(ProposeError::Primary(
+                PrimaryError::Unavailable
+            )))
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "pre-admission cancelled or expired requests must never stamp"
+        );
+        let machine = StateMachine::new(store);
+        assert!(
+            machine
+                .admin_queue(&names().0, &EntityPath::new("cancelled-in-queue").unwrap())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            machine
+                .admin_queue(&names().0, &EntityPath::new("expired-in-queue").unwrap())
+                .unwrap()
+                .is_none()
+        );
+        drop(broker);
+    }
+
+    #[tokio::test]
+    async fn ready_sequences_probe_acquires_no_locks_and_enforces_bounds() -> Result<(), SubmitError>
+    {
+        let broker = broker();
+        let handle = broker.handle();
+        let (namespace, entity) = names();
+        assert_eq!(
+            handle
+                .ready_sequences(namespace.clone(), entity.clone(), 8)
+                .await?,
+            Vec::new()
+        );
+        let first = send(&handle, "one")?;
+        let second = send(&handle, "two")?;
+        assert_eq!(
+            handle
+                .ready_sequences(namespace.clone(), entity.clone(), 8)
+                .await?,
+            vec![first, second]
+        );
+        // Probe acquired no lock, so PeekLock still receives the first message.
+        let binding = handle
+            .bind_entity(namespace.clone(), entity.clone())
+            .await?;
+        let received = handle
+            .submit_bound(
+                binding,
+                CommandKind::Receive {
+                    mode: domain::ReceiveMode::PeekLock,
+                    lock_duration_millis: None,
+                    session: None,
+                },
+            )
+            .await?;
+        assert!(matches!(
+            received,
+            CommandOutcome::Received(Some(delivery)) if delivery.sequence == first
+        ));
+        assert_eq!(
+            handle
+                .ready_sequences(namespace.clone(), entity.clone(), 0)
+                .await,
+            Err(SubmitError::Propose(ProposeError::Primary(
+                PrimaryError::InvalidRead
+            )))
+        );
+        assert_eq!(
+            handle
+                .ready_sequences(namespace, entity, MAX_READY_SEQUENCES + 1)
+                .await,
+            Err(SubmitError::Propose(ProposeError::Primary(
+                PrimaryError::InvalidRead
+            )))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn with_request_control_propagates_deadline_through_admin_service() {
+        use admin_api::{CreateEntityRequest, EntityAddress, EntityKind, EntityOptions};
+
+        let store = MemoryStore::default();
+        let broker = Broker::spawn(LocalProposer::new(
+            StateMachine::new(store.clone()),
+            ManualClock::at(1_000),
+        ));
+        let service = crate::AdminService::new(names().0, broker.handle());
+        let expired = RequestControl::with_deadline(tokio::time::Instant::now());
+        let outcome = with_request_control(
+            expired,
+            service.create(CreateEntityRequest {
+                namespace: "tenant".into(),
+                address: EntityAddress::Entity {
+                    path: "expired-admin".into(),
+                },
+                kind: EntityKind::Queue,
+                options: EntityOptions::default(),
+            }),
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            Err(ServiceError::Backend(SubmitError::Propose(
+                ProposeError::Primary(PrimaryError::Unavailable)
+            )))
+        );
+        assert!(
+            StateMachine::new(store)
+                .admin_queue(&names().0, &EntityPath::new("expired-admin").unwrap())
+                .unwrap()
+                .is_none()
+        );
     }
 }

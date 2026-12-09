@@ -193,10 +193,10 @@ impl Cleanup {
         }
     }
 
-    pub(super) fn receive(
+    pub(super) fn receive<T>(
         &self,
-        incoming: &flume::Receiver<Request>,
-    ) -> Result<Option<Request>, flume::RecvError> {
+        incoming: &flume::Receiver<T>,
+    ) -> Result<Option<T>, flume::RecvError> {
         match incoming.recv_deadline(self.due) {
             Ok(request) => Ok(Some(request)),
             Err(flume::RecvTimeoutError::Timeout) => Ok(None),

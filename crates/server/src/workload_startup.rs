@@ -113,6 +113,20 @@ impl protocol_amqp::Broker for StartupBroker {
         )
         .await
     }
+    async fn bind_entity_with_control(
+        &self,
+        ns: domain::NamespaceName,
+        entity: domain::EntityPath,
+        control: protocol_amqp::RequestControl,
+    ) -> Result<domain::EntityBinding, protocol_amqp::BrokerRejection> {
+        protocol_amqp::Broker::bind_entity_with_control(
+            self.0.get().expect("backend installed before serving"),
+            ns,
+            entity,
+            control,
+        )
+        .await
+    }
     async fn submit_bound(
         &self,
         binding: domain::EntityBinding,
@@ -122,6 +136,20 @@ impl protocol_amqp::Broker for StartupBroker {
             self.0.get().expect("backend installed before serving"),
             binding,
             kind,
+        )
+        .await
+    }
+    async fn submit_bound_with_control(
+        &self,
+        binding: domain::EntityBinding,
+        kind: domain::CommandKind,
+        control: protocol_amqp::RequestControl,
+    ) -> Result<domain::CommandOutcome, protocol_amqp::BrokerRejection> {
+        protocol_amqp::Broker::submit_bound_with_control(
+            self.0.get().expect("backend installed before serving"),
+            binding,
+            kind,
+            control,
         )
         .await
     }
@@ -136,6 +164,22 @@ impl protocol_amqp::Broker for StartupBroker {
             ns,
             entity,
             kind,
+        )
+        .await
+    }
+    async fn submit_with_control(
+        &self,
+        ns: domain::NamespaceName,
+        entity: domain::EntityPath,
+        kind: domain::CommandKind,
+        control: protocol_amqp::RequestControl,
+    ) -> Result<domain::CommandOutcome, protocol_amqp::BrokerRejection> {
+        protocol_amqp::Broker::submit_with_control(
+            self.0.get().expect("backend installed before serving"),
+            ns,
+            entity,
+            kind,
+            control,
         )
         .await
     }

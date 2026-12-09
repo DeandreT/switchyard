@@ -11,7 +11,10 @@ use tokio::{runtime::Handle, time::Instant};
 
 use super::*;
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+/// Default caller-originated budget for replicated broker requests that did not
+/// supply an explicit tighter deadline. Captured at ingress before broker
+/// queueing and never restarted on dequeue or forwarding.
+pub const DEFAULT_REPLICATED_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(super) struct ReplicatedAdapter {
     router: PrimaryRouter,
@@ -23,13 +26,28 @@ impl ReplicatedAdapter {
         Self { router, runtime }
     }
 
-    fn read(&self, namespace: &NamespaceName, query: ReadQuery) -> Result<ReadValue, PrimaryError> {
-        self.runtime
-            .block_on(
-                self.router
-                    .read(namespace, query, Instant::now() + REQUEST_TIMEOUT),
-            )
-            .map(|result| result.value)
+    fn read(
+        &self,
+        namespace: &NamespaceName,
+        query: ReadQuery,
+        control: &RequestControl,
+    ) -> Result<ReadValue, PrimaryError> {
+        if control.is_cancelled() || control.is_expired() {
+            return Err(PrimaryError::Unavailable);
+        }
+        let deadline = control.deadline_or(DEFAULT_REPLICATED_REQUEST_TIMEOUT);
+        if Instant::now() >= deadline {
+            return Err(PrimaryError::Unavailable);
+        }
+        self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                () = control.cancelled() => Err(PrimaryError::Unavailable),
+                result = self.router.read(namespace, query, deadline) => {
+                    result.map(|result| result.value)
+                }
+            }
+        })
     }
 
     fn timer_entities(
@@ -37,6 +55,7 @@ impl ReplicatedAdapter {
         kind: TimerEntityKind,
         after: Option<&(NamespaceName, EntityPath)>,
         limit: usize,
+        control: &RequestControl,
     ) -> Result<Vec<(NamespaceName, EntityPath)>, ProposeError> {
         let namespace = self.router.namespace();
         let cursor = match after {
@@ -51,6 +70,7 @@ impl ReplicatedAdapter {
                 after: cursor,
                 limit,
             },
+            control,
         )? {
             ReadValue::TimerEntities(entities) => Ok(entities
                 .into_iter()
@@ -62,10 +82,23 @@ impl ReplicatedAdapter {
 }
 
 impl OwnerAdapter for ReplicatedAdapter {
+    fn default_request_timeout(&self) -> Option<Duration> {
+        Some(DEFAULT_REPLICATED_REQUEST_TIMEOUT)
+    }
+
     fn admin_get(
         &self,
         namespace: &NamespaceName,
         target: EntityTarget,
+    ) -> Result<Option<AdminCatalogEntry>, AdminError> {
+        self.admin_get_with_context(namespace, target, &RequestControl::new())
+    }
+
+    fn admin_get_with_context(
+        &self,
+        namespace: &NamespaceName,
+        target: EntityTarget,
+        control: &RequestControl,
     ) -> Result<Option<AdminCatalogEntry>, AdminError> {
         let query = match target {
             EntityTarget::Entity(path) => ReadQuery::AdminEntity(path),
@@ -73,7 +106,7 @@ impl OwnerAdapter for ReplicatedAdapter {
                 ReadQuery::AdminSubscription { topic, name }
             }
         };
-        match self.read(namespace, query).map_err(admin_error)? {
+        match self.read(namespace, query, control).map_err(admin_error)? {
             ReadValue::AdminEntry(entry) => Ok(entry),
             value => Err(ServiceError::Backend(unexpected(value).into())),
         }
@@ -86,12 +119,23 @@ impl OwnerAdapter for ReplicatedAdapter {
         after: Option<&AdminCatalogCursor>,
         limit: usize,
     ) -> Result<AdminCatalogPage, AdminError> {
+        self.admin_list_with_context(namespace, kind, after, limit, &RequestControl::new())
+    }
+
+    fn admin_list_with_context(
+        &self,
+        namespace: &NamespaceName,
+        kind: AdminCatalogKind,
+        after: Option<&AdminCatalogCursor>,
+        limit: usize,
+        control: &RequestControl,
+    ) -> Result<AdminCatalogPage, AdminError> {
         let query = ReadQuery::AdminCatalog {
             kind,
             after: after.cloned(),
             limit,
         };
-        match self.read(namespace, query).map_err(admin_error)? {
+        match self.read(namespace, query, control).map_err(admin_error)? {
             ReadValue::AdminPage(page) => Ok(page),
             value => Err(ServiceError::Backend(unexpected(value).into())),
         }
@@ -102,8 +146,48 @@ impl OwnerAdapter for ReplicatedAdapter {
         namespace: &NamespaceName,
         target: &EntityPath,
     ) -> Result<EntityBinding, ProposeError> {
-        match self.read(namespace, ReadQuery::BindEntity(target.clone())) {
+        self.bind_entity_with_context(namespace, target, &RequestControl::new())
+    }
+
+    fn bind_entity_with_context(
+        &self,
+        namespace: &NamespaceName,
+        target: &EntityPath,
+        control: &RequestControl,
+    ) -> Result<EntityBinding, ProposeError> {
+        match self.read(namespace, ReadQuery::BindEntity(target.clone()), control) {
             Ok(ReadValue::Binding(binding)) => Ok(binding),
+            Ok(value) => Err(unexpected(value)),
+            Err(PrimaryError::Read(error)) => Err(error.into()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn ready_sequences(
+        &self,
+        namespace: &NamespaceName,
+        target: &EntityPath,
+        limit: usize,
+    ) -> Result<Vec<SequenceNumber>, ProposeError> {
+        self.ready_sequences_with_context(namespace, target, limit, &RequestControl::new())
+    }
+
+    fn ready_sequences_with_context(
+        &self,
+        namespace: &NamespaceName,
+        target: &EntityPath,
+        limit: usize,
+        control: &RequestControl,
+    ) -> Result<Vec<SequenceNumber>, ProposeError> {
+        match self.read(
+            namespace,
+            ReadQuery::ReadySequences {
+                entity: target.clone(),
+                limit,
+            },
+            control,
+        ) {
+            Ok(ReadValue::ReadySequences(sequences)) => Ok(sequences),
             Ok(value) => Err(unexpected(value)),
             Err(PrimaryError::Read(error)) => Err(error.into()),
             Err(error) => Err(error.into()),
@@ -116,12 +200,31 @@ impl OwnerAdapter for ReplicatedAdapter {
         target: &EntityPath,
         kind: CommandKind,
     ) -> Result<CommandOutcome, ProposeError> {
-        applied_outcome(self.runtime.block_on(self.router.propose(
-            namespace,
-            target.clone(),
-            kind,
-            Instant::now() + REQUEST_TIMEOUT,
-        ))?)
+        self.propose_with_context(namespace, target, kind, &RequestControl::new())
+    }
+
+    fn propose_with_context(
+        &mut self,
+        namespace: &NamespaceName,
+        target: &EntityPath,
+        kind: CommandKind,
+        control: &RequestControl,
+    ) -> Result<CommandOutcome, ProposeError> {
+        if control.is_cancelled() || control.is_expired() {
+            return Err(PrimaryError::Unavailable.into());
+        }
+        let deadline = control.deadline_or(DEFAULT_REPLICATED_REQUEST_TIMEOUT);
+        if Instant::now() >= deadline {
+            return Err(PrimaryError::Unavailable.into());
+        }
+        applied_outcome(
+            self.runtime.block_on(self.router.propose(
+                namespace,
+                target.clone(),
+                kind,
+                deadline,
+            ))?,
+        )
     }
 
     fn propose_bound(
@@ -129,10 +232,26 @@ impl OwnerAdapter for ReplicatedAdapter {
         binding: &EntityBinding,
         kind: CommandKind,
     ) -> Result<CommandOutcome, ProposeError> {
+        self.propose_bound_with_context(binding, kind, &RequestControl::new())
+    }
+
+    fn propose_bound_with_context(
+        &mut self,
+        binding: &EntityBinding,
+        kind: CommandKind,
+        control: &RequestControl,
+    ) -> Result<CommandOutcome, ProposeError> {
+        if control.is_cancelled() || control.is_expired() {
+            return Err(PrimaryError::Unavailable.into());
+        }
+        let deadline = control.deadline_or(DEFAULT_REPLICATED_REQUEST_TIMEOUT);
+        if Instant::now() >= deadline {
+            return Err(PrimaryError::Unavailable.into());
+        }
         applied_outcome(self.runtime.block_on(self.router.propose_bound(
             binding.clone(),
             kind,
-            Instant::now() + REQUEST_TIMEOUT,
+            deadline,
         ))?)
     }
 
@@ -141,7 +260,16 @@ impl OwnerAdapter for ReplicatedAdapter {
         after: Option<&(NamespaceName, EntityPath)>,
         limit: usize,
     ) -> Result<Vec<(NamespaceName, EntityPath)>, ProposeError> {
-        self.timer_entities(TimerEntityKind::Queue, after, limit)
+        self.queues_after_with_context(after, limit, &RequestControl::new())
+    }
+
+    fn queues_after_with_context(
+        &self,
+        after: Option<&(NamespaceName, EntityPath)>,
+        limit: usize,
+        control: &RequestControl,
+    ) -> Result<Vec<(NamespaceName, EntityPath)>, ProposeError> {
+        self.timer_entities(TimerEntityKind::Queue, after, limit, control)
     }
 
     fn topics_after(
@@ -149,11 +277,27 @@ impl OwnerAdapter for ReplicatedAdapter {
         after: Option<&(NamespaceName, EntityPath)>,
         limit: usize,
     ) -> Result<Vec<(NamespaceName, EntityPath)>, ProposeError> {
-        self.timer_entities(TimerEntityKind::Topic, after, limit)
+        self.topics_after_with_context(after, limit, &RequestControl::new())
+    }
+
+    fn topics_after_with_context(
+        &self,
+        after: Option<&(NamespaceName, EntityPath)>,
+        limit: usize,
+        control: &RequestControl,
+    ) -> Result<Vec<(NamespaceName, EntityPath)>, ProposeError> {
+        self.timer_entities(TimerEntityKind::Topic, after, limit, control)
     }
 
     fn last_applied_time(&self) -> Result<Timestamp, ProposeError> {
-        match self.read(self.router.namespace(), ReadQuery::LastAppliedTime)? {
+        self.last_applied_time_with_context(&RequestControl::new())
+    }
+
+    fn last_applied_time_with_context(
+        &self,
+        control: &RequestControl,
+    ) -> Result<Timestamp, ProposeError> {
+        match self.read(self.router.namespace(), ReadQuery::LastAppliedTime, control)? {
             ReadValue::LastAppliedTime(time) => Ok(time),
             value => Err(unexpected(value)),
         }
@@ -197,5 +341,66 @@ fn admin_error(error: PrimaryError) -> AdminError {
 fn unexpected(value: ReadValue) -> ProposeError {
     ProposeError::UnexpectedOutcome {
         outcome: format!("{value:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use domain::{AdminCatalogError, BrokerError};
+
+    use super::*;
+
+    #[test]
+    fn already_applied_never_reports_success() {
+        let already = ApplicationResult {
+            term: 2,
+            raft_index: 5,
+            application_ordinal: 4,
+            outcome: IndexedApplyOutcome::AlreadyApplied,
+        };
+        assert_eq!(
+            applied_outcome(already),
+            Err(ProposeError::Primary(PrimaryError::Unknown)),
+            "AlreadyApplied must remain unknown rather than implying success"
+        );
+
+        let refused = ApplicationResult {
+            term: 2,
+            raft_index: 6,
+            application_ordinal: 5,
+            outcome: IndexedApplyOutcome::Refused(BrokerError::QueueAlreadyExists),
+        };
+        assert_eq!(
+            applied_outcome(refused),
+            Err(ProposeError::Broker(BrokerError::QueueAlreadyExists))
+        );
+
+        let applied = ApplicationResult {
+            term: 2,
+            raft_index: 7,
+            application_ordinal: 6,
+            outcome: IndexedApplyOutcome::Applied(CommandOutcome::QueueCreated),
+        };
+        assert_eq!(applied_outcome(applied), Ok(CommandOutcome::QueueCreated));
+    }
+
+    #[test]
+    fn admin_error_preserves_catalog_and_primary_boundaries() {
+        assert_eq!(
+            admin_error(PrimaryError::Catalog(AdminCatalogError::InvalidCursor)),
+            ServiceError::Catalog(AdminCatalogError::InvalidCursor)
+        );
+        assert_eq!(
+            admin_error(PrimaryError::Unavailable),
+            ServiceError::Backend(SubmitError::Propose(ProposeError::Primary(
+                PrimaryError::Unavailable
+            )))
+        );
+        assert_eq!(
+            admin_error(PrimaryError::Unknown),
+            ServiceError::Backend(SubmitError::Propose(ProposeError::Primary(
+                PrimaryError::Unknown
+            )))
+        );
     }
 }

@@ -102,11 +102,23 @@ pub(super) trait OwnerAdapter: Send + 'static {
         ))
     }
 
+    fn default_request_timeout(&self) -> Option<Duration> {
+        None
+    }
+
     fn admin_get(
         &self,
         namespace: &NamespaceName,
         target: EntityTarget,
     ) -> Result<Option<AdminCatalogEntry>, AdminError>;
+    fn admin_get_with_context(
+        &self,
+        namespace: &NamespaceName,
+        target: EntityTarget,
+        _control: &RequestControl,
+    ) -> Result<Option<AdminCatalogEntry>, AdminError> {
+        self.admin_get(namespace, target)
+    }
     fn admin_list(
         &self,
         namespace: &NamespaceName,
@@ -114,33 +126,107 @@ pub(super) trait OwnerAdapter: Send + 'static {
         after: Option<&AdminCatalogCursor>,
         limit: usize,
     ) -> Result<AdminCatalogPage, AdminError>;
+    fn admin_list_with_context(
+        &self,
+        namespace: &NamespaceName,
+        kind: AdminCatalogKind,
+        after: Option<&AdminCatalogCursor>,
+        limit: usize,
+        _control: &RequestControl,
+    ) -> Result<AdminCatalogPage, AdminError> {
+        self.admin_list(namespace, kind, after, limit)
+    }
     fn bind_entity(
         &self,
         namespace: &NamespaceName,
         target: &EntityPath,
     ) -> Result<EntityBinding, ProposeError>;
+    fn bind_entity_with_context(
+        &self,
+        namespace: &NamespaceName,
+        target: &EntityPath,
+        _control: &RequestControl,
+    ) -> Result<EntityBinding, ProposeError> {
+        self.bind_entity(namespace, target)
+    }
+    fn ready_sequences(
+        &self,
+        _namespace: &NamespaceName,
+        _target: &EntityPath,
+        _limit: usize,
+    ) -> Result<Vec<SequenceNumber>, ProposeError> {
+        Err(PrimaryError::InvalidRead.into())
+    }
+    fn ready_sequences_with_context(
+        &self,
+        namespace: &NamespaceName,
+        target: &EntityPath,
+        limit: usize,
+        _control: &RequestControl,
+    ) -> Result<Vec<SequenceNumber>, ProposeError> {
+        self.ready_sequences(namespace, target, limit)
+    }
     fn propose(
         &mut self,
         namespace: &NamespaceName,
         target: &EntityPath,
         kind: CommandKind,
     ) -> Result<CommandOutcome, ProposeError>;
+    fn propose_with_context(
+        &mut self,
+        namespace: &NamespaceName,
+        target: &EntityPath,
+        kind: CommandKind,
+        _control: &RequestControl,
+    ) -> Result<CommandOutcome, ProposeError> {
+        self.propose(namespace, target, kind)
+    }
     fn propose_bound(
         &mut self,
         binding: &EntityBinding,
         kind: CommandKind,
     ) -> Result<CommandOutcome, ProposeError>;
+    fn propose_bound_with_context(
+        &mut self,
+        binding: &EntityBinding,
+        kind: CommandKind,
+        _control: &RequestControl,
+    ) -> Result<CommandOutcome, ProposeError> {
+        self.propose_bound(binding, kind)
+    }
     fn queues_after(
         &self,
         after: Option<&(NamespaceName, EntityPath)>,
         limit: usize,
     ) -> Result<Vec<(NamespaceName, EntityPath)>, ProposeError>;
+    fn queues_after_with_context(
+        &self,
+        after: Option<&(NamespaceName, EntityPath)>,
+        limit: usize,
+        _control: &RequestControl,
+    ) -> Result<Vec<(NamespaceName, EntityPath)>, ProposeError> {
+        self.queues_after(after, limit)
+    }
     fn topics_after(
         &self,
         after: Option<&(NamespaceName, EntityPath)>,
         limit: usize,
     ) -> Result<Vec<(NamespaceName, EntityPath)>, ProposeError>;
+    fn topics_after_with_context(
+        &self,
+        after: Option<&(NamespaceName, EntityPath)>,
+        limit: usize,
+        _control: &RequestControl,
+    ) -> Result<Vec<(NamespaceName, EntityPath)>, ProposeError> {
+        self.topics_after(after, limit)
+    }
     fn last_applied_time(&self) -> Result<Timestamp, ProposeError>;
+    fn last_applied_time_with_context(
+        &self,
+        _control: &RequestControl,
+    ) -> Result<Timestamp, ProposeError> {
+        self.last_applied_time()
+    }
     fn admin_retire(
         &mut self,
         _binding: EntityBinding,
@@ -522,6 +608,20 @@ impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
         target: &EntityPath,
     ) -> Result<EntityBinding, ProposeError> {
         self.0.bind_entity(namespace, target)
+    }
+    fn ready_sequences(
+        &self,
+        namespace: &NamespaceName,
+        target: &EntityPath,
+        limit: usize,
+    ) -> Result<Vec<SequenceNumber>, ProposeError> {
+        if !(1..=MAX_READY_SEQUENCES).contains(&limit) {
+            return Err(PrimaryError::InvalidRead.into());
+        }
+        self.0
+            .machine()
+            .ready_sequences(namespace, target, limit)
+            .map_err(Into::into)
     }
     fn propose(
         &mut self,

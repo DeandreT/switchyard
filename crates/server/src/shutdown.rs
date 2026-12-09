@@ -290,12 +290,17 @@ pub async fn shut_down_all_transports<B: protocol_amqp::Broker>(
         .stage(ShutdownStage::ListenerAdmission, async {
             listener.retirement_handle().request();
             // Returns at once if the pump already observed retirement.
-            listener.serve().await;
-            if let Some(admin) = admin.as_mut() {
-                admin.serve().await;
-            }
-            if let Some(atom) = atom.as_mut() {
-                atom.serve().await;
+            match (admin.as_mut(), atom.as_mut()) {
+                (Some(admin), Some(atom)) => {
+                    tokio::join!(listener.serve(), admin.serve(), atom.serve());
+                }
+                (Some(admin), None) => {
+                    tokio::join!(listener.serve(), admin.serve());
+                }
+                (None, Some(atom)) => {
+                    tokio::join!(listener.serve(), atom.serve());
+                }
+                (None, None) => listener.serve().await,
             }
         })
         .await?;
@@ -400,13 +405,24 @@ mod tests {
     fn stages_are_named_for_the_log() {
         assert_eq!(
             [
+                ShutdownStage::ReplicaStartup,
                 ShutdownStage::ListenerAdmission,
                 ShutdownStage::ProtocolCleanup,
                 ShutdownStage::Timer,
                 ShutdownStage::Broker,
+                ShutdownStage::Forwarding,
+                ShutdownStage::Replica,
             ]
             .map(ShutdownStage::name),
-            ["listener-admission", "protocol-cleanup", "timer", "broker"]
+            [
+                "replica-startup",
+                "listener-admission",
+                "protocol-cleanup",
+                "timer",
+                "broker",
+                "forwarding",
+                "replica",
+            ]
         );
         assert_eq!(
             ShutdownExpired {

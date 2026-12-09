@@ -261,6 +261,7 @@ pub struct AuthorizedHead {
     profile: Profile,
     queue_replace: bool,
     reply_bytes: usize,
+    deadline: Instant,
 }
 impl AuthorizedHead {
     pub fn namespace(&self) -> &NamespaceName {
@@ -277,6 +278,9 @@ impl AuthorizedHead {
     }
     pub fn profile(&self) -> Profile {
         self.profile
+    }
+    pub fn deadline(&self) -> Instant {
+        self.deadline
     }
     pub(super) fn queue_replace(&self) -> bool {
         self.queue_replace
@@ -443,7 +447,11 @@ impl Boundary {
         }
         Ok(())
     }
-    fn authorize(&self, parts: &hyper::http::request::Parts) -> Result<AuthorizedHead, Refusal> {
+    fn authorize(
+        &self,
+        parts: &hyper::http::request::Parts,
+        deadline: Instant,
+    ) -> Result<AuthorizedHead, Refusal> {
         if parts.version != Version::HTTP_11 {
             return Err(Refusal::Invalid);
         }
@@ -566,6 +574,7 @@ impl Boundary {
             profile,
             queue_replace,
             reply_bytes: self.config.limits.reply_bytes,
+            deadline,
         })
     }
 
@@ -578,7 +587,7 @@ impl Boundary {
             return Err(Refusal::Deadline);
         }
         let (parts, mut body) = request.into_parts();
-        let head = self.authorize(&parts)?;
+        let head = self.authorize(&parts, deadline)?;
         let limits = self.config.limits;
         let header_bytes: usize = parts
             .headers
