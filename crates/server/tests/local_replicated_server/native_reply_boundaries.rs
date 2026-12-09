@@ -407,7 +407,8 @@ async fn qualify(case: Case) -> Result {
                     "RUST_LOG",
                     "info,server::shutdown=info,switchyard_publication=debug,switchyard_native_boundary=debug",
                 );
-            })?;
+            })
+            .await?;
             nodes.push(node);
         }
         for node in &mut nodes {
