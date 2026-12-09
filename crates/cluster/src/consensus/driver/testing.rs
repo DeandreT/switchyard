@@ -24,6 +24,54 @@ use crate::{
     transport::{PeerHandler, TransportError},
 };
 
+#[cfg(all(target_os = "linux", debug_assertions))]
+pub const NATIVE_PERSISTENCE_CREATE_QUEUE: &str = "persistence-boundary";
+
+#[cfg(all(target_os = "linux", debug_assertions))]
+pub struct NativeCreateAppend {
+    pub term: u64,
+    pub index: u64,
+    pub digest: String,
+}
+
+/// Identify the actual original in a backend batch, not in an outbound message
+/// or a fixture-provided proposal. Only the one named native queue can match.
+#[cfg(all(target_os = "linux", debug_assertions))]
+pub fn native_create_append(
+    batch: &storage::WriteBatch,
+) -> Result<Option<NativeCreateAppend>, crate::consensus::ConsensusError> {
+    use crate::consensus::{ENTRY, codec::decode_entry, key as record_key};
+    use domain::DurableProposalAuthority;
+
+    let prefix = record_key(ENTRY);
+    for mutation in batch.mutations() {
+        let storage::Mutation::Put { key, value } = mutation else {
+            continue;
+        };
+        if !key.starts_with(&prefix) {
+            continue;
+        }
+        let entry = decode_entry(key, value)?;
+        if entry.data.is_empty() {
+            continue;
+        }
+        let original = DurableProposal::decode(&entry.data)?;
+        let command = original.command();
+        if matches!(original.authority(), DurableProposalAuthority::Unbound)
+            && command.namespace.as_str() == "tenant"
+            && command.entity.as_str() == NATIVE_PERSISTENCE_CREATE_QUEUE
+            && matches!(&command.kind, CommandKind::CreateQueue { .. })
+        {
+            return Ok(Some(NativeCreateAppend {
+                term: entry.term,
+                index: entry.index,
+                digest: format!("{:x}", Sha256::digest(&entry.data)),
+            }));
+        }
+    }
+    Ok(None)
+}
+
 /// A fixed-size observation AFTER the original peer event has stepped the core
 /// and completed Ready persistence. These are the core's actual progress values,
 /// not a reconstructed quorum or a writable progress/test admission interface.

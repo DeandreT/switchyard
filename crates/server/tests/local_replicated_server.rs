@@ -224,6 +224,7 @@ impl Process {
             .env("TOKIO_WORKER_THREADS", "2")
             .env_remove("SWITCHYARD_TEST_HOLD_REPLICA_OPEN")
             .env_remove("SWITCHYARD_TEST_PARTITION_PIPE")
+            .env_remove("SWITCHYARD_TEST_NATIVE_PERSISTENCE_PIPE")
             .stdout(file.try_clone()?)
             .stderr(file);
         if voters.is_none() {
@@ -297,18 +298,36 @@ fn verify_shutdown(status: ExitStatus, log: &str) -> Result<&str> {
     if !status.success() {
         return Err(format!("voter shutdown exited with {status}").into());
     }
+    verify_shutdown_trace(log, false)
+}
+
+fn verify_shutdown_trace(log: &str, owner_failed: bool) -> Result<&str> {
+    // On owner failure, `Running::failed` already reaped the replica task
+    // before the process began draining transports.
+    let (early, late): (&[&str], &[&str]) = if owner_failed {
+        (&[REPLICA_JOINED], &[])
+    } else {
+        (
+            &[],
+            &[REPLICA_JOINED, "shutdown stage finished stage=replica"],
+        )
+    };
     let mut previous = None;
-    for needle in [
+    let transport = [
         "shutdown stage finished stage=listener-admission",
         "shutdown stage finished stage=protocol-cleanup",
         "shutdown stage finished stage=timer",
         "shutdown stage finished stage=broker",
         "local forwarding owner joined",
         "shutdown stage finished stage=forwarding",
-        REPLICA_JOINED,
-        "shutdown stage finished stage=replica",
-        SHUTDOWN_COMPLETE,
-    ] {
+    ];
+    for needle in early
+        .iter()
+        .copied()
+        .chain(transport)
+        .chain(late.iter().copied())
+        .chain([SHUTDOWN_COMPLETE])
+    {
         let mut matching = log.match_indices(needle);
         let (position, _) = matching
             .next()

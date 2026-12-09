@@ -6,6 +6,12 @@
     debug_assertions
 ))]
 mod partition;
+#[cfg(all(
+    feature = "local-partition-test-support",
+    target_os = "linux",
+    debug_assertions
+))]
+mod persistence_fixture;
 
 use std::{
     fs::File,
@@ -149,6 +155,13 @@ impl Configuration {
             target_os = "linux",
             debug_assertions
         ))]
+        let persistence =
+            persistence_fixture::control(&identity, reopen, fixture.is_some()).map_err(invalid)?;
+        #[cfg(all(
+            feature = "local-partition-test-support",
+            target_os = "linux",
+            debug_assertions
+        ))]
         let controlled = fixture.is_some();
         let listener = forwarding.bind(local).await.map_err(runtime_error)?;
         let samples = Arc::new(AtomicU64::new(0));
@@ -189,7 +202,14 @@ impl Configuration {
                     debug_assertions
                 ))]
                 let open = || partition::observe_store_open(controlled, open);
-                open()
+                let store = open()?;
+                #[cfg(all(
+                    feature = "local-partition-test-support",
+                    target_os = "linux",
+                    debug_assertions
+                ))]
+                let store = persistence_fixture::Backend::new(store, persistence);
+                Ok(store)
             },
         )
         .await

@@ -4,6 +4,10 @@ use std::{collections::BTreeMap, io::Read};
 
 use super::*;
 
+#[cfg(all(feature = "local-partition-test-support", debug_assertions))]
+#[path = "persistence_boundary.rs"]
+mod persistence_boundary;
+
 const VOTERS: [u64; 3] = [1, 2, 3];
 const QUEUE: &str = "healthy-create";
 const LOG_BYTES: u64 = 64 * 1024;
