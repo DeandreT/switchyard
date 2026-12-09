@@ -48,7 +48,9 @@ impl VoterProcess {
         endpoints: &[SocketAddr; 12],
         voters: &[Json],
     ) -> Result<Self> {
-        Self::start_with(path, index, endpoints, voters, |_| {})
+        Self::start_with(path, index, endpoints, voters, |command| {
+            command.args(["--sweep-interval-millis", "120000"]);
+        })
     }
 
     fn start_with(
@@ -60,7 +62,6 @@ impl VoterProcess {
     ) -> Result<Self> {
         let mut process = Process::start_with(path, index + 1, endpoints, voters, |command| {
             command
-                .args(["--sweep-interval-millis", "120000"])
                 .env("SWITCHYARD_TEST_PARTITION_PIPE", "1")
                 .stdin(Stdio::piped());
             configure(command);

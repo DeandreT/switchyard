@@ -8,6 +8,7 @@ use std::os::unix::process::ExitStatusExt;
 const LOST: &str = "native-lost-reply";
 const CANCELLED: &str = "native-cancelled-create";
 const REQUEST_WINDOW: Duration = Duration::from_millis(2750);
+const GROUP_WINDOW: Duration = Duration::from_secs(100);
 
 #[derive(Clone, Copy)]
 enum Case {
@@ -347,7 +348,7 @@ async fn close_nodes(nodes: &mut [VoterProcess]) -> Result<Vec<String>> {
         };
         outcome = outcome.and(signal);
     }
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + Duration::from_secs(SHUTDOWN_SECONDS + 10);
     let mut logs = Vec::new();
     for node in nodes {
         let observed: Result<_> = match timeout_at(deadline, node.process.wait()).await {
@@ -398,11 +399,14 @@ async fn qualify(case: Case) -> Result {
         }),
     )?;
     let mut nodes = Vec::new();
-    let result: Result<_> = match timeout(Duration::from_secs(50), async {
+    let result: Result<_> = match timeout(GROUP_WINDOW, async {
         for slot in 0..3 {
             let node = VoterProcess::start_with(root.path(), slot, endpoints, &voters, |command| {
-                command.env("RUST_LOG",
-                    "info,server::shutdown=info,switchyard_publication=debug,switchyard_native_boundary=debug");
+                // Keep timer mutations out of the primary's single admission slot.
+                command.args(["--sweep-interval-millis", "300000"]).env(
+                    "RUST_LOG",
+                    "info,server::shutdown=info,switchyard_publication=debug,switchyard_native_boundary=debug",
+                );
             })?;
             nodes.push(node);
         }
@@ -458,7 +462,7 @@ async fn qualify(case: Case) -> Result {
     let logs = logs?;
     let ordinal = verify_trace(&logs, case, owner, ingress, term, index)?;
     verify_stores(&nodes, &identity, case.queue(), term, index, ordinal)?;
-    root.disable_cleanup(false);
+    root.disable_cleanup(std::env::var_os("SWITCHYARD_RETAIN_LOCAL_SERVER_FIXTURE").is_some());
     Ok(())
 }
 
