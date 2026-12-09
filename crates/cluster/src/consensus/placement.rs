@@ -321,6 +321,7 @@ impl FixedPlacement {
                 deadline,
             )
             .await?;
+        ensure_same_quorum_term(admin.term, parent.observed_term())?;
         let subscription = self
             .capture_authority(
                 router,
@@ -330,6 +331,7 @@ impl FixedPlacement {
                 deadline,
             )
             .await?;
+        ensure_same_quorum_term(parent.observed_term(), subscription.observed_term())?;
         let dead_letter_shadow = child
             .dead_letter_queue()
             .map_err(|error| TransactionPlacementError::Fault(error.into()))?;
@@ -550,5 +552,49 @@ impl PlacementBoundIntent {
             .transaction_placement()
             .check_same(&self.placement)?;
         Ok(())
+    }
+}
+
+fn ensure_same_quorum_term(
+    observed_term: u64,
+    current_term: u64,
+) -> Result<(), PlacementResolutionError> {
+    if observed_term == 0 || current_term != observed_term {
+        return Err(PlacementResolutionError::StaleQuorumTerm {
+            observed_term,
+            current_term,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_term_quorum_observations_fail_fast() {
+        assert!(ensure_same_quorum_term(3, 3).is_ok());
+        assert!(matches!(
+            ensure_same_quorum_term(3, 4),
+            Err(PlacementResolutionError::StaleQuorumTerm {
+                observed_term: 3,
+                current_term: 4,
+            })
+        ));
+        assert!(matches!(
+            ensure_same_quorum_term(4, 3),
+            Err(PlacementResolutionError::StaleQuorumTerm {
+                observed_term: 4,
+                current_term: 3,
+            })
+        ));
+        assert!(matches!(
+            ensure_same_quorum_term(0, 0),
+            Err(PlacementResolutionError::StaleQuorumTerm {
+                observed_term: 0,
+                current_term: 0,
+            })
+        ));
     }
 }
