@@ -9,7 +9,19 @@ messaging model and official clients, without an Azure subscription.
 
 ## Run locally
 
-With the pinned Rust toolchain:
+To try Switchyard on Linux x86-64 (GNU/glibc) without installing Rust, download
+the unsigned development archive for `x86_64-unknown-linux-gnu` and its matching
+`SHA256SUMS` from [GitHub Releases](https://github.com/DeandreT/switchyard/releases).
+The archive contains `switchyard` and `switchyardctl`. From the directory with
+both downloads, verify the archive before extracting:
+
+```sh
+sha256sum -c SHA256SUMS
+```
+
+Then follow the bundled quick start or the release notes.
+
+To run from source with the pinned Rust toolchain:
 
 ```sh
 cargo run --locked -p server -j2 -- --mode development --storage memory --voters 1
