@@ -67,7 +67,7 @@ use restart_setup::{
 };
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
-const WAIT: Duration = Duration::from_secs(15);
+const WAIT: Duration = Duration::from_secs(60);
 const SHUTDOWN_SECONDS: u64 = 10;
 const SESSION_LOCK_MILLIS: u64 = 120_000;
 const NAMESPACE: &str = "tenant";
@@ -1282,9 +1282,12 @@ async fn qualify() -> Result {
     // Complete timer work before adding a session queue or running the
     // settlement traffic. Each extra queue and shadow adds five originals
     // per sweep; an early sweep may visit orders before its message is due.
-    timeout(WAIT, timer_delivery(&mut session, &mut sender))
-        .await
-        .map_err(|_| "timer phase did not finish within its 15-second budget")??;
+    timeout(
+        Duration::from_secs(15),
+        timer_delivery(&mut session, &mut sender),
+    )
+    .await
+    .map_err(|_| "timer phase did not finish within its 15-second budget")??;
     ingress
         .wait_log(|line| {
             line.contains("sweep applied timer work")

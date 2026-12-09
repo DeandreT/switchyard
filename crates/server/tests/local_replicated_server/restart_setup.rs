@@ -229,12 +229,13 @@ pub(super) async fn held_replica_open() -> Result {
     let lease = EndpointLease::reserve()?;
     let (mut process, hold, signal_at) =
         signal_while_replica_open_is_held(root.path(), &lease).await?;
-    let (status, log) = timeout_at(signal_at + WAIT, process.wait()).await??;
+    let shutdown_wait = Duration::from_secs(15);
+    let (status, log) = timeout_at(signal_at + shutdown_wait, process.wait()).await??;
     drop(hold);
     let elapsed = signal_at.elapsed();
     println!("held startup original: {status} after {elapsed:?}\n{log}");
     assert!(
-        (Duration::from_secs(super::SHUTDOWN_SECONDS)..=WAIT).contains(&elapsed),
+        (Duration::from_secs(super::SHUTDOWN_SECONDS)..=shutdown_wait).contains(&elapsed),
         "held original exit observed outside the shutdown window: {elapsed:?}\n{log}"
     );
     assert_eq!(
