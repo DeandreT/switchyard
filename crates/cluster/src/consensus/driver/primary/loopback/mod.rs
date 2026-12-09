@@ -529,6 +529,15 @@ impl ForwardRouter {
                 Work::Mutate(_) => PrimaryError::Unknown,
             })
         };
+        #[cfg(all(
+            feature = "consensus-driver-testkit",
+            target_os = "linux",
+            debug_assertions
+        ))]
+        let fixture = self
+            .partition
+            .as_ref()
+            .and_then(|_| native_fixture_create(work));
         let response: wire::Response = timeout_at(deadline, async {
             #[cfg(feature = "consensus-driver-testkit")]
             if matches!(work, Work::Mutate(_)) {
@@ -540,9 +549,7 @@ impl ForwardRouter {
                 target_os = "linux",
                 debug_assertions
             ))]
-            if self.partition.is_some()
-                && let Some(fixture) = native_fixture_create(work)
-            {
+            if let Some(fixture) = fixture {
                 debug!(target: "switchyard_native_boundary", event = "forwarded_request",
                     fixture, ingress = self.replica.0.local(), owner = target);
             }
@@ -558,7 +565,23 @@ impl ForwardRouter {
                 "request frame written",
                 bytes.len(),
             );
-            wire::receive(&mut stream, wire::REPLY_BYTES).await
+            let reply = wire::receive(&mut stream, wire::REPLY_BYTES).await;
+            #[cfg(all(
+                feature = "consensus-driver-testkit",
+                target_os = "linux",
+                debug_assertions
+            ))]
+            if fixture == Some("native-lost-reply")
+                && let Err(error) = &reply
+                && matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                )
+            {
+                debug!(target: "switchyard_native_boundary", event = "forwarded_reply_closed",
+                    ingress = self.replica.0.local(), owner = target, kind = ?error.kind());
+            }
+            reply
         })
         .await
         .map_err(|_error| {

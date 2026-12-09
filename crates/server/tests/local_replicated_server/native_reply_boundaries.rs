@@ -209,10 +209,14 @@ fn verify_trace(
     match case {
         Case::Loss => {
             assert_eq!(count("forwarded_request"), 1);
-            unique(&logs[ingress], "forwarded_request", |line| {
+            let exchange = |line: &str| {
                 log_field(line, "ingress") == Some(ingress_id)
                     && log_field(line, "owner") == Some(owner_id)
-            })?;
+            };
+            let handoff = unique(&logs[ingress], "forwarded_request", exchange)?;
+            assert_eq!(count("forwarded_reply_closed"), 1);
+            let closed = unique(&logs[ingress], "forwarded_reply_closed", exchange)?;
+            assert!(handoff < closed);
             assert_eq!(count("reply_dropped"), 1);
             let drop = unique(leader, "reply_dropped", |line| {
                 exact(line)
@@ -232,11 +236,22 @@ fn verify_trace(
             assert!(commit < dropped && dropped < applied && published < completed);
             assert_eq!(count("reply_dropped"), 0);
             assert_eq!(count("forwarded_request"), 0);
+            assert_eq!(count("forwarded_reply_closed"), 0);
         }
     }
     for (slot, log) in logs.iter().enumerate() {
         for (line, receipt) in log.lines().enumerate() {
-            if exact(receipt) || receipt.contains("switchyard_native_boundary:") {
+            if exact(receipt)
+                || [
+                    "native_create",
+                    "forwarded_request",
+                    "forwarded_reply_closed",
+                    "waiter_dropped",
+                    "retained_create_completed",
+                ]
+                .iter()
+                .any(|name| event(receipt, name))
+            {
                 println!(
                     "native_boundary_trace voter={} line={} {receipt}",
                     slot + 1,

@@ -70,8 +70,16 @@ jobs:
           cargo test --locked -p server --test local_replicated_server --features local-partition-test-support --no-run --message-format=json > "$RUNNER_TEMP/native-partition-artifact.json"
           jq -c 'select(.reason == "compiler-artifact" and .executable and (.target.name == "local_replicated_server" or (.target.name == "switchyard" and .profile.test == false)))' "$RUNNER_TEMP/native-partition-artifact.json"
           python3 tools/bounded_test.py --timeout 100 --stacks --cargo-artifacts "$RUNNER_TEMP/native-partition-artifact.json" --test-target local_replicated_server -- partition::native_three_process_quorum_partition_heals_losing_tail_and_fences_old_read_replies --exact --nocapture
-          python3 tools/bounded_test.py --timeout 100 --stacks --cargo-artifacts "$RUNNER_TEMP/native-partition-artifact.json" --test-target local_replicated_server -- partition::native_reply_boundaries::postcommit_forwarded_create_reply_loss_is_native_unknown --exact --nocapture
-          python3 tools/bounded_test.py --timeout 100 --stacks --cargo-artifacts "$RUNNER_TEMP/native-partition-artifact.json" --test-target local_replicated_server -- partition::native_reply_boundaries::cancelled_native_create_applies_once_after_waiter_drops --exact --nocapture
+          run_boundary() {
+            local selector="partition::native_reply_boundaries::$1"
+            local log="$RUNNER_TEMP/$1.log"
+            python3 tools/bounded_test.py --timeout 100 --stacks --cargo-artifacts "$RUNNER_TEMP/native-partition-artifact.json" --test-target local_replicated_server -- "$selector" --exact --nocapture 2>&1 | tee "$log"
+            grep -Fx "test $selector ... ok" "$log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
+          }
+          set -o pipefail
+          run_boundary postcommit_forwarded_create_reply_loss_is_native_unknown
+          run_boundary cancelled_native_create_applies_once_after_waiter_drops
       - name: Retain failed native Create boundary logs
         if: failure()
         uses: actions/upload-artifact@v4
