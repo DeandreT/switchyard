@@ -755,6 +755,7 @@ async fn native_create_publishes_after_observed_durable_majority_and_apply() -> 
                 &voters,
                 |command| {
                     command
+                        .args(["--sweep-interval-millis", "300000"])
                         .env("RUST_LOG", VOTER_LOG_FILTER)
                         .env_remove("SWITCHYARD_TRACE_RECEIVE_LINK")
                         .env_remove("SWITCHYARD_TRACE_RECEIVE_ENTITY")
