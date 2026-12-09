@@ -227,7 +227,13 @@ fn inspect_unapplied(
 }
 
 async fn reopen(root: &Path, voter: usize, endpoints: &[SocketAddr; 12]) -> Result<Process> {
-    let mut process = Process::reopen(root, voter, endpoints, 1)?;
+    let mut process = Process::spawn(root, voter, voter, endpoints, None, 1, |command| {
+        restart_command(command);
+        command.env(
+            "RUST_LOG",
+            "info,switchyard_local_restart=debug,switchyard::local_replication=debug,switchyard_publication=debug",
+        );
+    })?;
     process
         .wait_log(|line| line.contains("accepting AMQP connections"))
         .await?;
@@ -298,28 +304,37 @@ async fn wait_rejoined_prefix(voters: [&Process; 3], minimum: u64) -> Result<u64
                     .lines()
                     .rev()
                     .find(|line| line.contains("local replica changed leadership"));
+                let commit = log
+                    .lines()
+                    .rev()
+                    .find(|line| line.contains("event=\"durable_commit\""));
                 let applied = log
                     .lines()
                     .rev()
                     .find(|line| line.contains("local replicated apply advanced"))
                     .and_then(|line| log_field(line, "applied"));
-                Ok(leadership.zip(applied).and_then(|(line, applied)| {
-                    Some((
-                        log_field(line, "term")?,
-                        log_field(line, "leader")?,
-                        applied,
-                    ))
-                }))
+                Ok((|| {
+                    let (leadership, commit, applied) = (leadership?, commit?, applied?);
+                    let term = log_field(commit, "term")?;
+                    let leader = log_field(commit, "leader")?;
+                    let index = log_field(commit, "index")?;
+                    // The apply log can lag an election. Compare the durable
+                    // commit in the observed epoch, then check its projection.
+                    (log_field(leadership, "term") == Some(term)
+                        && log_field(leadership, "leader") == Some(leader)
+                        && applied >= index)
+                        .then_some((term, leader, index))
+                })())
             });
             let (a, b, c) = (a?, b?, c?);
-            if let Some((term, leader, applied)) = a
+            if let Some((term, leader, index)) = a
                 && term > 0
                 && leader > 0
-                && applied >= minimum
+                && index >= minimum
                 && a == b
                 && a == c
             {
-                return Ok(applied);
+                return Ok(index);
             }
             sleep(Duration::from_millis(50)).await;
         }
