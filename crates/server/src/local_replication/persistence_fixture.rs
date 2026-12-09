@@ -46,7 +46,7 @@ fn wait_for_failure(pipe: &mut File) -> &'static str {
     let mut byte = [0];
     while Instant::now() < deadline {
         match pipe.read(&mut byte) {
-            Ok(1) if byte == [b'f'] => return "injected after SyncAll",
+            Ok(1) if byte == *b"f" => return "injected after SyncAll",
             Ok(_) => return "fixture pipe closed or invalid",
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(5));
