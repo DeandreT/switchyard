@@ -63,20 +63,7 @@ impl Pipe {
         if std::env::var_os("SWITCHYARD_TEST_PARTITION_PIPE").as_deref() != Some("1".as_ref()) {
             return Ok(None);
         }
-        if identity.cluster() != "server-fixture"
-            || identity.group() != "orders"
-            || identity.namespace().as_str() != "tenant"
-            || identity.voters().each_ref().map(|voter| voter.id) != [1, 2, 3]
-            || !std::fs::read_link("/proc/self/fd/0")?
-                .as_os_str()
-                .as_encoded_bytes()
-                .starts_with(b"pipe:[")
-        {
-            return Err(io::Error::other(
-                "partition controls require the isolated fixture pipe",
-            ));
-        }
-        let input = Receiver::from_owned_fd(std::io::stdin().as_fd().try_clone_to_owned()?)?;
+        let input = fixture_input(identity)?;
         eprintln!("partition fixture pipe attached");
         Ok(Some(Self { local, input }))
     }
@@ -163,4 +150,21 @@ impl Pipe {
             "partition control command bound exhausted",
         ))
     }
+}
+
+pub(super) fn fixture_input(identity: &ConsensusIdentity) -> io::Result<Receiver> {
+    if identity.cluster() != "server-fixture"
+        || identity.group() != "orders"
+        || identity.namespace().as_str() != "tenant"
+        || identity.voters().each_ref().map(|voter| voter.id) != [1, 2, 3]
+        || !std::fs::read_link("/proc/self/fd/0")?
+            .as_os_str()
+            .as_encoded_bytes()
+            .starts_with(b"pipe:[")
+    {
+        return Err(io::Error::other(
+            "fixture controls require an isolated fixture pipe",
+        ));
+    }
+    Receiver::from_owned_fd(std::io::stdin().as_fd().try_clone_to_owned()?)
 }

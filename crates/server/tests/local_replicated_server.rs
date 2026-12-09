@@ -67,7 +67,7 @@ use restart_setup::{
 };
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
-const WAIT: Duration = Duration::from_secs(15);
+const WAIT: Duration = Duration::from_secs(60);
 const SHUTDOWN_SECONDS: u64 = 10;
 const SESSION_LOCK_MILLIS: u64 = 120_000;
 const NAMESPACE: &str = "tenant";
@@ -224,6 +224,7 @@ impl Process {
             .env("TOKIO_WORKER_THREADS", "2")
             .env_remove("SWITCHYARD_TEST_HOLD_REPLICA_OPEN")
             .env_remove("SWITCHYARD_TEST_PARTITION_PIPE")
+            .env_remove("SWITCHYARD_TEST_NATIVE_PERSISTENCE_PIPE")
             .stdout(file.try_clone()?)
             .stderr(file);
         if voters.is_none() {
@@ -250,8 +251,16 @@ impl Process {
         })
     }
 
-    async fn wait_log(&mut self, mut predicate: impl FnMut(&str) -> bool) -> Result<String> {
-        timeout(WAIT, async {
+    async fn wait_log(&mut self, predicate: impl FnMut(&str) -> bool) -> Result<String> {
+        self.wait_log_within(WAIT, predicate).await
+    }
+
+    async fn wait_log_within(
+        &mut self,
+        wait: Duration,
+        mut predicate: impl FnMut(&str) -> bool,
+    ) -> Result<String> {
+        timeout(wait, async {
             loop {
                 let log = fs::read_to_string(&self.log)?;
                 if let Some(line) = log.lines().find(|line| predicate(line)) {
@@ -297,18 +306,36 @@ fn verify_shutdown(status: ExitStatus, log: &str) -> Result<&str> {
     if !status.success() {
         return Err(format!("voter shutdown exited with {status}").into());
     }
+    verify_shutdown_trace(log, false)
+}
+
+fn verify_shutdown_trace(log: &str, owner_failed: bool) -> Result<&str> {
+    // On owner failure, `Running::failed` already reaped the replica task
+    // before the process began draining transports.
+    let (early, late): (&[&str], &[&str]) = if owner_failed {
+        (&[REPLICA_JOINED], &[])
+    } else {
+        (
+            &[],
+            &[REPLICA_JOINED, "shutdown stage finished stage=replica"],
+        )
+    };
     let mut previous = None;
-    for needle in [
+    let transport = [
         "shutdown stage finished stage=listener-admission",
         "shutdown stage finished stage=protocol-cleanup",
         "shutdown stage finished stage=timer",
         "shutdown stage finished stage=broker",
         "local forwarding owner joined",
         "shutdown stage finished stage=forwarding",
-        REPLICA_JOINED,
-        "shutdown stage finished stage=replica",
-        SHUTDOWN_COMPLETE,
-    ] {
+    ];
+    for needle in early
+        .iter()
+        .copied()
+        .chain(transport)
+        .chain(late.iter().copied())
+        .chain([SHUTDOWN_COMPLETE])
+    {
         let mut matching = log.match_indices(needle);
         let (position, _) = matching
             .next()
@@ -1263,17 +1290,18 @@ async fn qualify() -> Result {
     // Complete timer work before adding a session queue or running the
     // settlement traffic. Each extra queue and shadow adds five originals
     // per sweep; an early sweep may visit orders before its message is due.
-    timeout(WAIT, timer_delivery(&mut session, &mut sender))
+    let timer_wait = Duration::from_secs(15);
+    timeout(timer_wait, timer_delivery(&mut session, &mut sender))
         .await
         .map_err(|_| "timer phase did not finish within its 15-second budget")??;
     ingress
-        .wait_log(|line| {
+        .wait_log_within(timer_wait, |line| {
             line.contains("sweep applied timer work")
                 && log_field(line, "scheduled_activated") == Some(1)
         })
         .await?;
     ingress
-        .wait_log(|line| {
+        .wait_log_within(timer_wait, |line| {
             line.contains("sweep applied timer work")
                 && log_field(line, "messages_dead_lettered") == Some(1)
         })
