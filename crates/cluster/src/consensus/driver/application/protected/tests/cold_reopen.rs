@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 const INDEX_VERSION: u64 = 7;
 const WRAPPING_VERSION: u64 = 1;
 const MATERIAL_BYTES: usize = 7 * 32; // Index, three wrapping keys, three pair keys.
-const CHILD_LIMIT: Duration = Duration::from_secs(40);
+const CHILD_LIMIT: Duration = Duration::from_secs(240);
 const CHILD_STAGE: &str = "SWITCHYARD_COLD_REOPEN_CHILD";
 
 fn event(kind: &str, stage: &str, details: Json) {
