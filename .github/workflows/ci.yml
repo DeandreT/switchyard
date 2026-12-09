@@ -51,25 +51,44 @@ jobs:
           cargo test -p server --test amqp_durable_content_end_to_end --locked --no-run --message-format=json > "$RUNNER_TEMP/durable-content-artifact.json"
           python3 tools/bounded_test.py --timeout 180 --stacks --cargo-artifacts "$RUNNER_TEMP/durable-content-artifact.json" --test-target amqp_durable_content_end_to_end -- --nocapture
           cargo test --workspace --locked -- --skip malformed_and_oversized_content_refuses_and_leaves_the_store_unchanged
-      - name: Retain failed session fixture
+      - name: Retain failed replicated server fixtures
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: follower-session-failure
+          name: replicated-server-failure
           path: |
             /tmp/switchyard-local-session-*/voter-*.log
             /tmp/switchyard-local-session-*/store-*/
+            /tmp/switchyard-local-server-*/voter-*.log
+            /tmp/switchyard-local-server-*/store-*/
+            /tmp/switchyard-replicated-reopen-*/voter-*.log
+            /tmp/switchyard-replicated-reopen-*/store-*/
+            /tmp/switchyard-replicated-reopen-refusal-*/voter-*.log
+            /tmp/switchyard-replicated-reopen-refusal-*/store-*/
+            /tmp/switchyard-released-replica-open-*/voter-*.log
+            /tmp/switchyard-released-replica-open-*/store-*/
+            /tmp/switchyard-held-replica-open-*/voter-*.log
+            /tmp/switchyard-held-replica-open-*/store-*/
+            /tmp/switchyard-native-publication-*/voter-*.log
+            /tmp/switchyard-native-publication-*/store-*/
           include-hidden-files: true
           if-no-files-found: ignore
       - name: Fixed-group forwarded reply loss
         run: cargo test --locked -p cluster --test consensus_forwarding_process --features consensus-driver-testkit
       - name: Native three-process partition and healing
         run: |
+          set -o pipefail
           git show -s --format='native fixture checkout=%H tree=%T parents=%P' HEAD
           cargo clippy --locked -p server --bin switchyard --test local_replicated_server --features local-partition-test-support -- -D warnings
           cargo test --locked -p server --test local_replicated_server --features local-partition-test-support --no-run --message-format=json > "$RUNNER_TEMP/native-partition-artifact.json"
           jq -c 'select(.reason == "compiler-artifact" and .executable and (.target.name == "local_replicated_server" or (.target.name == "switchyard" and .profile.test == false)))' "$RUNNER_TEMP/native-partition-artifact.json"
           python3 tools/bounded_test.py --timeout 100 --stacks --cargo-artifacts "$RUNNER_TEMP/native-partition-artifact.json" --test-target local_replicated_server -- partition::native_three_process_quorum_partition_heals_losing_tail_and_fences_old_read_replies --exact --nocapture
+          replay_selector=partition::old_term_create_replay::delayed_old_term_reply_cannot_satisfy_inflight_native_create
+          replay_log="$RUNNER_TEMP/old-term-create-replay.log"
+          python3 tools/bounded_test.py --timeout 150 --stacks --cargo-artifacts "$RUNNER_TEMP/native-partition-artifact.json" --test-target local_replicated_server -- "$replay_selector" --exact --nocapture 2>&1 | tee "$replay_log"
+          test "$(grep -Fxc "test $replay_selector ... ok" "$replay_log")" = 1
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$replay_log"
+          test "$(grep -c '^old_term_create_replay_agreement ' "$replay_log")" = 1
           run_boundary() {
             local selector="partition::native_reply_boundaries::$1"
             local log="$RUNNER_TEMP/$1.log"
@@ -77,7 +96,6 @@ jobs:
             test "$(grep -Fxc "test $selector ... ok" "$log")" = 1
             grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
           }
-          set -o pipefail
           run_boundary postcommit_forwarded_create_reply_loss_is_native_unknown
           run_boundary cancelled_native_create_applies_once_after_waiter_drops
           selector=partition::native_crash_recovery::committed_native_create_recovers_on_startup_and_rejoins
@@ -86,12 +104,17 @@ jobs:
           test "$(grep -Fxc "test $selector ... ok" "$log")" = 1
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
           test "$(grep -c '^native_crash_agreement ' "$log")" = 1
-      - name: Retain failed native Create boundary logs
+      - name: Retain failed native partition and boundary fixtures
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: native-create-boundary-failure
           path: |
+            /tmp/switchyard-native-partition-*/voter-*.log
+            /tmp/switchyard-native-partition-*/store-*/
+            /tmp/switchyard-old-term-create-replay-*/voter-*.log
+            /tmp/switchyard-old-term-create-replay-*/store-*/
+            /tmp/switchyard-old-term-create-replay-*/store-inspection-*/
             /tmp/switchyard-native-reply-boundary-*/voter-*.log
             /tmp/switchyard-native-reply-boundary-*/store-*/
             /tmp/switchyard-native-crash-recovery-*/voter-*.log
@@ -107,12 +130,15 @@ jobs:
           test "$(grep -Fxc "$selector: test" "$RUNNER_TEMP/native-persistence-selector.txt")" = 1
           python3 tools/bounded_test.py --timeout 150 --stacks --cargo-artifacts "$RUNNER_TEMP/native-partition-artifact.json" --test-target local_replicated_server -- "$selector" --exact --nocapture | tee "$RUNNER_TEMP/native-persistence-run.txt"
           test "$(grep -c '^native persistence verified ' "$RUNNER_TEMP/native-persistence-run.txt")" = 1
-      - name: Retain failed native persistence logs
+      - name: Retain failed native persistence fixtures
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: native-persistence-failure
-          path: /tmp/switchyard-native-persistence-*/voter-*.log
+          path: |
+            /tmp/switchyard-native-persistence-*/voter-*.log
+            /tmp/switchyard-native-persistence-*/store-*/
+          include-hidden-files: true
           if-no-files-found: ignore
       - name: Protected retained Raft feature
         run: |
