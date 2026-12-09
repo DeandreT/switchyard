@@ -1,3 +1,5 @@
+use std::num::NonZeroU64;
+
 use ring::hmac;
 use storage::{Key, Value, encryption::Error};
 
@@ -7,20 +9,27 @@ pub(super) const CHECK: &[u8] = b"\xf3switchyard/index-epoch\0";
 const TOKEN_BYTES: usize = 32;
 const MAX_ID_BYTES: usize = crate::MAX_MESSAGE_ID_CHARACTERS * 4;
 
-/// Ephemeral fixture index authority. Its version and secret stay fixed for
+/// Non-serving fixture index authority. Its version and secret stay fixed for
 /// every replica/reopen of one protected index epoch.
 pub struct IndexSecret {
-    version: u64,
+    version: NonZeroU64,
     key: hmac::Key,
 }
 
 impl IndexSecret {
     pub fn generate(version: u64) -> Result<Self, Error> {
-        if version == 0 {
-            return Err(Error::Address);
-        }
+        let version = NonZeroU64::new(version).ok_or(Error::Address)?;
         let key = hmac::Key::generate(hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
             .map_err(|_| Error::Entropy)?;
+        Ok(Self { version, key })
+    }
+
+    /// Accept an independently held 256-bit key for this non-serving fixture.
+    /// The caller owns the source bytes and must supply the same key and version
+    /// at create and reopen. Neither the store nor this type can export them.
+    pub fn from_key_material(version: u64, material: &[u8; 32]) -> Result<Self, Error> {
+        let version = NonZeroU64::new(version).ok_or(Error::Address)?;
+        let key = hmac::Key::new(hmac::HMAC_SHA256, material);
         Ok(Self { version, key })
     }
 
@@ -33,7 +42,7 @@ impl IndexSecret {
     ) -> hmac::Tag {
         let mut input = hmac::Context::with_key(&self.key);
         input.update(b"switchyard/fixture/index/v1\0");
-        input.update(&self.version.to_be_bytes());
+        input.update(&self.version.get().to_be_bytes());
         input.update(&[purpose]);
         for field in [
             namespace.as_str().as_bytes(),
@@ -47,7 +56,7 @@ impl IndexSecret {
     }
 
     pub(super) fn confirmation(&self, namespace: &NamespaceName, entity: &EntityPath) -> Value {
-        let mut value = self.version.to_be_bytes().to_vec();
+        let mut value = self.version.get().to_be_bytes().to_vec();
         value.extend_from_slice(self.mac(0, namespace, entity, b"").as_ref());
         value
     }
@@ -190,10 +199,11 @@ mod tests {
     fn golden_token_and_order_fields() {
         let namespace = NamespaceName::new("fixture").unwrap();
         let entity = EntityPath::new("orders").unwrap();
-        let secret = IndexSecret {
-            version: 1,
-            key: hmac::Key::new(hmac::HMAC_SHA256, &[3; 32]),
-        };
+        assert!(matches!(
+            IndexSecret::from_key_material(0, &[3; 32]),
+            Err(Error::Address)
+        ));
+        let secret = IndexSecret::from_key_material(1, &[3; 32]).unwrap();
         let scope = IndexScope {
             namespace: &namespace,
             entity: &entity,

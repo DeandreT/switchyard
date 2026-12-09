@@ -22,6 +22,8 @@ use tokio::{
     time::timeout,
 };
 
+#[cfg(unix)]
+mod cold_reopen;
 mod provider;
 mod scheduling;
 mod session;

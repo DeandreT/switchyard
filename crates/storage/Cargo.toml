@@ -9,6 +9,8 @@ repository.workspace = true
 [features]
 # Isolated, non-serving qualification only.
 namespace-envelope-fixture = ["dep:ring", "dep:zeroize"]
+# Dev-only material for tests that exec a new fixture process.
+namespace-envelope-fixture-test-support = ["namespace-envelope-fixture"]
 
 [dependencies]
 fjall.workspace = true
