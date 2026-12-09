@@ -5,9 +5,14 @@
 mod codec;
 pub mod driver;
 mod identity;
+mod placement;
 mod store;
 
 pub use identity::{ConsensusIdentity, Voter};
+pub use placement::{
+    FixedPlacement, PlacementBoundIntent, PlacementResolutionError, QuorumBoundAuthority,
+    QuorumInheritedSubscription,
+};
 pub use raft;
 pub use store::{ConsensusStore, EntryKind, RetainedLogLimits, entry_kind};
 

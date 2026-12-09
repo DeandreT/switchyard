@@ -59,10 +59,14 @@ pub use identifier::{
 pub use indexed::{IndexedApplyError, IndexedApplyOutcome, IndexedWriter};
 pub use machine::{
     AdminCatalogCursor, AdminCatalogEntry, AdminCatalogError, AdminCatalogKind, AdminCatalogPage,
-    AdminQueue, AdminSubscription, AdminTopic, MAX_ADMIN_CATALOG_PAGE, MAX_ADMIN_CATALOG_SCAN,
+    AdminQueue, AdminSubscription, AdminTopic, InheritedShadowPlacement,
+    InheritedSubscriptionTarget, MAX_ADMIN_CATALOG_PAGE, MAX_ADMIN_CATALOG_SCAN,
     MAX_DEFERRED_RECEIVE_BATCH, MAX_PEEK_BATCH, MAX_PEEK_SCAN, MAX_RETIREMENT_KEYS,
-    MAX_TRANSACTION_OPERATIONS, MAX_TRANSACTION_SEND_BYTES, QueueTransaction, RetirementCursor,
-    StateMachine, TIMER_SCAN_LIMIT, TransactionError, TransactionOperation,
+    MAX_TRANSACTION_OPERATIONS, MAX_TRANSACTION_SEND_BYTES, PlacementBoundAuthority,
+    QueueTransaction, ResolvedQueueTarget, ResolvedSubscriptionTarget, ResolvedTopicTarget,
+    ResolvedTransactionTarget, RetirementCursor, StateMachine, TIMER_SCAN_LIMIT, TransactionError,
+    TransactionOperation, TransactionPlacement, TransactionPlacementError, TransactionTargetRole,
+    parse_canonical_subscription_path,
 };
 pub use message::{
     DeadLetterInfo, DeadLetterReason, Delivery, DeliveryGuarantee, DeliveryLock, DeliveryOrigin,

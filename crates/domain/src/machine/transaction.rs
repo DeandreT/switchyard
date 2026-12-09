@@ -1,7 +1,15 @@
 //! Standalone planning on one retained ordinary queue. Transaction intent
 //! has no CommandKind, durable proposal, or indexed replay representation.
 
+mod placement;
 mod staged;
+
+pub use placement::{
+    InheritedShadowPlacement, InheritedSubscriptionTarget, PlacementBoundAuthority,
+    ResolvedQueueTarget, ResolvedSubscriptionTarget, ResolvedTopicTarget,
+    ResolvedTransactionTarget, TransactionPlacement, TransactionPlacementError,
+    TransactionTargetRole, parse_canonical_subscription_path,
+};
 
 use message_content::{AnnotationKey, Field, decode_content};
 use storage::StateStore;
