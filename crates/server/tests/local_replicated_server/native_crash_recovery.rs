@@ -39,6 +39,10 @@ async fn orderly_stop(phase: &str, voters: &mut [(usize, &mut Process)]) -> Resu
     for (voter, process) in voters {
         let observed: Result = async {
             let (status, log) = timeout_at(deadline, process.wait()).await??;
+            // A ready child wait can win even when the harness is polled late.
+            if Instant::now() > deadline {
+                return Err(format!("voter {voter} reap exceeded the {phase} deadline").into());
+            }
             verify_shutdown(status, &log)?;
             println!(
                 "native_crash_clean_exit phase={phase} voter={voter} pid={} raw_status={} reaped=true",
