@@ -19,8 +19,8 @@ pub(super) fn replica_fixture(prefix: &str) -> std::io::Result<tempfile::TempDir
 }
 
 pub(super) fn restart_command(command: &mut Command) {
-    // No sweep is due during the 75-second restart fixture, in any generation.
-    command.args(["--sweep-interval-millis", "120000"]).env(
+    // Keep timer originals out of the retained-store restart fixtures.
+    command.args(["--sweep-interval-millis", "300000"]).env(
         "RUST_LOG",
         "info,switchyard_local_restart=debug,switchyard::local_replication=debug",
     );
