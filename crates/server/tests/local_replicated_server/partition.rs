@@ -13,6 +13,9 @@ use storage::ConsensusMemoryStore;
 
 use super::*;
 
+#[path = "native_reply_boundaries.rs"]
+mod native_reply_boundaries;
+
 const GROUP_TIME: Duration = Duration::from_secs(75);
 const CHILD_LOG_TAIL: u64 = 8192;
 
@@ -45,11 +48,22 @@ impl VoterProcess {
         endpoints: &[SocketAddr; 12],
         voters: &[Json],
     ) -> Result<Self> {
+        Self::start_with(path, index, endpoints, voters, |_| {})
+    }
+
+    fn start_with(
+        path: &Path,
+        index: usize,
+        endpoints: &[SocketAddr; 12],
+        voters: &[Json],
+        configure: impl FnOnce(&mut Command),
+    ) -> Result<Self> {
         let mut process = Process::start_with(path, index + 1, endpoints, voters, |command| {
             command
                 .args(["--sweep-interval-millis", "120000"])
                 .env("SWITCHYARD_TEST_PARTITION_PIPE", "1")
                 .stdin(Stdio::piped());
+            configure(command);
         })?;
         let input = process
             .child

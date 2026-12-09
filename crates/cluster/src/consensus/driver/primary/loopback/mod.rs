@@ -31,6 +31,29 @@ const READY: u8 = 1;
 const REFUSE: u8 = 2;
 const HELLO_BYTES: usize = 8 + 32 + 2 * 8;
 
+#[cfg(all(
+    feature = "consensus-driver-testkit",
+    target_os = "linux",
+    debug_assertions
+))]
+fn native_fixture_create(work: &Work) -> Option<&'static str> {
+    let Work::Mutate(bytes) = work else {
+        return None;
+    };
+    let proposal = domain::DurableProposal::decode(bytes).ok()?;
+    let command = proposal.command();
+    if command.namespace.as_str() != "tenant"
+        || !matches!(command.kind, CommandKind::CreateQueue { .. })
+    {
+        return None;
+    }
+    match command.entity.as_str() {
+        "native-lost-reply" => Some("native-lost-reply"),
+        "native-cancelled-create" => Some("native-cancelled-create"),
+        _ => None,
+    }
+}
+
 #[cfg(feature = "consensus-driver-testkit")]
 pub(super) fn trace(voter: u64, event: &str, detail: impl std::fmt::Display) {
     if std::env::var_os("SWITCHYARD_TRACE_FORWARDING").is_some() {
@@ -512,6 +535,17 @@ impl ForwardRouter {
                 self.mutation_forwards
                     .fetch_add(1, std::sync::atomic::Ordering::Release);
             }
+            #[cfg(all(
+                feature = "consensus-driver-testkit",
+                target_os = "linux",
+                debug_assertions
+            ))]
+            if self.partition.is_some()
+                && let Some(fixture) = native_fixture_create(work)
+            {
+                debug!(target: "switchyard_native_boundary", event = "forwarded_request",
+                    fixture, ingress = self.replica.0.local(), owner = target);
+            }
             stream.write_u64(remaining).await?;
             wire::send(&mut stream, bytes).await?;
             if !receipt.is_disabled() {
@@ -593,6 +627,12 @@ async fn incoming(
 ) -> io::Result<()> {
     let arrival = Instant::now();
     let read_deadline = arrival + MAX_BUDGET;
+    #[cfg(all(
+        feature = "consensus-driver-testkit",
+        target_os = "linux",
+        debug_assertions
+    ))]
+    let mut fixture_peer = None;
     let Some((request, deadline)) = bounded(read_deadline, async {
         let mut hello = [0; HELLO_BYTES];
         stream.read_exact(&mut hello).await?;
@@ -601,13 +641,16 @@ async fn incoming(
             return Ok(None);
         }
         #[cfg(feature = "consensus-driver-testkit")]
-        if partition.as_ref().is_some_and(|links| {
-            links.blocked(u64::from_be_bytes(
-                hello[40..48].try_into().expect("hello source"),
-            ))
-        }) {
-            stream.write_u8(REFUSE).await?;
-            return Ok(None);
+        if let Some(links) = &partition {
+            let peer = u64::from_be_bytes(hello[40..48].try_into().expect("hello source"));
+            if links.blocked(peer) {
+                stream.write_u8(REFUSE).await?;
+                return Ok(None);
+            }
+            #[cfg(all(target_os = "linux", debug_assertions))]
+            {
+                fixture_peer = Some(peer);
+            }
         }
         // Capture the receiver's monotonic instant *before* telling ingress to
         // sample what remains. Adding that budget here can only shorten the
@@ -644,8 +687,22 @@ async fn incoming(
     };
     let namespace = placement.identity.namespace();
     let mut receipt = Span::none();
+    #[cfg(all(
+        feature = "consensus-driver-testkit",
+        target_os = "linux",
+        debug_assertions
+    ))]
+    let mut native_create_peer = None;
     let (result, failed) = match wire::Request::into_work(request, namespace) {
         Ok((work, trace)) => {
+            #[cfg(all(
+                feature = "consensus-driver-testkit",
+                target_os = "linux",
+                debug_assertions
+            ))]
+            if fixture_peer.is_some() && native_fixture_create(&work) == Some("native-lost-reply") {
+                native_create_peer = fixture_peer;
+            }
             receipt = match trace {
                 wire::ReceiptTrace::None => Span::none(),
                 wire::ReceiptTrace::Receive => tracing::debug_span!(
@@ -688,6 +745,26 @@ async fn incoming(
             PrimaryError::InvalidRead,
         ),
     };
+    #[cfg(all(
+        feature = "consensus-driver-testkit",
+        target_os = "linux",
+        debug_assertions
+    ))]
+    if let Some(peer) = native_create_peer
+        && let Ok(Reply::Mutation(applied)) = &result
+        && matches!(
+            &applied.outcome,
+            domain::IndexedApplyOutcome::Applied(domain::CommandOutcome::QueueCreated)
+        )
+        && partition
+            .as_ref()
+            .is_some_and(|links| links.take_native_create_reply_loss(peer))
+    {
+        debug!(target: "switchyard_native_boundary", event = "reply_dropped",
+            owner = replica.0.local(), ingress = peer, term = applied.term,
+            index = applied.raft_index, ordinal = applied.application_ordinal);
+        return Ok(());
+    }
     #[cfg(feature = "consensus-driver-testkit")]
     if matches!(result, Ok(Reply::Mutation(_)))
         && lose_mutation_reply.swap(false, std::sync::atomic::Ordering::AcqRel)

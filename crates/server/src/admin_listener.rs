@@ -281,10 +281,66 @@ struct OwnedRpc {
     connection: Option<admin_api::workload::Connection>,
 }
 
+#[cfg(all(
+    feature = "local-partition-test-support",
+    target_os = "linux",
+    debug_assertions
+))]
+struct NativeCreateWaiter<T>(Option<tokio::sync::oneshot::Receiver<T>>);
+
+#[cfg(all(
+    feature = "local-partition-test-support",
+    target_os = "linux",
+    debug_assertions
+))]
+impl<T> NativeCreateWaiter<T> {
+    async fn wait(mut self) -> Result<T, tokio::sync::oneshot::error::RecvError> {
+        let result = self.0.as_mut().expect("original native waiter").await;
+        self.0 = None;
+        result
+    }
+}
+
+#[cfg(all(
+    feature = "local-partition-test-support",
+    target_os = "linux",
+    debug_assertions
+))]
+impl<T> Drop for NativeCreateWaiter<T> {
+    fn drop(&mut self) {
+        if let Some(receiver) = self.0.take() {
+            drop(receiver);
+            tracing::debug!(target: "switchyard_native_boundary", event = "waiter_dropped");
+        }
+    }
+}
+
 impl OwnedRpc {
     async fn call<T: Send + 'static>(
         &self,
         work: impl Future<Output = Result<T, Status>> + Send + 'static,
+    ) -> Result<T, Status> {
+        self.call_inner(
+            work,
+            #[cfg(all(
+                feature = "local-partition-test-support",
+                target_os = "linux",
+                debug_assertions
+            ))]
+            false,
+        )
+        .await
+    }
+
+    async fn call_inner<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = Result<T, Status>> + Send + 'static,
+        #[cfg(all(
+            feature = "local-partition-test-support",
+            target_os = "linux",
+            debug_assertions
+        ))]
+        observe_waiter: bool,
     ) -> Result<T, Status> {
         #[cfg(all(test, feature = "workload-tls"))]
         let attempt = self.retirement.admission_trace.enter();
@@ -322,6 +378,18 @@ impl OwnedRpc {
                     // This original task survives stream cancellation and retains
                     // the backend response until it can answer or observe disconnect.
                     let result = work.await;
+                    #[cfg(all(
+                        feature = "local-partition-test-support",
+                        target_os = "linux",
+                        debug_assertions
+                    ))]
+                    if observe_waiter {
+                        let backend_ok = result.is_ok();
+                        let delivered = send.send(result).is_ok();
+                        tracing::debug!(target: "switchyard_native_boundary",
+                            event = "retained_create_completed", backend_ok, delivered);
+                        return;
+                    }
                     let _ = send.send(result);
                 },
                 Some(permit),
@@ -333,6 +401,17 @@ impl OwnedRpc {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 admission.admitted.notify_one();
             }
+        }
+        #[cfg(all(
+            feature = "local-partition-test-support",
+            target_os = "linux",
+            debug_assertions
+        ))]
+        if observe_waiter {
+            return NativeCreateWaiter(Some(receive))
+                .wait()
+                .await
+                .map_err(|_| Status::internal("entity operation failed"))?;
         }
         receive
             .await
@@ -347,6 +426,24 @@ impl wire::entity_service_server::EntityService for OwnedRpc {
         request: Request<wire::CreateEntityRequest>,
     ) -> Result<Response<wire::Entity>, Status> {
         let rpc = self.rpc.clone();
+        #[cfg(all(
+            feature = "local-partition-test-support",
+            target_os = "linux",
+            debug_assertions
+        ))]
+        if std::env::var_os("SWITCHYARD_TEST_PARTITION_PIPE").as_deref() == Some("1".as_ref())
+            && request.get_ref().namespace == "tenant"
+            && matches!(
+                request.get_ref().path.as_str(),
+                "native-lost-reply" | "native-cancelled-create"
+            )
+        {
+            tracing::debug!(target: "switchyard_native_boundary", event = "native_create",
+                fixture = %request.get_ref().path);
+            return self
+                .call_inner(async move { rpc.create_entity(request).await }, true)
+                .await;
+        }
         self.call(async move { rpc.create_entity(request).await })
             .await
     }

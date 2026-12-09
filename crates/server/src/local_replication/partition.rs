@@ -75,6 +75,7 @@ impl Pipe {
     ) -> Infallible {
         eprintln!("partition fixture controls ready");
         let result = timeout(CONTROL_TIME, self.commands(&links, &replica)).await;
+        links.pause_application(false);
         links.clear_process_fixture();
         if !matches!(result, Ok(Ok(()))) {
             eprintln!("partition fixture control ended: {result:?}");
@@ -121,6 +122,10 @@ impl Pipe {
                     links.watch_read_reply(input[3..].try_into().expect("fixed digest frame"));
                 }
                 b'r' if links.replay_read_reply() => {}
+                b'A' if peer <= 1 => links.pause_application(peer == 1),
+                b'D' if (1..=3).contains(&peer)
+                    && peer != self.local
+                    && links.arm_native_create_reply_loss(peer) => {}
                 _ => return Err(io::Error::other("invalid or unavailable partition control")),
             }
             // A matched reply is recorded only after publishing its effects.
