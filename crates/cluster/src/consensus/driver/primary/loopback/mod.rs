@@ -491,7 +491,7 @@ impl ForwardRouter {
             if !receipt.is_disabled() {
                 debug!(target: "switchyard_receipt", target, "forwarding deadline before READY");
             }
-            AttemptError::Reroute
+            AttemptError::Terminal(PrimaryError::Unavailable)
         })?
         .map_err(|error| {
             if !receipt.is_disabled() {
@@ -501,9 +501,13 @@ impl ForwardRouter {
             AttemptError::Reroute
         })?;
 
-        let remaining = deadline
-            .saturating_duration_since(Instant::now())
-            .as_nanos() as u64;
+        let remaining = u64::try_from(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(MAX_BUDGET)
+                .as_nanos(),
+        )
+        .unwrap_or(u64::MAX);
         if remaining == 0 {
             if !receipt.is_disabled() {
                 debug!(target: "switchyard_receipt", target, "ingress deadline expired after READY before handoff");
@@ -687,6 +691,9 @@ async fn incoming(
             return Err(io::Error::from(io::ErrorKind::InvalidData));
         }
         let deadline = (sent + budget).min(read_deadline);
+        if Instant::now() >= deadline {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
         let request = bounded(deadline, wire::receive(&mut stream, wire::REQUEST_BYTES)).await?;
         #[cfg(feature = "consensus-driver-testkit")]
         trace_link(
@@ -747,19 +754,31 @@ async fn incoming(
                 Work::Read(_) => PrimaryError::Unavailable,
                 Work::Mutate(_) => PrimaryError::Unknown,
             };
-            let result = tokio::select! {
-                biased;
-                // FIN/extra bytes cancel the borrower, never an original
-                // already protected by the primary's admission gate.
-                _ = stream.read_u8() => {
-                    if !receipt.is_disabled() {
-                        receipt.in_scope(|| debug!(target: "switchyard_receipt", "forwarding borrower closed before reply"));
-                    }
-                    #[cfg(feature = "consensus-driver-testkit")]
-                    trace_link(replica.0.local(), &stream, "borrower disconnected before reply", "");
-                    return Ok(());
+            let result = if Instant::now() >= deadline {
+                if !receipt.is_disabled() {
+                    receipt.in_scope(|| {
+                        debug!(
+                            target: "switchyard_receipt",
+                            "forwarded deadline expired before primary admission"
+                        );
+                    });
                 }
-                result = attempt_local(&replica, work, deadline).instrument(receipt.clone()) => result,
+                Err(AttemptError::Terminal(PrimaryError::Unavailable))
+            } else {
+                tokio::select! {
+                    biased;
+                    // FIN/extra bytes cancel the borrower, never an original
+                    // already protected by the primary's admission gate.
+                    _ = stream.read_u8() => {
+                        if !receipt.is_disabled() {
+                            receipt.in_scope(|| debug!(target: "switchyard_receipt", "forwarding borrower closed before reply"));
+                        }
+                        #[cfg(feature = "consensus-driver-testkit")]
+                        trace_link(replica.0.local(), &stream, "borrower disconnected before reply", "");
+                        return Ok(());
+                    }
+                    result = attempt_local(&replica, work, deadline).instrument(receipt.clone()) => result,
+                }
             };
             (result, failed)
         }
@@ -855,7 +874,90 @@ async fn incoming(
 }
 
 async fn bounded<T>(deadline: Instant, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    if Instant::now() >= deadline {
+        return Err(io::Error::from(io::ErrorKind::TimedOut));
+    }
     timeout_at(deadline, work)
         .await
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::consensus::Voter;
+    use domain::NamespaceName;
+
+    fn sample_identity() -> ConsensusIdentity {
+        ConsensusIdentity::new(
+            "fixture".into(),
+            "group".into(),
+            NamespaceName::new("tenant").unwrap(),
+            [
+                Voter {
+                    id: 1,
+                    endpoint: "127.0.0.1:41001".parse().unwrap(),
+                },
+                Voter {
+                    id: 2,
+                    endpoint: "127.0.0.1:41002".parse().unwrap(),
+                },
+                Voter {
+                    id: 3,
+                    endpoint: "127.0.0.1:41003".parse().unwrap(),
+                },
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn forward_placement_rejects_invalid_duplicate_and_colliding_endpoints() {
+        let identity = sample_identity();
+        let valid = [
+            "127.0.0.1:42001".parse().unwrap(),
+            "127.0.0.1:42002".parse().unwrap(),
+            "127.0.0.1:42003".parse().unwrap(),
+        ];
+        assert!(ForwardPlacement::new(identity.clone(), valid).is_ok());
+
+        // Duplicate forwarding endpoint.
+        assert!(matches!(
+            ForwardPlacement::new(identity.clone(), [valid[0], valid[0], valid[2]],),
+            Err(ForwardError::Placement)
+        ));
+        // Port zero is rejected.
+        assert!(matches!(
+            ForwardPlacement::new(
+                identity.clone(),
+                ["127.0.0.1:0".parse().unwrap(), valid[1], valid[2]],
+            ),
+            Err(ForwardError::Placement)
+        ));
+        // Collision with Raft voter endpoint.
+        assert!(matches!(
+            ForwardPlacement::new(
+                identity.clone(),
+                [identity.voters()[0].endpoint, valid[1], valid[2]],
+            ),
+            Err(ForwardError::Placement)
+        ));
+        // Non-loopback forwarding endpoint.
+        assert!(matches!(
+            ForwardPlacement::new(
+                identity,
+                ["192.0.2.1:42001".parse().unwrap(), valid[1], valid[2]],
+            ),
+            Err(ForwardError::Placement)
+        ));
+    }
+
+    #[tokio::test]
+    async fn bounded_fails_closed_when_deadline_is_already_expired() {
+        let expired = Instant::now();
+        let error = bounded(expired, async { Ok::<_, io::Error>(()) })
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
 }

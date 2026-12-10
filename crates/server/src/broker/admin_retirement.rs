@@ -105,7 +105,7 @@ impl BrokerHandle {
             reply,
         })
         .await
-        .map_err(|_| RetirementError::BrokerStopped)?;
+        .map_err(retirement_enqueue_error)?;
         result
             .recv_async()
             .await
@@ -121,11 +121,18 @@ impl BrokerHandle {
         let (reply, result) = flume::bounded(1);
         self.enqueue(Request::AdminRetirementStatus { receipt, reply })
             .await
-            .map_err(|_| RetirementError::BrokerStopped)?;
+            .map_err(retirement_enqueue_error)?;
         result
             .recv_async()
             .await
             .map_err(|_| RetirementError::BrokerStopped)?
+    }
+}
+
+fn retirement_enqueue_error(error: SubmitError) -> RetirementError {
+    match error {
+        SubmitError::BrokerStopped => RetirementError::BrokerStopped,
+        SubmitError::Propose(error) => RetirementError::Propose(error),
     }
 }
 
@@ -193,10 +200,10 @@ impl Cleanup {
         }
     }
 
-    pub(super) fn receive(
+    pub(super) fn receive<T>(
         &self,
-        incoming: &flume::Receiver<Request>,
-    ) -> Result<Option<Request>, flume::RecvError> {
+        incoming: &flume::Receiver<T>,
+    ) -> Result<Option<T>, flume::RecvError> {
         match incoming.recv_deadline(self.due) {
             Ok(request) => Ok(Some(request)),
             Err(flume::RecvTimeoutError::Timeout) => Ok(None),

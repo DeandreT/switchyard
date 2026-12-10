@@ -213,3 +213,426 @@ fn development_durable_cli_refuses_older_stores_before_listening() -> Result<(),
     }
     Ok(())
 }
+
+fn free_loopback_ports() -> io::Result<[std::net::SocketAddr; 6]> {
+    let sockets: [TcpListener; 6] = [
+        TcpListener::bind("127.0.0.1:0")?,
+        TcpListener::bind("127.0.0.1:0")?,
+        TcpListener::bind("127.0.0.1:0")?,
+        TcpListener::bind("127.0.0.1:0")?,
+        TcpListener::bind("127.0.0.1:0")?,
+        TcpListener::bind("127.0.0.1:0")?,
+    ];
+    Ok(sockets.map(|listener| listener.local_addr().expect("bound loopback port")))
+}
+
+fn write_valid_placement(
+    path: &std::path::Path,
+    local: u64,
+    ports: &[std::net::SocketAddr; 6],
+) -> io::Result<()> {
+    let json = serde_json::json!({
+        "cluster": "startup-guard-fixture",
+        "group": "orders",
+        "local": local,
+        "voters": [
+            {"id": 1, "raft": ports[0], "forward": ports[1]},
+            {"id": 2, "raft": ports[2], "forward": ports[3]},
+            {"id": 3, "raft": ports[4], "forward": ports[5]}
+        ]
+    });
+    fs::write(path, serde_json::to_vec(&json)?)
+}
+
+fn assert_refused_before_listen(
+    output: Output,
+    expected_substring: &str,
+) -> Result<(), Box<dyn Error>> {
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr)?;
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(
+        stderr.contains(expected_substring),
+        "expected {expected_substring:?} in stderr, got: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("could not listen on"),
+        "client socket bind ran ahead of configuration/storage refusal: {stderr:?}"
+    );
+    assert!(!stdout.contains("accepting AMQP connections"));
+    Ok(())
+}
+
+#[test]
+fn production_refuses_local_replication_flag_before_storage_or_listening()
+-> Result<(), Box<dyn Error>> {
+    let fixture = StartupFixture::new()?;
+    let directory = TempDir::new()?;
+    let placement = directory.path().join("placement.json");
+    let ports = free_loopback_ports()?;
+    write_valid_placement(&placement, 1, &ports)?;
+
+    let mut command = fixture.command("fjall", 3)?;
+    command.arg("--local-replication").arg(&placement);
+    let output = bounded_output(&mut command)?;
+    fixture.assert_refusal(
+        output,
+        "local replication configuration is invalid: requires development mode",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn local_replication_refuses_invalid_placement_quorum_tls_and_auth_before_listening()
+-> Result<(), Box<dyn Error>> {
+    let fixture = StartupFixture::new()?;
+    let root = TempDir::new()?;
+    let data_dir = root.path().join("never-created");
+    let ports = free_loopback_ports()?;
+    let valid_placement = root.path().join("valid.json");
+    write_valid_placement(&valid_placement, 1, &ports)?;
+
+    let bad_json = root.path().join("bad.json");
+    fs::write(&bad_json, "{not-valid-json")?;
+    let two_voters = root.path().join("two-voters.json");
+    fs::write(
+        &two_voters,
+        serde_json::to_vec(&serde_json::json!({
+            "cluster": "startup-guard-fixture",
+            "group": "orders",
+            "local": 1,
+            "voters": [
+                {"id": 1, "raft": ports[0], "forward": ports[1]},
+                {"id": 2, "raft": ports[2], "forward": ports[3]}
+            ]
+        }))?,
+    )?;
+    let duplicate_voter = root.path().join("duplicate.json");
+    fs::write(
+        &duplicate_voter,
+        serde_json::to_vec(&serde_json::json!({
+            "cluster": "startup-guard-fixture",
+            "group": "orders",
+            "local": 1,
+            "voters": [
+                {"id": 1, "raft": ports[0], "forward": ports[1]},
+                {"id": 1, "raft": ports[2], "forward": ports[3]},
+                {"id": 3, "raft": ports[4], "forward": ports[5]}
+            ]
+        }))?,
+    )?;
+    let missing_local = root.path().join("missing-local.json");
+    write_valid_placement(&missing_local, 9, &ports)?;
+
+    let occupied = fixture.occupied_listener.local_addr()?.to_string();
+    let run = |extra: &[&str]| -> Result<Output, Box<dyn Error>> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_switchyard"));
+        command
+            .args(["--mode", "development", "--namespace", "tenant"])
+            .args(["--listen", &occupied])
+            .args(extra)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        Ok(bounded_output(&mut command)?)
+    };
+
+    let valid_str = valid_placement.to_str().unwrap();
+    let data_str = data_dir.to_str().unwrap();
+    let missing_str = root.path().join("missing.json");
+    let cert_str = fixture.certificate.to_str().unwrap();
+    let key_str = fixture.shared_access_key.to_str().unwrap();
+
+    // Missing/invalid placement, ineligible voter counts, duplicate/missing local voter.
+    for (args, expected) in [
+        (
+            vec![
+                "--storage",
+                "fjall",
+                "--data-dir",
+                data_str,
+                "--voters",
+                "3",
+                "--local-replication",
+                missing_str.to_str().unwrap(),
+            ],
+            "local replication configuration is invalid:",
+        ),
+        (
+            vec![
+                "--storage",
+                "fjall",
+                "--data-dir",
+                data_str,
+                "--voters",
+                "3",
+                "--local-replication",
+                bad_json.to_str().unwrap(),
+            ],
+            "local replication configuration is invalid:",
+        ),
+        (
+            vec![
+                "--storage",
+                "fjall",
+                "--data-dir",
+                data_str,
+                "--voters",
+                "3",
+                "--local-replication",
+                two_voters.to_str().unwrap(),
+            ],
+            "local replication configuration is invalid:",
+        ),
+        (
+            vec![
+                "--storage",
+                "fjall",
+                "--data-dir",
+                data_str,
+                "--voters",
+                "2",
+                "--local-replication",
+                valid_str,
+            ],
+            "requires --voters 3",
+        ),
+        (
+            vec![
+                "--storage",
+                "fjall",
+                "--data-dir",
+                data_str,
+                "--voters",
+                "3",
+                "--local-replication",
+                duplicate_voter.to_str().unwrap(),
+            ],
+            "local replication configuration is invalid:",
+        ),
+        (
+            vec![
+                "--storage",
+                "fjall",
+                "--data-dir",
+                data_str,
+                "--voters",
+                "3",
+                "--local-replication",
+                missing_local.to_str().unwrap(),
+            ],
+            "local voter is not in the placement",
+        ),
+        // Memory storage cannot bypass durable consensus.
+        (
+            vec![
+                "--storage",
+                "memory",
+                "--voters",
+                "3",
+                "--local-replication",
+                valid_str,
+            ],
+            "requires --storage fjall",
+        ),
+        // Incomplete TLS, incomplete SAS, SAS on plaintext, and incomplete admin TLS/auth.
+        (
+            vec![
+                "--storage",
+                "fjall",
+                "--data-dir",
+                data_str,
+                "--voters",
+                "3",
+                "--local-replication",
+                valid_str,
+                "--tls-certificate",
+                cert_str,
+            ],
+            "TLS configuration requires both --tls-certificate and --tls-private-key",
+        ),
+        (
+            vec![
+                "--storage",
+                "fjall",
+                "--data-dir",
+                data_str,
+                "--voters",
+                "3",
+                "--local-replication",
+                valid_str,
+                "--shared-access-key-name",
+                "RootManageSharedAccessKey",
+            ],
+            "shared-access authentication requires both --shared-access-key-name and --shared-access-key-file",
+        ),
+        (
+            vec![
+                "--storage",
+                "fjall",
+                "--data-dir",
+                data_str,
+                "--voters",
+                "3",
+                "--local-replication",
+                valid_str,
+                "--shared-access-key-name",
+                "RootManageSharedAccessKey",
+                "--shared-access-key-file",
+                key_str,
+            ],
+            "shared-access authentication cannot be enabled on a plaintext listener",
+        ),
+        (
+            vec![
+                "--storage",
+                "fjall",
+                "--data-dir",
+                data_str,
+                "--voters",
+                "3",
+                "--local-replication",
+                valid_str,
+                "--admin-listen",
+                "127.0.0.1:45999",
+            ],
+            "native administration configuration is invalid:",
+        ),
+    ] {
+        let output = run(&args)?;
+        assert_refused_before_listen(output, expected)?;
+        assert!(
+            !data_dir.exists(),
+            "refused configuration touched --data-dir for args {args:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn local_replication_refuses_unavailable_incompatible_and_unrecovered_storage_before_listening()
+-> Result<(), Box<dyn Error>> {
+    use cluster::consensus::{ConsensusIdentity, ConsensusStore, RetainedLogLimits, Voter};
+    use domain::NamespaceName;
+    use storage::{ConsensusBackend, ConsensusFjallStore, StateStore, WriteBatch};
+
+    let fixture = StartupFixture::new()?;
+    let root = TempDir::new()?;
+    let ports = free_loopback_ports()?;
+    let placement = root.path().join("placement.json");
+    write_valid_placement(&placement, 1, &ports)?;
+    let identity = ConsensusIdentity::new(
+        "startup-guard-fixture".into(),
+        "orders".into(),
+        NamespaceName::new("tenant")?,
+        [
+            Voter {
+                id: 1,
+                endpoint: ports[0],
+            },
+            Voter {
+                id: 2,
+                endpoint: ports[2],
+            },
+            Voter {
+                id: 3,
+                endpoint: ports[4],
+            },
+        ],
+    )?;
+    let occupied = fixture.occupied_listener.local_addr()?.to_string();
+
+    let run = |data_dir: &std::path::Path, reopen: bool| -> Result<Output, Box<dyn Error>> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_switchyard"));
+        command
+            .args([
+                "--mode",
+                "development",
+                "--storage",
+                "fjall",
+                "--voters",
+                "3",
+                "--namespace",
+                "tenant",
+                "--listen",
+                &occupied,
+            ])
+            .arg("--data-dir")
+            .arg(data_dir)
+            .arg("--local-replication")
+            .arg(&placement)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if reopen {
+            command.arg("--local-replication-reopen");
+        }
+        Ok(bounded_output(&mut command)?)
+    };
+
+    // 1. Unavailable storage: file target instead of directory, retained untouched.
+    let file_target = root.path().join("not-a-directory");
+    let original_bytes = b"not a consensus store";
+    fs::write(&file_target, original_bytes)?;
+    assert_refused_before_listen(run(&file_target, false)?, "local replication:")?;
+    assert_eq!(fs::read(&file_target)?, original_bytes);
+
+    // 2. Unavailable storage: reopen against a nonexistent directory creates nothing.
+    let absent = root.path().join("absent-reopen");
+    assert_refused_before_listen(run(&absent, true)?, "local replication:")?;
+    assert!(
+        !absent.exists(),
+        "failed reopen must not create a directory"
+    );
+
+    // 3. Incompatible storage: ordinary standalone format-3 store is rejected both
+    //    for fresh start and reopen, with zero writes and no standalone fallback.
+    let standalone_dir = root.path().join("standalone-v3");
+    let before_standalone = {
+        let store = storage::FjallStore::open(&standalone_dir)?;
+        store.apply(
+            WriteBatch::default().put(b"standalone-sentinel".to_vec(), b"retained".to_vec()),
+        )?;
+        store.snapshot()?
+    };
+    assert_refused_before_listen(run(&standalone_dir, false)?, "local replication:")?;
+    assert_refused_before_listen(run(&standalone_dir, true)?, "local replication:")?;
+    assert_eq!(
+        storage::FjallStore::open(&standalone_dir)?.snapshot()?,
+        before_standalone
+    );
+
+    // 4. Incompatible storage: foreign-voter consensus store (voter 2 opened as voter 1)
+    //    is rejected on reopen AND rejected as NotFresh without --local-replication-reopen.
+    let voter2_dir = root.path().join("voter-2-store");
+    let before_voter2 = {
+        let store = ConsensusFjallStore::open(&voter2_dir)?;
+        let consensus =
+            ConsensusStore::bootstrap(store, identity.clone(), 2, RetainedLogLimits::default())?;
+        drop(consensus);
+        let reopened = ConsensusFjallStore::reopen(&voter2_dir)?;
+        reopened.scan_from(b"", b"", 64)?
+    };
+    assert_refused_before_listen(
+        run(&voter2_dir, true)?,
+        "persisted consensus identity differs",
+    )?;
+    assert_refused_before_listen(
+        run(&voter2_dir, false)?,
+        "fresh mode requires physically empty backend",
+    )?;
+    assert_eq!(
+        ConsensusFjallStore::reopen(&voter2_dir)?.scan_from(b"", b"", 64)?,
+        before_voter2
+    );
+
+    // 5. Unrecovered / corrupt consensus metadata is rejected before client listening.
+    let corrupt_dir = root.path().join("corrupt-consensus");
+    {
+        let mut store = ConsensusFjallStore::open(&corrupt_dir)?;
+        store.apply(WriteBatch::default().put(
+            b"\xF2switchyard/consensus\0\x00".to_vec(),
+            b"truncated-corrupt-root".to_vec(),
+        ))?;
+    }
+    assert_refused_before_listen(run(&corrupt_dir, true)?, "local replication:")?;
+    Ok(())
+}

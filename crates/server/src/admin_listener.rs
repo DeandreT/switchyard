@@ -315,12 +315,64 @@ impl<T> Drop for NativeCreateWaiter<T> {
     }
 }
 
+fn parse_grpc_timeout(metadata: &tonic::metadata::MetadataMap) -> Result<Option<Duration>, Status> {
+    let mut values = metadata.get_all("grpc-timeout").iter();
+    let Some(raw) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(Status::invalid_argument("invalid grpc-timeout header"));
+    }
+    let text = raw
+        .to_str()
+        .map_err(|_| Status::invalid_argument("invalid grpc-timeout header"))?;
+    if text.len() < 2 || text.len() > 9 {
+        return Err(Status::invalid_argument("invalid grpc-timeout header"));
+    }
+    let (digits, unit) = text.split_at(text.len() - 1);
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(Status::invalid_argument("invalid grpc-timeout header"));
+    }
+    let value: u64 = digits
+        .parse()
+        .map_err(|_| Status::invalid_argument("invalid grpc-timeout header"))?;
+    let duration = match unit {
+        "H" => Duration::from_secs(value.saturating_mul(3_600)),
+        "M" => Duration::from_secs(value.saturating_mul(60)),
+        "S" => Duration::from_secs(value),
+        "m" => Duration::from_millis(value),
+        "u" => Duration::from_micros(value),
+        "n" => Duration::from_nanos(value),
+        _ => return Err(Status::invalid_argument("invalid grpc-timeout header")),
+    };
+    Ok(Some(duration))
+}
+
+/// Upper bound on any client-supplied `grpc-timeout` deadline accepted at
+/// native administration ingress so untrusted headers cannot create multi-year
+/// deadlines or stall broker/shutdown custody.
+const MAX_CLIENT_GRPC_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub(super) fn request_control_from_metadata(
+    metadata: &tonic::metadata::MetadataMap,
+) -> Result<crate::RequestControl, Status> {
+    let now = tokio::time::Instant::now();
+    let deadline = match parse_grpc_timeout(metadata)? {
+        Some(Duration::ZERO) => return Err(Status::deadline_exceeded("request deadline expired")),
+        Some(timeout) => Some(now + timeout.min(MAX_CLIENT_GRPC_TIMEOUT)),
+        None => None,
+    };
+    Ok(crate::RequestControl::from_origin(now, deadline))
+}
+
 impl OwnedRpc {
-    async fn call<T: Send + 'static>(
+    async fn call_with_control<T: Send + 'static>(
         &self,
+        control: crate::RequestControl,
         work: impl Future<Output = Result<T, Status>> + Send + 'static,
     ) -> Result<T, Status> {
         self.call_inner(
+            control,
             work,
             #[cfg(all(
                 feature = "local-partition-test-support",
@@ -334,6 +386,7 @@ impl OwnedRpc {
 
     async fn call_inner<T: Send + 'static>(
         &self,
+        control: crate::RequestControl,
         work: impl Future<Output = Result<T, Status>> + Send + 'static,
         #[cfg(all(
             feature = "local-partition-test-support",
@@ -368,6 +421,9 @@ impl OwnedRpc {
             {
                 return Err(Status::unauthenticated("connection authorization expired"));
             }
+            if control.is_expired() {
+                return Err(Status::deadline_exceeded("request deadline expired"));
+            }
             // No waiting task is spawned for an excess request. The same lock
             // linearizes the retiring gate, global capacity and original spawn.
             let permit = admission.permits.clone().try_acquire_owned().map_err(|_| {
@@ -377,7 +433,7 @@ impl OwnedRpc {
                 async move {
                     // This original task survives stream cancellation and retains
                     // the backend response until it can answer or observe disconnect.
-                    let result = work.await;
+                    let result = crate::with_request_control(control, work).await;
                     #[cfg(all(
                         feature = "local-partition-test-support",
                         target_os = "linux",
@@ -425,6 +481,7 @@ impl wire::entity_service_server::EntityService for OwnedRpc {
         &self,
         request: Request<wire::CreateEntityRequest>,
     ) -> Result<Response<wire::Entity>, Status> {
+        let control = request_control_from_metadata(request.metadata())?;
         let rpc = self.rpc.clone();
         #[cfg(all(
             feature = "local-partition-test-support",
@@ -441,51 +498,63 @@ impl wire::entity_service_server::EntityService for OwnedRpc {
             tracing::debug!(target: "switchyard_native_boundary", event = "native_create",
                 fixture = %request.get_ref().path);
             return self
-                .call_inner(async move { rpc.create_entity(request).await }, true)
+                .call_inner(
+                    control,
+                    async move { rpc.create_entity(request).await },
+                    true,
+                )
                 .await;
         }
-        self.call(async move { rpc.create_entity(request).await })
+        self.call_with_control(control, async move { rpc.create_entity(request).await })
             .await
     }
     async fn get_entity(
         &self,
         request: Request<wire::GetEntityRequest>,
     ) -> Result<Response<wire::Entity>, Status> {
+        let control = request_control_from_metadata(request.metadata())?;
         let rpc = self.rpc.clone();
-        self.call(async move { rpc.get_entity(request).await })
+        self.call_with_control(control, async move { rpc.get_entity(request).await })
             .await
     }
     async fn list_entities(
         &self,
         request: Request<wire::ListEntitiesRequest>,
     ) -> Result<Response<wire::ListEntitiesResponse>, Status> {
+        let control = request_control_from_metadata(request.metadata())?;
         let rpc = self.rpc.clone();
-        self.call(async move { rpc.list_entities(request).await })
+        self.call_with_control(control, async move { rpc.list_entities(request).await })
             .await
     }
     async fn update_entity(
         &self,
         request: Request<wire::UpdateEntityRequest>,
     ) -> Result<Response<wire::Operation>, Status> {
+        let control = request_control_from_metadata(request.metadata())?;
         let rpc = self.rpc.clone();
-        self.call(async move { rpc.update_entity(request).await })
+        self.call_with_control(control, async move { rpc.update_entity(request).await })
             .await
     }
     async fn delete_entity(
         &self,
         request: Request<wire::DeleteEntityRequest>,
     ) -> Result<Response<wire::Operation>, Status> {
+        let control = request_control_from_metadata(request.metadata())?;
         let rpc = self.rpc.clone();
-        self.call(async move { rpc.delete_entity(request).await })
+        self.call_with_control(control, async move { rpc.delete_entity(request).await })
             .await
     }
     async fn get_entity_generation(
         &self,
         request: Request<wire::GetEntityGenerationRequest>,
     ) -> Result<Response<wire::EntityGeneration>, Status> {
+        let control = request_control_from_metadata(request.metadata())?;
         let rpc = self.rpc.clone();
-        self.call(async move { rpc.get_entity_generation(request).await })
-            .await
+        self.call_with_control(
+            control,
+            async move { rpc.get_entity_generation(request).await },
+        )
+        .await
     }
 }
 
@@ -777,3 +846,66 @@ where
 #[cfg(test)]
 #[path = "admin_listener_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod deadline_tests {
+    use tonic::{Code, metadata::MetadataMap};
+
+    use super::*;
+
+    #[test]
+    fn grpc_timeout_parser_accepts_valid_units_and_rejects_malformed_values() {
+        let parse = |value: &str| {
+            let mut map = MetadataMap::new();
+            map.insert("grpc-timeout", value.parse().unwrap());
+            parse_grpc_timeout(&map)
+        };
+        assert_eq!(parse_grpc_timeout(&MetadataMap::new()).unwrap(), None);
+        assert_eq!(parse("2H").unwrap(), Some(Duration::from_secs(7_200)));
+        assert_eq!(parse("3M").unwrap(), Some(Duration::from_secs(180)));
+        assert_eq!(parse("4S").unwrap(), Some(Duration::from_secs(4)));
+        assert_eq!(parse("250m").unwrap(), Some(Duration::from_millis(250)));
+        assert_eq!(parse("500u").unwrap(), Some(Duration::from_micros(500)));
+        assert_eq!(parse("750n").unwrap(), Some(Duration::from_nanos(750)));
+        assert_eq!(parse("0m").unwrap(), Some(Duration::ZERO));
+
+        for invalid in ["S", "123456789S", "-5S", "10x", "abc"] {
+            let status = parse(invalid).unwrap_err();
+            assert_eq!(status.code(), Code::InvalidArgument, "{invalid:?}");
+        }
+        let mut duplicate = MetadataMap::new();
+        duplicate.append("grpc-timeout", "1S".parse().unwrap());
+        duplicate.append("grpc-timeout", "2S".parse().unwrap());
+        assert_eq!(
+            parse_grpc_timeout(&duplicate).unwrap_err().code(),
+            Code::InvalidArgument
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_grpc_timeout_refuses_pre_admission_and_positive_sets_deadline() {
+        let mut zero = MetadataMap::new();
+        zero.insert("grpc-timeout", "0m".parse().unwrap());
+        assert_eq!(
+            request_control_from_metadata(&zero).unwrap_err().code(),
+            Code::DeadlineExceeded
+        );
+
+        let now = tokio::time::Instant::now();
+        let mut bounded = MetadataMap::new();
+        bounded.insert("grpc-timeout", "400m".parse().unwrap());
+        let control = request_control_from_metadata(&bounded).unwrap();
+        assert_eq!(control.originated_at(), now);
+        assert_eq!(control.deadline(), Some(now + Duration::from_millis(400)));
+
+        let unbounded = request_control_from_metadata(&MetadataMap::new()).unwrap();
+        assert_eq!(unbounded.originated_at(), now);
+        assert_eq!(unbounded.deadline(), None);
+
+        let mut huge = MetadataMap::new();
+        huge.insert("grpc-timeout", "99999999H".parse().unwrap());
+        let clamped = request_control_from_metadata(&huge).unwrap();
+        assert_eq!(clamped.originated_at(), now);
+        assert_eq!(clamped.deadline(), Some(now + MAX_CLIENT_GRPC_TIMEOUT));
+    }
+}

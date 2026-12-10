@@ -160,6 +160,17 @@ impl<B: Broker> Broker for LeaseBroker<B> {
         self.admit()?;
         self.inner.bind_entity(namespace, entity).await
     }
+    async fn bind_entity_with_control(
+        &self,
+        namespace: NamespaceName,
+        entity: EntityPath,
+        control: crate::RequestControl,
+    ) -> Result<EntityBinding, BrokerRejection> {
+        self.admit()?;
+        self.inner
+            .bind_entity_with_control(namespace, entity, control)
+            .await
+    }
     async fn submit_bound(
         &self,
         binding: EntityBinding,
@@ -167,6 +178,17 @@ impl<B: Broker> Broker for LeaseBroker<B> {
     ) -> Result<CommandOutcome, BrokerRejection> {
         self.admit()?;
         self.inner.submit_bound(binding, kind).await
+    }
+    async fn submit_bound_with_control(
+        &self,
+        binding: EntityBinding,
+        kind: CommandKind,
+        control: crate::RequestControl,
+    ) -> Result<CommandOutcome, BrokerRejection> {
+        self.admit()?;
+        self.inner
+            .submit_bound_with_control(binding, kind, control)
+            .await
     }
     async fn submit(
         &self,
@@ -176,6 +198,18 @@ impl<B: Broker> Broker for LeaseBroker<B> {
     ) -> Result<CommandOutcome, BrokerRejection> {
         self.admit()?;
         self.inner.submit(namespace, entity, kind).await
+    }
+    async fn submit_with_control(
+        &self,
+        namespace: NamespaceName,
+        entity: EntityPath,
+        kind: CommandKind,
+        control: crate::RequestControl,
+    ) -> Result<CommandOutcome, BrokerRejection> {
+        self.admit()?;
+        self.inner
+            .submit_with_control(namespace, entity, kind, control)
+            .await
     }
     async fn deliverable(&self, namespace: &NamespaceName, entity: &EntityPath) {
         if self.admit().is_err() {

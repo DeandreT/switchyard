@@ -14,11 +14,11 @@ use hyper::{
     Request, Response,
     body::{Body as HttpBody, Bytes, Frame},
 };
-use tokio::time::{Sleep, sleep};
+use tokio::time::{Instant, Sleep, sleep_until};
 use tonic::{Status, body::Body, metadata::MetadataMap, server::NamedService};
 use tower::{Service, ServiceExt};
 
-use super::{OwnedRpc, Rpc};
+use super::{OwnedRpc, Rpc, request_control_from_metadata};
 
 pub(super) const MAX_IN_FLIGHT: usize = 16;
 const BODY_DEADLINE: Duration = Duration::from_secs(10);
@@ -53,6 +53,11 @@ impl Service<Request<Body>> for RuleService {
         let owned = self.owned.clone();
         let inner = self.inner.clone();
         Box::pin(async move {
+            let metadata = MetadataMap::from_headers(request.headers().clone());
+            let control = match request_control_from_metadata(&metadata) {
+                Ok(control) => control,
+                Err(status) => return Ok(status.into_http()),
+            };
             // The small rule-specific budget limits decoded state as well as
             // wire bytes; every accepted rule call still uses an ordinary
             // listener-wide permit retained through actual join.
@@ -62,16 +67,22 @@ impl Service<Request<Body>> for RuleService {
                 );
             };
             let rpc = owned.rpc.clone();
+            let body_deadline = {
+                let default_deadline = Instant::now() + BODY_DEADLINE;
+                control
+                    .deadline()
+                    .map_or(default_deadline, |deadline| deadline.min(default_deadline))
+            };
             let response = owned
-                .call(async move {
+                .call_with_control(control, async move {
                     let _permit = permit;
                     // Tonic does not see the request body until this retained task
                     // has checked the same credentials as the typed handler.
-                    rpc.authorize(&MetadataMap::from_headers(request.headers().clone()))?;
+                    rpc.authorize(&metadata)?;
                     let request = request.map(|body| {
                         Body::new(DeadlineBody {
                             body,
-                            expiry: Box::pin(sleep(BODY_DEADLINE)),
+                            expiry: Box::pin(sleep_until(body_deadline)),
                         })
                     });
                     match inner.oneshot(request).await {

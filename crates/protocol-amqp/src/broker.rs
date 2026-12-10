@@ -5,12 +5,192 @@
 //! behind this trait, so replacing a single node's command bus with a Raft group
 //! is invisible here.
 
-use std::future::Future;
+use std::{
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Duration,
+};
 
 use domain::{
     BrokerError, CommandKind, CommandOutcome, EntityBinding, EntityPath, NamespaceName,
     QueueTransaction, SessionDelivery, SessionHold,
 };
+use tokio::{sync::Notify, time::Instant};
+
+const CONTROL_PENDING: u8 = 0;
+const CONTROL_CANCELLED: u8 = 1;
+const CONTROL_ADMITTED: u8 = 2;
+
+/// Caller-originated monotonic deadline and pre-admission cancellation gate.
+///
+/// The origin instant and optional deadline are captured once at ingress and
+/// never restarted after queueing or forwarding. Cancellation is strictly
+/// pre-admission: once an owner transitions the gate to admitted, cancellation
+/// cannot retract or imply rollback of the admitted original.
+#[derive(Clone, Debug)]
+pub struct RequestControl {
+    originated_at: Instant,
+    deadline: Option<Instant>,
+    state: Arc<AtomicU8>,
+    notify: Arc<Notify>,
+}
+
+impl Default for RequestControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RequestControl {
+    /// Captures the caller's monotonic ingress instant without an explicit deadline.
+    pub fn new() -> Self {
+        Self::from_origin(Instant::now(), None)
+    }
+
+    /// Captures an explicit caller-originated monotonic deadline.
+    pub fn with_deadline(deadline: Instant) -> Self {
+        Self::from_origin(Instant::now(), Some(deadline))
+    }
+
+    /// Constructs a control from an already-captured origin instant and optional deadline.
+    pub fn from_origin(originated_at: Instant, deadline: Option<Instant>) -> Self {
+        Self {
+            originated_at,
+            deadline,
+            state: Arc::new(AtomicU8::new(CONTROL_PENDING)),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    /// When this request originated at ingress.
+    pub fn originated_at(&self) -> Instant {
+        self.originated_at
+    }
+
+    /// Explicit caller deadline, if one was supplied or materialized.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Resolves the caller's monotonic deadline bounded by `originated_at + max_timeout`.
+    ///
+    /// Tighter caller deadlines are preserved; looser or omitted deadlines clamp
+    /// at `originated_at + max_timeout` so queued or forwarded work never restarts
+    /// or exceeds the server's ingress-anchored ceiling.
+    pub fn bounded_deadline(&self, max_timeout: Duration) -> Instant {
+        let ceiling = self
+            .originated_at
+            .checked_add(max_timeout)
+            .unwrap_or_else(|| self.originated_at + Duration::from_secs(60 * 60 * 24 * 365));
+        match self.deadline {
+            Some(deadline) => deadline.min(ceiling),
+            None => ceiling,
+        }
+    }
+
+    /// Materializes and clamps the deadline to `originated_at + max_timeout`
+    /// while sharing the same cancellation gate.
+    pub fn with_bounded_timeout(&self, max_timeout: Duration) -> Self {
+        Self {
+            originated_at: self.originated_at,
+            deadline: Some(self.bounded_deadline(max_timeout)),
+            state: Arc::clone(&self.state),
+            notify: Arc::clone(&self.notify),
+        }
+    }
+
+    /// Returns a view sharing the same cancellation gate, constrained to the
+    /// earlier origin and tighter deadline.
+    pub fn narrow(&self, originated_at: Instant, deadline: Option<Instant>) -> Self {
+        let originated_at = self.originated_at.min(originated_at);
+        let deadline = match (self.deadline, deadline) {
+            (Some(current), Some(other)) => Some(current.min(other)),
+            (Some(current), None) => Some(current),
+            (None, Some(other)) => Some(other),
+            (None, None) => None,
+        };
+        Self {
+            originated_at,
+            deadline,
+            state: Arc::clone(&self.state),
+            notify: Arc::clone(&self.notify),
+        }
+    }
+
+    /// Cancels this request only if it has not yet crossed an admission gate.
+    ///
+    /// Returns `true` if cancellation definitely won before admission (or was
+    /// already cancelled), and `false` once an owner has admitted the request.
+    pub fn cancel_before_admission(&self) -> bool {
+        match self.state.compare_exchange(
+            CONTROL_PENDING,
+            CONTROL_CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                self.notify.notify_waiters();
+                true
+            }
+            Err(CONTROL_CANCELLED) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Atomically transitions the request across the admission gate if it has
+    /// neither been cancelled nor expired.
+    pub fn try_admit(&self) -> bool {
+        if self.is_expired() {
+            return false;
+        }
+        self.state
+            .compare_exchange(
+                CONTROL_PENDING,
+                CONTROL_ADMITTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.state.load(Ordering::Acquire) == CONTROL_CANCELLED
+    }
+
+    pub fn is_admitted(&self) -> bool {
+        self.state.load(Ordering::Acquire) == CONTROL_ADMITTED
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    /// Fails closed before admission when cancelled or expired.
+    pub fn check_pre_admission(&self) -> Result<(), BrokerRejection> {
+        if self.is_cancelled() {
+            return Err(BrokerRejection::RequestRetired);
+        }
+        if self.is_expired() {
+            return Err(BrokerRejection::QuorumUnavailable);
+        }
+        Ok(())
+    }
+
+    /// Resolves once pre-admission cancellation has occurred.
+    pub async fn cancelled(&self) {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
 
 /// Why a command did not produce an outcome.
 ///
@@ -122,6 +302,20 @@ pub trait Broker: Clone + Send + Sync + 'static {
         }
     }
 
+    /// Captures immutable authority under a caller-originated deadline and
+    /// pre-admission cancellation gate.
+    fn bind_entity_with_control(
+        &self,
+        namespace: NamespaceName,
+        entity: EntityPath,
+        control: RequestControl,
+    ) -> impl Future<Output = Result<EntityBinding, BrokerRejection>> + Send {
+        async move {
+            control.check_pre_admission()?;
+            self.bind_entity(namespace, entity).await
+        }
+    }
+
     /// Applies through captured authority, never through a name-based fallback.
     fn submit_bound(
         &self,
@@ -135,6 +329,20 @@ pub trait Broker: Clone + Send + Sync + 'static {
         }
     }
 
+    /// Applies through captured authority under a caller-originated deadline
+    /// and pre-admission cancellation gate.
+    fn submit_bound_with_control(
+        &self,
+        binding: EntityBinding,
+        kind: CommandKind,
+        control: RequestControl,
+    ) -> impl Future<Output = Result<CommandOutcome, BrokerRejection>> + Send {
+        async move {
+            control.check_pre_admission()?;
+            self.submit_bound(binding, kind).await
+        }
+    }
+
     /// Applies one command and reports what it produced.
     ///
     /// The future is required to be `Send` because a link is driven from a task
@@ -145,6 +353,21 @@ pub trait Broker: Clone + Send + Sync + 'static {
         entity: EntityPath,
         kind: CommandKind,
     ) -> impl Future<Output = Result<CommandOutcome, BrokerRejection>> + Send;
+
+    /// Applies one command under a caller-originated deadline and pre-admission
+    /// cancellation gate.
+    fn submit_with_control(
+        &self,
+        namespace: NamespaceName,
+        entity: EntityPath,
+        kind: CommandKind,
+        control: RequestControl,
+    ) -> impl Future<Output = Result<CommandOutcome, BrokerRejection>> + Send {
+        async move {
+            control.check_pre_admission()?;
+            self.submit(namespace, entity, kind).await
+        }
+    }
 
     /// Resolves once something on the entity may have become deliverable.
     ///
@@ -303,5 +526,120 @@ mod tests {
         let unavailable = BrokerRejection::Unavailable(String::from("stopped"));
         assert_eq!(unavailable.condition(), crate::RESOURCE_LOCKED);
         assert!(unavailable.to_string().contains("stopped"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_control_preserves_origin_deadline_and_fences_admission() {
+        let origin = Instant::now();
+        let control = RequestControl::new();
+        assert_eq!(control.originated_at(), origin);
+        assert_eq!(control.deadline(), None);
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        // Materializing a 3-second bounded timeout after 2 seconds leaves 1 second,
+        // never restarting a fresh 3-second window from the current instant.
+        let materialized = control.with_bounded_timeout(Duration::from_secs(3));
+        assert_eq!(
+            materialized.deadline(),
+            Some(origin + Duration::from_secs(3))
+        );
+        assert!(!materialized.is_expired());
+
+        // Looser explicit caller deadlines clamp down to originated_at + max_timeout,
+        // while tighter caller deadlines stay untouched.
+        let loose = RequestControl::from_origin(origin, Some(origin + Duration::from_secs(3_600)));
+        assert_eq!(
+            loose.bounded_deadline(Duration::from_secs(3)),
+            origin + Duration::from_secs(3)
+        );
+        assert_eq!(
+            loose
+                .with_bounded_timeout(Duration::from_secs(3))
+                .deadline(),
+            Some(origin + Duration::from_secs(3))
+        );
+        let tight = RequestControl::from_origin(origin, Some(origin + Duration::from_millis(500)));
+        assert_eq!(
+            tight.bounded_deadline(Duration::from_secs(3)),
+            origin + Duration::from_millis(500)
+        );
+
+        // Narrowing never extends an existing tighter deadline.
+        let narrowed = materialized.narrow(Instant::now(), Some(origin + Duration::from_secs(10)));
+        assert_eq!(narrowed.deadline(), Some(origin + Duration::from_secs(3)));
+        assert_eq!(narrowed.originated_at(), origin);
+
+        // Pre-admission cancellation wins before admission and blocks try_admit.
+        assert!(control.cancel_before_admission());
+        assert!(materialized.is_cancelled());
+        assert!(narrowed.is_cancelled());
+        assert!(!materialized.try_admit());
+        assert_eq!(
+            materialized.check_pre_admission(),
+            Err(BrokerRejection::RequestRetired)
+        );
+
+        // Once admitted, pre-admission cancellation cannot retract admission.
+        let admitted = RequestControl::with_deadline(Instant::now() + Duration::from_secs(5));
+        assert!(admitted.try_admit());
+        assert!(admitted.is_admitted());
+        assert!(!admitted.cancel_before_admission());
+        assert!(!admitted.is_cancelled());
+
+        // An expired request cannot cross try_admit.
+        let expiring = RequestControl::with_deadline(Instant::now() + Duration::from_secs(1));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(expiring.is_expired());
+        assert!(!expiring.try_admit());
+        assert_eq!(
+            expiring.check_pre_admission(),
+            Err(BrokerRejection::QuorumUnavailable)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn controlled_broker_defaults_refuse_cancelled_and_expired_before_invocation() {
+        let namespace = NamespaceName::new("tenant").unwrap();
+        let entity = EntityPath::new("orders").unwrap();
+        let binding = test_binding(namespace.clone(), entity.clone());
+
+        let cancelled = RequestControl::new();
+        assert!(cancelled.cancel_before_admission());
+        assert_eq!(
+            NameOnly
+                .submit_with_control(
+                    namespace.clone(),
+                    entity.clone(),
+                    CommandKind::ActivateScheduled,
+                    cancelled.clone(),
+                )
+                .await,
+            Err(BrokerRejection::RequestRetired),
+            "cancelled default submit must refuse before calling inner submit"
+        );
+        assert_eq!(
+            NameOnly
+                .bind_entity_with_control(namespace.clone(), entity.clone(), cancelled.clone())
+                .await,
+            Err(BrokerRejection::RequestRetired)
+        );
+        assert_eq!(
+            NameOnly
+                .submit_bound_with_control(
+                    binding.clone(),
+                    CommandKind::ActivateScheduled,
+                    cancelled,
+                )
+                .await,
+            Err(BrokerRejection::RequestRetired)
+        );
+
+        let expired = RequestControl::with_deadline(Instant::now());
+        assert_eq!(
+            NameOnly
+                .submit_with_control(namespace, entity, CommandKind::ActivateScheduled, expired,)
+                .await,
+            Err(BrokerRejection::QuorumUnavailable)
+        );
     }
 }

@@ -12,18 +12,35 @@ use std::{
 use amqp::{EngineError, Outcome};
 use domain::{CommandKind, CommandOutcome, EntityBinding, EntityPath, NamespaceName};
 use futures_util::FutureExt;
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time::Instant};
 use tracing::debug;
 
 use super::{ConnectionManagement, ManagementResponse};
-use crate::{Broker, BrokerRejection, listener::connection_custody::ConnectionRetirementRequest};
+use crate::{
+    Broker, BrokerRejection, RequestControl,
+    listener::connection_custody::ConnectionRetirementRequest,
+};
 
 pub(super) type PanicPayload = Box<dyn Any + Send>;
 
-#[derive(Default)]
 struct Progress {
     started: bool,
     retired: bool,
+    originated_at: Instant,
+    deadline: Option<Instant>,
+    active: Option<RequestControl>,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self {
+            started: false,
+            retired: false,
+            originated_at: Instant::now(),
+            deadline: None,
+            active: None,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -32,6 +49,14 @@ pub(super) struct OperationControl(Arc<Mutex<Progress>>);
 impl OperationControl {
     pub(super) fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_deadline(deadline: Instant) -> Self {
+        Self(Arc::new(Mutex::new(Progress {
+            deadline: Some(deadline),
+            ..Progress::default()
+        })))
     }
 
     pub(super) fn begin(&self) -> bool {
@@ -46,11 +71,58 @@ impl OperationControl {
         true
     }
 
-    pub(super) fn retire(&self) {
-        self.0
+    pub(super) fn begin_control(&self) -> Result<RequestControl, BrokerRejection> {
+        let mut progress = self
+            .0
             .lock()
-            .expect("management custody lock is not poisoned")
-            .retired = true;
+            .expect("management custody lock is not poisoned");
+        if progress.retired {
+            return Err(BrokerRejection::RequestRetired);
+        }
+        if progress
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(BrokerRejection::QuorumUnavailable);
+        }
+        progress.started = true;
+        let control = RequestControl::from_origin(progress.originated_at, progress.deadline);
+        progress.active = Some(control.clone());
+        Ok(control)
+    }
+
+    pub(super) fn begin_with_control(
+        &self,
+        control: RequestControl,
+    ) -> Result<RequestControl, BrokerRejection> {
+        let mut progress = self
+            .0
+            .lock()
+            .expect("management custody lock is not poisoned");
+        if progress.retired {
+            drop(progress);
+            control.cancel_before_admission();
+            return Err(BrokerRejection::RequestRetired);
+        }
+        let bounded = control.narrow(progress.originated_at, progress.deadline);
+        bounded.check_pre_admission()?;
+        progress.started = true;
+        progress.active = Some(bounded.clone());
+        Ok(bounded)
+    }
+
+    pub(super) fn retire(&self) {
+        let active = {
+            let mut progress = self
+                .0
+                .lock()
+                .expect("management custody lock is not poisoned");
+            progress.retired = true;
+            progress.active.take()
+        };
+        if let Some(control) = active {
+            control.cancel_before_admission();
+        }
     }
 
     pub(super) fn started(&self) -> bool {
@@ -97,6 +169,19 @@ impl<B> RequestBroker<B> {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn with_sender_and_deadline(
+        actual: B,
+        binding: Arc<Result<EntityBinding, BrokerRejection>>,
+        deadline: Instant,
+    ) -> Self {
+        Self {
+            actual,
+            control: OperationControl::with_deadline(deadline),
+            binding,
+        }
+    }
+
     pub(super) fn control(&self) -> OperationControl {
         self.control.clone()
     }
@@ -112,13 +197,41 @@ impl<B: Broker> Broker for RequestBroker<B> {
         namespace: NamespaceName,
         entity: EntityPath,
     ) -> Result<EntityBinding, BrokerRejection> {
-        if !self.control.begin() {
-            return Err(BrokerRejection::Unavailable(
-                "management request retired before binding".into(),
-            ));
+        match self.control.begin_control() {
+            Ok(_) => {}
+            Err(BrokerRejection::RequestRetired) => {
+                return Err(BrokerRejection::Unavailable(
+                    "management request retired before binding".into(),
+                ));
+            }
+            Err(rejection) => return Err(rejection),
         }
         // Return the original pre-Attach capture, including a capture refusal.
         // Capability operations bypass it with their selected original binding.
+        let binding = self.binding.as_ref().clone()?;
+        if binding.namespace() != &namespace || binding.target() != &entity {
+            return Err(BrokerRejection::Refused(
+                domain::BrokerError::StaleEntityBinding,
+            ));
+        }
+        Ok(binding)
+    }
+
+    async fn bind_entity_with_control(
+        &self,
+        namespace: NamespaceName,
+        entity: EntityPath,
+        control: RequestControl,
+    ) -> Result<EntityBinding, BrokerRejection> {
+        match self.control.begin_with_control(control) {
+            Ok(_) => {}
+            Err(BrokerRejection::RequestRetired) => {
+                return Err(BrokerRejection::Unavailable(
+                    "management request retired before binding".into(),
+                ));
+            }
+            Err(rejection) => return Err(rejection),
+        }
         let binding = self.binding.as_ref().clone()?;
         if binding.namespace() != &namespace || binding.target() != &entity {
             return Err(BrokerRejection::Refused(
@@ -133,10 +246,32 @@ impl<B: Broker> Broker for RequestBroker<B> {
         binding: EntityBinding,
         kind: CommandKind,
     ) -> Result<CommandOutcome, BrokerRejection> {
-        if !self.control.begin() {
+        let control = self.control.begin_control()?;
+        let result = self
+            .actual
+            .submit_bound_with_control(binding, kind, control.clone())
+            .await;
+        if control.is_cancelled() && matches!(result, Err(BrokerRejection::QuorumUnavailable)) {
             return Err(BrokerRejection::RequestRetired);
         }
-        self.actual.submit_bound(binding, kind).await
+        result
+    }
+
+    async fn submit_bound_with_control(
+        &self,
+        binding: EntityBinding,
+        kind: CommandKind,
+        control: RequestControl,
+    ) -> Result<CommandOutcome, BrokerRejection> {
+        let control = self.control.begin_with_control(control)?;
+        let result = self
+            .actual
+            .submit_bound_with_control(binding, kind, control.clone())
+            .await;
+        if control.is_cancelled() && matches!(result, Err(BrokerRejection::QuorumUnavailable)) {
+            return Err(BrokerRejection::RequestRetired);
+        }
+        result
     }
 
     async fn submit(
@@ -638,3 +773,129 @@ impl PumpFault {
 
 #[cfg(test)]
 tokio::task_local! { pub(super) static PUMP_FAULT: Arc<PumpFault>; }
+
+#[cfg(test)]
+mod control_tests {
+    use std::time::Duration;
+
+    use tokio::sync::Notify;
+
+    use super::*;
+    use crate::broker::test_binding;
+
+    #[derive(Clone)]
+    struct CapturingBroker {
+        controls: Arc<Mutex<Vec<RequestControl>>>,
+        admit_immediately: bool,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl Broker for CapturingBroker {
+        async fn submit(
+            &self,
+            _: NamespaceName,
+            _: EntityPath,
+            _: CommandKind,
+        ) -> Result<CommandOutcome, BrokerRejection> {
+            unreachable!("management requests must stay bound")
+        }
+
+        async fn submit_bound_with_control(
+            &self,
+            _: EntityBinding,
+            _: CommandKind,
+            control: RequestControl,
+        ) -> Result<CommandOutcome, BrokerRejection> {
+            self.controls.lock().unwrap().push(control.clone());
+            if self.admit_immediately {
+                assert!(control.try_admit());
+            }
+            self.entered.notify_one();
+            self.release.notified().await;
+            if control.is_cancelled() {
+                return Err(BrokerRejection::QuorumUnavailable);
+            }
+            Ok(CommandOutcome::Completed)
+        }
+
+        async fn deliverable(&self, _: &NamespaceName, _: &EntityPath) {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn request_broker_preserves_deadline_and_cancels_pre_admission_on_retire() {
+        let namespace = NamespaceName::new("tenant").unwrap();
+        let entity = EntityPath::new("orders").unwrap();
+        let binding = test_binding(namespace.clone(), entity.clone());
+
+        let origin = Instant::now();
+        let deadline = origin + Duration::from_secs(2);
+        let controls = Arc::new(Mutex::new(Vec::new()));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let actual = CapturingBroker {
+            controls: Arc::clone(&controls),
+            admit_immediately: false,
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        };
+        let broker = RequestBroker::with_sender_and_deadline(
+            actual,
+            Arc::new(Ok(binding.clone())),
+            deadline,
+        );
+
+        tokio::time::advance(Duration::from_millis(750)).await;
+        let call = tokio::spawn({
+            let broker = broker.clone();
+            let binding = binding.clone();
+            async move {
+                broker
+                    .submit_bound(binding, CommandKind::ActivateScheduled)
+                    .await
+            }
+        });
+        entered.notified().await;
+        {
+            let captured = controls.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert_eq!(captured[0].originated_at(), origin);
+            assert_eq!(captured[0].deadline(), Some(deadline));
+        }
+        // Retiring before admission cancels the queued RequestControl.
+        broker.control().retire();
+        release.notify_one();
+        assert_eq!(call.await.unwrap(), Err(BrokerRejection::RequestRetired));
+        assert!(controls.lock().unwrap()[0].is_cancelled());
+
+        // An already-admitted request completes even if retirement arrives later.
+        let admitted_controls = Arc::new(Mutex::new(Vec::new()));
+        let admitted_entered = Arc::new(Notify::new());
+        let admitted_release = Arc::new(Notify::new());
+        let admitted_broker = RequestBroker::with_sender_and_deadline(
+            CapturingBroker {
+                controls: Arc::clone(&admitted_controls),
+                admit_immediately: true,
+                entered: Arc::clone(&admitted_entered),
+                release: Arc::clone(&admitted_release),
+            },
+            Arc::new(Ok(binding.clone())),
+            Instant::now() + Duration::from_secs(2),
+        );
+        let admitted_call = tokio::spawn({
+            let broker = admitted_broker.clone();
+            async move {
+                broker
+                    .submit_bound(binding, CommandKind::ActivateScheduled)
+                    .await
+            }
+        });
+        admitted_entered.notified().await;
+        admitted_broker.control().retire();
+        admitted_release.notify_one();
+        assert_eq!(admitted_call.await.unwrap(), Ok(CommandOutcome::Completed));
+        assert!(admitted_controls.lock().unwrap()[0].is_admitted());
+    }
+}

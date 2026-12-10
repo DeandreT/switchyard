@@ -234,10 +234,30 @@ impl Response {
                     {
                         ReadValue::ReadySequences(values)
                     }
-                    (
-                        Value::AdminEntry(entry),
-                        ReadQuery::AdminEntity(_) | ReadQuery::AdminSubscription { .. },
-                    ) => ReadValue::AdminEntry(entry),
+                    (Value::AdminEntry(entry), ReadQuery::AdminEntity(path))
+                        if match &entry {
+                            None => true,
+                            Some(AdminCatalogEntry::Queue(queue)) => &queue.path == path,
+                            Some(AdminCatalogEntry::Topic(topic))
+                            | Some(AdminCatalogEntry::FiniteTopic { topic, .. }) => {
+                                &topic.path == path
+                            }
+                            Some(AdminCatalogEntry::Subscription(_)) => false,
+                        } =>
+                    {
+                        ReadValue::AdminEntry(entry)
+                    }
+                    (Value::AdminEntry(entry), ReadQuery::AdminSubscription { topic, name })
+                        if match &entry {
+                            None => true,
+                            Some(AdminCatalogEntry::Subscription(subscription)) => {
+                                &subscription.topic == topic && &subscription.name == name
+                            }
+                            Some(_) => false,
+                        } =>
+                    {
+                        ReadValue::AdminEntry(entry)
+                    }
                     (Value::AdminPage(page), ReadQuery::AdminCatalog { limit, .. })
                         if page.entries.len() <= *limit =>
                     {
@@ -416,5 +436,95 @@ mod tests {
         client.write_u32((REQUEST_BYTES + 1) as u32).await.unwrap();
         let result = receive::<Request>(&mut stream, REQUEST_BYTES).await;
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+    }
+
+    #[test]
+    fn malformed_or_mismatched_replies_keep_read_unavailable_and_mutation_unknown() {
+        let namespace = NamespaceName::new("tenant").unwrap();
+        let orders = EntityPath::new("orders").unwrap();
+        let other = EntityPath::new("other").unwrap();
+        let read_work = Work::Read(ReadQuery::ReadySequences {
+            entity: orders.clone(),
+            limit: 1,
+        });
+        let mutate_bytes = DurableProposal::unbound(Command::new(
+            namespace.clone(),
+            orders.clone(),
+            Timestamp::UNIX_EPOCH,
+            CommandKind::ExpireLocks,
+        ))
+        .encode()
+        .unwrap();
+        let mutate_work = Work::Mutate(Arc::from(mutate_bytes));
+
+        // Explicit pre-admission redirect preserves Reroute for both reads and mutations.
+        assert!(matches!(
+            Response::Reroute.into_result(&read_work, &namespace),
+            Err(AttemptError::Reroute)
+        ));
+        assert!(matches!(
+            Response::Reroute.into_result(&mutate_work, &namespace),
+            Err(AttemptError::Reroute)
+        ));
+
+        // Read reply with applied_index < read_index or over-limit sequences fails as Unavailable.
+        assert!(matches!(
+            Response::Read {
+                term: 1,
+                read_index: 5,
+                applied_index: 4,
+                value: Value::ReadySequences(vec![]),
+            }
+            .into_result(&read_work, &namespace),
+            Err(AttemptError::Terminal(PrimaryError::Unavailable))
+        ));
+        assert!(matches!(
+            Response::Read {
+                term: 1,
+                read_index: 5,
+                applied_index: 5,
+                value: Value::ReadySequences(vec![SequenceNumber::new(1), SequenceNumber::new(2)]),
+            }
+            .into_result(&read_work, &namespace),
+            Err(AttemptError::Terminal(PrimaryError::Unavailable))
+        ));
+
+        // AdminEntity query rejects mismatched path or subscription entry.
+        let admin_entity_work = Work::Read(ReadQuery::AdminEntity(orders.clone()));
+        assert!(matches!(
+            Response::Read {
+                term: 1,
+                read_index: 2,
+                applied_index: 2,
+                value: Value::AdminEntry(Some(AdminCatalogEntry::Queue(domain::AdminQueue {
+                    path: other,
+                    config: domain::QueueConfig::default(),
+                }))),
+            }
+            .into_result(&admin_entity_work, &namespace),
+            Err(AttemptError::Terminal(PrimaryError::Unavailable))
+        ));
+
+        // Malformed mutation reply (ordinal > raft_index or wrong reply kind) fails as Unknown.
+        assert!(matches!(
+            Response::Mutation {
+                term: 1,
+                raft_index: 3,
+                ordinal: 4,
+                outcome: IndexedApplyOutcome::AlreadyApplied,
+            }
+            .into_result(&mutate_work, &namespace),
+            Err(AttemptError::Terminal(PrimaryError::Unknown))
+        ));
+        assert!(matches!(
+            Response::Read {
+                term: 1,
+                read_index: 1,
+                applied_index: 1,
+                value: Value::LastAppliedTime(Timestamp::UNIX_EPOCH),
+            }
+            .into_result(&mutate_work, &namespace),
+            Err(AttemptError::Terminal(PrimaryError::Unknown))
+        ));
     }
 }
