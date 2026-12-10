@@ -95,9 +95,9 @@ retention and recovery.
 
 ## Durable forwarding source custody
 
-The trusted in-process primary admits V18 source outbox operations within the
-quorum plan's original deadline. A source
-send reserves its ordinary sequence and applies duplicate detection; a source
+The trusted in-process primary admits V18 source commits within the quorum
+plan's original deadline. A later completion uses its own caller deadline.
+A source send reserves its ordinary sequence and applies duplicate detection; a source
 lock disposition removes the held message and its indexes. The source change,
 pending obligation, owner-incarnation quota ledger, clock and indexed checkpoint
 commit in one batch. An ordinary refusal leaves only the indexed refusal
@@ -111,8 +111,8 @@ parent owner's quota. Cold reopen validates each ledger
 against its pending rows. A matching destination commit acknowledgement releases
 the exact recorded charge once; missing, ambiguous or refused outcomes leave
 custody with the source. The source validates the stored route and operation
-identity. Authenticating the destination commit and deduplicating delivery are
-the delivery worker's responsibility.
+identity. The delivery worker that will authenticate destination commits and
+deduplicate delivery is not wired.
 
 The fixed-group owner reopens from its retained log and private store. Portable
 snapshot capture fences outbox rows; the existing snapshot layout does not
