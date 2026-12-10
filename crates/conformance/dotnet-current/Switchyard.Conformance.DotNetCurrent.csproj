@@ -12,6 +12,7 @@
     <Compile Include="../shared/SdkCustody.cs" Link="SdkCustody.cs" />
     <Compile Include="../shared/SustainedFlowConformance.cs" Link="SustainedFlowConformance.cs" />
     <Compile Include="../shared/QueueTransactionConformance.cs" Link="QueueTransactionConformance.cs" />
+    <Compile Include="../shared/PlacementGroupTransactionConformance.cs" Link="PlacementGroupTransactionConformance.cs" />
     <Compile Include="../shared/BatchReceive.cs" Link="BatchReceive.cs" />
     <Compile Include="../shared/CaseInsensitiveIdentityConformance.cs"
              Link="CaseInsensitiveIdentityConformance.cs" />

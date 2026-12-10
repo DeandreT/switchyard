@@ -90,6 +90,7 @@ impl SdkRun {
             "ScheduledTopicConformance.cs",
             "SdkCustody.cs",
             "OfflineJwtConformance.cs",
+            "PlacementGroupTransactionConformance.cs",
             "QueueTransactionConformance.cs",
             "SustainedFlowConformance.cs",
         ] {
