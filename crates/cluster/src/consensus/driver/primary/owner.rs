@@ -284,6 +284,7 @@ impl<B: ConsensusBackend> Engine<B> {
 
     fn admit_primary(&mut self, bytes: &[u8], request: Request) -> Result<(), DriverError> {
         let term = self.core.raft.term;
+        let before = self.core.raft.raft_log.last_index();
         let mut floor = self.application.max_applied_time();
         if let Some((stamp_term, stamp)) = self.primary.last_stamp
             && stamp_term == term
@@ -330,6 +331,18 @@ impl<B: ConsensusBackend> Engine<B> {
                         }
                         Ok((issued_at, intent.stamp_once(issued_at)?.encode()?))
                     }
+                    ReplicatedProposal::ForwardingDelivery(intent) => {
+                        if intent.placement() != &expected_placement {
+                            return Err(PrimaryError::PlacementMismatch);
+                        }
+                        let index = before
+                            .checked_add(1)
+                            .ok_or(domain::DurableProposalError::InvalidAuthority)?;
+                        Ok((
+                            issued_at,
+                            intent.stamp_once(issued_at, term, index)?.encode()?,
+                        ))
+                    }
                 });
         let (issued_at, encoded) = match encoded {
             Ok(pair) => pair,
@@ -344,7 +357,6 @@ impl<B: ConsensusBackend> Engine<B> {
             self.trace_primary_refusal(&request, "expired or canceled before append", None);
             return Ok(());
         }
-        let before = self.core.raft.raft_log.last_index();
         if !request.receipt_trace.is_disabled() {
             request.receipt_trace.in_scope(|| {
                 tracing::debug!(target: "switchyard_receipt", term, previous_index = before,

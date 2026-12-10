@@ -47,7 +47,8 @@ pub use command::{
 pub use content::{CONTENT_LIMITS, MessageContentError, PROPERTY_PATCH_HEADROOM_BYTES};
 pub use durable_proposal::{
     DurableProposal, DurableProposalAuthority, DurableProposalError,
-    FORWARDING_OUTBOX_PROPOSAL_VERSION, ForwardingOutboxProposal, IndexedRetirementProposal,
+    FORWARDING_DELIVERY_PROPOSAL_VERSION, FORWARDING_OUTBOX_PROPOSAL_VERSION,
+    ForwardingDeliveryProposal, ForwardingOutboxProposal, IndexedRetirementProposal,
     MAX_ACTOR_EVIDENCE_BYTES, MAX_DURABLE_PROPOSAL_BYTES, MAX_NAMESPACE_POLICY_PAYLOAD_BYTES,
     MAX_TRANSACTION_PROPOSAL_BYTES, ManagedProposal, ManagedProposalKind, ReplicatedProposal,
     TRANSACTION_PROPOSAL_VERSION, TransactionProposal, is_maintenance_command,
@@ -64,9 +65,13 @@ pub use indexed::{
     IndexedApplyError, IndexedApplyOutcome, IndexedWriter, ManagedApplyOutcome, ManagedCommandGate,
     ManagedPolicyWrite,
 };
+pub use machine::forwarding::delivery::{
+    ForwardingDestinationOperation, ForwardingDestinationQuota,
+};
 pub use machine::forwarding::outbox::{
     ForwardingOutboxEntry, ForwardingOutboxLedger, ForwardingOutboxOperation,
-    ForwardingOutboxPayload, ForwardingSourceMutation, MAX_FORWARDING_OUTBOX_PAYLOAD_BYTES,
+    ForwardingOutboxPayload, ForwardingSourceMutation, MAX_FORWARDING_OUTBOX_PAGE,
+    MAX_FORWARDING_OUTBOX_PAYLOAD_BYTES,
 };
 pub use machine::{
     AdminCatalogCursor, AdminCatalogEntry, AdminCatalogError, AdminCatalogKind, AdminCatalogPage,

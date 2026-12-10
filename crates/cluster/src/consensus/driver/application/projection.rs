@@ -224,6 +224,11 @@ impl Projection {
                             .apply_forwarding_outbox(*n, outbox, &self.placement)?,
                         outbox.issued_at(),
                     ),
+                    ReplicatedProposal::ForwardingDelivery(delivery) => (
+                        self.writer
+                            .apply_forwarding_delivery(*n, delivery, &self.placement)?,
+                        delivery.issued_at(),
+                    ),
                 };
                 if matches!(outcome, IndexedApplyOutcome::AlreadyApplied) {
                     return Err(ApplicationError::Corrupt(

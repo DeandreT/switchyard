@@ -5,6 +5,8 @@
 
 #![recursion_limit = "256"]
 
+#[path = "forwarding_placement/delivery_worker.rs"]
+mod delivery_worker;
 #[path = "forwarding_placement/source_outbox.rs"]
 mod source_outbox;
 
@@ -157,6 +159,7 @@ struct Graph {
     placement: ConsensusIdentity,
     replicas: [PrimaryReplica; 3],
     clocks: [Clock; 3],
+    options: DriverOptions,
     owners: Vec<JoinHandle<PrimaryOwner>>,
     #[cfg(feature = "consensus-driver-testkit")]
     controls: [cluster::consensus::driver::testing::NetworkControl; 3],
@@ -184,6 +187,16 @@ impl Graph {
             election_ticks: if automatic { 300 } else { 10 },
             ..Default::default()
         };
+        Self::bind(directory, placement, clocks, options, true).await
+    }
+
+    async fn bind(
+        directory: tempfile::TempDir,
+        placement: ConsensusIdentity,
+        clocks: [Clock; 3],
+        options: DriverOptions,
+        fresh: bool,
+    ) -> Self {
         let mut limits = ApplicationLimits {
             max_originals: 4,
             ..Default::default()
@@ -194,14 +207,21 @@ impl Graph {
         #[cfg(feature = "consensus-driver-testkit")]
         let mut controls = Vec::new();
         for (i, clock) in clocks.iter().enumerate() {
+            let path = directory.path().join(format!("store-{i}"));
             let (owner, replica) = PrimaryOwner::bind(
                 placement.clone(),
                 i as u64 + 1,
                 options.clone(),
                 limits,
                 clock.primary(),
-                true,
-                || ConsensusFjallStore::open(directory.path().join(format!("store-{i}"))),
+                fresh,
+                || {
+                    if fresh {
+                        ConsensusFjallStore::open(path)
+                    } else {
+                        ConsensusFjallStore::reopen(path)
+                    }
+                },
             )
             .await
             .unwrap();
@@ -224,6 +244,7 @@ impl Graph {
             placement,
             replicas: replicas.try_into().ok().unwrap(),
             clocks,
+            options,
             owners,
             #[cfg(feature = "consensus-driver-testkit")]
             controls: controls.try_into().ok().unwrap(),
@@ -298,6 +319,36 @@ impl Graph {
 
     async fn finish(&mut self) {
         let _ = self.finish_into_owners().await;
+    }
+
+    async fn cold_reopen(mut self) -> Self {
+        let committed = self
+            .replicas
+            .iter()
+            .map(|replica| replica.status().committed_raft)
+            .max()
+            .unwrap();
+        self.wait_for_all_applied(committed).await;
+        // Drop the backend and reconstruct each owner's Fjall handle from its
+        // original directory. The closed-owner API reuses the live backend.
+        self.finish().await;
+        Self::bind(
+            self._directory,
+            self.placement,
+            self.clocks,
+            self.options,
+            false,
+        )
+        .await
+    }
+
+    async fn wait_for_all_applied(&self, index: u64) {
+        wait_for("every voter applied the committed prefix", || {
+            self.replicas
+                .iter()
+                .all(|replica| replica.status().applied_raft >= index)
+        })
+        .await;
     }
 }
 
@@ -1280,6 +1331,10 @@ async fn quorum_forwarding_leader_failover_fences_stale_term_and_revalidates_ret
 
         let leader1_clock_before = graph.clocks[0].samples();
         let leader1_last_before = graph.replicas[0].driver_status().observed_last;
+
+        // Either follower may have supplied the quorum for the catalog writes.
+        // Let both catch up before isolating their current leader.
+        graph.wait_for_all_applied(leader1_last_before).await;
 
         // Isolate old Leader 1 from Voters 2 and 3.
         graph.controls[0].block([2, 3, 0]);

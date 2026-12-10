@@ -20,11 +20,11 @@ use storage::{StateStore, WriteBatch};
 use thiserror::Error;
 
 use crate::{
-    BrokerError, Command, CommandKind, CommandOutcome, DurableProposalError, EntityBinding,
-    EntityBindingKind, EntityPath, LockToken, MAX_SUBSCRIPTION_RULES, MAX_TOPIC_SQL_RULES,
-    MAX_TOPIC_SUBSCRIPTIONS, MessageContent, QueueCapacity, RuleFilter, SequenceNumber,
-    SubscriptionName, Timestamp, TopicConfig, TransactionOperationOutcome, TransactionProposal,
-    capacity_fence, codec, keys,
+    BrokerError, Command, CommandKind, CommandOutcome, DestinationCommitEffect,
+    DurableProposalError, EntityBinding, EntityBindingKind, EntityPath, LockToken,
+    MAX_SUBSCRIPTION_RULES, MAX_TOPIC_SQL_RULES, MAX_TOPIC_SUBSCRIPTIONS, MessageContent,
+    QueueCapacity, RuleFilter, SequenceNumber, SubscriptionName, Timestamp, TopicConfig,
+    TransactionOperationOutcome, TransactionProposal, capacity_fence, codec, keys,
 };
 
 use super::{
@@ -640,11 +640,12 @@ impl<S: StateStore> StateMachine<S> {
                             }
                         }
                         ResolvedTargetPlan::Topic(topic) => {
-                            let (sequence, populated) = machine.publish_budgeted_topic(
+                            let (sequence, populated, _) = machine.publish_budgeted_topic(
                                 &command,
                                 send_input,
                                 topic,
                                 &staged,
+                                true,
                                 &mut op_batch,
                             )?;
                             outcomes.push(TransactionOperationOutcome::Published { sequence });
@@ -718,6 +719,75 @@ impl<S: StateStore> StateMachine<S> {
             batch,
         ))
     }
+}
+
+impl<S: StateStore> StateMachine<S> {
+    /// Plans one destination effect with the same bounded topology, routing
+    /// and write budgets as a placement-group publication.
+    pub(in crate::machine) fn prepare_forwarded_effect(
+        &self,
+        authority: &PlacementBoundAuthority,
+        command: &Command,
+        input: SendInput<'_>,
+        message_bytes: usize,
+    ) -> Result<(DestinationCommitEffect, WriteBatch), GroupTransactionFailure> {
+        let staged = BudgetedStaged::new(self.store().clone(), GroupTransactionLimits::DEFAULT);
+        let machine = StateMachine::new(staged.clone());
+        let placement = authority.placement();
+        let mut batch = WriteBatch::default();
+        let effect = match authority.kind() {
+            EntityBindingKind::Queue => {
+                let queue = machine
+                    .resolve_transaction_queue(placement, authority)
+                    .map_err(|error| classify_placement_error(&staged, error))?;
+                check_forwarded_size(message_bytes, queue.config().max_message_bytes)?;
+                let sequence = machine
+                    .send_forwarded(command, input, &mut batch)
+                    .map_err(|error| classify_broker_error(&staged, error))?;
+                DestinationCommitEffect::QueueEnqueued { sequence }
+            }
+            EntityBindingKind::Topic => {
+                let topic = machine.resolve_budgeted_topic_plan(
+                    placement,
+                    authority,
+                    &staged,
+                    &mut ProgramCache::default(),
+                )?;
+                check_forwarded_size(message_bytes, topic.config.max_message_bytes)?;
+                let (sequence, _, copied_subscriptions) = machine
+                    .publish_budgeted_topic(command, input, &topic, &staged, false, &mut batch)?;
+                DestinationCommitEffect::TopicPublished {
+                    sequence,
+                    copied_subscriptions,
+                }
+            }
+            EntityBindingKind::Subscription => {
+                return Err(GroupTransactionFailure::Deterministic(
+                    BrokerError::SubscriptionSendNotAllowed,
+                ));
+            }
+        };
+        stage_into_overlay(&staged, batch)?;
+        let batch = staged
+            .take_batch()
+            .map_err(|error| GroupTransactionFailure::Fault(error.into()))?;
+        Ok((effect, batch))
+    }
+}
+
+fn check_forwarded_size(
+    body_bytes: usize,
+    maximum_bytes: usize,
+) -> Result<(), GroupTransactionFailure> {
+    if body_bytes > maximum_bytes {
+        return Err(GroupTransactionFailure::Deterministic(
+            BrokerError::MessageTooLarge {
+                body_bytes,
+                maximum_bytes,
+            },
+        ));
+    }
+    Ok(())
 }
 
 fn stage_into_overlay<S: StateStore>(
@@ -1071,17 +1141,24 @@ impl<S: StateStore> StateMachine<BudgetedStaged<S>> {
         input: SendInput<'_>,
         topic: &PreparedTopicState,
         staged: &BudgetedStaged<S>,
+        deduplicate: bool,
         batch: &mut WriteBatch,
-    ) -> Result<(SequenceNumber, Vec<EntityPath>), GroupTransactionFailure> {
+    ) -> Result<(SequenceNumber, Vec<EntityPath>, usize), GroupTransactionFailure> {
         validate_topic_input(&topic.config, &input, false)
             .map_err(|error| classify_broker_error(staged, error))?;
         let properties =
             filter_properties(&input).map_err(|error| classify_broker_error(staged, error))?;
 
         let mut history = WriteBatch::default();
-        let stored = self
-            .stage_topic_duplicate_history(command, &topic.config, [input.message_id], &mut history)
-            .map_err(|error| classify_broker_error(staged, error))?;
+        let stored = !deduplicate
+            || self
+                .stage_topic_duplicate_history(
+                    command,
+                    &topic.config,
+                    [input.message_id],
+                    &mut history,
+                )
+                .map_err(|error| classify_broker_error(staged, error))?[0];
 
         let mut counters = self
             .load_counters(command)
@@ -1092,7 +1169,8 @@ impl<S: StateStore> StateMachine<BudgetedStaged<S>> {
         let mut populated = vec![false; topic.subscriptions.len()];
         let mut dead_lettered = vec![false; topic.subscriptions.len()];
 
-        if stored[0] {
+        let mut copies = 0;
+        if stored {
             let topic_lifetime = effective_time_to_live(
                 input.time_to_live_millis,
                 topic.config.default_time_to_live_millis,
@@ -1112,6 +1190,7 @@ impl<S: StateStore> StateMachine<BudgetedStaged<S>> {
                 )
             }
             .map_err(|error| classify_broker_error(staged, error))?;
+            copies = plan.len();
             for mutation in history.into_mutations() {
                 match mutation {
                     storage::Mutation::Put { key, value } => batch.push_put(key, value),
@@ -1137,6 +1216,6 @@ impl<S: StateStore> StateMachine<BudgetedStaged<S>> {
         );
         let entities = populated_entities(&topic.subscriptions, &populated, &dead_lettered)
             .map_err(|error| classify_broker_error(staged, error))?;
-        Ok((sequence, entities))
+        Ok((sequence, entities, copies))
     }
 }

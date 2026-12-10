@@ -165,6 +165,70 @@ fn proposal(index: u64, term: u64) -> Entry {
     e.data = proposal_bytes().into();
     e
 }
+
+#[test]
+fn forwarding_delivery_requires_exact_raft_position_before_persistence() {
+    use domain::{
+        ForwardingDeliveryProposal, ForwardingDestinationOperation, TransactionPlacement,
+    };
+
+    let identity = identity();
+    let namespace = identity.namespace().clone();
+    let path = EntityPath::new("destination").unwrap();
+    let placement = TransactionPlacement::new(namespace.clone(), identity.fingerprint());
+    let catalog = StateMachine::new(storage::MemoryStore::default());
+    catalog
+        .apply(&Command::new(
+            namespace.clone(),
+            path.clone(),
+            Timestamp::from_millis(1),
+            CommandKind::CreateQueue {
+                config: QueueConfig::default(),
+            },
+        ))
+        .unwrap();
+    let destination = placement
+        .bind_authority(catalog.bind_entity(&namespace, &path).unwrap())
+        .unwrap();
+    let operation =
+        ForwardingDestinationOperation::configure(destination, &[placement], 50).unwrap();
+    let mut store = ConsensusStore::bootstrap(
+        ConsensusMemoryStore::default(),
+        identity,
+        1,
+        RetainedLogLimits::default(),
+    )
+    .unwrap();
+    let hard_state = hs(2, 1, 0);
+    let right = blank(1, 2);
+    let intent = ForwardingDeliveryProposal::unstamped(operation);
+    let stamp = Timestamp::from_millis(1234);
+    for wrong in [
+        intent.clone(),
+        intent.clone().stamp_once(stamp, 1, 1).unwrap(),
+        intent.clone().stamp_once(stamp, 2, 2).unwrap(),
+    ] {
+        let mut entry = right.clone();
+        entry.data = wrong.encode().unwrap().into();
+        assert!(matches!(
+            store.persist(&[entry], Some(&hard_state)),
+            Err(ConsensusError::InvalidUpdate(
+                "forwarding delivery position"
+            ))
+        ));
+        assert_eq!(store.last_index().unwrap(), 0);
+    }
+    let mut entry = right;
+    entry.data = intent
+        .stamp_once(stamp, 2, 1)
+        .unwrap()
+        .encode()
+        .unwrap()
+        .into();
+    store.persist(&[entry], Some(&hard_state)).unwrap();
+    assert_eq!(store.last_index().unwrap(), 1);
+}
+
 fn config(index: u64, term: u64) -> Entry {
     let mut e = blank(index, term);
     e.set_entry_type(EntryType::EntryConfChangeV2);

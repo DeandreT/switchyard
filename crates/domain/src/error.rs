@@ -223,4 +223,19 @@ pub enum BrokerError {
     #[error(transparent)]
     #[cfg_attr(feature = "local-primary-replies", serde(skip))]
     Storage(#[from] StorageError),
+    #[error("the destination owner has not authorized forwarding from this source placement")]
+    #[cfg_attr(feature = "local-primary-replies", serde(skip))]
+    ForwardingDestinationNotAuthorized,
+    #[error("forwarding destination quota commitment {committed} exceeds the owner limit {limit}")]
+    #[cfg_attr(feature = "local-primary-replies", serde(skip))]
+    ForwardingDestinationQuotaExceeded { committed: u64, limit: u64 },
+    #[error("forwarding operation conflicts with a previously committed destination receipt")]
+    #[cfg_attr(feature = "local-primary-replies", serde(skip))]
+    ForwardingDeliveryConflict,
+    #[error("forwarding destination policy or receipt metadata is corrupt")]
+    #[cfg_attr(feature = "local-primary-replies", serde(skip))]
+    ForwardingDestinationCorrupt,
+    #[error("destination term {term} is older than the outbox obligation requires ({minimum})")]
+    #[cfg_attr(feature = "local-primary-replies", serde(skip))]
+    ForwardingDestinationTerm { term: u64, minimum: u64 },
 }

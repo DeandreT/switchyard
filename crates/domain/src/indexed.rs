@@ -8,14 +8,17 @@ use sha2::{Digest, Sha256};
 use storage::{StateStore, StorageError, WriteBatch};
 use thiserror::Error;
 
-use crate::machine::forwarding::outbox::{ForwardingOutboxFailure, validate_forwarding_outbox};
+use crate::machine::forwarding::{
+    delivery::validate_destination_state,
+    outbox::{ForwardingOutboxFailure, validate_forwarding_outbox},
+};
 use crate::machine::{GroupTransactionFailure, PreparationFailure};
 use crate::{
     BrokerError, Command, CommandKind, CommandOutcome, DurableProposal, DurableProposalAuthority,
-    DurableProposalError, ForwardingOutboxProposal, GroupTransactionLimits,
-    IndexedRetirementProposal, MAX_NAMESPACE_POLICY_PAYLOAD_BYTES, ManagedProposal,
-    ManagedProposalKind, NamespaceName, StateMachine, Timestamp, TransactionPlacement,
-    TransactionProposal, codec, keys,
+    DurableProposalError, ForwardingDeliveryProposal, ForwardingOutboxProposal,
+    GroupTransactionLimits, IndexedRetirementProposal, MAX_NAMESPACE_POLICY_PAYLOAD_BYTES,
+    ManagedProposal, ManagedProposalKind, NamespaceName, StateMachine, Timestamp,
+    TransactionPlacement, TransactionProposal, codec, keys,
 };
 
 const PREFIX: &[u8] = b"\xF1switchyard/replay\0";
@@ -136,6 +139,15 @@ impl<S: StateStore> IndexedWriter<S> {
             .map_err(IndexedApplyError::Domain)
     }
 
+    pub fn validate_forwarding_placement(
+        &self,
+        placement: &TransactionPlacement,
+    ) -> Result<(), IndexedApplyError> {
+        self.validate_outbox_placement(placement)?;
+        validate_destination_state(&self.machine, Some(placement))
+            .map_err(IndexedApplyError::Domain)
+    }
+
     fn open_core(store: S, policy: OpenPolicy) -> Result<Self, IndexedApplyError> {
         let entries = store.scan_prefix(&[0xF1], 3)?;
         if entries.len() > 2 {
@@ -197,6 +209,7 @@ impl<S: StateStore> IndexedWriter<S> {
         let machine = StateMachine::new(store);
         if matches!(policy, OpenPolicy::Ordinary) && checkpoint.is_some() {
             validate_forwarding_outbox(&machine, None).map_err(IndexedApplyError::Domain)?;
+            validate_destination_state(&machine, None).map_err(IndexedApplyError::Domain)?;
         }
         Ok(Self {
             machine,
@@ -207,11 +220,14 @@ impl<S: StateStore> IndexedWriter<S> {
     }
 
     fn require_empty(store: &S) -> Result<(), IndexedApplyError> {
-        for tag in (0x00..=keys::TAG_ENTITY_RETIREMENT).chain([
-            keys::TAG_NAMESPACE_POLICY,
-            keys::TAG_FORWARDING_OUTBOX_LEDGER,
-            keys::TAG_FORWARDING_OUTBOX_RECORD,
-        ]) {
+        for tag in (0x00..=keys::TAG_ENTITY_RETIREMENT)
+            .chain([
+                keys::TAG_NAMESPACE_POLICY,
+                keys::TAG_FORWARDING_OUTBOX_LEDGER,
+                keys::TAG_FORWARDING_OUTBOX_RECORD,
+            ])
+            .chain(keys::FORWARDING_DESTINATION_TAGS)
+        {
             if !store.scan_prefix(&[tag], 1)?.is_empty() {
                 return Err(IndexedApplyError::PopulatedStore);
             }
@@ -344,6 +360,13 @@ impl<S: StateStore> IndexedWriter<S> {
     pub fn verify_latest_forwarding_outbox(
         &self,
         proposal: &ForwardingOutboxProposal,
+    ) -> Result<(), IndexedApplyError> {
+        self.verify_digest(checksum(PROPOSAL_HASH_SCOPE, &proposal.encode()?))
+    }
+
+    pub fn verify_latest_forwarding_delivery(
+        &self,
+        proposal: &ForwardingDeliveryProposal,
     ) -> Result<(), IndexedApplyError> {
         self.verify_digest(checksum(PROPOSAL_HASH_SCOPE, &proposal.encode()?))
     }
@@ -638,15 +661,41 @@ impl<S: StateStore> IndexedWriter<S> {
         expected_placement: Option<&TransactionPlacement>,
     ) -> Result<IndexedApplyOutcome, IndexedApplyError> {
         self.require_usable()?;
-        let proposal_hash = checksum(PROPOSAL_HASH_SCOPE, &proposal.encode()?);
+        self.apply_forwarding_core(index, &proposal.encode()?, |machine| {
+            machine.prepare_forwarding_outbox(
+                proposal.operation(),
+                proposal.issued_at(),
+                expected_placement,
+            )
+        })
+    }
+
+    /// Commits the destination effect, charge, receipt and checkpoint together.
+    pub fn apply_forwarding_delivery(
+        &mut self,
+        index: u64,
+        proposal: &ForwardingDeliveryProposal,
+        expected_placement: Option<&TransactionPlacement>,
+    ) -> Result<IndexedApplyOutcome, IndexedApplyError> {
+        self.require_usable()?;
+        self.apply_forwarding_core(index, &proposal.encode()?, |machine| {
+            machine.prepare_forwarding_delivery(proposal, expected_placement)
+        })
+    }
+
+    fn apply_forwarding_core(
+        &mut self,
+        index: u64,
+        original: &[u8],
+        prepare: impl FnOnce(
+            &StateMachine<S>,
+        ) -> Result<(CommandOutcome, WriteBatch), ForwardingOutboxFailure>,
+    ) -> Result<IndexedApplyOutcome, IndexedApplyError> {
+        let proposal_hash = checksum(PROPOSAL_HASH_SCOPE, original);
         if let Some(outcome) = self.check_next_index(index, proposal_hash)? {
             return Ok(outcome);
         }
-        let (outcome, batch) = match self.machine.prepare_forwarding_outbox(
-            proposal.operation(),
-            proposal.issued_at(),
-            expected_placement,
-        ) {
+        let (outcome, batch) = match prepare(&self.machine) {
             Ok((outcome, batch)) => (IndexedApplyOutcome::Applied(outcome), batch),
             Err(ForwardingOutboxFailure::Refused(error)) => {
                 (IndexedApplyOutcome::Refused(error), WriteBatch::default())

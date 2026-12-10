@@ -10,9 +10,9 @@
 use std::sync::Arc;
 
 use domain::{
-    DurableProposal, DurableProposalError, ForwardingOutboxProposal, IndexedApplyError,
-    IndexedApplyOutcome, IndexedWriter, ReplicatedProposal, TransactionPlacement,
-    TransactionProposal,
+    DurableProposal, DurableProposalError, ForwardingDeliveryProposal, ForwardingOutboxProposal,
+    IndexedApplyError, IndexedApplyOutcome, IndexedWriter, ReplicatedProposal,
+    TransactionPlacement, TransactionProposal,
 };
 use storage::{Key, StateStore, StorageError, StoreSnapshot, Value, WriteBatch};
 use thiserror::Error;
@@ -153,13 +153,13 @@ impl<S: StateStore> CommittedReplay<S> {
         Ok(self.writer.latest_applied_digest()?)
     }
 
-    pub(crate) fn validate_outbox_placement(
+    pub(crate) fn validate_forwarding_placement(
         &self,
         placement: &TransactionPlacement,
     ) -> Result<(), ReplayError> {
         self.require_usable()?;
         match &self.writer {
-            ReplayWriter::Ordinary(writer) => Ok(writer.validate_outbox_placement(placement)?),
+            ReplayWriter::Ordinary(writer) => Ok(writer.validate_forwarding_placement(placement)?),
             #[cfg(feature = "capacity-conservation-test-support")]
             ReplayWriter::Conservation(_) => {
                 Err(corrupt("forwarding outbox requires ordinary replay"))
@@ -268,14 +268,22 @@ fn decode_proposal(
     mode: &ReplayMode,
 ) -> Result<ReplayOriginal, ReplayError> {
     match mode {
-        ReplayMode::Ordinary => ReplicatedProposal::decode(bytes).map(|proposal| match proposal {
-            ReplicatedProposal::Command(command) => ReplayOriginal::Ordinary(command),
-            ReplicatedProposal::Transaction(transaction) => {
-                ReplayOriginal::Transaction(transaction)
-            }
-            ReplicatedProposal::ForwardingOutbox(proposal) => {
-                ReplayOriginal::ForwardingOutbox(proposal)
-            }
+        ReplayMode::Ordinary => ReplicatedProposal::decode(bytes).and_then(|proposal| {
+            Ok(match proposal {
+                ReplicatedProposal::Command(command) => ReplayOriginal::Ordinary(command),
+                ReplicatedProposal::Transaction(transaction) => {
+                    ReplayOriginal::Transaction(transaction)
+                }
+                ReplicatedProposal::ForwardingOutbox(proposal) => {
+                    ReplayOriginal::ForwardingOutbox(proposal)
+                }
+                ReplicatedProposal::ForwardingDelivery(proposal) => {
+                    if proposal.position().is_none() {
+                        return Err(DurableProposalError::InvalidAuthority);
+                    }
+                    ReplayOriginal::ForwardingDelivery(proposal)
+                }
+            })
         }),
         #[cfg(feature = "capacity-conservation-test-support")]
         ReplayMode::Conservation(_) => domain::capacity_conservation::TestOriginal::decode(bytes)
@@ -296,6 +304,7 @@ enum ReplayOriginal {
     Ordinary(DurableProposal),
     Transaction(TransactionProposal),
     ForwardingOutbox(ForwardingOutboxProposal),
+    ForwardingDelivery(ForwardingDeliveryProposal),
     #[cfg(feature = "capacity-conservation-test-support")]
     Conservation(domain::capacity_conservation::TestOriginal),
 }
@@ -333,6 +342,9 @@ impl<S: StateStore> ReplayWriter<S> {
             (Self::Ordinary(writer), ReplayOriginal::ForwardingOutbox(proposal)) => {
                 writer.verify_latest_forwarding_outbox(proposal)
             }
+            (Self::Ordinary(writer), ReplayOriginal::ForwardingDelivery(proposal)) => {
+                writer.verify_latest_forwarding_delivery(proposal)
+            }
             #[cfg(feature = "capacity-conservation-test-support")]
             (Self::Conservation(writer), ReplayOriginal::Conservation(proposal)) => {
                 writer.verify_latest_applied(proposal)
@@ -357,6 +369,9 @@ impl<S: StateStore> ReplayWriter<S> {
             }
             (Self::Ordinary(writer), ReplayOriginal::ForwardingOutbox(proposal)) => {
                 writer.apply_forwarding_outbox(index, proposal, None)
+            }
+            (Self::Ordinary(writer), ReplayOriginal::ForwardingDelivery(proposal)) => {
+                writer.apply_forwarding_delivery(index, proposal, None)
             }
             #[cfg(feature = "capacity-conservation-test-support")]
             (Self::Conservation(writer), ReplayOriginal::Conservation(proposal)) => {

@@ -288,7 +288,10 @@ pub(crate) fn derive_read_requirement(
         ReadQuery::TimerEntities { .. } | ReadQuery::LastAppliedTime => {
             Ok(ReadRequirement::Maintenance)
         }
-        ReadQuery::ValidateTransactionTarget { .. } => Err(PolicyAdminError::InvalidInput),
+        ReadQuery::ValidateTransactionTarget { .. }
+        | ReadQuery::ForwardingPending { .. }
+        | ReadQuery::ForwardingSourceLedger(_)
+        | ReadQuery::ForwardingDestinationQuota(_) => Err(PolicyAdminError::InvalidInput),
     }
 }
 

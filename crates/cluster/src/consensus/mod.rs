@@ -5,6 +5,10 @@
 mod codec;
 pub mod driver;
 mod forwarding;
+mod forwarding_worker;
+pub use forwarding_worker::{
+    ForwardingAttempt, ForwardingAttemptOutcome, ForwardingDeliveryWorker,
+};
 mod identity;
 mod placement;
 mod store;

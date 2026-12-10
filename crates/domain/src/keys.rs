@@ -53,6 +53,15 @@ pub const TAG_NAMESPACE_POLICY: u8 = 0x17;
 pub const TAG_FORWARDING_OUTBOX_LEDGER: u8 = 0x18;
 /// Persisted pending forwarding source outbox obligation record (#514).
 pub const TAG_FORWARDING_OUTBOX_RECORD: u8 = 0x19;
+/// Destination-owner forwarding admission policy and charged total (#515).
+pub const TAG_FORWARDING_DESTINATION_LEDGER: u8 = 0x1a;
+/// Destination-owned committed receipt, keyed by source operation identity (#515).
+pub const TAG_FORWARDING_DESTINATION_RECEIPT: u8 = 0x1b;
+
+pub const FORWARDING_DESTINATION_TAGS: [u8; 2] = [
+    TAG_FORWARDING_DESTINATION_LEDGER,
+    TAG_FORWARDING_DESTINATION_RECEIPT,
+];
 
 const SEPARATOR: u8 = 0x00;
 

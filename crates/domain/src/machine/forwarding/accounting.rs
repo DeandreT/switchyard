@@ -775,27 +775,44 @@ impl ForwardingQuotaAccount {
         message_bytes: usize,
         outbox_charge_bytes: u64,
     ) -> Result<u64, ForwardingQuotaError> {
-        let max_message_bytes = source.max_message_bytes();
+        Self::admission_total(
+            ForwardingSide::Source,
+            source.max_message_bytes(),
+            committed_bytes,
+            limit_bytes,
+            message_bytes,
+            outbox_charge_bytes,
+        )
+    }
+
+    pub(super) fn admission_total(
+        side: ForwardingSide,
+        max_message_bytes: usize,
+        committed_bytes: u64,
+        limit_bytes: Option<u64>,
+        message_bytes: usize,
+        charged_bytes: u64,
+    ) -> Result<u64, ForwardingQuotaError> {
         if message_bytes > max_message_bytes {
             return Err(ForwardingQuotaError::MessageTooLarge {
-                side: ForwardingSide::Source,
+                side,
                 message_bytes,
                 max_message_bytes,
             });
         }
-        if outbox_charge_bytes == 0 {
+        if charged_bytes == 0 {
             return Err(ForwardingQuotaError::ZeroCharge);
         }
         let next_bytes = committed_bytes
-            .checked_add(outbox_charge_bytes)
+            .checked_add(charged_bytes)
             .ok_or(ForwardingQuotaError::ArithmeticOverflow)?;
         if let Some(limit) = limit_bytes
             && next_bytes > limit
         {
             return Err(ForwardingQuotaError::QuotaExceeded {
-                side: ForwardingSide::Source,
+                side,
                 committed: committed_bytes,
-                additional: outbox_charge_bytes,
+                additional: charged_bytes,
                 limit,
             });
         }
@@ -907,31 +924,14 @@ impl ForwardingQuotaAccount {
                 DestinationQuotaCharge::ZeroDuplicate,
             ));
         }
-        let max_message_bytes = plan.quota().destination().max_message_bytes();
-        if message_bytes > max_message_bytes {
-            return Err(ForwardingQuotaError::MessageTooLarge {
-                side: ForwardingSide::Destination,
-                message_bytes,
-                max_message_bytes,
-            });
-        }
-        if destination_charge_bytes == 0 {
-            return Err(ForwardingQuotaError::ZeroCharge);
-        }
-        let next_bytes = self
-            .committed_bytes
-            .checked_add(destination_charge_bytes)
-            .ok_or(ForwardingQuotaError::ArithmeticOverflow)?;
-        if let Some(limit) = self.limit_bytes
-            && next_bytes > limit
-        {
-            return Err(ForwardingQuotaError::QuotaExceeded {
-                side: ForwardingSide::Destination,
-                committed: self.committed_bytes,
-                additional: destination_charge_bytes,
-                limit,
-            });
-        }
+        let next_bytes = Self::admission_total(
+            ForwardingSide::Destination,
+            plan.quota().destination().max_message_bytes(),
+            self.committed_bytes,
+            self.limit_bytes,
+            message_bytes,
+            destination_charge_bytes,
+        )?;
         let mut next_committed = self.committed_destination_operations.clone();
         next_committed.insert(op_key);
         Ok((

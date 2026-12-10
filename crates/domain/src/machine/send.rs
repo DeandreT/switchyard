@@ -66,13 +66,25 @@ impl<S: StateStore> StateMachine<S> {
         input: SendInput<'_>,
         batch: &mut WriteBatch,
     ) -> Result<CommandOutcome, BrokerError> {
-        let persisted = self.persist_messages(command, &[input], batch)?;
+        let persisted = self.persist_messages(command, &[input], true, batch)?;
         let sequence = persisted.sequences[0];
         if persisted.stored == 1 {
             Ok(CommandOutcome::Sent { sequence })
         } else {
             Ok(CommandOutcome::DuplicateSuppressed { sequence })
         }
+    }
+
+    /// Forwarding already deduplicates by the durable source operation ID.
+    /// Independent forwarded operations may carry the same message ID.
+    pub(super) fn send_forwarded(
+        &self,
+        command: &Command,
+        input: SendInput<'_>,
+        batch: &mut WriteBatch,
+    ) -> Result<SequenceNumber, BrokerError> {
+        let persisted = self.persist_messages(command, &[input], false, batch)?;
+        Ok(persisted.sequences[0])
     }
 
     pub(super) fn send_batch(
@@ -84,7 +96,7 @@ impl<S: StateStore> StateMachine<S> {
         if inputs.is_empty() {
             return Err(BrokerError::EmptyMessageBatch);
         }
-        let persisted = self.persist_messages(command, inputs, batch)?;
+        let persisted = self.persist_messages(command, inputs, true, batch)?;
         Ok(CommandOutcome::BatchSent {
             sequences: persisted.sequences,
             stored: persisted.stored,
@@ -113,6 +125,7 @@ impl<S: StateStore> StateMachine<S> {
         &self,
         command: &Command,
         inputs: &[SendInput<'_>],
+        deduplicate: bool,
         batch: &mut WriteBatch,
     ) -> Result<PersistedMessages, BrokerError> {
         if command.entity.is_dead_letter_queue() {
@@ -126,12 +139,16 @@ impl<S: StateStore> StateMachine<S> {
             validate_input(&config, input)?;
         }
         validate_batch_session(&config, inputs)?;
-        let store_message = self.stage_duplicate_history(
-            command,
-            &config,
-            inputs.iter().map(|input| input.message_id),
-            batch,
-        )?;
+        let store_message = if deduplicate {
+            self.stage_duplicate_history(
+                command,
+                &config,
+                inputs.iter().map(|input| input.message_id),
+                batch,
+            )?
+        } else {
+            vec![true; inputs.len()]
+        };
 
         let mut counters = self.load_counters(command)?;
         let mut prepared = Vec::with_capacity(inputs.len());

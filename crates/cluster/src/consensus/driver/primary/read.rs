@@ -1,8 +1,9 @@
 use domain::{
     AdminCatalogCursor, AdminCatalogEntry, AdminCatalogKind, AdminCatalogPage, BoundCommand,
     BrokerError, Command, CommandKind, DurableProposal, DurableProposalAuthority, EntityBinding,
-    EntityPath, NamespaceName, SequenceNumber, StateMachine, SubscriptionName, Timestamp,
-    TransactionPlacement, TransactionTargetRole,
+    EntityPath, ForwardingDestinationQuota, ForwardingOutboxEntry, ForwardingOutboxLedger,
+    MAX_FORWARDING_OUTBOX_PAGE, NamespaceName, PlacementBoundAuthority, SequenceNumber,
+    StateMachine, SubscriptionName, Timestamp, TransactionPlacement, TransactionTargetRole,
 };
 use storage::StateStore;
 
@@ -61,6 +62,17 @@ pub enum ReadQuery {
         topic: EntityPath,
         name: SubscriptionName,
     },
+    /// Local worker and owner diagnostics, never part of a transport schema.
+    #[serde(skip)]
+    ForwardingPending {
+        source: Box<PlacementBoundAuthority>,
+        after: Option<SequenceNumber>,
+        limit: usize,
+    },
+    #[serde(skip)]
+    ForwardingSourceLedger(Box<PlacementBoundAuthority>),
+    #[serde(skip)]
+    ForwardingDestinationQuota(Box<PlacementBoundAuthority>),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -73,9 +85,21 @@ pub enum ReadValue {
     LastAppliedTime(Timestamp),
     NamespacePolicy(auth::policy_admin::RedactedPolicyView),
     TransactionTargetValid,
+    ForwardingPending(Vec<ForwardingOutboxEntry>),
+    ForwardingSourceLedger(Option<ForwardingOutboxLedger>),
+    ForwardingDestinationQuota(Option<ForwardingDestinationQuota>),
 }
 
 impl ReadQuery {
+    pub(super) fn forwarding_authority(&self) -> Option<&PlacementBoundAuthority> {
+        match self {
+            Self::ForwardingPending { source, .. }
+            | Self::ForwardingSourceLedger(source)
+            | Self::ForwardingDestinationQuota(source) => Some(source),
+            _ => None,
+        }
+    }
+
     pub fn validate_transaction_target(
         binding: EntityBinding,
         role: TransactionTargetRole,
@@ -111,6 +135,14 @@ impl ReadQuery {
             }
             Self::LastAppliedTime | Self::NamespacePolicy => 0,
             Self::ValidateTransactionTarget { binding, .. } => binding.len(),
+            Self::ForwardingPending { source, .. }
+            | Self::ForwardingSourceLedger(source)
+            | Self::ForwardingDestinationQuota(source) => {
+                size_of::<PlacementBoundAuthority>()
+                    + 2 * source.namespace().as_str().len()
+                    + source.target().as_str().len()
+                    + source.owner().as_str().len()
+            }
         }
     }
 
@@ -127,6 +159,11 @@ impl ReadQuery {
             {
                 Err(PrimaryError::InvalidRead)
             }
+            Self::ForwardingPending { limit, .. }
+                if !(1..=MAX_FORWARDING_OUTBOX_PAGE).contains(limit) =>
+            {
+                Err(PrimaryError::InvalidRead)
+            }
             _ => Ok(()),
         }
     }
@@ -137,6 +174,13 @@ impl ReadQuery {
         namespace: &NamespaceName,
         placement: &TransactionPlacement,
     ) -> Result<ReadValue, PrimaryError> {
+        if let Some(authority) = self.forwarding_authority()
+            && (authority.placement() != placement
+                || authority.is_shadow()
+                || authority.generation() == 0)
+        {
+            return Err(PrimaryError::InvalidRead);
+        }
         match self {
             Self::BindEntity(entity) => {
                 Ok(ReadValue::Binding(machine.bind_entity(namespace, &entity)?))
@@ -185,6 +229,21 @@ impl ReadQuery {
             }
             Self::LastAppliedTime => Ok(ReadValue::LastAppliedTime(machine.last_applied_time()?)),
             Self::NamespacePolicy => Err(PrimaryError::InvalidRead),
+            Self::ForwardingPending {
+                source,
+                after,
+                limit,
+            } => Ok(ReadValue::ForwardingPending(
+                machine.pending_forwarding_outbox(&source, after, limit)?,
+            )),
+            Self::ForwardingSourceLedger(source) => Ok(ReadValue::ForwardingSourceLedger(
+                machine.forwarding_outbox_ledger(&source)?,
+            )),
+            Self::ForwardingDestinationQuota(destination) => {
+                Ok(ReadValue::ForwardingDestinationQuota(
+                    machine.forwarding_destination_quota(&destination)?,
+                ))
+            }
             Self::ValidateTransactionTarget { binding, role } => {
                 let proposal =
                     DurableProposal::decode(&binding).map_err(|_| PrimaryError::InvalidRead)?;
