@@ -264,6 +264,10 @@ impl PrimaryRouter {
         self.placement.namespace()
     }
 
+    pub fn placement(&self) -> &ConsensusIdentity {
+        &self.placement
+    }
+
     pub async fn propose(
         &self,
         namespace: &NamespaceName,

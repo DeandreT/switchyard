@@ -55,8 +55,11 @@ pub use self::peek::{MAX_PEEK_BATCH, MAX_PEEK_SCAN};
 pub(crate) use self::retirement::is_retirement_path;
 pub use self::retirement::{MAX_RETIREMENT_KEYS, RetirementCursor};
 pub use self::transaction::{
-    MAX_TRANSACTION_OPERATIONS, MAX_TRANSACTION_SEND_BYTES, QueueTransaction, TransactionError,
-    TransactionOperation,
+    InheritedShadowPlacement, InheritedSubscriptionTarget, MAX_TRANSACTION_OPERATIONS,
+    MAX_TRANSACTION_SEND_BYTES, PlacementBoundAuthority, QueueTransaction, ResolvedQueueTarget,
+    ResolvedSubscriptionTarget, ResolvedTopicTarget, ResolvedTransactionTarget, TransactionError,
+    TransactionOperation, TransactionPlacement, TransactionPlacementError, TransactionTargetRole,
+    parse_canonical_subscription_path,
 };
 
 /// Ready entries a single receive may walk past while discarding expired
