@@ -12,6 +12,7 @@ mod source_outbox;
 
 use std::{
     net::SocketAddr,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -154,8 +155,24 @@ impl Clock {
     }
 }
 
+enum StoreDirectory {
+    Temporary(tempfile::TempDir),
+    #[cfg(unix)]
+    Process(std::path::PathBuf),
+}
+
+impl StoreDirectory {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Temporary(directory) => directory.path(),
+            #[cfg(unix)]
+            Self::Process(directory) => directory,
+        }
+    }
+}
+
 struct Graph {
-    _directory: tempfile::TempDir,
+    _directory: StoreDirectory,
     placement: ConsensusIdentity,
     replicas: [PrimaryReplica; 3],
     clocks: [Clock; 3],
@@ -167,31 +184,43 @@ struct Graph {
 
 impl Graph {
     async fn new(group: &str, namespace: NamespaceName, automatic: bool) -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = StoreDirectory::Temporary(tempfile::tempdir().unwrap());
         let sockets: [_; 3] =
             std::array::from_fn(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let endpoints = std::array::from_fn(|i| sockets[i].local_addr().unwrap());
+        drop(sockets);
+        Self::start(directory, group, namespace, endpoints, automatic, true).await
+    }
+
+    async fn start(
+        directory: StoreDirectory,
+        group: &str,
+        namespace: NamespaceName,
+        endpoints: [SocketAddr; 3],
+        automatic: bool,
+        fresh: bool,
+    ) -> Self {
         let placement = ConsensusIdentity::new(
             "forwarding-fixture".into(),
             group.into(),
             namespace,
             std::array::from_fn(|i| Voter {
                 id: i as u64 + 1,
-                endpoint: sockets[i].local_addr().unwrap(),
+                endpoint: endpoints[i],
             }),
         )
         .unwrap();
-        drop(sockets);
         let clocks = [Clock::new(1000), Clock::new(2000), Clock::new(9000)];
         let options = DriverOptions {
             tick_interval: automatic.then_some(Duration::from_millis(30)),
             election_ticks: if automatic { 300 } else { 10 },
             ..Default::default()
         };
-        Self::bind(directory, placement, clocks, options, true).await
+        Self::bind(directory, placement, clocks, options, fresh).await
     }
 
     async fn bind(
-        directory: tempfile::TempDir,
+        directory: StoreDirectory,
         placement: ConsensusIdentity,
         clocks: [Clock; 3],
         options: DriverOptions,
