@@ -10,8 +10,8 @@ use crate::{
 };
 use auth::policy_admin::SealedActor;
 use domain::{
-    BrokerError, DurableProposal, IndexedApplyOutcome, ManagedApplyOutcome, ManagedProposal,
-    ManagedProposalKind, NamespaceName, StateMachine, Timestamp,
+    BrokerError, IndexedApplyOutcome, ManagedApplyOutcome, ManagedProposal, ManagedProposalKind,
+    NamespaceName, ReplicatedProposal, StateMachine, Timestamp, TransactionPlacement,
 };
 use raft::eraftpb::Entry;
 use std::sync::Arc;
@@ -59,6 +59,7 @@ pub(in crate::consensus::driver) struct Projection {
     stage: Option<Stage>,
     pub(super) a: u64,
     pub(super) r: u64,
+    placement: TransactionPlacement,
     max_applied_time: Timestamp,
     managed: Option<ManagedPolicyProfile>,
     #[cfg(any(test, feature = "protected-peer-fixture"))]
@@ -86,6 +87,10 @@ impl Projection {
         managed: Option<ManagedPolicyProfile>,
     ) -> Result<(ConsensusStore<F2View>, Self), ApplicationError> {
         let (store, hub, r, max_applied_time) = validated.consume();
+        let placement = TransactionPlacement::new(
+            store.identity().namespace().clone(),
+            store.identity().fingerprint(),
+        );
         let journal = Journal::open(hub.journal())?;
         let (writer, a) = hub.writer()?;
         let projection = Self {
@@ -96,6 +101,7 @@ impl Projection {
             stage: None,
             a,
             r,
+            placement,
             max_applied_time,
             managed,
             #[cfg(any(test, feature = "protected-peer-fixture"))]
@@ -203,8 +209,17 @@ impl Projection {
                     self.publish(commit)?;
                     return Ok(Some(proof));
                 }
-                let proposal = DurableProposal::decode(&entry.data)?;
-                let outcome = self.writer.apply(*n, &proposal)?;
+                let proposal = ReplicatedProposal::decode(&entry.data)?;
+                let (outcome, issued_at) = match &proposal {
+                    ReplicatedProposal::Command(command) => {
+                        (self.writer.apply(*n, command)?, command.command().issued_at)
+                    }
+                    ReplicatedProposal::Transaction(transaction) => (
+                        self.writer
+                            .apply_transaction(*n, transaction, &self.placement)?,
+                        transaction.issued_at(),
+                    ),
+                };
                 if matches!(outcome, IndexedApplyOutcome::AlreadyApplied) {
                     return Err(ApplicationError::Corrupt(
                         "next original was already applied",
@@ -218,7 +233,7 @@ impl Projection {
                 }
                 self.a = *n;
                 self.r = entry.index;
-                self.max_applied_time = self.max_applied_time.max(proposal.command().issued_at);
+                self.max_applied_time = self.max_applied_time.max(issued_at);
                 // Same serialized owner, no core mutation/yield between the
                 // actual atomic result and its term-fenced publication.
                 let proof = AppliedPrefix {
@@ -348,7 +363,7 @@ impl Policy {
             return Err(ApplicationError::Corrupt("read without application owner"));
         };
         let machine = StateMachine::new(p.hub.readonly());
-        match query.execute(&machine, namespace) {
+        match query.execute(&machine, namespace, &p.placement) {
             Err(
                 PrimaryError::Read(BrokerError::Storage(error))
                 | PrimaryError::Catalog(domain::AdminCatalogError::Storage(error)),
@@ -389,7 +404,7 @@ impl Policy {
             Ok(Some(redacted)) => return Ok(Ok(ReadValue::NamespacePolicy(redacted))),
             Ok(None) => {}
         }
-        match query.execute(&machine, namespace) {
+        match query.execute(&machine, namespace, &p.placement) {
             Err(
                 PrimaryError::Read(BrokerError::Storage(error))
                 | PrimaryError::Catalog(domain::AdminCatalogError::Storage(error)),

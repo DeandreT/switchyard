@@ -258,6 +258,7 @@ impl WireResponse {
                     ReadValue::TimerEntities(entities) => WireReadValue::TimerEntities(entities),
                     ReadValue::LastAppliedTime(time) => WireReadValue::LastAppliedTime(time),
                     ReadValue::NamespacePolicy(view) => WireReadValue::NamespacePolicy(view),
+                    ReadValue::TransactionTargetValid => return Err(PrimaryError::InvalidRead),
                 };
                 Self::Read {
                     term: result.term,

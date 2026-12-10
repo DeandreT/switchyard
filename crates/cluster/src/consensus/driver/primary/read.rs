@@ -1,7 +1,8 @@
 use domain::{
-    AdminCatalogCursor, AdminCatalogEntry, AdminCatalogKind, AdminCatalogPage, BrokerError,
-    EntityBinding, EntityPath, NamespaceName, SequenceNumber, StateMachine, SubscriptionName,
-    Timestamp,
+    AdminCatalogCursor, AdminCatalogEntry, AdminCatalogKind, AdminCatalogPage, BoundCommand,
+    BrokerError, Command, CommandKind, DurableProposal, DurableProposalAuthority, EntityBinding,
+    EntityPath, NamespaceName, SequenceNumber, StateMachine, SubscriptionName, Timestamp,
+    TransactionPlacement, TransactionTargetRole,
 };
 use storage::StateStore;
 
@@ -45,6 +46,12 @@ pub enum ReadQuery {
     /// Consistent redacted namespace policy read (managed mode only; rejected
     /// on unauthenticated `SWLOCAL1` loopback).
     NamespacePolicy,
+    ValidateTransactionTarget {
+        /// Canonical bound `ExpireLocks` envelope carrying the retained
+        /// [`EntityBinding`] without exposing a raw binding constructor.
+        binding: Vec<u8>,
+        role: TransactionTargetRole,
+    },
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -56,9 +63,27 @@ pub enum ReadValue {
     TimerEntities(Vec<EntityPath>),
     LastAppliedTime(Timestamp),
     NamespacePolicy(auth::policy_admin::RedactedPolicyView),
+    TransactionTargetValid,
 }
 
 impl ReadQuery {
+    pub fn validate_transaction_target(
+        binding: EntityBinding,
+        role: TransactionTargetRole,
+    ) -> Result<Self, PrimaryError> {
+        let marker = Command::new(
+            binding.namespace().clone(),
+            binding.target().clone(),
+            Timestamp::UNIX_EPOCH,
+            CommandKind::ExpireLocks,
+        );
+        let encoded = DurableProposal::bound(BoundCommand::new(binding, marker))?.encode()?;
+        Ok(Self::ValidateTransactionTarget {
+            binding: encoded,
+            role,
+        })
+    }
+
     pub(super) fn variable_bytes(&self) -> usize {
         match self {
             Self::BindEntity(entity)
@@ -72,6 +97,7 @@ impl ReadQuery {
                 after.as_ref().map_or(0, |entity| entity.as_str().len())
             }
             Self::LastAppliedTime | Self::NamespacePolicy => 0,
+            Self::ValidateTransactionTarget { binding, .. } => binding.len(),
         }
     }
 
@@ -83,6 +109,11 @@ impl ReadQuery {
             Self::TimerEntities { limit, .. } if *limit > MAX_TIMER_ENTITY_PAGE => {
                 Err(PrimaryError::InvalidRead)
             }
+            Self::ValidateTransactionTarget { binding, .. }
+                if binding.is_empty() || binding.len() > 2048 =>
+            {
+                Err(PrimaryError::InvalidRead)
+            }
             _ => Ok(()),
         }
     }
@@ -91,6 +122,7 @@ impl ReadQuery {
         self,
         machine: &StateMachine<S>,
         namespace: &NamespaceName,
+        placement: &TransactionPlacement,
     ) -> Result<ReadValue, PrimaryError> {
         match self {
             Self::BindEntity(entity) => {
@@ -139,6 +171,27 @@ impl ReadQuery {
             }
             Self::LastAppliedTime => Ok(ReadValue::LastAppliedTime(machine.last_applied_time()?)),
             Self::NamespacePolicy => Err(PrimaryError::InvalidRead),
+            Self::ValidateTransactionTarget { binding, role } => {
+                let proposal =
+                    DurableProposal::decode(&binding).map_err(|_| PrimaryError::InvalidRead)?;
+                let command = proposal.command();
+                let DurableProposalAuthority::Bound(bound) = proposal.authority() else {
+                    return Err(PrimaryError::InvalidRead);
+                };
+                if command.issued_at != Timestamp::UNIX_EPOCH
+                    || !matches!(command.kind, CommandKind::ExpireLocks)
+                    || bound.namespace() != namespace
+                {
+                    return Err(PrimaryError::InvalidRead);
+                }
+                let authority = placement
+                    .bind_authority(bound.clone())
+                    .map_err(|error| PrimaryError::Read(error.into_broker_error()))?;
+                machine
+                    .resolve_transaction_target(placement, &authority, role)
+                    .map_err(|error| PrimaryError::Read(error.into_broker_error()))?;
+                Ok(ReadValue::TransactionTargetValid)
+            }
         }
     }
 }

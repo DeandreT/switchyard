@@ -154,9 +154,19 @@ impl<B: ConsensusBackend> Engine<B> {
                                 .finish(Err(super::application::ApplicationError::InvalidProposal));
                             return Ok(());
                         }
-                    } else if domain::DurableProposal::decode(&original.data).is_err() {
-                        original.finish(Err(super::application::ApplicationError::InvalidProposal));
-                        return Ok(());
+                    } else {
+                        let expected = domain::TransactionPlacement::new(
+                            e.core.store().identity().namespace().clone(),
+                            e.core.store().identity().fingerprint(),
+                        );
+                        if domain::ReplicatedProposal::decode(&original.data)
+                            .and_then(|proposal| proposal.check_placement(&expected))
+                            .is_err()
+                        {
+                            original
+                                .finish(Err(super::application::ApplicationError::InvalidProposal));
+                            return Ok(());
+                        }
                     }
                     #[cfg(any(test, feature = "protected-peer-fixture"))]
                     if !e

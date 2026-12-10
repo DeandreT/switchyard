@@ -11,8 +11,8 @@
 
 use domain::{
     AdminCatalogEntry, AdminCatalogError, BrokerError, CommandKind, EntityBinding, EntityPath,
-    NamespaceName, PlacementBoundAuthority, SubscriptionConfig, SubscriptionName,
-    TransactionPlacement, TransactionPlacementError, TransactionTargetRole,
+    NamespaceName, PlacementBoundAuthority, PlacementGroupTransaction, SubscriptionConfig,
+    SubscriptionName, TransactionPlacement, TransactionPlacementError, TransactionTargetRole,
 };
 use thiserror::Error;
 use tokio::time::Instant;
@@ -370,6 +370,58 @@ impl FixedPlacement {
         Ok(router
             .propose_bound(authority.binding().clone(), kind, deadline)
             .await?)
+    }
+
+    /// Validates one explicit retained transaction target against the live
+    /// primary's quorum-fenced, caught-up indexed state without touching `Clock`
+    /// or mutating storage.
+    pub async fn validate_transaction_target(
+        &self,
+        router: &PrimaryRouter,
+        authority: &PlacementBoundAuthority,
+        role: TransactionTargetRole,
+        deadline: Instant,
+    ) -> Result<(), PlacementResolutionError> {
+        self.verify_router(router)?;
+        self.verify_authority(authority)?;
+        if authority.is_shadow() {
+            return Err(TransactionPlacementError::ShadowAlias.into());
+        }
+        if authority.kind() != role.expected_kind() {
+            return Err(TransactionPlacementError::WrongEntityKind {
+                expected: role.expected_kind(),
+                found: authority.kind(),
+            }
+            .into());
+        }
+        role.validate_target_path(authority.target())?;
+        if Instant::now() >= deadline {
+            return Err(PlacementResolutionError::Primary(PrimaryError::Unavailable));
+        }
+        let query = ReadQuery::validate_transaction_target(authority.binding().clone(), role)?;
+        match router.read(self.namespace(), query, deadline).await?.value {
+            ReadValue::TransactionTargetValid => Ok(()),
+            _ => Err(PlacementResolutionError::Primary(PrimaryError::InvalidRead)),
+        }
+    }
+
+    /// Submits one immutable placement-group transaction (V17) through `router`
+    /// carrying the caller's original monotonic admission `deadline`.
+    ///
+    /// Refuses cross-group routers, mismatched placement scope, and already-
+    /// expired deadlines as definite non-admission before routing.
+    pub async fn propose_transaction(
+        &self,
+        router: &PrimaryRouter,
+        transaction: PlacementGroupTransaction,
+        deadline: Instant,
+    ) -> Result<ApplicationResult, PlacementResolutionError> {
+        self.verify_router(router)?;
+        self.placement.check_same(transaction.placement())?;
+        if Instant::now() >= deadline {
+            return Err(PlacementResolutionError::Primary(PrimaryError::Unavailable));
+        }
+        Ok(router.propose_transaction(transaction, deadline).await?)
     }
 }
 

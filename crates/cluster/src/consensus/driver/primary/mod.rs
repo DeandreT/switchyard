@@ -29,7 +29,7 @@ use auth::policy_admin::{
 };
 use domain::{
     AdminCatalogError, BrokerError, CommandKind, EntityBinding, EntityPath, ManagedProposal,
-    NamespaceName, Timestamp,
+    NamespaceName, PlacementGroupTransaction, Timestamp, TransactionPlacement,
 };
 use storage::ConsensusBackend;
 use tokio::time::{Instant, timeout_at};
@@ -353,6 +353,25 @@ impl PrimaryRouter {
         self.mutate(Intent::Bound(binding, kind), deadline).await
     }
 
+    /// Submits one immutable placement-group transaction (V17) through the
+    /// primary's fresh quorum barrier, single timestamp stamp, and atomic
+    /// indexed apply under the caller's original monotonic `deadline`.
+    pub async fn propose_transaction(
+        &self,
+        transaction: PlacementGroupTransaction,
+        deadline: Instant,
+    ) -> Result<ApplicationResult, PrimaryError> {
+        self.check_namespace(transaction.placement().namespace())?;
+        let expected = TransactionPlacement::new(
+            self.placement.namespace().clone(),
+            self.placement.fingerprint(),
+        );
+        if transaction.placement() != &expected {
+            return Err(PrimaryError::PlacementMismatch);
+        }
+        self.mutate(Intent::Transaction(transaction), deadline).await
+    }
+
     pub async fn read(
         &self,
         namespace: &NamespaceName,
@@ -614,8 +633,10 @@ impl PrimaryRouter {
             }
             return Err(PrimaryError::Unavailable);
         }
-        if matches!(&self.target, Target::Loopback(_)) {
-            loopback::check_command(intent.kind())?;
+        if matches!(&self.target, Target::Loopback(_))
+            && let Some(kind) = intent.kind()
+        {
+            loopback::check_command(kind)?;
         }
         let work = Work::Mutate(intent.encode(self.placement.namespace())?);
         match self.route(work, deadline).await? {

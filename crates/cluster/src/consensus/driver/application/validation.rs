@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use auth::policy_admin::NamespacePolicyRecord;
 use domain::{
-    DurableProposal, IndexedWriter, ManagedProposal,
+    IndexedWriter, ManagedProposal, ReplicatedProposal, TransactionPlacement,
     keys::TAG_NAMESPACE_POLICY,
     legacy_content::validate_legacy_content,
     snapshot_validation::{validate_complete_state, validate_complete_state_with_namespace_policy},
@@ -200,6 +200,8 @@ fn open_core(
     }
     // F1 with no Clock/domain rows IS valid: a first refusal or no-effect apply
     // atomically publishes its checkpoint, without inventing a Clock write.
+    let expected_placement =
+        TransactionPlacement::new(identity.namespace().clone(), identity.fingerprint());
     let store = if managed.is_some() {
         ConsensusStore::open_managed(hub.f2(), identity, local, retained)?
     } else {
@@ -220,8 +222,11 @@ fn open_core(
                 let proposal = ManagedProposal::decode(&entry.data)?;
                 proposal.issued_at()
             } else {
-                let proposal = DurableProposal::decode(&entry.data)?;
-                proposal.command().issued_at
+                let proposal = ReplicatedProposal::decode(&entry.data)?;
+                proposal
+                    .check_placement(&expected_placement)
+                    .map_err(|_| ApplicationError::Corrupt("foreign transaction placement"))?;
+                proposal.issued_at()
             };
             if ordinal <= l {
                 let key = crate::journal::entry_key(ordinal);
