@@ -7,11 +7,11 @@ use crate::{
     keys, validate_transaction_amqp_bytes,
 };
 
-use super::{MAX_DEAD_LETTER_TEXT_BYTES, MAX_FORWARDING_OUTBOX_PAYLOAD_BYTES, require_size, wire};
+use super::{MAX_FORWARDING_OUTBOX_PAYLOAD_BYTES, require_size, wire};
 
 const MAX_LEDGER_BYTES: usize = 1024;
 // The complete row fits even the fixed primary's smallest supported value
-// limit. Reserve room for route and disposition metadata beside the payload.
+// limit. Reserve room for route metadata beside the payload.
 const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
 const MAX_STORED_MESSAGE_BYTES: usize = MAX_RECORD_BYTES - 8 * 1024;
 const VALIDATION_PAGE: usize = 8;
@@ -31,7 +31,9 @@ impl ForwardingOutboxPayload {
         match self {
             Self::Amqp(bytes) => {
                 require_size(bytes.len(), MAX_FORWARDING_OUTBOX_PAYLOAD_BYTES)?;
-                Ok((bytes.len(), bytes.len() as u64))
+                // Empty AMQP messages are valid, but each obligation must
+                // consume a nonzero unit of the owner's quota.
+                Ok((bytes.len(), bytes.len().max(1) as u64))
             }
             Self::StoredMessage(bytes) => {
                 require_size(bytes.len(), MAX_STORED_MESSAGE_BYTES)?;
@@ -89,12 +91,6 @@ impl ForwardingOutboxEntry {
     pub fn payload(&self) -> &ForwardingOutboxPayload {
         &self.record.payload
     }
-    pub fn dead_letter(&self) -> Option<(&str, &str)> {
-        self.record
-            .dead_letter
-            .as_ref()
-            .map(|(reason, description)| (reason.as_str(), description.as_str()))
-    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -143,7 +139,6 @@ pub(super) struct Record {
     pub charged_bytes: u64,
     pub committed_at: Timestamp,
     pub payload: ForwardingOutboxPayload,
-    pub dead_letter: Option<(String, String)>,
 }
 
 fn decode_canonical<T: DeserializeOwned + Serialize>(
@@ -188,27 +183,26 @@ fn decode_entry(
     }
     let role = plan.source().role();
     use crate::ForwardingSourceRole as Role;
-    match (&record.payload, &record.dead_letter, role) {
-        (ForwardingOutboxPayload::Amqp(bytes), None, Role::Queue | Role::TopicTransfer) => {
+    match (&record.payload, role) {
+        (ForwardingOutboxPayload::Amqp(bytes), Role::Queue | Role::TopicTransfer) => {
             validate_transaction_amqp_bytes(bytes).map_err(|_| bad())?;
         }
-        (ForwardingOutboxPayload::StoredMessage(_), None, Role::Queue | Role::Subscription) => {}
         (
-            ForwardingOutboxPayload::StoredMessage(_),
-            Some((reason, description)),
-            Role::QueueDeadLetter | Role::SubscriptionDeadLetter,
-        ) if reason.len().max(description.len()) <= MAX_DEAD_LETTER_TEXT_BYTES => {}
-        _ => return Err(bad()),
-    }
-    if let ForwardingOutboxPayload::StoredMessage(bytes) = &record.payload {
-        let message = MessageRecord::decode(bytes).map_err(|_| bad())?;
-        if message.sequence != record.source_sequence
-            || message.session_id.is_some()
-            || !matches!(message.state, MessageState::Locked { locked_until, .. } if locked_until > record.committed_at)
-            || codec::message::encode(&message).map_err(|_| bad())? != *bytes
-        {
-            return Err(bad());
+            ForwardingOutboxPayload::StoredMessage(bytes),
+            Role::Queue | Role::Subscription | Role::QueueDeadLetter | Role::SubscriptionDeadLetter,
+        ) => {
+            let message = MessageRecord::decode(bytes).map_err(|_| bad())?;
+            let shadow = matches!(role, Role::QueueDeadLetter | Role::SubscriptionDeadLetter);
+            if message.sequence != record.source_sequence
+                || message.session_id.is_some()
+                || message.dead_letter.is_some() != shadow
+                || !matches!(message.state, MessageState::Locked { locked_until, .. } if locked_until > record.committed_at)
+                || codec::message::encode(&message).map_err(|_| bad())? != *bytes
+            {
+                return Err(bad());
+            }
         }
+        _ => return Err(bad()),
     }
     let operation_id = ForwardingOperationId::new(source, sequence).map_err(|_| bad())?;
     Ok(ForwardingOutboxEntry {
@@ -329,6 +323,21 @@ pub(crate) fn validate_forwarding_outbox<S: StateStore>(
     use std::collections::BTreeMap;
     let store = machine.store();
     let bad = || BrokerError::ForwardingOutboxCorrupt;
+    // Legacy stores need only the two reserved-prefix probes. Do not consult
+    // their Clock or entity authority as part of outbox recovery.
+    if store
+        .scan_prefix(&[keys::TAG_FORWARDING_OUTBOX_LEDGER], 1)?
+        .is_empty()
+    {
+        return if store
+            .scan_prefix(&[keys::TAG_FORWARDING_OUTBOX_RECORD], 1)?
+            .is_empty()
+        {
+            Ok(())
+        } else {
+            Err(bad())
+        };
+    }
     let mut ledgers = BTreeMap::new();
     scan(store, keys::TAG_FORWARDING_OUTBOX_LEDGER, |key, raw| {
         let (namespace, owner, generation) =
@@ -348,13 +357,6 @@ pub(crate) fn validate_forwarding_outbox<S: StateStore>(
         ledgers.insert((namespace, owner, generation), ledger);
         Ok(())
     })?;
-    if ledgers.is_empty()
-        && store
-            .scan_prefix(&[keys::TAG_FORWARDING_OUTBOX_RECORD], 1)?
-            .is_empty()
-    {
-        return Ok(());
-    }
     let clock = machine.last_applied_time()?;
     scan(store, keys::TAG_FORWARDING_OUTBOX_RECORD, |key, raw| {
         let (namespace, owner, generation, sequence) =

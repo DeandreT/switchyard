@@ -91,7 +91,8 @@ retention and recovery.
 
 ## Durable forwarding source custody
 
-The trusted in-process primary accepts V18 source outbox operations. A source
+The trusted in-process primary admits V18 source outbox operations within the
+quorum plan's original deadline. A source
 send reserves its ordinary sequence and applies duplicate detection; a source
 lock disposition removes the held message and its indexes. The source change,
 pending obligation, owner-incarnation quota ledger, clock and indexed checkpoint
@@ -99,8 +100,10 @@ commit in one batch. An ordinary refusal leaves only the indexed refusal
 checkpoint. Direct AMQP and private loopback ingress do not accept V18.
 
 The outbox charges the bytes it retains for each obligation: the original AMQP
-bytes for a send, or the complete versioned message record for a locked
-disposition, including copy-local properties. Cold reopen validates each ledger
+bytes for a send (at least one byte), or the complete versioned message record
+for a locked disposition, including copy-local properties and any dead-letter
+metadata. Dead-letter settlement uses the inherited shadow's lock and the
+parent owner's quota. Cold reopen validates each ledger
 against its pending rows. A matching destination commit acknowledgement releases
 the exact recorded charge once; missing, ambiguous or refused outcomes leave
 custody with the source. The source validates the stored route and operation

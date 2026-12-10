@@ -771,9 +771,8 @@ impl ForwardingClusterPlacement {
 /// [`QuorumObservation`], and the caller's original admission deadline (which
 /// may only be tightened, never extended).
 ///
-/// The proof is read-only and does not authorize a delivery. Trusted
-/// source-side callers may use the plan to construct an outbox operation
-/// for the in-process primary.
+/// The proof is read-only and does not authorize a delivery. The trusted
+/// in-process primary uses this plan and its deadline to admit source custody.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QuorumForwardingPlan {
     plan: ForwardingPlan,

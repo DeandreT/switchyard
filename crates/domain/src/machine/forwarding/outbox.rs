@@ -10,7 +10,8 @@ use storage::{StateStore, WriteBatch};
 use super::{
     DestinationDeliveryOutcome, ForwardingAtomicityRequirement, ForwardingCompletionError,
     ForwardingPlacementError, ForwardingPlan, ForwardingQuotaAccount, ForwardingQuotaError,
-    ForwardingSourceRole, SourceCompletionDecision, check_forwarding_hop_count,
+    ForwardingSourceRole, ResolvedForwardingSource, SourceCompletionDecision,
+    check_forwarding_hop_count,
 };
 use crate::{
     BrokerError, Command, CommandKind, CommandOutcome, DurableProposalError,
@@ -26,7 +27,6 @@ use rows::{Ledger, Record};
 use wire::{Authority, Outcome, Route};
 
 pub const MAX_FORWARDING_OUTBOX_PAYLOAD_BYTES: usize = 256 * 1024;
-const MAX_DEAD_LETTER_TEXT_BYTES: usize = 1024;
 
 /// Source transition whose message is transferred into outbox custody.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -34,15 +34,11 @@ pub enum ForwardingSourceMutation {
     SendAmqp {
         bytes: Vec<u8>,
     },
+    /// Completes the lock on the resolved source, including an inherited
+    /// dead-letter shadow, and retains the complete message in the outbox.
     CompleteLocked {
         sequence: SequenceNumber,
         lock_token: LockToken,
-    },
-    DeadLetterLocked {
-        sequence: SequenceNumber,
-        lock_token: LockToken,
-        reason: String,
-        description: String,
     },
 }
 
@@ -259,7 +255,7 @@ impl<S: StateStore> StateMachine<S> {
         let mut ledger = persisted.unwrap_or_else(|| Ledger::empty(source, limit_bytes));
         self.check_issued_at(issued_at)?;
 
-        let (source_sequence, payload, dead_letter) = match mutation {
+        let (source_sequence, payload) = match mutation {
             ForwardingSourceMutation::SendAmqp { bytes } => {
                 let (sequence, admitted) =
                     self.stage_forwarding_send(&plan, bytes, issued_at, batch)?;
@@ -268,46 +264,20 @@ impl<S: StateStore> StateMachine<S> {
                         source_sequence: sequence,
                     });
                 }
-                (sequence, ForwardingOutboxPayload::Amqp(bytes.clone()), None)
+                (sequence, ForwardingOutboxPayload::Amqp(bytes.clone()))
             }
             ForwardingSourceMutation::CompleteLocked {
                 sequence,
                 lock_token,
             } => {
-                if !matches!(
-                    plan.source().role(),
-                    ForwardingSourceRole::Queue | ForwardingSourceRole::Subscription
-                ) {
-                    return Err(Refused(BrokerError::InvalidEntityBinding));
-                }
-                let payload =
-                    self.stage_forwarding_lock(source, *sequence, *lock_token, issued_at, batch)?;
-                (*sequence, payload, None)
-            }
-            ForwardingSourceMutation::DeadLetterLocked {
-                sequence,
-                lock_token,
-                reason,
-                description,
-            } => {
-                if !matches!(
-                    plan.source().role(),
-                    ForwardingSourceRole::QueueDeadLetter
-                        | ForwardingSourceRole::SubscriptionDeadLetter
-                ) {
-                    return Err(Refused(BrokerError::InvalidEntityBinding));
-                }
-                require_size(
-                    reason.len().max(description.len()),
-                    MAX_DEAD_LETTER_TEXT_BYTES,
-                )?;
-                let payload =
-                    self.stage_forwarding_lock(source, *sequence, *lock_token, issued_at, batch)?;
-                (
+                let payload = self.stage_forwarding_lock(
+                    plan.source(),
                     *sequence,
-                    payload,
-                    Some((reason.clone(), description.clone())),
-                )
+                    *lock_token,
+                    issued_at,
+                    batch,
+                )?;
+                (*sequence, payload)
             }
         };
 
@@ -339,7 +309,6 @@ impl<S: StateStore> StateMachine<S> {
             charged_bytes,
             committed_at: issued_at,
             payload,
-            dead_letter,
         };
         batch.push_put(key, codec::encode(&record).map_err(BrokerError::from)?);
         batch.push_put(
@@ -491,14 +460,30 @@ impl<S: StateStore> StateMachine<S> {
 
     fn stage_forwarding_lock(
         &self,
-        source: &PlacementBoundAuthority,
+        source: &ResolvedForwardingSource,
         sequence: SequenceNumber,
         lock_token: LockToken,
         issued_at: Timestamp,
         batch: &mut WriteBatch,
     ) -> Result<ForwardingOutboxPayload, ForwardingOutboxFailure> {
-        let command = source_command(
-            source,
+        // Dead-letter roles retain the parent owner as the quota and operation
+        // identity. Their deliveries live on the resolved inherited shadow.
+        let entity = match source.role() {
+            ForwardingSourceRole::Queue | ForwardingSourceRole::Subscription => {
+                source.authority().owner()
+            }
+            ForwardingSourceRole::QueueDeadLetter
+            | ForwardingSourceRole::SubscriptionDeadLetter => source
+                .dead_letter_shadow()
+                .ok_or_else(corrupt)?
+                .shadow_path(),
+            ForwardingSourceRole::TopicTransfer => {
+                return Err(Refused(BrokerError::TopicReceiveNotSupported));
+            }
+        };
+        let command = Command::new(
+            source.placement().namespace().clone(),
+            entity.clone(),
             issued_at,
             CommandKind::Complete {
                 sequence,
@@ -509,7 +494,10 @@ impl<S: StateStore> StateMachine<S> {
         let payload = ForwardingOutboxPayload::StoredMessage(
             codec::message::encode(&held.record).map_err(BrokerError::from)?,
         );
-        if held.record.sequence != sequence || held.record.session_id.is_some() {
+        if held.record.sequence != sequence
+            || held.record.session_id.is_some()
+            || held.record.dead_letter.is_some() != entity.is_dead_letter_queue()
+        {
             return Err(corrupt());
         }
         self.stage_completed_delivery(&command, sequence, &held, batch)?;

@@ -28,9 +28,10 @@ use auth::policy_admin::{
     PolicyAdminError, PolicyAuthority, PolicyMutation, PrincipalTuple, SealedActor, StewardCommand,
 };
 use domain::{
-    AdminCatalogError, BrokerError, CommandKind, EntityBinding, EntityPath,
-    ForwardingOutboxOperation, ManagedProposal, NamespaceName, PlacementGroupTransaction,
-    Timestamp, TransactionPlacement,
+    AdminCatalogError, BrokerError, CommandKind, DestinationDeliveryOutcome, EntityBinding,
+    EntityPath, ForwardingOutboxOperation, ForwardingSourceMutation, ManagedProposal,
+    NamespaceName, PlacementBoundAuthority, PlacementGroupTransaction, SequenceNumber, Timestamp,
+    TransactionPlacement,
 };
 use storage::ConsensusBackend;
 use tokio::time::{Instant, timeout_at};
@@ -43,7 +44,10 @@ use super::{
         ApplicationResult, ApplicationStatus, ClosedApplicationOwner, ManagedCompletion,
     },
 };
-use crate::{consensus::ConsensusIdentity, transport::TransportReport};
+use crate::{
+    consensus::{ConsensusIdentity, QuorumForwardingPlan},
+    transport::TransportReport,
+};
 use request::{Answer, AttemptError, Intent, RequestWork, Work};
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, thiserror::Error)]
@@ -374,10 +378,41 @@ impl PrimaryRouter {
             .await
     }
 
-    /// Trusted in-process source outbox ingress. In particular, acknowledgement
-    /// coordinates presented here must come from the destination commit
-    /// boundary; the source verifies them against the exact stored route.
-    pub async fn propose_forwarding_outbox(
+    /// Trusted in-process source ingress, bounded by the original quorum
+    /// plan's deadline even if the caller supplies a later deadline.
+    pub async fn commit_forwarding_source(
+        &self,
+        route: &QuorumForwardingPlan,
+        mutation: ForwardingSourceMutation,
+        incoming_hops: u8,
+        limit_bytes: Option<u64>,
+        deadline: Instant,
+    ) -> Result<ApplicationResult, PrimaryError> {
+        let operation = ForwardingOutboxOperation::commit_source(
+            route.plan(),
+            mutation,
+            incoming_hops,
+            limit_bytes,
+            route.destination_observation().observed_term(),
+        );
+        self.propose_forwarding_outbox(operation, deadline.min(route.deadline()))
+            .await
+    }
+
+    /// Trusted in-process completion ingress. The outcome must come from the
+    /// destination commit boundary; the source checks the exact stored route.
+    pub async fn complete_forwarding_obligation(
+        &self,
+        source: PlacementBoundAuthority,
+        sequence: SequenceNumber,
+        outcome: &DestinationDeliveryOutcome,
+        deadline: Instant,
+    ) -> Result<ApplicationResult, PrimaryError> {
+        let operation = ForwardingOutboxOperation::complete_obligation(source, sequence, outcome)?;
+        self.propose_forwarding_outbox(operation, deadline).await
+    }
+
+    async fn propose_forwarding_outbox(
         &self,
         operation: ForwardingOutboxOperation,
         deadline: Instant,

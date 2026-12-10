@@ -85,40 +85,71 @@ async fn primary_reopens_source_outbox_and_releases_only_the_acknowledged_charge
     let authority = plan.source().authority().clone();
     let first = clean_amqp_message("first", b"retain my bytes");
     let second = clean_amqp_message("second", b"still pending");
-    let limit = (first.len() + second.len()) as u64;
+    let empty = Vec::new();
+    let limit = (first.len() + second.len()) as u64 + 1;
 
-    let submit = |router: PrimaryRouter, bytes: Vec<u8>| {
-        let operation = ForwardingOutboxOperation::commit_source(
-            plan,
-            ForwardingSourceMutation::SendAmqp { bytes },
-            0,
-            Some(limit),
-            route.destination_observation().observed_term(),
-        );
+    let expired = route.clone().shorten_deadline(Instant::now());
+    let samples = source.total_clock_samples();
+    let last_index = source.leader_last_index(0);
+    assert!(matches!(
+        source_router
+            .commit_forwarding_source(
+                &expired,
+                ForwardingSourceMutation::SendAmqp {
+                    bytes: first.clone()
+                },
+                0,
+                Some(limit),
+                deadline(),
+            )
+            .await,
+        Err(PrimaryError::Unavailable)
+    ));
+    assert_eq!(source.total_clock_samples(), samples);
+    assert_eq!(source.leader_last_index(0), last_index);
+
+    let submit = |router: PrimaryRouter,
+                  route: cluster::consensus::QuorumForwardingPlan,
+                  bytes: Vec<u8>| {
         async move {
             router
-                .propose_forwarding_outbox(operation, deadline())
+                .commit_forwarding_source(
+                    &route,
+                    ForwardingSourceMutation::SendAmqp { bytes },
+                    0,
+                    Some(limit),
+                    deadline(),
+                )
                 .await
                 .unwrap()
         }
     };
-    for (i, bytes) in [&first, &second].into_iter().enumerate() {
-        let applied = submit(source_router.clone(), bytes.clone()).await;
+    let mut committed_bytes = 0;
+    for (i, (bytes, charged_bytes)) in [
+        (&first, first.len() as u64),
+        (&second, second.len() as u64),
+        (&empty, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let applied = submit(source_router.clone(), route.clone(), bytes.clone()).await;
         let sequence = SequenceNumber::new(i as u64 + 1);
+        committed_bytes += charged_bytes;
         assert_eq!(
             applied.outcome,
             IndexedApplyOutcome::Applied(CommandOutcome::ForwardingSourceCommitted {
                 source_sequence: sequence,
                 obligation_sequence: sequence,
-                charged_bytes: bytes.len() as u64,
-                committed_bytes: if i == 0 { first.len() as u64 } else { limit },
+                charged_bytes,
+                committed_bytes,
                 active_obligations: sequence.as_u64(),
                 hop_count: 1,
             })
         );
     }
     let refused_bytes = clean_amqp_message("refused", b"no headroom");
-    let refusal = submit(source_router.clone(), refused_bytes.clone()).await;
+    let refusal = submit(source_router.clone(), route.clone(), refused_bytes.clone()).await;
     assert_eq!(
         refusal.outcome,
         IndexedApplyOutcome::Refused(BrokerError::ForwardingOutboxQuotaExceeded {
@@ -138,6 +169,8 @@ async fn primary_reopens_source_outbox_and_releases_only_the_acknowledged_charge
     let reopened = source.router(3);
     let one = SequenceNumber::new(1);
     let two = SequenceNumber::new(2);
+    let three = SequenceNumber::new(3);
+    let four = SequenceNumber::new(4);
 
     // The destination effect here is one real, separately committed send.
     // Delivery deduplication and authenticating the reply across groups are #515.
@@ -169,16 +202,15 @@ async fn primary_reopens_source_outbox_and_releases_only_the_acknowledged_charge
         )
         .unwrap(),
     );
-    let complete = |sequence, outcome: &DestinationDeliveryOutcome| {
-        let operation =
-            ForwardingOutboxOperation::complete_obligation(authority.clone(), sequence, outcome)
-                .unwrap();
-        let router = reopened.clone();
+    let complete = |sequence, outcome: DestinationDeliveryOutcome| {
+        let router = &reopened;
+        let authority = authority.clone();
         async move {
             router
-                .propose_forwarding_outbox(operation, deadline())
+                .complete_forwarding_obligation(authority, sequence, &outcome, deadline())
                 .await
                 .unwrap()
+                .outcome
         }
     };
     for (outcome, kind) in [
@@ -198,12 +230,12 @@ async fn primary_reopens_source_outbox_and_releases_only_the_acknowledged_charge
         ),
     ] {
         assert_eq!(
-            complete(one, &outcome).await.outcome,
+            complete(one, outcome).await,
             IndexedApplyOutcome::Refused(BrokerError::ForwardingCompletionRejected { kind })
         );
     }
     assert_eq!(
-        complete(two, &matching).await.outcome,
+        complete(two, matching.clone()).await,
         IndexedApplyOutcome::Refused(BrokerError::ForwardingCompletionRejected {
             kind: ForwardingCompletionRejectionKind::OperationIdMismatch,
         })
@@ -222,33 +254,50 @@ async fn primary_reopens_source_outbox_and_releases_only_the_acknowledged_charge
         .unwrap(),
     );
     assert_eq!(
-        complete(one, &mismatched).await.outcome,
+        complete(one, mismatched).await,
         IndexedApplyOutcome::Refused(BrokerError::ForwardingCompletionRejected {
             kind: ForwardingCompletionRejectionKind::DestinationAuthorityMismatch,
         })
     );
     assert_eq!(
-        complete(one, &matching).await.outcome,
+        complete(one, matching.clone()).await,
         IndexedApplyOutcome::Applied(CommandOutcome::ForwardingObligationCompleted {
             obligation_sequence: one,
             released_bytes: first.len() as u64,
-            remaining_committed_bytes: second.len() as u64,
-            remaining_obligations: 1,
+            remaining_committed_bytes: second.len() as u64 + 1,
+            remaining_obligations: 2,
             destination_status: DestinationDeliveryStatus::FirstCommit,
         })
     );
     assert_eq!(
-        complete(one, &matching).await.outcome,
+        complete(one, matching).await,
         IndexedApplyOutcome::Refused(BrokerError::ForwardingObligationNotPending { sequence: one })
     );
     // The exact refused message can now commit without a duplicate hit or
     // skipped source or obligation sequence.
-    let retried = submit(reopened, refused_bytes.clone()).await;
-    let three = SequenceNumber::new(3);
+    let reopened_source = placement
+        .capture_source(
+            &reopened,
+            &ns,
+            &from,
+            ForwardingSourceRole::Queue,
+            deadline(),
+        )
+        .await
+        .unwrap();
+    let retry_route = placement
+        .plan(
+            &reopened_source,
+            &destination_capture,
+            ForwardingAtomicityRequirement::DurableOutboxAtLeastOnce,
+            deadline(),
+        )
+        .unwrap();
+    let retried = submit(reopened, retry_route, refused_bytes).await;
     assert!(
         matches!(retried.outcome, IndexedApplyOutcome::Applied(CommandOutcome::ForwardingSourceCommitted {
         source_sequence, obligation_sequence, ..
-    }) if source_sequence == three && obligation_sequence == three)
+    }) if source_sequence == four && obligation_sequence == four)
     );
     wait_for("every voter applied the final outbox commit", || {
         source
@@ -285,18 +334,31 @@ async fn primary_reopens_source_outbox_and_releases_only_the_acknowledged_charge
             .iter()
             .map(|(key, _)| keys::forwarding_outbox_record_parts(key).unwrap().3)
             .collect();
-        assert_eq!(sequences, [two, three]);
+        assert_eq!(sequences, [two, three, four]);
     }
 }
 
 #[test]
 fn uncommitted_source_settlement_leaves_the_lock_and_quota_untouched_on_disk() {
-    const LOCKED_INDEX: u64 = 6;
-    const FORWARD_INDEX: u64 = LOCKED_INDEX + 1;
+    replay_settlement(ForwardingSourceRole::Queue);
+}
+
+#[test]
+fn dead_letter_settlement_uses_the_shadow_lock_and_the_parent_quota() {
+    replay_settlement(ForwardingSourceRole::QueueDeadLetter);
+}
+
+fn replay_settlement(role: ForwardingSourceRole) {
     let directory = tempfile::tempdir().unwrap();
     let ns = tenant();
     let from = path("source");
     let to = path("destination");
+    let shadow = role == ForwardingSourceRole::QueueDeadLetter;
+    let delivery_path = if shadow {
+        from.dead_letter_queue().unwrap()
+    } else {
+        from.clone()
+    };
     let placement = TransactionPlacement::new(ns.clone(), [41; 32]);
     let store = FjallStore::open(directory.path()).unwrap();
     let mut journal = Journal::open(store.clone()).unwrap();
@@ -360,7 +422,7 @@ fn uncommitted_source_settlement_leaves_the_lock_and_quota_untouched_on_disk() {
     );
     append_command(
         &mut journal,
-        LOCKED_INDEX,
+        6,
         from.clone(),
         CommandKind::Receive {
             mode: ReceiveMode::PeekLock,
@@ -368,9 +430,37 @@ fn uncommitted_source_settlement_leaves_the_lock_and_quota_untouched_on_disk() {
             lock_duration_millis: None,
         },
     );
-    journal.commit(LOCKED_INDEX).unwrap();
+    let locked_index = if shadow {
+        append_command(
+            &mut journal,
+            7,
+            from.clone(),
+            CommandKind::DeadLetter {
+                sequence,
+                lock_token: domain::LockToken::new(2),
+                reason: "test-dead-letter".into(),
+                description: "preserve the copy".into(),
+                replacement_envelope: None,
+            },
+        );
+        append_command(
+            &mut journal,
+            8,
+            delivery_path.clone(),
+            CommandKind::Receive {
+                mode: ReceiveMode::PeekLock,
+                session: None,
+                lock_duration_millis: None,
+            },
+        );
+        8
+    } else {
+        6
+    };
+    let forward_index = locked_index + 1;
+    journal.commit(locked_index).unwrap();
     let mut replay = CommittedReplay::open(store.clone()).unwrap();
-    replay.replay_batch(LOCKED_INDEX as usize).unwrap();
+    replay.replay_batch(locked_index as usize).unwrap();
     drop(replay);
     let machine = StateMachine::new(store.clone());
     let bind = |path| {
@@ -381,7 +471,7 @@ fn uncommitted_source_settlement_leaves_the_lock_and_quota_untouched_on_disk() {
     let authority = bind(&from);
     let plan = ForwardingPlan::from_resolved(
         machine
-            .resolve_forwarding_source(&placement, &authority, ForwardingSourceRole::Queue)
+            .resolve_forwarding_source(&placement, &authority, role)
             .unwrap(),
         machine
             .resolve_forwarding_destination(
@@ -393,7 +483,11 @@ fn uncommitted_source_settlement_leaves_the_lock_and_quota_untouched_on_disk() {
         ForwardingAtomicityRequirement::DurableOutboxAtLeastOnce,
     )
     .unwrap();
-    let original = machine.message(&ns, &from, sequence).unwrap().unwrap();
+    let original = machine
+        .message(&ns, &delivery_path, sequence)
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.dead_letter.is_some(), shadow);
     assert_eq!(original.envelope.as_ref().unwrap().overlay(), &[overlay]);
     let domain::MessageState::Locked { token, .. } = original.state else {
         panic!("expected locked original")
@@ -404,7 +498,7 @@ fn uncommitted_source_settlement_leaves_the_lock_and_quota_untouched_on_disk() {
     };
     let proposal = ForwardingOutboxProposal::new(
         ForwardingOutboxOperation::commit_source(&plan, mutation, 0, None, 1),
-        Timestamp::from_millis(FORWARD_INDEX),
+        Timestamp::from_millis(forward_index),
     );
     let encoded = proposal.encode().unwrap();
     assert!(matches!(
@@ -415,7 +509,7 @@ fn uncommitted_source_settlement_leaves_the_lock_and_quota_untouched_on_disk() {
         ForwardingOutboxProposal::decode(&encoded).unwrap(),
         proposal
     );
-    journal.append(FORWARD_INDEX, &encoded).unwrap();
+    journal.append(forward_index, &encoded).unwrap();
     drop(journal);
     drop(machine);
     drop(store);
@@ -426,12 +520,12 @@ fn uncommitted_source_settlement_leaves_the_lock_and_quota_untouched_on_disk() {
     drop(replay);
     let machine = StateMachine::new(store.clone());
     assert_eq!(
-        machine.message(&ns, &from, sequence).unwrap(),
+        machine.message(&ns, &delivery_path, sequence).unwrap(),
         Some(original.clone())
     );
     assert_eq!(
         machine.last_applied_time().unwrap(),
-        Timestamp::from_millis(LOCKED_INDEX)
+        Timestamp::from_millis(locked_index)
     );
     assert_eq!(machine.forwarding_outbox_ledger(&authority).unwrap(), None);
     assert!(
@@ -442,7 +536,7 @@ fn uncommitted_source_settlement_leaves_the_lock_and_quota_untouched_on_disk() {
     );
 
     let mut journal = Journal::open(store.clone()).unwrap();
-    journal.commit(FORWARD_INDEX).unwrap();
+    journal.commit(forward_index).unwrap();
     let mut replay = CommittedReplay::open(store.clone()).unwrap();
     assert_eq!(replay.replay_batch(4).unwrap().processed, 1);
     drop(replay);
@@ -456,13 +550,14 @@ fn uncommitted_source_settlement_leaves_the_lock_and_quota_untouched_on_disk() {
             .unwrap()
             .applied_index()
             .unwrap(),
-        FORWARD_INDEX
+        forward_index
     );
     let machine = StateMachine::new(store.clone());
     let entry = machine
         .forwarding_outbox_entry(&authority, sequence)
         .unwrap()
         .unwrap();
+    assert_eq!(entry.operation_id().source_authority(), &authority);
     let ForwardingOutboxPayload::StoredMessage(payload) = entry.payload() else {
         panic!("expected full stored message")
     };
@@ -476,10 +571,13 @@ fn uncommitted_source_settlement_leaves_the_lock_and_quota_untouched_on_disk() {
         (ledger.active_obligations, ledger.committed_bytes),
         (1, entry.charged_bytes())
     );
-    assert_eq!(machine.message(&ns, &from, sequence).unwrap(), None);
+    assert_eq!(
+        machine.message(&ns, &delivery_path, sequence).unwrap(),
+        None
+    );
     assert_eq!(
         machine.last_applied_time().unwrap(),
-        Timestamp::from_millis(FORWARD_INDEX)
+        Timestamp::from_millis(forward_index)
     );
 
     // A structurally valid checkpoint and ledger cannot conceal lost custody.
