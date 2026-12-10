@@ -72,6 +72,10 @@ drain. The executable defaults to `LocalProposer`.
 | Native administration Get/List, timer catalog scans and applied-clock reads | Typed quorum read; a Get's queue/topic probes run in one owner turn |
 | Timer activation, duplicate history and expiry work | Indexed originals; wakeups are delivery hints only |
 
+See [command, timer, and consistent-read routing coverage](routing-coverage.md)
+for the complete per-command, read, timer, and owner-profile reconciliation
+(including explicit refusals, standalone/test-only boundaries, and current gaps).
+
 Unavailable means pre-admission; an unknown mutation outcome has a distinct
 AMQP internal-error and native RPC Internal description. Neither transparently
 re-submits the request. A management request link whose binding misses quorum
