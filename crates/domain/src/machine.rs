@@ -537,6 +537,14 @@ impl<S: StateStore> StateMachine<S> {
         Ok(self.read(&keys::clock())?.unwrap_or(Timestamp::UNIX_EPOCH))
     }
 
+    /// Reads the raw committed namespace policy bytes at tag `0x17` (if any).
+    pub fn namespace_policy_bytes(
+        &self,
+        namespace: &NamespaceName,
+    ) -> Result<Option<Vec<u8>>, BrokerError> {
+        Ok(self.store.get(&keys::namespace_policy(namespace))?)
+    }
+
     pub fn message(
         &self,
         namespace: &NamespaceName,

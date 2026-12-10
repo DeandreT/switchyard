@@ -45,6 +45,7 @@ impl Request {
         namespace: &NamespaceName,
     ) -> Result<(Work, ReceiptTrace), PrimaryError> {
         match self {
+            Self::Read(ReadQuery::NamespacePolicy) => Err(PrimaryError::InvalidRead),
             Self::Read(query) => {
                 query.validate()?;
                 Ok((Work::Read(query), ReceiptTrace::None))
@@ -159,6 +160,7 @@ impl Response {
                     ReadValue::AdminPage(page) => Value::AdminPage(page),
                     ReadValue::TimerEntities(entities) => Value::TimerEntities(entities),
                     ReadValue::LastAppliedTime(time) => Value::LastAppliedTime(time),
+                    ReadValue::NamespacePolicy(_) => return Err(PrimaryError::InvalidRead),
                 };
                 Self::Read {
                     term: result.term,

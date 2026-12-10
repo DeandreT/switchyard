@@ -16,6 +16,7 @@ protected-application-fixture = ["domain/protected-index-fixture"]
 protected-peer-fixture = ["protected-application-fixture", "dep:ring"]
 
 [dependencies]
+auth = { workspace = true, features = ["workload-tls"] }
 domain = { workspace = true, features = ["local-primary-replies"] }
 postcard.workspace = true
 protobuf = "=2.28.0"
@@ -30,15 +31,20 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 domain = { workspace = true, features = ["protected-index-fixture"] }
 testkit.workspace = true
 fjall.workspace = true
 futures-util = { workspace = true, features = ["std", "async-await"] }
+rcgen.workspace = true
 ring.workspace = true
+rustls.workspace = true
 serde_json.workspace = true
 slog = "2.8"
 storage = { workspace = true, features = ["namespace-envelope-fixture-test-support"] }
 tempfile.workspace = true
+time = "0.3"
 tokio = { workspace = true, features = ["io-std", "process"] }
+tokio-rustls.workspace = true
 tracing-subscriber.workspace = true
 zeroize = "=1.9.0"

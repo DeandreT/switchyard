@@ -601,6 +601,10 @@ struct LinkAuthorization {
     connection: Arc<ConnectionAuthorization>,
     resource: ResourceScope,
     permission: Permission,
+    pinned_binding: Option<(
+        auth::policy_admin::BindingId,
+        auth::policy_admin::BindingEpoch,
+    )>,
 }
 
 struct ReceivingLinkProtocol {
@@ -625,14 +629,14 @@ fn session_attach_properties(accepted: &AcceptedSession) -> Fields {
 impl LinkAuthorization {
     async fn ensure(&self) -> Result<(), AmqpProtocolError> {
         self.connection
-            .authorize_resource(&self.resource, self.permission)
+            .authorize_resource_pinned(&self.resource, self.permission, self.pinned_binding)
             .await
             .map_err(|_| unauthorized_error("the link's authorization has expired"))
     }
 
     async fn wait_until_unauthorized(&self) {
         self.connection
-            .wait_until_unauthorized(&self.resource, self.permission)
+            .wait_until_unauthorized_pinned(&self.resource, self.permission, self.pinned_binding)
             .await;
     }
 }

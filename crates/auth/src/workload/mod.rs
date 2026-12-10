@@ -3,7 +3,7 @@
 //! Parsing a policy or certificate does not authenticate a caller. Only the TLS
 //! endpoint's completed, verified handshake can produce a peer capability.
 
-mod certificate;
+pub(crate) mod certificate;
 #[cfg(feature = "workload-tls")]
 mod tls;
 
@@ -31,10 +31,10 @@ const MAX_BINDINGS: usize = 64;
 const MAX_REVOKED: usize = 256;
 const MAX_PRINCIPAL_BYTES: usize = 512;
 const MAX_SCOPE_BYTES: usize = 2048;
-pub(super) const MAX_CERT_BYTES: usize = 16 * 1024;
-pub(super) const MAX_CHAIN_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_CERT_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_CHAIN_BYTES: usize = 64 * 1024;
 #[cfg(feature = "workload-tls")]
-pub(super) const MAX_CHAIN_CERTS: usize = 8;
+pub(crate) const MAX_CHAIN_CERTS: usize = 8;
 
 /// Static, public-safe categories. Inputs and TLS/backend diagnostics are not echoed.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -248,7 +248,7 @@ impl WorkloadPolicy {
     }
 }
 
-fn valid_domain(domain: &str) -> bool {
+pub(crate) fn valid_domain(domain: &str) -> bool {
     !domain.is_empty()
         && domain.len() <= 253
         && domain.split('.').all(|label| {
@@ -268,7 +268,7 @@ fn valid_domain(domain: &str) -> bool {
         })
 }
 
-fn valid_principal(principal: &str, domain: &str) -> bool {
+pub(crate) fn valid_principal(principal: &str, domain: &str) -> bool {
     if principal.len() > MAX_PRINCIPAL_BYTES {
         return false;
     }

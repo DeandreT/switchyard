@@ -1,14 +1,17 @@
 use super::{
     ApplicationError,
     composition::{F2View, Hub, View, Writer},
-    original::Shared,
+    managed_policy::{ManagedPolicyProfile, authorize_read},
+    original::{ManagedAppliedOutcome, Shared},
 };
 use crate::{
     Journal,
     consensus::{ConsensusStore, EntryKind, entry_kind},
 };
+use auth::policy_admin::SealedActor;
 use domain::{
-    BrokerError, DurableProposal, IndexedApplyOutcome, NamespaceName, StateMachine, Timestamp,
+    BrokerError, DurableProposal, IndexedApplyOutcome, ManagedApplyOutcome, ManagedProposal,
+    ManagedProposalKind, NamespaceName, StateMachine, Timestamp,
 };
 use raft::eraftpb::Entry;
 use std::sync::Arc;
@@ -26,14 +29,26 @@ pub(in crate::consensus::driver) enum Policy {
     NoApplication,
     Committed(Box<Projection>),
 }
+
+enum AppliedCompletion {
+    Ordinary(Entry, u64, IndexedApplyOutcome),
+    Managed(Entry, u64, ManagedAppliedOutcome),
+}
+
 pub(in crate::consensus::driver) struct AppliedPrefix {
     pub raft: u64,
-    completion: Option<(Entry, u64, IndexedApplyOutcome)>,
+    completion: Option<AppliedCompletion>,
 }
 #[cfg(test)]
 impl AppliedPrefix {
     pub(super) fn test_outcome(self) -> Option<IndexedApplyOutcome> {
-        self.completion.map(|(_, _, outcome)| outcome)
+        match self.completion {
+            Some(AppliedCompletion::Ordinary(_, _, outcome)) => Some(outcome),
+            Some(AppliedCompletion::Managed(_, _, ManagedAppliedOutcome::Command(outcome))) => {
+                Some(outcome)
+            }
+            _ => None,
+        }
     }
 }
 pub(in crate::consensus::driver) struct Projection {
@@ -45,6 +60,7 @@ pub(in crate::consensus::driver) struct Projection {
     pub(super) a: u64,
     pub(super) r: u64,
     max_applied_time: Timestamp,
+    managed: Option<ManagedPolicyProfile>,
     #[cfg(any(test, feature = "protected-peer-fixture"))]
     pub(super) protected_entity: Option<domain::EntityPath>,
 }
@@ -52,6 +68,22 @@ impl Projection {
     pub(super) fn new(
         validated: super::validation::Validated,
         shared: Arc<Shared>,
+    ) -> Result<(ConsensusStore<F2View>, Self), ApplicationError> {
+        Self::new_core(validated, shared, None)
+    }
+
+    pub(super) fn new_managed(
+        validated: super::validation::Validated,
+        shared: Arc<Shared>,
+        profile: ManagedPolicyProfile,
+    ) -> Result<(ConsensusStore<F2View>, Self), ApplicationError> {
+        Self::new_core(validated, shared, Some(profile))
+    }
+
+    fn new_core(
+        validated: super::validation::Validated,
+        shared: Arc<Shared>,
+        managed: Option<ManagedPolicyProfile>,
     ) -> Result<(ConsensusStore<F2View>, Self), ApplicationError> {
         let (store, hub, r, max_applied_time) = validated.consume();
         let journal = Journal::open(hub.journal())?;
@@ -65,6 +97,7 @@ impl Projection {
             a,
             r,
             max_applied_time,
+            managed,
             #[cfg(any(test, feature = "protected-peer-fixture"))]
             protected_entity: None,
         };
@@ -129,6 +162,47 @@ impl Projection {
                 self.stage = Some(Stage::Apply(entry.clone(), *n));
             }
             Some(Stage::Apply(entry, n)) => {
+                if let Some(profile) = self.managed.clone() {
+                    let proposal = ManagedProposal::decode(&entry.data)?;
+                    let is_policy_mutation =
+                        matches!(proposal.kind(), ManagedProposalKind::PolicyMutation { .. });
+                    let applied = self.writer.apply_managed(*n, &proposal, &profile)?;
+                    let managed_outcome = match applied {
+                        ManagedApplyOutcome::AlreadyApplied => {
+                            return Err(ApplicationError::Corrupt(
+                                "next original was already applied",
+                            ));
+                        }
+                        ManagedApplyOutcome::Command(outcome) => {
+                            ManagedAppliedOutcome::Command(*outcome)
+                        }
+                        ManagedApplyOutcome::PolicyApplied((receipt, record)) => {
+                            profile.observe_committed(record);
+                            ManagedAppliedOutcome::PolicyApplied(receipt)
+                        }
+                        ManagedApplyOutcome::PolicyRefused(error) => {
+                            if is_policy_mutation {
+                                ManagedAppliedOutcome::PolicyMutationRefused(error)
+                            } else {
+                                ManagedAppliedOutcome::AuthorizedCommandRefused(error)
+                            }
+                        }
+                    };
+                    self.a = *n;
+                    self.r = entry.index;
+                    self.max_applied_time = self.max_applied_time.max(proposal.issued_at());
+                    let proof = AppliedPrefix {
+                        raft: self.r,
+                        completion: Some(AppliedCompletion::Managed(
+                            entry.clone(),
+                            *n,
+                            managed_outcome,
+                        )),
+                    };
+                    self.stage = None;
+                    self.publish(commit)?;
+                    return Ok(Some(proof));
+                }
                 let proposal = DurableProposal::decode(&entry.data)?;
                 let outcome = self.writer.apply(*n, &proposal)?;
                 if matches!(outcome, IndexedApplyOutcome::AlreadyApplied) {
@@ -149,7 +223,7 @@ impl Projection {
                 // actual atomic result and its term-fenced publication.
                 let proof = AppliedPrefix {
                     raft: self.r,
-                    completion: Some((entry.clone(), *n, outcome)),
+                    completion: Some(AppliedCompletion::Ordinary(entry.clone(), *n, outcome)),
                 };
                 self.stage = None;
                 self.publish(commit)?;
@@ -241,6 +315,30 @@ impl Policy {
         }
     }
 
+    pub fn managed_profile(&self) -> Option<&ManagedPolicyProfile> {
+        match self {
+            Self::Committed(p) => p.managed.as_ref(),
+            Self::NoApplication => None,
+        }
+    }
+
+    pub fn namespace_policy_bytes(
+        &self,
+        namespace: &NamespaceName,
+    ) -> Result<Option<Vec<u8>>, ApplicationError> {
+        let Self::Committed(p) = self else {
+            return Err(ApplicationError::Corrupt(
+                "policy read without application owner",
+            ));
+        };
+        let machine = StateMachine::new(p.hub.readonly());
+        match machine.namespace_policy_bytes(namespace) {
+            Ok(bytes) => Ok(bytes),
+            Err(BrokerError::Storage(error)) => Err(error.into()),
+            Err(_) => Err(ApplicationError::Corrupt("namespace policy read failed")),
+        }
+    }
+
     pub fn read(
         &self,
         namespace: &NamespaceName,
@@ -259,10 +357,57 @@ impl Policy {
         }
     }
 
+    pub fn read_managed(
+        &self,
+        namespace: &NamespaceName,
+        query: ReadQuery,
+        actor: Option<&SealedActor>,
+        maintenance: bool,
+        owner_time_millis: u64,
+    ) -> Result<Result<ReadValue, PrimaryError>, ApplicationError> {
+        let Self::Committed(p) = self else {
+            return Err(ApplicationError::Corrupt("read without application owner"));
+        };
+        let Some(profile) = p.managed.as_ref() else {
+            return Ok(Err(PrimaryError::Unavailable));
+        };
+        let machine = StateMachine::new(p.hub.readonly());
+        let current_bytes = match machine.namespace_policy_bytes(namespace) {
+            Ok(bytes) => bytes,
+            Err(BrokerError::Storage(error)) => return Err(error.into()),
+            Err(_) => return Err(ApplicationError::Corrupt("namespace policy read failed")),
+        };
+        match authorize_read(
+            profile,
+            &query,
+            actor,
+            maintenance,
+            current_bytes.as_deref(),
+            owner_time_millis,
+        ) {
+            Err(error) => return Ok(Err(PrimaryError::Policy(error))),
+            Ok(Some(redacted)) => return Ok(Ok(ReadValue::NamespacePolicy(redacted))),
+            Ok(None) => {}
+        }
+        match query.execute(&machine, namespace) {
+            Err(
+                PrimaryError::Read(BrokerError::Storage(error))
+                | PrimaryError::Catalog(domain::AdminCatalogError::Storage(error)),
+            ) => Err(error.into()),
+            result => Ok(result),
+        }
+    }
+
     pub fn publish(&self, proof: AppliedPrefix, term: u64, leader: bool) {
         if let Self::Committed(p) = self {
-            if let Some((entry, n, outcome)) = proof.completion {
-                p.shared.complete(&entry, n, term, leader, outcome);
+            match proof.completion {
+                Some(AppliedCompletion::Ordinary(entry, n, outcome)) => {
+                    p.shared.complete(&entry, n, term, leader, outcome);
+                }
+                Some(AppliedCompletion::Managed(entry, n, outcome)) => {
+                    p.shared.complete_managed(&entry, n, term, leader, outcome);
+                }
+                None => {}
             }
             p.shared.advance(proof.raft);
         }

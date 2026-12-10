@@ -22,6 +22,18 @@ impl PermissionSet {
     pub const LISTEN: Self = Self(1 << 1);
     pub const MANAGE: Self = Self(1 << 2);
 
+    pub const fn to_bits(self) -> u8 {
+        self.0
+    }
+
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        if bits & !(Self::SEND.0 | Self::LISTEN.0 | Self::MANAGE.0) == 0 {
+            Some(Self(bits))
+        } else {
+            None
+        }
+    }
+
     pub const fn allows(self, permission: Permission) -> bool {
         let manage = self.0 & Self::MANAGE.0 != 0;
         match permission {
@@ -52,7 +64,7 @@ impl BitOrAssign for PermissionSet {
 /// The path is stored as decoded, ASCII-case-folded segments so authorization
 /// is a case-insensitive hierarchy comparison, never a string prefix
 /// comparison.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ResourceScope {
     host: String,
     path: Vec<String>,
@@ -127,6 +139,18 @@ impl ResourceScope {
 
     pub fn path(&self) -> impl Iterator<Item = &str> {
         self.path.iter().map(String::as_str)
+    }
+
+    pub fn path_segments(&self) -> &[String] {
+        &self.path
+    }
+
+    pub fn canonical_uri(&self) -> String {
+        if self.path.is_empty() {
+            format!("amqps://{}", self.host)
+        } else {
+            format!("amqps://{}/{}", self.host, self.path.join("/"))
+        }
     }
 }
 

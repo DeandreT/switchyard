@@ -3,20 +3,33 @@
 //! owner provides private loopback forwarding. Raft transport is independent.
 
 mod loopback;
+mod managed_forward;
 mod owner;
 mod read;
 mod request;
 
+pub use super::application::{
+    AuthorizedMutationOutcome, AuthorizedMutationResult, ManagedApplicationReceipt,
+    ManagedPolicyProfile, ManagedSubmissionOutcome, PolicyMutationOutcome, PolicyMutationResult,
+};
 pub use loopback::{ForwardError, ForwardListener, ForwardOwner, ForwardPlacement, ForwardReport};
+pub use managed_forward::{
+    MANAGED_FORWARD_ALPN, ManagedForwardError, ManagedForwardHandle, ManagedForwardListener,
+    ManagedForwardOwner, ManagedForwardPlacement, ManagedForwardReport, ManagedForwardTls,
+    managed_forward_hello_bytes,
+};
 pub(super) use owner::Pending;
 pub use read::{MAX_READY_SEQUENCES, MAX_TIMER_ENTITY_PAGE, ReadQuery, ReadValue, TimerEntityKind};
 pub(super) use request::Request;
 
 use std::sync::Arc;
 
+use auth::policy_admin::{
+    PolicyAdminError, PolicyAuthority, PolicyMutation, PrincipalTuple, SealedActor, StewardCommand,
+};
 use domain::{
-    AdminCatalogError, BrokerError, CommandKind, EntityBinding, EntityPath, NamespaceName,
-    Timestamp,
+    AdminCatalogError, BrokerError, CommandKind, EntityBinding, EntityPath, ManagedProposal,
+    NamespaceName, Timestamp,
 };
 use storage::ConsensusBackend;
 use tokio::time::{Instant, timeout_at};
@@ -25,12 +38,12 @@ use tracing::Instrument;
 use super::{
     AdmissionError, DriverError, DriverOptions, DriverStatus, Receipt, Role,
     application::{
-        ApplicationHandle, ApplicationLimits, ApplicationOwner, ApplicationResult,
-        ApplicationStatus, ClosedApplicationOwner,
+        ApplicationError, ApplicationHandle, ApplicationLimits, ApplicationOwner,
+        ApplicationResult, ApplicationStatus, ClosedApplicationOwner, ManagedCompletion,
     },
 };
 use crate::{consensus::ConsensusIdentity, transport::TransportReport};
-use request::{Answer, AttemptError, Intent, Work};
+use request::{Answer, AttemptError, Intent, RequestWork, Work};
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, thiserror::Error)]
 pub enum PrimaryError {
@@ -60,6 +73,8 @@ pub enum PrimaryError {
     Read(#[from] BrokerError),
     #[error(transparent)]
     Catalog(#[from] AdminCatalogError),
+    #[error(transparent)]
+    Policy(#[from] PolicyAdminError),
 }
 
 /// The trusted, nonblocking local clock of one replica. A client cannot
@@ -127,6 +142,14 @@ impl PrimaryReplica {
     pub fn retire(&self) {
         self.0.retire();
     }
+
+    pub fn submit_managed(
+        &self,
+        proposal: &ManagedProposal,
+        expected_term: u64,
+    ) -> Result<ManagedApplicationReceipt, ApplicationError> {
+        self.0.submit_managed(proposal, expected_term)
+    }
 }
 
 /// Retains the actual application owner. Run and finish borrow the same
@@ -160,6 +183,26 @@ impl PrimaryOwner {
             tracing::debug!(target: "switchyard_publication", event = "startup_primary_bound", voter = local);
         }
         Ok(primary)
+    }
+
+    /// Opt-in managed namespace policy primary owner. Refuses unauthenticated
+    /// user operations and legacy non-V16 proposals.
+    #[expect(clippy::too_many_arguments)]
+    pub async fn bind_managed<B: ConsensusBackend>(
+        identity: ConsensusIdentity,
+        local: u64,
+        options: DriverOptions,
+        limits: ApplicationLimits,
+        clock: PrimaryClock,
+        fresh: bool,
+        profile: ManagedPolicyProfile,
+        factory: impl FnOnce() -> Result<B, storage::StorageError>,
+    ) -> Result<(Self, PrimaryReplica), DriverError> {
+        let (owner, handle) = ApplicationOwner::bind_managed(
+            identity, local, options, limits, fresh, profile, factory,
+        )
+        .await?;
+        Ok(Self::with_clock(owner, handle, clock))
     }
 
     fn with_clock(
@@ -226,11 +269,20 @@ enum Target {
         ingress: usize,
     },
     Loopback(loopback::ForwardRouter),
+    ManagedForward(Box<managed_forward::ManagedForwardRouter>),
 }
 
 enum Reply {
     Read(ReadResult),
     Mutation(ApplicationResult),
+}
+
+#[allow(clippy::large_enum_variant)]
+pub(super) enum ManagedReply {
+    Read(ReadResult),
+    Command(ApplicationResult),
+    PolicyMutation(PolicyMutationResult),
+    Authorized(AuthorizedMutationResult),
 }
 
 impl PrimaryRouter {
@@ -308,10 +360,239 @@ impl PrimaryRouter {
         deadline: Instant,
     ) -> Result<ReadResult, PrimaryError> {
         self.check_namespace(namespace)?;
+        if matches!(query, ReadQuery::NamespacePolicy) {
+            return Err(PrimaryError::InvalidRead);
+        }
         query.validate()?;
         match self.route(Work::Read(query), deadline).await? {
             Reply::Read(result) => Ok(result),
             Reply::Mutation(_) => Err(PrimaryError::InvalidRead),
+        }
+    }
+
+    /// One-time quorum-committed namespace policy bootstrap (opt-in managed
+    /// mode only). Refused on unauthenticated `SWLOCAL1` loopback forwarding.
+    pub async fn bootstrap_namespace_policy(
+        &self,
+        namespace: &NamespaceName,
+        authority: PolicyAuthority,
+        stewards: Vec<PrincipalTuple>,
+        deadline: Instant,
+    ) -> Result<PolicyMutationResult, PrimaryError> {
+        self.check_namespace(namespace)?;
+        let mutation = PolicyMutation::Bootstrap {
+            authority,
+            stewards,
+        };
+        let payload = mutation.encode()?;
+        let proposal =
+            ManagedProposal::policy_mutation(namespace.clone(), Timestamp::UNIX_EPOCH, payload)?
+                .encode()?;
+        let wire = managed_forward::WireRequest::PolicyMutation {
+            proposal,
+            actor: None,
+        };
+        match self.route_managed(wire, deadline).await? {
+            ManagedReply::PolicyMutation(result) => Ok(result),
+            _ => Err(PrimaryError::Unknown),
+        }
+    }
+
+    /// Steward policy-administration mutation (exact `expected_revision`).
+    /// Refused on unauthenticated `SWLOCAL1` loopback forwarding.
+    pub async fn mutate_namespace_policy(
+        &self,
+        namespace: &NamespaceName,
+        actor: SealedActor,
+        command: StewardCommand,
+        deadline: Instant,
+    ) -> Result<PolicyMutationResult, PrimaryError> {
+        self.check_namespace(namespace)?;
+        let actor_bytes = actor.encode_evidence()?;
+        let mutation = PolicyMutation::Steward { actor, command };
+        let payload = mutation.encode()?;
+        let proposal =
+            ManagedProposal::policy_mutation(namespace.clone(), Timestamp::UNIX_EPOCH, payload)?
+                .encode()?;
+        let wire = managed_forward::WireRequest::PolicyMutation {
+            proposal,
+            actor: Some(actor_bytes),
+        };
+        match self.route_managed(wire, deadline).await? {
+            ManagedReply::PolicyMutation(result) => Ok(result),
+            _ => Err(PrimaryError::Unknown),
+        }
+    }
+
+    /// Authorized consistent read (including `ReadQuery::NamespacePolicy`).
+    /// Refused on unauthenticated `SWLOCAL1` loopback forwarding.
+    pub async fn read_authorized(
+        &self,
+        namespace: &NamespaceName,
+        query: ReadQuery,
+        actor: SealedActor,
+        deadline: Instant,
+    ) -> Result<ReadResult, PrimaryError> {
+        self.check_namespace(namespace)?;
+        query.validate()?;
+        let actor_bytes = actor.encode_evidence()?;
+        let wire = managed_forward::WireRequest::AuthorizedRead {
+            query,
+            actor: actor_bytes,
+        };
+        match self.route_managed(wire, deadline).await? {
+            ManagedReply::Read(result) => Ok(result),
+            _ => Err(PrimaryError::InvalidRead),
+        }
+    }
+
+    /// Owner-internal maintenance read (`TimerEntities` / `LastAppliedTime`).
+    pub async fn read_maintenance(
+        &self,
+        namespace: &NamespaceName,
+        query: ReadQuery,
+        deadline: Instant,
+    ) -> Result<ReadResult, PrimaryError> {
+        self.check_namespace(namespace)?;
+        query.validate()?;
+        let wire = managed_forward::WireRequest::MaintenanceRead { query };
+        match self.route_managed(wire, deadline).await? {
+            ManagedReply::Read(result) => Ok(result),
+            _ => Err(PrimaryError::InvalidRead),
+        }
+    }
+
+    /// Authorized operational broker mutation routed with sealed actor evidence.
+    pub async fn propose_authorized(
+        &self,
+        namespace: &NamespaceName,
+        entity: EntityPath,
+        kind: CommandKind,
+        actor: SealedActor,
+        deadline: Instant,
+    ) -> Result<AuthorizedMutationResult, PrimaryError> {
+        self.check_namespace(namespace)?;
+        let inner = domain::DurableProposal::unbound(domain::Command::new(
+            namespace.clone(),
+            entity,
+            Timestamp::UNIX_EPOCH,
+            kind,
+        ));
+        self.mutate_authorized_inner(inner, actor, deadline).await
+    }
+
+    /// Authorized bound operational broker mutation routed with sealed actor evidence.
+    pub async fn propose_bound_authorized(
+        &self,
+        binding: EntityBinding,
+        kind: CommandKind,
+        actor: SealedActor,
+        deadline: Instant,
+    ) -> Result<AuthorizedMutationResult, PrimaryError> {
+        self.check_namespace(binding.namespace())?;
+        let command = domain::Command::new(
+            binding.namespace().clone(),
+            binding.target().clone(),
+            Timestamp::UNIX_EPOCH,
+            kind,
+        );
+        let inner = domain::DurableProposal::bound(domain::BoundCommand::new(binding, command))?;
+        self.mutate_authorized_inner(inner, actor, deadline).await
+    }
+
+    /// Explicit owner-internal sealed maintenance mutation (timer/expiry sweeps only).
+    pub async fn propose_maintenance(
+        &self,
+        namespace: &NamespaceName,
+        entity: EntityPath,
+        kind: CommandKind,
+        deadline: Instant,
+    ) -> Result<ApplicationResult, PrimaryError> {
+        self.check_namespace(namespace)?;
+        let inner = domain::DurableProposal::unbound(domain::Command::new(
+            namespace.clone(),
+            entity,
+            Timestamp::UNIX_EPOCH,
+            kind,
+        ));
+        let proposal = ManagedProposal::maintenance_command(inner)?.encode()?;
+        let wire = managed_forward::WireRequest::MaintenanceMutation { proposal };
+        match self.route_managed(wire, deadline).await? {
+            ManagedReply::Command(result) => Ok(result),
+            _ => Err(PrimaryError::Unknown),
+        }
+    }
+
+    async fn mutate_authorized_inner(
+        &self,
+        inner: domain::DurableProposal,
+        actor: SealedActor,
+        deadline: Instant,
+    ) -> Result<AuthorizedMutationResult, PrimaryError> {
+        if Instant::now() >= deadline {
+            return Err(PrimaryError::Unavailable);
+        }
+        let actor_bytes = actor.encode_evidence()?;
+        let proposal = ManagedProposal::authorized_command(actor_bytes.clone(), inner)?.encode()?;
+        let wire = managed_forward::WireRequest::AuthorizedMutation {
+            proposal,
+            actor: actor_bytes,
+        };
+        match self.route_managed(wire, deadline).await? {
+            ManagedReply::Authorized(result) => Ok(result),
+            _ => Err(PrimaryError::Unknown),
+        }
+    }
+
+    async fn route_managed(
+        &self,
+        wire: managed_forward::WireRequest,
+        deadline: Instant,
+    ) -> Result<ManagedReply, PrimaryError> {
+        if Instant::now() >= deadline {
+            return Err(PrimaryError::Unavailable);
+        }
+        match &self.target {
+            // Unauthenticated SWLOCAL1 loopback forwarding is strictly disabled
+            // for the managed namespace-policy profile.
+            Target::Loopback(_) => Err(PrimaryError::Unavailable),
+            Target::ManagedForward(router) => router.route_managed(wire, deadline).await,
+            Target::InProcess { replicas, ingress } => {
+                let (work, actor, maintenance) =
+                    wire.into_owner_work(self.placement.namespace())?;
+                let ingress_status = replicas[*ingress].driver_status();
+                let mut route = [0, 1, 2];
+                route.sort_by_cached_key(|&i| {
+                    let replica = &replicas[i];
+                    let status = replica.driver_status();
+                    (
+                        status.retired,
+                        status.role != Role::Leader,
+                        std::cmp::Reverse(status.term),
+                        replica.0.local() != ingress_status.leader_id,
+                        i != *ingress,
+                    )
+                });
+                for i in route {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    match attempt_managed_local(
+                        &replicas[i],
+                        work.clone(),
+                        actor.clone(),
+                        maintenance,
+                        deadline,
+                    )
+                    .await
+                    {
+                        Ok(answer) => return Ok(answer),
+                        Err(AttemptError::Reroute) => {}
+                        Err(AttemptError::Terminal(error)) => return Err(error),
+                    }
+                }
+                Err(PrimaryError::Unavailable)
+            }
         }
     }
 
@@ -347,6 +628,9 @@ impl PrimaryRouter {
         let (replicas, ingress) = match &self.target {
             Target::InProcess { replicas, ingress } => (replicas, *ingress),
             Target::Loopback(router) => return router.route(work, deadline).await,
+            Target::ManagedForward(_) => {
+                return Err(PrimaryError::Policy(PolicyAdminError::Unauthenticated));
+            }
         };
         let ingress_status = replicas[ingress].driver_status();
         let mut route = [0, 1, 2];
@@ -436,6 +720,58 @@ async fn attempt_local(
                 }
                 Err(AttemptError::Terminal(PrimaryError::Unknown))
             }
+        },
+        Answer::ManagedAdmitted(_) => Err(AttemptError::Terminal(PrimaryError::Unknown)),
+    }
+}
+
+async fn attempt_managed_local(
+    replica: &PrimaryReplica,
+    work: RequestWork,
+    actor: Option<SealedActor>,
+    maintenance: bool,
+    deadline: Instant,
+) -> Result<ManagedReply, AttemptError> {
+    let status = replica.driver_status();
+    if status.retired {
+        return Err(AttemptError::Reroute);
+    }
+    match request::attempt_managed(&replica.0, work, actor, maintenance, status.term, deadline)
+        .await?
+    {
+        Answer::Read(result) => Ok(ManagedReply::Read(result)),
+        Answer::Admitted(mut receipt) => match timeout_at(deadline, receipt.wait()).await {
+            Ok(Ok(result)) => Ok(ManagedReply::Command(result)),
+            _ => Err(AttemptError::Terminal(PrimaryError::Unknown)),
+        },
+        Answer::ManagedAdmitted(mut receipt) => match timeout_at(deadline, receipt.wait()).await {
+            Ok(Ok(ManagedCompletion::Command(result))) => {
+                if maintenance {
+                    Ok(ManagedReply::Command(result))
+                } else {
+                    Ok(ManagedReply::Authorized(AuthorizedMutationResult {
+                        term: result.term,
+                        raft_index: result.raft_index,
+                        application_ordinal: result.application_ordinal,
+                        outcome: AuthorizedMutationOutcome::Applied(result.outcome),
+                    }))
+                }
+            }
+            Ok(Ok(ManagedCompletion::PolicyMutation(result))) => {
+                Ok(ManagedReply::PolicyMutation(result))
+            }
+            Ok(Ok(ManagedCompletion::AuthorizedPolicyRefused {
+                term,
+                raft_index,
+                application_ordinal,
+                error,
+            })) => Ok(ManagedReply::Authorized(AuthorizedMutationResult {
+                term,
+                raft_index,
+                application_ordinal,
+                outcome: AuthorizedMutationOutcome::PolicyRefused(error),
+            })),
+            _ => Err(AttemptError::Terminal(PrimaryError::Unknown)),
         },
     }
 }

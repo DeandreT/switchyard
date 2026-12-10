@@ -3,6 +3,7 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
 };
 
+use auth::policy_admin::SealedActor;
 use domain::{
     BoundCommand, Command, CommandKind, DurableProposal, EntityBinding, EntityPath, NamespaceName,
     Timestamp,
@@ -15,7 +16,7 @@ use tokio::{
 use super::{PrimaryError, ReadQuery, ReadResult};
 use crate::consensus::driver::{
     AdmissionError,
-    application::{ApplicationHandle, ApplicationReceipt, Credit},
+    application::{ApplicationHandle, ApplicationReceipt, Credit, ManagedReceipt},
 };
 
 pub(super) enum Intent {
@@ -60,9 +61,26 @@ pub(super) enum Work {
     Mutate(Arc<[u8]>),
 }
 
+#[derive(Clone)]
+pub(super) enum RequestWork {
+    Read(ReadQuery),
+    Mutate(Arc<[u8]>),
+    ManagedMutate(Arc<[u8]>),
+}
+
+impl From<Work> for RequestWork {
+    fn from(work: Work) -> Self {
+        match work {
+            Work::Read(query) => Self::Read(query),
+            Work::Mutate(bytes) => Self::Mutate(bytes),
+        }
+    }
+}
+
 pub(super) enum Answer {
     Read(ReadResult),
     Admitted(ApplicationReceipt),
+    ManagedAdmitted(ManagedReceipt),
 }
 
 pub(super) enum AttemptError {
@@ -98,7 +116,9 @@ impl Drop for CancelOnDrop {
 
 pub(in crate::consensus::driver) struct Request {
     pub(super) term: u64,
-    pub(super) work: Work,
+    pub(super) work: RequestWork,
+    pub(super) actor: Option<Box<SealedActor>>,
+    pub(super) maintenance: bool,
     pub(super) credit: Credit,
     pub(super) deadline: Instant,
     admission: Arc<AtomicU8>,
@@ -109,8 +129,8 @@ pub(in crate::consensus::driver) struct Request {
 impl Request {
     pub(in crate::consensus::driver) fn charge(&self) -> usize {
         256 + match &self.work {
-            Work::Read(query) => query.variable_bytes(),
-            Work::Mutate(bytes) => bytes.len(),
+            RequestWork::Read(query) => query.variable_bytes(),
+            RequestWork::Mutate(bytes) | RequestWork::ManagedMutate(bytes) => bytes.len(),
         }
     }
 
@@ -148,6 +168,28 @@ pub(super) async fn attempt(
     term: u64,
     deadline: Instant,
 ) -> Result<Answer, AttemptError> {
+    attempt_core(handle, work.into(), None, false, term, deadline).await
+}
+
+pub(super) async fn attempt_managed(
+    handle: &ApplicationHandle,
+    work: RequestWork,
+    actor: Option<SealedActor>,
+    maintenance: bool,
+    term: u64,
+    deadline: Instant,
+) -> Result<Answer, AttemptError> {
+    attempt_core(handle, work, actor, maintenance, term, deadline).await
+}
+
+async fn attempt_core(
+    handle: &ApplicationHandle,
+    work: RequestWork,
+    actor: Option<SealedActor>,
+    maintenance: bool,
+    term: u64,
+    deadline: Instant,
+) -> Result<Answer, AttemptError> {
     let trace = crate::consensus::driver::receipt_span();
     let credit = handle
         .reserve_original()
@@ -164,6 +206,8 @@ pub(super) async fn attempt(
         .enqueue_primary(Request {
             term,
             work,
+            actor: actor.map(Box::new),
+            maintenance,
             credit,
             deadline,
             admission,

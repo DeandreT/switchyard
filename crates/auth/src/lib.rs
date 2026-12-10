@@ -3,6 +3,7 @@
 mod jwt;
 pub mod oidc;
 mod policy;
+pub mod policy_admin;
 mod sas;
 #[cfg(feature = "workload")]
 pub mod workload;

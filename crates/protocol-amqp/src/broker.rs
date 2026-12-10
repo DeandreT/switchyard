@@ -212,6 +212,8 @@ pub enum BrokerRejection {
     RequestRetired,
     /// The original may already have committed. It is unsafe to retry it.
     MutationOutcomeUnknown,
+    /// Namespace policy denied the operation (revoked, stale epoch, expired, or insufficient role).
+    PolicyDenied,
     /// A presented workload certificate's nonrenewable connection lease ended.
     #[cfg(feature = "workload-tls")]
     AuthorizationExpired,
@@ -231,6 +233,7 @@ impl std::fmt::Display for BrokerRejection {
             ),
             Self::MutationOutcomeUnknown => formatter
                 .write_str("mutation may have committed or applied; do not automatically resubmit"),
+            Self::PolicyDenied => formatter.write_str("operation denied by namespace policy"),
             #[cfg(feature = "workload-tls")]
             Self::AuthorizationExpired => {
                 formatter.write_str("connection authorization has expired")
@@ -253,6 +256,7 @@ impl BrokerRejection {
                 crate::RESOURCE_LOCKED
             }
             Self::MutationOutcomeUnknown => crate::INTERNAL_ERROR,
+            Self::PolicyDenied => "amqp:unauthorized-access",
             #[cfg(feature = "workload-tls")]
             Self::AuthorizationExpired => "amqp:unauthorized-access",
         }
@@ -260,6 +264,11 @@ impl BrokerRejection {
 }
 
 pub trait Broker: Clone + Send + Sync + 'static {
+    /// Returns a connection-scoped broker view carrying the managed CBS
+    /// connection's verified actor handle for owner-side revalidation.
+    fn for_managed_connection(&self, _actor: crate::ManagedConnectionActor) -> Self {
+        self.clone()
+    }
     /// Whether this owner can discharge a standalone transaction. The
     /// replicated and capacity writers do not share this local contract.
     fn supports_queue_transactions(&self) -> bool {

@@ -238,8 +238,19 @@ impl JwtPolicy {
         })))
     }
 
-    pub(crate) fn issuer(&self) -> &str {
+    pub fn issuer(&self) -> &str {
         &self.0.issuer
+    }
+
+    pub fn audience(&self) -> &str {
+        &self.0.audience
+    }
+
+    pub fn configured_binding(&self, subject: &str) -> Option<(&ResourceScope, PermissionSet)> {
+        self.0
+            .bindings
+            .get(subject)
+            .map(|binding| (&binding.scope, binding.permissions))
     }
 
     // OIDC never exports this immutable snapshot. Empty sets intentionally revoke
@@ -286,6 +297,53 @@ impl JwtPolicy {
         if token.len() > MAX_TOKEN_BYTES || !scope_is_bounded(requested) {
             return Err(JwtError::TooLarge);
         }
+        let (subject, binding, valid_from, exp) = self.verify_binding(token, now_epoch_seconds)?;
+        if !binding.scope.contains(requested) {
+            return Err(JwtError::ScopeMismatch);
+        }
+        Ok(AccessGrant::verified_jwt(
+            subject,
+            self.0.issuer.clone(),
+            binding.scope.clone(),
+            valid_from,
+            exp,
+            binding.permissions,
+        ))
+    }
+
+    /// Validates a token with the exact offline JWT verifier and requires its
+    /// configured local binding scope to live inside `namespace_root`.
+    pub fn validate_for_namespace(
+        &self,
+        token: &str,
+        namespace_root: &ResourceScope,
+        now_epoch_seconds: u64,
+    ) -> Result<AccessGrant, JwtError> {
+        if token.len() > MAX_TOKEN_BYTES || !scope_is_bounded(namespace_root) {
+            return Err(JwtError::TooLarge);
+        }
+        if !namespace_root.path_segments().is_empty() {
+            return Err(JwtError::ScopeMismatch);
+        }
+        let (subject, binding, valid_from, exp) = self.verify_binding(token, now_epoch_seconds)?;
+        if !namespace_root.contains(&binding.scope) {
+            return Err(JwtError::ScopeMismatch);
+        }
+        Ok(AccessGrant::verified_jwt(
+            subject,
+            self.0.issuer.clone(),
+            binding.scope.clone(),
+            valid_from,
+            exp,
+            binding.permissions,
+        ))
+    }
+
+    fn verify_binding(
+        &self,
+        token: &str,
+        now_epoch_seconds: u64,
+    ) -> Result<(String, &Binding, u64, u64), JwtError> {
         let mut segments = token.split('.');
         let header_segment = segments.next().ok_or(JwtError::InvalidEncoding)?;
         let claims_segment = segments.next().ok_or(JwtError::InvalidEncoding)?;
@@ -354,17 +412,7 @@ impl JwtPolicy {
             .bindings
             .get(&claims.sub)
             .ok_or(JwtError::UnknownSubject)?;
-        if !binding.scope.contains(requested) {
-            return Err(JwtError::ScopeMismatch);
-        }
-        Ok(AccessGrant::verified_jwt(
-            claims.sub,
-            self.0.issuer.clone(),
-            binding.scope.clone(),
-            valid_from,
-            claims.exp,
-            binding.permissions,
-        ))
+        Ok((claims.sub, binding, valid_from, claims.exp))
     }
 }
 

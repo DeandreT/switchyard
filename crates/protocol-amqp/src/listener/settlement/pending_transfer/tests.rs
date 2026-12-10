@@ -658,6 +658,7 @@ fn native_start_authorization() -> LinkAuthorization {
         ),
         resource: ResourceScope::entity("tenant.servicebus.windows.net", "orders").unwrap(),
         permission: Permission::Listen,
+        pinned_binding: None,
     }
 }
 

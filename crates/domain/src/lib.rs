@@ -46,7 +46,8 @@ pub use command::{
 pub use content::{CONTENT_LIMITS, MessageContentError, PROPERTY_PATCH_HEADROOM_BYTES};
 pub use durable_proposal::{
     DurableProposal, DurableProposalAuthority, DurableProposalError, IndexedRetirementProposal,
-    MAX_DURABLE_PROPOSAL_BYTES,
+    MAX_ACTOR_EVIDENCE_BYTES, MAX_DURABLE_PROPOSAL_BYTES, MAX_NAMESPACE_POLICY_PAYLOAD_BYTES,
+    ManagedProposal, ManagedProposalKind, is_maintenance_command,
 };
 pub use entity_binding::{BoundCommand, EntityBinding, EntityBindingKind};
 pub use error::BrokerError;
@@ -56,7 +57,10 @@ pub use identifier::{
     MAX_SESSION_ID_BYTES, MAX_SUBSCRIPTION_NAME_CHARACTERS, NamespaceName, PlacementGroupId,
     RuleName, SessionId, SubscriptionName,
 };
-pub use indexed::{IndexedApplyError, IndexedApplyOutcome, IndexedWriter};
+pub use indexed::{
+    IndexedApplyError, IndexedApplyOutcome, IndexedWriter, ManagedApplyOutcome, ManagedCommandGate,
+    ManagedPolicyWrite,
+};
 pub use machine::{
     AdminCatalogCursor, AdminCatalogEntry, AdminCatalogError, AdminCatalogKind, AdminCatalogPage,
     AdminQueue, AdminSubscription, AdminTopic, InheritedShadowPlacement,

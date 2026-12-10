@@ -37,7 +37,7 @@ pub use crate::{
         Attachment, DEAD_LETTER_SUFFIX, SUBSCRIPTION_SEGMENT, namespace_from_hostname,
         normalize_link_address, parse_attachment, parse_session_id,
     },
-    authorization::SharedAccessAuthentication,
+    authorization::{ManagedConnectionActor, ManagedPolicySource, SharedAccessAuthentication},
     broker::{Broker, BrokerRejection, RequestControl},
     condition::{
         ENTITY_ALREADY_EXISTS, INTERNAL_ERROR, INVALID_FIELD, MESSAGE_LOCK_LOST,

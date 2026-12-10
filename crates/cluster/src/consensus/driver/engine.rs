@@ -148,6 +148,16 @@ impl<B: ConsensusBackend> Engine<B> {
                         original.finish(Err(super::application::ApplicationError::Busy));
                         return Ok(());
                     }
+                    if e.application.managed_profile().is_some() {
+                        if domain::ManagedProposal::decode(&original.data).is_err() {
+                            original
+                                .finish(Err(super::application::ApplicationError::InvalidProposal));
+                            return Ok(());
+                        }
+                    } else if domain::DurableProposal::decode(&original.data).is_err() {
+                        original.finish(Err(super::application::ApplicationError::InvalidProposal));
+                        return Ok(());
+                    }
                     #[cfg(any(test, feature = "protected-peer-fixture"))]
                     if !e
                         .application

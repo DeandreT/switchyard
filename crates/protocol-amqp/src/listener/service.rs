@@ -721,10 +721,15 @@ where
             #[cfg(not(feature = "workload-tls"))]
             { ConnectionAuthorization::new_for_transport(config, grant, admission.tls.take()) }
         });
+        let broker = match authorization
+            .as_ref()
+            .and_then(|authorization| authorization.managed_connection_actor())
+        {
+            Some(managed_actor) => config.broker.for_managed_connection(managed_actor),
+            None => config.broker,
+        };
         #[cfg(feature = "workload-tls")]
-        let broker = crate::workload::LeaseBroker::new(config.broker, admission.workload.clone());
-        #[cfg(not(feature = "workload-tls"))]
-        let broker = config.broker;
+        let broker = crate::workload::LeaseBroker::new(broker, admission.workload.clone());
         tokio::select! {
             biased;
             () = admission.expired() => { request.request(); Ok(()) },
