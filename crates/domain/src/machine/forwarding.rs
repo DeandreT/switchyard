@@ -56,6 +56,26 @@ use super::{
     parse_canonical_subscription_path,
 };
 
+/// Maximum number of forwarding hops a single message chain may traverse
+/// (matching Service Bus's 4-hop auto-forwarding ceiling).
+///
+/// Single-hop placement planning catches immediate self-loops (`A -> A` and
+/// `subscription -> parent topic`); transitive cycles (`A -> B -> A`) are
+/// bounded across hops by enforcing this ceiling in #514 / #515.
+pub const MAX_FORWARDING_HOPS: u8 = 4;
+
+/// Advances a message's forwarding hop count by one, refusing chains that have
+/// already reached [`MAX_FORWARDING_HOPS`].
+pub const fn check_forwarding_hop_count(current_hops: u8) -> Result<u8, ForwardingPlacementError> {
+    if current_hops >= MAX_FORWARDING_HOPS {
+        return Err(ForwardingPlacementError::HopLimitExceeded {
+            hops: current_hops,
+            maximum: MAX_FORWARDING_HOPS,
+        });
+    }
+    Ok(current_hops + 1)
+}
+
 /// Which autonomous side of a forwarding route owns an admission check,
 /// authority binding, or quota ledger charge.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -260,12 +280,14 @@ pub struct ResolvedForwardingSource {
 }
 
 impl ResolvedForwardingSource {
-    /// Constructs a validated forwarding source from already quorum-verified
-    /// profile metadata (for example, from `cluster::consensus::forwarding`).
+    /// Constructs a validated forwarding source value object from already
+    /// quorum-verified profile metadata (for example, from
+    /// `cluster::consensus::forwarding`).
     ///
     /// Re-enforces every pure authority, path, kind, non-shadow, generation,
     /// parent-topic inheritance, and message-size invariant so invalid states
-    /// remain unrepresentable across crate boundaries.
+    /// remain unrepresentable across crate boundaries. Constructing this value
+    /// confers no write lease or execution authority.
     pub fn from_verified_profile(
         role: ForwardingSourceRole,
         authority: PlacementBoundAuthority,
@@ -674,6 +696,8 @@ pub enum ForwardingPlacementError {
     IneligibleDestinationKind { found: EntityBindingKind },
     #[error("forwarding cannot target the same entity or a subscription's own parent topic")]
     SelfForwarding,
+    #[error("forwarding hop count {hops} reached the maximum chain limit of {maximum}")]
+    HopLimitExceeded { hops: u8, maximum: u8 },
     #[error("retained forwarding {side:?} authority is stale for the live entity incarnation")]
     StaleAuthority { side: ForwardingSide },
     #[error("forwarding {side:?} entity profile is outside the supported ordinary scope")]
@@ -755,6 +779,7 @@ impl ForwardingPlacementError {
             | Self::TargetPathMismatch { .. }
             | Self::WrongEntityKind { .. }
             | Self::SelfForwarding
+            | Self::HopLimitExceeded { .. }
             | Self::InvalidProfile { .. } => BrokerError::InvalidEntityBinding,
             Self::IneligibleDestinationKind {
                 found: EntityBindingKind::Subscription,
@@ -1274,8 +1299,10 @@ mod tests {
         assert!(plan.quota().has_asymmetric_message_size_limits());
         assert_eq!(plan.quota().effective_max_message_bytes(), 4_096);
 
+        let op_id = plan.operation_id(SequenceNumber::new(1)).expect("op_id");
+        let op_id_2 = plan.operation_id(SequenceNumber::new(2)).expect("op_id_2");
         let src_account =
-            ForwardingQuotaAccount::new(plan.quota().source().owner().clone(), Some(512))
+            ForwardingQuotaAccount::new(plan.quota().source().owner().clone(), Some(768))
                 .expect("src account");
         let dst_account =
             ForwardingQuotaAccount::new(plan.quota().destination().owner().clone(), Some(512))
@@ -1283,33 +1310,40 @@ mod tests {
 
         // Cross-side billing is strictly refused.
         assert_eq!(
-            dst_account.admit_source_outbox(&plan, 100, 128),
+            dst_account.admit_source_outbox(&plan, &op_id, 100, 128),
             Err(ForwardingQuotaError::WrongSide {
                 expected: ForwardingSide::Source,
                 found: ForwardingSide::Destination,
             })
         );
         assert_eq!(
-            src_account.admit_destination_delivery(&plan, 100, 128, false),
+            src_account.admit_destination_delivery(&plan, &op_id, 100, 128),
             Err(ForwardingQuotaError::WrongSide {
                 expected: ForwardingSide::Destination,
                 found: ForwardingSide::Source,
             })
         );
 
-        // Source admits and charges outbox; destination admits once to full limit,
-        // and a duplicate retry succeeds with zero additional charge even at full limit.
-        let src_charged = src_account
-            .admit_source_outbox(&plan, 100, 512)
-            .expect("source commit");
+        // Source admits two concurrent obligations (op 1 = 300B, op 2 = 400B).
+        let src_one = src_account
+            .admit_source_outbox(&plan, &op_id, 100, 300)
+            .expect("source commit 1");
+        let src_two = src_one
+            .admit_source_outbox(&plan, &op_id_2, 100, 400)
+            .expect("source commit 2");
+        assert_eq!(src_two.committed_bytes(), 700);
+        assert_eq!(src_two.active_obligations(), 2);
+
+        // Destination admits op 1 once to full limit; duplicate retry of op 1 succeeds
+        // with zero additional charge even at full limit.
         let (dst_full, status1, charge1) = dst_account
-            .admit_destination_delivery(&plan, 100, 512, false)
+            .admit_destination_delivery(&plan, &op_id, 100, 512)
             .expect("first dest commit");
         assert_eq!(status1, DestinationDeliveryStatus::FirstCommit);
         assert_eq!(charge1, DestinationQuotaCharge::ChargedOnce { bytes: 512 });
 
         let (dst_dup, status2, charge2) = dst_full
-            .admit_destination_delivery(&plan, 100, 512, true)
+            .admit_destination_delivery(&plan, &op_id, 100, 512)
             .expect("duplicate succeeds at full limit");
         assert_eq!(
             status2,
@@ -1318,8 +1352,8 @@ mod tests {
         assert_eq!(charge2, DestinationQuotaCharge::ZeroDuplicate);
         assert_eq!(dst_dup, dst_full);
 
-        // Verified duplicate ack completes source outbox and releases source quota.
-        let op_id = plan.operation_id(SequenceNumber::new(1)).expect("op_id");
+        // Verified duplicate ack completes op 1 (releasing 300B), and a second completion
+        // of op 1 fails cleanly without touching op 2's 400B obligation.
         let ack = DestinationAcknowledgement::duplicate_commit(
             op_id.clone(),
             plan.destination().authority().clone(),
@@ -1338,11 +1372,33 @@ mod tests {
         else {
             panic!("expected verified completion");
         };
-        let src_released = src_charged
-            .release_source_outbox(&verified, 512)
-            .expect("release");
-        assert_eq!(src_released.committed_bytes(), 0);
-        assert_eq!(src_released.active_obligations(), 0);
+        let src_after_op1 = src_two
+            .release_source_outbox(&verified)
+            .expect("release op 1");
+        assert_eq!(src_after_op1.committed_bytes(), 400);
+        assert_eq!(src_after_op1.active_obligations(), 1);
+        assert_eq!(
+            src_after_op1.release_source_outbox(&verified),
+            Err(ForwardingQuotaError::ObligationNotPending {
+                sequence: SequenceNumber::new(1),
+            })
+        );
+        assert_eq!(src_after_op1.committed_bytes(), 400);
+        assert_eq!(src_after_op1.active_obligations(), 1);
+
+        // Hop limit ceiling bounds transitive cycles.
+        assert_eq!(check_forwarding_hop_count(0), Ok(1));
+        assert_eq!(
+            check_forwarding_hop_count(MAX_FORWARDING_HOPS - 1),
+            Ok(MAX_FORWARDING_HOPS)
+        );
+        assert_eq!(
+            check_forwarding_hop_count(MAX_FORWARDING_HOPS),
+            Err(ForwardingPlacementError::HopLimitExceeded {
+                hops: MAX_FORWARDING_HOPS,
+                maximum: MAX_FORWARDING_HOPS,
+            })
+        );
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! Source/destination quota ownership, pure quota accounting transitions, and
 //! acknowledged-destination completion verification for forwarding (#40 / #513).
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use thiserror::Error;
 
 use crate::{EntityBinding, EntityBindingKind, EntityPath, NamespaceName, SequenceNumber};
@@ -380,6 +382,11 @@ pub enum DestinationQuotaCharge {
 
 /// Authoritative destination commit result defined by the placement contract
 /// for source outbox completion (#514 / #515).
+///
+/// Domain validation checks canonical shape, source/destination placement and
+/// incarnation identity, nonzero commit coordinates, effect kind, and
+/// single-charge/zero-duplicate consistency; live destination consensus commit
+/// authority is supplied by the destination primary in #515.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DestinationAcknowledgement {
     operation_id: ForwardingOperationId,
@@ -545,9 +552,14 @@ impl DestinationDeliveryOutcome {
     }
 }
 
-/// Unforgeable proof that a [`DestinationAcknowledgement`] verified against a
-/// [`ForwardingPlan`] and authorizes source outbox completion and source quota
-/// release.
+/// Domain-verified proof that a [`DestinationAcknowledgement`] matches a
+/// [`ForwardingPlan`]'s exact source/destination placement, entity incarnations,
+/// effect kind, and quota semantics for one pending obligation.
+///
+/// Constructed only via [`ForwardingPlan::verify_destination_acknowledgement`]
+/// or [`ForwardingPlan::evaluate_source_completion`]. Authenticating that the
+/// destination consensus group actually committed `destination_term` /
+/// `destination_commit_index` belongs to the live delivery boundary (#515).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerifiedSourceCompletion {
     operation_id: ForwardingOperationId,
@@ -619,12 +631,36 @@ pub enum SourceCompletionDecision {
     /// outbox obligation and its source quota charge across retries/restarts.
     RetainPendingForRetry,
     /// Destination deterministically refused without committing; source MUST
-    /// NOT treat this as delivered or silently discard the obligation.
+    /// NOT treat this as delivered or silently discard the obligation. The
+    /// source owner retains custody and reclaims its outbox quota only after
+    /// committing an explicit source-side dead-letter or operator disposition
+    /// (#514 / #515).
     RetainForTerminalDisposition(DestinationTerminalRefusal),
 }
 
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct DestinationOperationKey {
+    source_fingerprint: [u8; 32],
+    source_owner: EntityPath,
+    source_generation: u64,
+    obligation_sequence: SequenceNumber,
+}
+
+impl DestinationOperationKey {
+    fn from_operation(operation_id: &ForwardingOperationId) -> Self {
+        let auth = operation_id.source_authority();
+        Self {
+            source_fingerprint: *auth.placement().fingerprint(),
+            source_owner: auth.owner().clone(),
+            source_generation: auth.generation(),
+            obligation_sequence: operation_id.obligation_sequence(),
+        }
+    }
+}
+
 /// Pure per-owner quota ledger enforcing strict source/destination separation,
-/// checked arithmetic, verified-acknowledgement source release, and idempotent
+/// per-obligation charge tracking, checked arithmetic, verified-acknowledgement
+/// source release, explicit terminal-disposition reclamation, and idempotent
 /// zero-charge duplicate delivery (#513 / #514 / #515).
 ///
 /// Performs no storage I/O and defines no persisted format; it specifies the
@@ -633,8 +669,9 @@ pub enum SourceCompletionDecision {
 pub struct ForwardingQuotaAccount {
     owner: ForwardingQuotaOwner,
     committed_bytes: u64,
-    active_obligations: u64,
     limit_bytes: Option<u64>,
+    pending_source_obligations: BTreeMap<SequenceNumber, u64>,
+    committed_destination_operations: BTreeSet<DestinationOperationKey>,
 }
 
 impl ForwardingQuotaAccount {
@@ -648,8 +685,9 @@ impl ForwardingQuotaAccount {
         Ok(Self {
             owner,
             committed_bytes: 0,
-            active_obligations: 0,
             limit_bytes,
+            pending_source_obligations: BTreeMap::new(),
+            committed_destination_operations: BTreeSet::new(),
         })
     }
 
@@ -661,8 +699,23 @@ impl ForwardingQuotaAccount {
         self.committed_bytes
     }
 
-    pub const fn active_obligations(&self) -> u64 {
-        self.active_obligations
+    pub fn active_obligations(&self) -> u64 {
+        match self.owner.side() {
+            ForwardingSide::Source => self.pending_source_obligations.len() as u64,
+            ForwardingSide::Destination => self.committed_destination_operations.len() as u64,
+        }
+    }
+
+    pub fn pending_source_charge(&self, sequence: SequenceNumber) -> Option<u64> {
+        self.pending_source_obligations.get(&sequence).copied()
+    }
+
+    pub fn has_committed_destination_operation(
+        &self,
+        operation_id: &ForwardingOperationId,
+    ) -> bool {
+        self.committed_destination_operations
+            .contains(&DestinationOperationKey::from_operation(operation_id))
     }
 
     pub const fn limit_bytes(&self) -> Option<u64> {
@@ -670,18 +723,30 @@ impl ForwardingQuotaAccount {
     }
 
     /// Evaluates and charges one source outbox obligation against the source
-    /// owner's quota at source commit.
+    /// owner's quota at source commit, binding the exact byte charge to
+    /// `operation_id`.
     ///
-    /// Refuses destination accounts, wrong placements/generations, oversized
-    /// messages for the source entity, zero charges, overflow, and over-limit
-    /// commitments without mutating the original account.
+    /// Refuses destination accounts, wrong placements/generations, duplicate
+    /// pending obligation sequences, oversized messages for the source entity,
+    /// zero charges, overflow, and over-limit commitments without mutating the
+    /// original account.
     pub fn admit_source_outbox(
         &self,
         plan: &ForwardingPlan,
+        operation_id: &ForwardingOperationId,
         message_bytes: usize,
         outbox_charge_bytes: u64,
     ) -> Result<Self, ForwardingQuotaError> {
         self.owner.require_match(plan.quota().source().owner())?;
+        if operation_id.source_authority() != self.owner.authority() {
+            return Err(ForwardingQuotaError::OwnerMismatch {
+                side: ForwardingSide::Source,
+            });
+        }
+        let sequence = operation_id.obligation_sequence();
+        if self.pending_source_obligations.contains_key(&sequence) {
+            return Err(ForwardingQuotaError::DuplicateSourceObligation { sequence });
+        }
         let max_message_bytes = plan.quota().source().max_message_bytes();
         if message_bytes > max_message_bytes {
             return Err(ForwardingQuotaError::MessageTooLarge {
@@ -707,62 +772,116 @@ impl ForwardingQuotaAccount {
                 limit,
             });
         }
-        let next_obligations = self
-            .active_obligations
-            .checked_add(1)
-            .ok_or(ForwardingQuotaError::ArithmeticOverflow)?;
+        let mut next_pending = self.pending_source_obligations.clone();
+        next_pending.insert(sequence, outbox_charge_bytes);
         Ok(Self {
             owner: self.owner.clone(),
             committed_bytes: next_bytes,
-            active_obligations: next_obligations,
             limit_bytes: self.limit_bytes,
+            pending_source_obligations: next_pending,
+            committed_destination_operations: self.committed_destination_operations.clone(),
         })
     }
 
-    /// Releases one source outbox obligation's charge ONLY upon presenting a
-    /// [`VerifiedSourceCompletion`] matching this exact source owner.
+    /// Releases the exact recorded byte charge of the single pending source
+    /// outbox obligation named by `completion.operation_id()`.
+    ///
+    /// A duplicate or already-applied completion for an obligation that was
+    /// already released fails cleanly with
+    /// [`ForwardingQuotaError::ObligationNotPending`] without touching any
+    /// other open obligation on the same source owner.
     pub fn release_source_outbox(
         &self,
         completion: &VerifiedSourceCompletion,
-        outbox_charge_bytes: u64,
     ) -> Result<Self, ForwardingQuotaError> {
         self.owner.require_match(completion.source_owner())?;
-        if outbox_charge_bytes == 0 {
-            return Err(ForwardingQuotaError::ZeroCharge);
+        if completion.operation_id().source_authority() != self.owner.authority() {
+            return Err(ForwardingQuotaError::OwnerMismatch {
+                side: ForwardingSide::Source,
+            });
         }
+        self.remove_pending_source_obligation(completion.operation_id().obligation_sequence())
+    }
+
+    /// Reclaims the exact recorded byte charge of a pending source outbox
+    /// obligation after the source owner explicitly commits a terminal
+    /// source-side disposition (such as dead-lettering) in response to
+    /// [`SourceCompletionDecision::RetainForTerminalDisposition`].
+    ///
+    /// Refuses [`SourceCompletionDecision::RetainPendingForRetry`] and
+    /// [`SourceCompletionDecision::Complete`] (which must use
+    /// [`Self::release_source_outbox`]), and refuses already-reclaimed
+    /// obligations.
+    pub fn reclaim_source_outbox_for_terminal_disposition(
+        &self,
+        operation_id: &ForwardingOperationId,
+        decision: &SourceCompletionDecision,
+    ) -> Result<Self, ForwardingQuotaError> {
+        if self.owner.side() != ForwardingSide::Source {
+            return Err(ForwardingQuotaError::WrongSide {
+                expected: ForwardingSide::Source,
+                found: self.owner.side(),
+            });
+        }
+        if operation_id.source_authority() != self.owner.authority() {
+            return Err(ForwardingQuotaError::OwnerMismatch {
+                side: ForwardingSide::Source,
+            });
+        }
+        if !matches!(
+            decision,
+            SourceCompletionDecision::RetainForTerminalDisposition(_)
+        ) {
+            return Err(ForwardingQuotaError::InvalidTerminalReclamation);
+        }
+        self.remove_pending_source_obligation(operation_id.obligation_sequence())
+    }
+
+    fn remove_pending_source_obligation(
+        &self,
+        sequence: SequenceNumber,
+    ) -> Result<Self, ForwardingQuotaError> {
+        let mut next_pending = self.pending_source_obligations.clone();
+        let Some(recorded_bytes) = next_pending.remove(&sequence) else {
+            return Err(ForwardingQuotaError::ObligationNotPending { sequence });
+        };
         let next_bytes = self
             .committed_bytes
-            .checked_sub(outbox_charge_bytes)
-            .ok_or(ForwardingQuotaError::ArithmeticUnderflow)?;
-        let next_obligations = self
-            .active_obligations
-            .checked_sub(1)
+            .checked_sub(recorded_bytes)
             .ok_or(ForwardingQuotaError::ArithmeticUnderflow)?;
         Ok(Self {
             owner: self.owner.clone(),
             committed_bytes: next_bytes,
-            active_obligations: next_obligations,
             limit_bytes: self.limit_bytes,
+            pending_source_obligations: next_pending,
+            committed_destination_operations: self.committed_destination_operations.clone(),
         })
     }
 
-    /// Evaluates and charges one forwarded delivery against the destination
-    /// owner's quota.
+    /// Evaluates and charges one forwarded delivery identified by `operation_id`
+    /// against the destination owner's quota.
     ///
-    /// When `already_committed` is `true`, the duplicate/retried presentation
-    /// creates no second effect and incurs zero additional charge, succeeding
-    /// even if the destination account is currently at its byte limit.
+    /// If `operation_id` was already committed on this destination account, the
+    /// duplicate/retried presentation creates no second effect and incurs zero
+    /// additional charge, succeeding even when the destination account is at
+    /// its byte limit.
     pub fn admit_destination_delivery(
         &self,
         plan: &ForwardingPlan,
+        operation_id: &ForwardingOperationId,
         message_bytes: usize,
         destination_charge_bytes: u64,
-        already_committed: bool,
     ) -> Result<(Self, DestinationDeliveryStatus, DestinationQuotaCharge), ForwardingQuotaError>
     {
         self.owner
             .require_match(plan.quota().destination().owner())?;
-        if already_committed {
+        if operation_id.source_authority() != plan.source().authority() {
+            return Err(ForwardingQuotaError::OwnerMismatch {
+                side: ForwardingSide::Source,
+            });
+        }
+        let op_key = DestinationOperationKey::from_operation(operation_id);
+        if self.committed_destination_operations.contains(&op_key) {
             return Ok((
                 self.clone(),
                 DestinationDeliveryStatus::DuplicateAlreadyCommitted,
@@ -794,16 +913,15 @@ impl ForwardingQuotaAccount {
                 limit,
             });
         }
-        let next_obligations = self
-            .active_obligations
-            .checked_add(1)
-            .ok_or(ForwardingQuotaError::ArithmeticOverflow)?;
+        let mut next_committed = self.committed_destination_operations.clone();
+        next_committed.insert(op_key);
         Ok((
             Self {
                 owner: self.owner.clone(),
                 committed_bytes: next_bytes,
-                active_obligations: next_obligations,
                 limit_bytes: self.limit_bytes,
+                pending_source_obligations: self.pending_source_obligations.clone(),
+                committed_destination_operations: next_committed,
             },
             DestinationDeliveryStatus::FirstCommit,
             DestinationQuotaCharge::ChargedOnce {
@@ -870,6 +988,14 @@ pub enum ForwardingQuotaError {
         additional: u64,
         limit: u64,
     },
+    #[error("source outbox obligation {sequence} is already pending")]
+    DuplicateSourceObligation { sequence: SequenceNumber },
+    #[error("source outbox obligation {sequence} is not pending on this owner")]
+    ObligationNotPending { sequence: SequenceNumber },
+    #[error(
+        "source terminal quota reclamation requires an explicit RetainForTerminalDisposition decision"
+    )]
+    InvalidTerminalReclamation,
     #[error("quota accounting overflowed")]
     ArithmeticOverflow,
     #[error("quota accounting underflowed")]

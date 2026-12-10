@@ -19,12 +19,13 @@
 //!   strictly refused before any Raft proposal or clock sample.
 
 use domain::{
-    AdminCatalogEntry, BrokerError, EntityBinding, EntityBindingKind, EntityPath,
-    ForwardingAtomicityRequirement, ForwardingDeliveryGuarantee, ForwardingDestinationRole,
+    AdminCatalogEntry, BrokerError, DestinationAcknowledgement, EntityBinding, EntityBindingKind,
+    EntityPath, ForwardingAtomicityRequirement, ForwardingCompletionError,
+    ForwardingDeliveryGuarantee, ForwardingDestinationRole, ForwardingOperationId,
     ForwardingPlacementError, ForwardingPlan, ForwardingQuotaOwnership, ForwardingSide,
     ForwardingSourceRole, ForwardingTopology, NamespaceName, PlacementBoundAuthority,
     QueueCapacity, ResolvedForwardingDestination, ResolvedForwardingSource, TransactionPlacement,
-    TransactionTargetRole, parse_canonical_subscription_path,
+    TransactionTargetRole, VerifiedSourceCompletion, parse_canonical_subscription_path,
     reject_forwarding_in_atomic_transaction_amqp, require_same_placement_atomic_scope,
 };
 use thiserror::Error;
@@ -58,6 +59,8 @@ pub enum ForwardingClusterError {
     },
     #[error(transparent)]
     Placement(ForwardingPlacementError),
+    #[error(transparent)]
+    Completion(#[from] ForwardingCompletionError),
 }
 
 impl From<ForwardingPlacementError> for ForwardingClusterError {
@@ -77,7 +80,7 @@ impl ForwardingClusterError {
         match self {
             Self::Resolution { source, .. } => source.is_infrastructure_fault(),
             Self::Placement(error) => error.is_infrastructure_fault(),
-            Self::WrongNamespace | Self::ConflictingGroupVoters => false,
+            Self::WrongNamespace | Self::ConflictingGroupVoters | Self::Completion(_) => false,
         }
     }
 
@@ -862,6 +865,29 @@ impl QuorumForwardingPlan {
             .verify_authority(self.plan.destination().authority())
             .map_err(|error| map_resolution_error(ForwardingSide::Destination, error))?;
         Ok(())
+    }
+
+    /// Verifies that `ack` both satisfies the domain completion contract and
+    /// carries a destination Raft term at least as recent as this plan's
+    /// destination quorum observation.
+    pub fn verify_destination_acknowledgement_against_observation(
+        &self,
+        expected_operation: &ForwardingOperationId,
+        ack: &DestinationAcknowledgement,
+    ) -> Result<VerifiedSourceCompletion, ForwardingClusterError> {
+        let observed_term = self.destination_observation.observed_term();
+        if ack.destination_term() == 0 || ack.destination_term() < observed_term {
+            return Err(ForwardingClusterError::Resolution {
+                side: ForwardingSide::Destination,
+                source: PlacementResolutionError::StaleQuorumTerm {
+                    observed_term,
+                    current_term: ack.destination_term(),
+                },
+            });
+        }
+        Ok(self
+            .plan
+            .verify_destination_acknowledgement(expected_operation, ack)?)
     }
 }
 

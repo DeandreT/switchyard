@@ -76,7 +76,7 @@ pub use machine::{
     GroupTransactionBuildError, GroupTransactionError, GroupTransactionLimits,
     GroupTransactionUsage, IndexedTransactionOperation, InheritedShadowPlacement,
     InheritedSubscriptionTarget, MAX_ADMIN_CATALOG_PAGE, MAX_ADMIN_CATALOG_SCAN,
-    MAX_DEFERRED_RECEIVE_BATCH, MAX_GROUP_TRANSACTION_AMQP_BYTES,
+    MAX_DEFERRED_RECEIVE_BATCH, MAX_FORWARDING_HOPS, MAX_GROUP_TRANSACTION_AMQP_BYTES,
     MAX_GROUP_TRANSACTION_FANOUT_COPIES, MAX_GROUP_TRANSACTION_FILTER_WORK,
     MAX_GROUP_TRANSACTION_KEY_VISITS, MAX_GROUP_TRANSACTION_MUTATION_BYTES,
     MAX_GROUP_TRANSACTION_MUTATIONS, MAX_GROUP_TRANSACTION_OPERATIONS,
@@ -90,9 +90,9 @@ pub use machine::{
     SourceCompletionDecision, SourceOutboxChargeRule, SourceOutboxReleaseRule,
     SourceQuotaOwnership, StateMachine, TIMER_SCAN_LIMIT, TransactionBudgetKind, TransactionError,
     TransactionOperation, TransactionPlacement, TransactionPlacementError, TransactionTargetRole,
-    VerifiedSourceCompletion, parse_canonical_subscription_path, plan_cross_placement_forwarding,
-    reject_forwarding_in_atomic_transaction_amqp, require_same_placement_atomic_scope,
-    validate_transaction_amqp_bytes,
+    VerifiedSourceCompletion, check_forwarding_hop_count, parse_canonical_subscription_path,
+    plan_cross_placement_forwarding, reject_forwarding_in_atomic_transaction_amqp,
+    require_same_placement_atomic_scope, validate_transaction_amqp_bytes,
 };
 pub use message::{
     DeadLetterInfo, DeadLetterReason, Delivery, DeliveryGuarantee, DeliveryLock, DeliveryOrigin,

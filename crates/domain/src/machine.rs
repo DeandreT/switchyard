@@ -59,11 +59,11 @@ pub use self::forwarding::{
     ForwardingCompletionError, ForwardingDeliveryGuarantee, ForwardingDestinationRole,
     ForwardingOperationId, ForwardingPlacementError, ForwardingPlan, ForwardingQuotaAccount,
     ForwardingQuotaError, ForwardingQuotaOwner, ForwardingQuotaOwnership, ForwardingRequest,
-    ForwardingSide, ForwardingSourceRole, ForwardingTopology, ResolvedForwardingDestination,
-    ResolvedForwardingSource, SourceCompletionDecision, SourceOutboxChargeRule,
-    SourceOutboxReleaseRule, SourceQuotaOwnership, VerifiedSourceCompletion,
-    plan_cross_placement_forwarding, reject_forwarding_in_atomic_transaction_amqp,
-    require_same_placement_atomic_scope,
+    ForwardingSide, ForwardingSourceRole, ForwardingTopology, MAX_FORWARDING_HOPS,
+    ResolvedForwardingDestination, ResolvedForwardingSource, SourceCompletionDecision,
+    SourceOutboxChargeRule, SourceOutboxReleaseRule, SourceQuotaOwnership,
+    VerifiedSourceCompletion, check_forwarding_hop_count, plan_cross_placement_forwarding,
+    reject_forwarding_in_atomic_transaction_amqp, require_same_placement_atomic_scope,
 };
 pub(crate) use self::incarnations::{decode_catalog_head, decode_catalog_owner};
 pub use self::peek::{MAX_PEEK_BATCH, MAX_PEEK_SCAN};

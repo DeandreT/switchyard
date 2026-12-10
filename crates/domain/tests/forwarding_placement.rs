@@ -22,13 +22,13 @@ use domain::{
     ForwardingCompletionError, ForwardingDeliveryGuarantee, ForwardingDestinationRole,
     ForwardingOperationId, ForwardingPlacementError, ForwardingQuotaAccount, ForwardingQuotaError,
     ForwardingRequest, ForwardingSide, ForwardingSourceRole, ForwardingTopology,
-    GroupTransactionBuildError, NamespaceName, PlacementBoundAuthority, PlacementGroupTransaction,
-    PlacementTransactionOperation, QueueCapacity, QueueConfig, RuleFilter, RuleName,
-    SequenceNumber, SourceCompletionDecision, SourceOutboxChargeRule, SourceOutboxReleaseRule,
-    SqlRuleAction, SqlRuleFilter, StateMachine, SubscriptionConfig, SubscriptionName, Timestamp,
-    TopicConfig, TransactionPlacement, TransactionPlacementError, capacity_fence, keys,
-    plan_cross_placement_forwarding, reject_forwarding_in_atomic_transaction_amqp,
-    require_same_placement_atomic_scope,
+    GroupTransactionBuildError, MAX_FORWARDING_HOPS, NamespaceName, PlacementBoundAuthority,
+    PlacementGroupTransaction, PlacementTransactionOperation, QueueCapacity, QueueConfig,
+    RuleFilter, RuleName, SequenceNumber, SourceCompletionDecision, SourceOutboxChargeRule,
+    SourceOutboxReleaseRule, SqlRuleAction, SqlRuleFilter, StateMachine, SubscriptionConfig,
+    SubscriptionName, Timestamp, TopicConfig, TransactionPlacement, TransactionPlacementError,
+    capacity_fence, check_forwarding_hop_count, keys, plan_cross_placement_forwarding,
+    reject_forwarding_in_atomic_transaction_amqp, require_same_placement_atomic_scope,
     retained_accounting::{CapacityOwner, RetainedUsage, keys::usage, usage_codec},
 };
 use message_content::{
@@ -727,6 +727,10 @@ fn source_and_destination_admission_quota_ownership_and_acknowledged_completion<
         ),
     )?;
 
+    let op_id = plan.operation_id(SequenceNumber::new(1))?;
+    let op_id_2 = plan.operation_id(SequenceNumber::new(2))?;
+    let op_id_3 = plan.operation_id(SequenceNumber::new(3))?;
+
     assert_eq!(
         ForwardingQuotaAccount::new(plan.quota().source().owner().clone(), Some(0)),
         Err(ForwardingQuotaError::InvalidZeroLimit)
@@ -737,14 +741,14 @@ fn source_and_destination_admission_quota_ownership_and_acknowledged_completion<
 
     // Cross-side billing is impossible.
     assert_eq!(
-        dst_acct.admit_source_outbox(&plan, 512, 256),
+        dst_acct.admit_source_outbox(&plan, &op_id, 512, 256),
         Err(ForwardingQuotaError::WrongSide {
             expected: ForwardingSide::Source,
             found: ForwardingSide::Destination,
         })
     );
     assert_eq!(
-        src_acct.admit_destination_delivery(&plan, 512, 256, false),
+        src_acct.admit_destination_delivery(&plan, &op_id, 512, 256),
         Err(ForwardingQuotaError::WrongSide {
             expected: ForwardingSide::Destination,
             found: ForwardingSide::Source,
@@ -753,7 +757,7 @@ fn source_and_destination_admission_quota_ownership_and_acknowledged_completion<
 
     // Refused source admission leaves zero partial charge.
     assert_eq!(
-        src_acct.admit_source_outbox(&plan, 8_193, 256),
+        src_acct.admit_source_outbox(&plan, &op_id, 8_193, 256),
         Err(ForwardingQuotaError::MessageTooLarge {
             side: ForwardingSide::Source,
             message_bytes: 8_193,
@@ -761,11 +765,11 @@ fn source_and_destination_admission_quota_ownership_and_acknowledged_completion<
         })
     );
     assert_eq!(
-        src_acct.admit_source_outbox(&plan, 512, 0),
+        src_acct.admit_source_outbox(&plan, &op_id, 512, 0),
         Err(ForwardingQuotaError::ZeroCharge)
     );
     assert_eq!(
-        src_acct.admit_source_outbox(&plan, 512, 1_025),
+        src_acct.admit_source_outbox(&plan, &op_id, 512, 1_025),
         Err(ForwardingQuotaError::QuotaExceeded {
             side: ForwardingSide::Source,
             committed: 0,
@@ -776,15 +780,31 @@ fn source_and_destination_admission_quota_ownership_and_acknowledged_completion<
     assert_eq!(src_acct.committed_bytes(), 0);
     assert_eq!(src_acct.active_obligations(), 0);
 
-    // Source commits obligation for a 6 KiB payload (valid at source, too large at dest).
-    let src_after_commit = src_acct.admit_source_outbox(&plan, 6_000, 1_024)?;
-    assert_eq!(src_after_commit.committed_bytes(), 1_024);
-    assert_eq!(src_after_commit.active_obligations(), 1);
+    // Source commits TWO concurrent obligations: op 1 (600B) and op 2 (424B = 1024B total).
+    // Op 1 carries a 6 KiB payload (valid at source <= 8 KiB, too large at dest > 4 KiB).
+    let src_after_op1 = src_acct.admit_source_outbox(&plan, &op_id, 6_000, 600)?;
+    assert_eq!(
+        src_after_op1.admit_source_outbox(&plan, &op_id, 512, 100),
+        Err(ForwardingQuotaError::DuplicateSourceObligation {
+            sequence: SequenceNumber::new(1),
+        })
+    );
+    let src_two_open = src_after_op1.admit_source_outbox(&plan, &op_id_2, 512, 424)?;
+    assert_eq!(src_two_open.committed_bytes(), 1_024);
+    assert_eq!(src_two_open.active_obligations(), 2);
+    assert_eq!(
+        src_two_open.pending_source_charge(SequenceNumber::new(1)),
+        Some(600)
+    );
+    assert_eq!(
+        src_two_open.pending_source_charge(SequenceNumber::new(2)),
+        Some(424)
+    );
     assert_eq!(dst_acct.committed_bytes(), 0);
 
     // Destination independently rejects oversized message and over-limit quota with zero charge.
     assert_eq!(
-        dst_acct.admit_destination_delivery(&plan, 6_000, 512, false),
+        dst_acct.admit_destination_delivery(&plan, &op_id, 6_000, 512),
         Err(ForwardingQuotaError::MessageTooLarge {
             side: ForwardingSide::Destination,
             message_bytes: 6_000,
@@ -792,7 +812,7 @@ fn source_and_destination_admission_quota_ownership_and_acknowledged_completion<
         })
     );
     assert_eq!(
-        dst_acct.admit_destination_delivery(&plan, 512, 1_025, false),
+        dst_acct.admit_destination_delivery(&plan, &op_id, 512, 1_025),
         Err(ForwardingQuotaError::QuotaExceeded {
             side: ForwardingSide::Destination,
             committed: 0,
@@ -803,7 +823,6 @@ fn source_and_destination_admission_quota_ownership_and_acknowledged_completion<
     assert_eq!(dst_acct.committed_bytes(), 0);
 
     // Non-acknowledgement outcomes MUST retain source custody and quota.
-    let op_id = plan.operation_id(SequenceNumber::new(1))?;
     for non_completing in [
         DestinationDeliveryOutcome::MissingAcknowledgement,
         DestinationDeliveryOutcome::Ambiguous,
@@ -817,9 +836,12 @@ fn source_and_destination_admission_quota_ownership_and_acknowledged_completion<
             DestinationRetryableRefusal::DeadlineExpiredBeforeAdmission,
         ),
     ] {
+        let decision = plan.evaluate_source_completion(&op_id, &non_completing)?;
+        assert_eq!(decision, SourceCompletionDecision::RetainPendingForRetry);
+        // Retryable / ambiguous outcomes CANNOT reclaim source quota via terminal disposition.
         assert_eq!(
-            plan.evaluate_source_completion(&op_id, &non_completing)?,
-            SourceCompletionDecision::RetainPendingForRetry
+            src_two_open.reclaim_source_outbox_for_terminal_disposition(&op_id, &decision),
+            Err(ForwardingQuotaError::InvalidTerminalReclamation)
         );
     }
     for terminal in [
@@ -827,19 +849,33 @@ fn source_and_destination_admission_quota_ownership_and_acknowledged_completion<
         DestinationTerminalRefusal::MessageTooLargeForDestination,
         DestinationTerminalRefusal::UnsupportedDestinationProfile,
     ] {
+        let decision = plan.evaluate_source_completion(
+            &op_id,
+            &DestinationDeliveryOutcome::TerminalRefusal(terminal),
+        )?;
         assert_eq!(
-            plan.evaluate_source_completion(
-                &op_id,
-                &DestinationDeliveryOutcome::TerminalRefusal(terminal)
-            )?,
+            decision,
             SourceCompletionDecision::RetainForTerminalDisposition(terminal)
+        );
+        // Explicit source-side terminal disposition reclaims ONLY op 1's 600B charge,
+        // leaving op 2's 424B obligation intact and refusing a second reclamation.
+        let reclaimed =
+            src_two_open.reclaim_source_outbox_for_terminal_disposition(&op_id, &decision)?;
+        assert_eq!(reclaimed.committed_bytes(), 424);
+        assert_eq!(reclaimed.active_obligations(), 1);
+        assert_eq!(
+            reclaimed.reclaim_source_outbox_for_terminal_disposition(&op_id, &decision),
+            Err(ForwardingQuotaError::ObligationNotPending {
+                sequence: SequenceNumber::new(1),
+            })
         );
     }
 
-    // Destination commits first delivery up to full limit, then idempotent duplicate
-    // presentation creates ZERO second effect and ZERO second charge even at 100% quota.
+    // Destination commits first delivery for op 1 up to full limit, then idempotent duplicate
+    // presentation of op 1 creates ZERO second effect and ZERO second charge even at 100% quota,
+    // while a distinct op 3 is refused at full limit.
     let (dst_full, status1, charge1) =
-        dst_acct.admit_destination_delivery(&plan, 512, 1_024, false)?;
+        dst_acct.admit_destination_delivery(&plan, &op_id, 512, 1_024)?;
     assert_eq!(status1, DestinationDeliveryStatus::FirstCommit);
     assert_eq!(
         charge1,
@@ -847,10 +883,11 @@ fn source_and_destination_admission_quota_ownership_and_acknowledged_completion<
     );
     assert_eq!(dst_full.committed_bytes(), 1_024);
     assert_eq!(dst_full.active_obligations(), 1);
+    assert!(dst_full.has_committed_destination_operation(&op_id));
+    assert!(!dst_full.has_committed_destination_operation(&op_id_3));
 
-    // New distinct delivery is refused at full limit, but duplicate succeeds with 0 charge.
     assert_eq!(
-        dst_full.admit_destination_delivery(&plan, 512, 1, false),
+        dst_full.admit_destination_delivery(&plan, &op_id_3, 512, 1),
         Err(ForwardingQuotaError::QuotaExceeded {
             side: ForwardingSide::Destination,
             committed: 1_024,
@@ -859,7 +896,7 @@ fn source_and_destination_admission_quota_ownership_and_acknowledged_completion<
         })
     );
     let (dst_retry, status2, charge2) =
-        dst_full.admit_destination_delivery(&plan, 512, 1_024, true)?;
+        dst_full.admit_destination_delivery(&plan, &op_id, 512, 1_024)?;
     assert_eq!(
         status2,
         DestinationDeliveryStatus::DuplicateAlreadyCommitted
@@ -990,46 +1027,86 @@ fn source_and_destination_admission_quota_ownership_and_acknowledged_completion<
         Err(ForwardingCompletionError::DestinationPlacementMismatch)
     );
 
-    // Valid first-commit and duplicate-commit acknowledgements both complete source outbox.
+    // Valid first-commit and duplicate-commit acknowledgements both complete op 1,
+    // releasing ONLY op 1's 600B charge; a second/duplicate completion for op 1
+    // MUST NOT release op 2's 424B charge!
     let first_ack = DestinationAcknowledgement::first_commit(
         op_id.clone(),
         dst_auth.clone(),
         valid_commit,
-        1_024,
+        600,
     )?;
-    let dup_ack =
-        DestinationAcknowledgement::duplicate_commit(op_id.clone(), dst_auth, valid_commit)?;
+    let dup_ack = DestinationAcknowledgement::duplicate_commit(
+        op_id.clone(),
+        dst_auth.clone(),
+        valid_commit,
+    )?;
+    let op2_ack =
+        DestinationAcknowledgement::first_commit(op_id_2.clone(), dst_auth, valid_commit, 424)?;
 
-    for (ack, expected_status) in [
-        (first_ack, DestinationDeliveryStatus::FirstCommit),
-        (
-            dup_ack,
-            DestinationDeliveryStatus::DuplicateAlreadyCommitted,
-        ),
-    ] {
-        let SourceCompletionDecision::Complete(verified) = plan
-            .evaluate_source_completion(&op_id, &DestinationDeliveryOutcome::acknowledged(ack))?
-        else {
-            panic!("expected completion");
-        };
-        assert_eq!(verified.status(), expected_status);
-        // Destination account cannot release source quota.
-        assert_eq!(
-            dst_full.release_source_outbox(&verified, 1_024),
-            Err(ForwardingQuotaError::WrongSide {
-                expected: ForwardingSide::Source,
-                found: ForwardingSide::Destination,
-            })
-        );
-        let released = src_after_commit.release_source_outbox(&verified, 1_024)?;
-        assert_eq!(released.committed_bytes(), 0);
-        assert_eq!(released.active_obligations(), 0);
-        // Double release underflows cleanly.
-        assert_eq!(
-            released.release_source_outbox(&verified, 1_024),
-            Err(ForwardingQuotaError::ArithmeticUnderflow)
-        );
+    let SourceCompletionDecision::Complete(verified_first) = plan
+        .evaluate_source_completion(&op_id, &DestinationDeliveryOutcome::acknowledged(first_ack))?
+    else {
+        panic!("expected first completion");
+    };
+    assert_eq!(
+        verified_first.status(),
+        DestinationDeliveryStatus::FirstCommit
+    );
+    let SourceCompletionDecision::Complete(verified_dup) = plan
+        .evaluate_source_completion(&op_id, &DestinationDeliveryOutcome::acknowledged(dup_ack))?
+    else {
+        panic!("expected duplicate completion");
+    };
+    assert_eq!(
+        verified_dup.status(),
+        DestinationDeliveryStatus::DuplicateAlreadyCommitted
+    );
+
+    // Destination account cannot release source quota.
+    assert_eq!(
+        dst_full.release_source_outbox(&verified_first),
+        Err(ForwardingQuotaError::WrongSide {
+            expected: ForwardingSide::Source,
+            found: ForwardingSide::Destination,
+        })
+    );
+    // Releasing op 1 removes exact 600B and leaves op 2 (424B) pending.
+    let src_after_op1_release = src_two_open.release_source_outbox(&verified_first)?;
+    assert_eq!(src_after_op1_release.committed_bytes(), 424);
+    assert_eq!(src_after_op1_release.active_obligations(), 1);
+    // Presenting a duplicate ack for already-released op 1 MUST fail cleanly and
+    // leave op 2's 424B obligation completely untouched!
+    assert_eq!(
+        src_after_op1_release.release_source_outbox(&verified_dup),
+        Err(ForwardingQuotaError::ObligationNotPending {
+            sequence: SequenceNumber::new(1),
+        })
+    );
+    assert_eq!(src_after_op1_release.committed_bytes(), 424);
+    assert_eq!(src_after_op1_release.active_obligations(), 1);
+
+    // Releasing op 2 completes the remaining 424B obligation cleanly.
+    let SourceCompletionDecision::Complete(verified_op2) = plan
+        .evaluate_source_completion(&op_id_2, &DestinationDeliveryOutcome::acknowledged(op2_ack))?
+    else {
+        panic!("expected op2 completion");
+    };
+    let src_empty = src_after_op1_release.release_source_outbox(&verified_op2)?;
+    assert_eq!(src_empty.committed_bytes(), 0);
+    assert_eq!(src_empty.active_obligations(), 0);
+
+    // Hop-count bound prevents unbounded transitive forwarding cycles (A -> B -> A).
+    for hop in 0..MAX_FORWARDING_HOPS {
+        assert_eq!(check_forwarding_hop_count(hop), Ok(hop + 1));
     }
+    assert_eq!(
+        check_forwarding_hop_count(MAX_FORWARDING_HOPS),
+        Err(ForwardingPlacementError::HopLimitExceeded {
+            hops: MAX_FORWARDING_HOPS,
+            maximum: MAX_FORWARDING_HOPS,
+        })
+    );
 
     // Stale generation on recreated destination cannot produce an ack matching gen-1 plan.
     dest.retire_complete(plan.destination().authority(), 10)?;

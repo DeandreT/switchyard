@@ -1064,22 +1064,28 @@ async fn quorum_same_and_cross_placement_forwarding_over_two_three_voter_groups(
 
         // 5. Exercise source vs destination quota ownership and acknowledged completion.
         let plan = cross_plan.plan();
+        let op_id = plan.operation_id(SequenceNumber::new(1)).unwrap();
+        let op_id_2 = plan.operation_id(SequenceNumber::new(2)).unwrap();
         let src_acct =
-            ForwardingQuotaAccount::new(plan.quota().source().owner().clone(), Some(512)).unwrap();
+            ForwardingQuotaAccount::new(plan.quota().source().owner().clone(), Some(768)).unwrap();
         let dst_acct =
             ForwardingQuotaAccount::new(plan.quota().destination().owner().clone(), Some(512))
                 .unwrap();
-        let src_pending = src_acct.admit_source_outbox(plan, 256, 512).unwrap();
+        let src_one = src_acct
+            .admit_source_outbox(plan, &op_id, 256, 300)
+            .unwrap();
+        let src_two = src_one
+            .admit_source_outbox(plan, &op_id_2, 256, 400)
+            .unwrap();
         assert_eq!(dst_acct.committed_bytes(), 0);
         assert_eq!(
-            dst_acct.admit_source_outbox(plan, 256, 512),
+            dst_acct.admit_source_outbox(plan, &op_id, 256, 300),
             Err(ForwardingQuotaError::WrongSide {
                 expected: ForwardingSide::Source,
                 found: ForwardingSide::Destination,
             })
         );
 
-        let op_id = plan.operation_id(SequenceNumber::new(1)).unwrap();
         assert_eq!(
             plan.evaluate_source_completion(&op_id, &DestinationDeliveryOutcome::Ambiguous)
                 .unwrap(),
@@ -1097,18 +1103,19 @@ async fn quorum_same_and_cross_placement_forwarding_over_two_three_voter_groups(
         );
 
         let (dst_committed, s1, c1) = dst_acct
-            .admit_destination_delivery(plan, 256, 512, false)
+            .admit_destination_delivery(plan, &op_id, 256, 512)
             .unwrap();
         assert_eq!(s1, DestinationDeliveryStatus::FirstCommit);
         assert_eq!(c1, DestinationQuotaCharge::ChargedOnce { bytes: 512 });
         let (dst_dup, s2, c2) = dst_committed
-            .admit_destination_delivery(plan, 256, 512, true)
+            .admit_destination_delivery(plan, &op_id, 256, 512)
             .unwrap();
         assert_eq!(s2, DestinationDeliveryStatus::DuplicateAlreadyCommitted);
         assert_eq!(c2, DestinationQuotaCharge::ZeroDuplicate);
         assert_eq!(dst_dup, dst_committed);
 
-        // Stale destination authority in ack refuses; matching destination ack completes source.
+        // Stale destination authority in ack refuses; matching destination ack completes op 1
+        // without touching op 2's pending 400B obligation.
         let stale_ack = DestinationAcknowledgement::first_commit(
             op_id.clone(),
             stale_dst_auth,
@@ -1139,15 +1146,18 @@ async fn quorum_same_and_cross_placement_forwarding_over_two_three_voter_groups(
             },
         )
         .unwrap();
-        let SourceCompletionDecision::Complete(verified) = plan
-            .evaluate_source_completion(&op_id, &DestinationDeliveryOutcome::acknowledged(good_ack))
-            .unwrap()
-        else {
-            panic!("expected verified completion");
-        };
-        let src_done = src_pending.release_source_outbox(&verified, 512).unwrap();
-        assert_eq!(src_done.committed_bytes(), 0);
-        assert_eq!(src_done.active_obligations(), 0);
+        let verified = cross_plan
+            .verify_destination_acknowledgement_against_observation(&op_id, &good_ack)
+            .unwrap();
+        let src_after_op1 = src_two.release_source_outbox(&verified).unwrap();
+        assert_eq!(src_after_op1.committed_bytes(), 400);
+        assert_eq!(src_after_op1.active_obligations(), 1);
+        assert_eq!(
+            src_after_op1.release_source_outbox(&verified),
+            Err(ForwardingQuotaError::ObligationNotPending {
+                sequence: SequenceNumber::new(1),
+            })
+        );
 
         // Proof: zero Clock samples and zero Raft log mutations across ALL forwarding reads/plans!
         assert_eq!(source_graph.total_clock_samples(), src_clock_before);
@@ -1381,6 +1391,66 @@ async fn quorum_forwarding_leader_failover_fences_stale_term_and_revalidates_ret
             .unwrap();
         assert_eq!(term2_src_obs.observed_term(), term2);
         assert_eq!(term2_dst_obs.observed_term(), term2);
+
+        // 3. A term-T2 plan rejects an acknowledgement claiming stale term T1 < T2.
+        let term2_src = same_placement
+            .capture_source(
+                &new_router,
+                &ns,
+                &src_q,
+                ForwardingSourceRole::Queue,
+                deadline(),
+            )
+            .await
+            .unwrap();
+        let term2_dst = same_placement
+            .capture_destination(
+                &new_router,
+                &ns,
+                &dst_q,
+                ForwardingDestinationRole::Queue,
+                deadline(),
+            )
+            .await
+            .unwrap();
+        let term2_plan = same_placement
+            .plan(
+                &term2_src,
+                &term2_dst,
+                ForwardingAtomicityRequirement::DurableOutboxAtLeastOnce,
+                deadline(),
+            )
+            .unwrap();
+        let op_id = term2_plan
+            .plan()
+            .operation_id(SequenceNumber::new(1))
+            .unwrap();
+        let stale_term_ack = DestinationAcknowledgement::duplicate_commit(
+            op_id.clone(),
+            term2_dst.authority().clone(),
+            DestinationCommitProof {
+                term: term1,
+                commit_index: 1,
+                effect: DestinationCommitEffect::QueueEnqueued {
+                    sequence: SequenceNumber::new(1),
+                },
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            term2_plan.verify_destination_acknowledgement_against_observation(
+                &op_id,
+                &stale_term_ack,
+            ),
+            Err(ForwardingClusterError::Resolution {
+                side: ForwardingSide::Destination,
+                source: PlacementResolutionError::StaleQuorumTerm {
+                    observed_term,
+                    current_term,
+                },
+            }) if observed_term == term2 && current_term == term1
+        ));
+
         assert_eq!(graph.clocks[0].samples(), leader1_clock_before);
         assert_eq!(
             graph.replicas[0].driver_status().observed_last,
