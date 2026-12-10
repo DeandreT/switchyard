@@ -16,6 +16,7 @@ mod v12;
 mod v13;
 mod v14;
 mod v15;
+mod v16;
 mod v2;
 mod v3;
 mod v4;
@@ -30,6 +31,10 @@ const HEADER_BYTES: usize = 12;
 const MAGIC: &[u8; 4] = b"SWDP";
 
 pub use v12::IndexedRetirementProposal;
+pub use v16::{
+    MAX_ACTOR_EVIDENCE_BYTES, MAX_NAMESPACE_POLICY_PAYLOAD_BYTES, ManagedProposal,
+    ManagedProposalKind, is_maintenance_command,
+};
 
 /// One original instruction and its explicitly retained authority mode.
 ///

@@ -10,8 +10,9 @@ use thiserror::Error;
 
 use crate::machine::PreparationFailure;
 use crate::{
-    BrokerError, CommandKind, CommandOutcome, DurableProposal, DurableProposalAuthority,
-    DurableProposalError, IndexedRetirementProposal, StateMachine,
+    BrokerError, Command, CommandKind, CommandOutcome, DurableProposal, DurableProposalAuthority,
+    DurableProposalError, IndexedRetirementProposal, MAX_NAMESPACE_POLICY_PAYLOAD_BYTES,
+    ManagedProposal, ManagedProposalKind, NamespaceName, StateMachine, Timestamp, codec, keys,
 };
 
 const PREFIX: &[u8] = b"\xF1switchyard/replay\0";
@@ -36,6 +37,32 @@ pub enum IndexedApplyOutcome {
     Refused(BrokerError),
     /// Only the latest index and proposal identity are retained, not its result.
     #[cfg_attr(feature = "local-primary-replies", serde(skip))]
+    AlreadyApplied,
+}
+
+/// Pure deterministic result of evaluating a V16 policy mutation at apply.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ManagedPolicyWrite<A, R> {
+    Applied {
+        next_policy_bytes: Vec<u8>,
+        receipt: A,
+    },
+    Refused(R),
+}
+
+/// Pure deterministic authorization gate for a V16 operational command at apply.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ManagedCommandGate<R> {
+    Allowed,
+    Refused(R),
+}
+
+/// Outcome of applying a standalone V16 managed proposal at an indexed checkpoint.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ManagedApplyOutcome<A, R> {
+    Command(Box<IndexedApplyOutcome>),
+    PolicyApplied(A),
+    PolicyRefused(R),
     AlreadyApplied,
 }
 
@@ -164,7 +191,9 @@ impl<S: StateStore> IndexedWriter<S> {
     }
 
     fn require_empty(store: &S) -> Result<(), IndexedApplyError> {
-        for tag in 0x00..=crate::keys::TAG_ENTITY_RETIREMENT {
+        for tag in
+            (0x00..=crate::keys::TAG_ENTITY_RETIREMENT).chain([crate::keys::TAG_NAMESPACE_POLICY])
+        {
             if !store.scan_prefix(&[tag], 1)?.is_empty() {
                 return Err(IndexedApplyError::PopulatedStore);
             }
@@ -193,6 +222,11 @@ impl<S: StateStore> IndexedWriter<S> {
     pub fn retirement_digest(
         proposal: &IndexedRetirementProposal,
     ) -> Result<[u8; 32], IndexedApplyError> {
+        Ok(checksum(PROPOSAL_HASH_SCOPE, &proposal.encode()?))
+    }
+
+    /// Standalone V16 managed proposal identity in the same indexed checkpoint space.
+    pub fn managed_digest(proposal: &ManagedProposal) -> Result<[u8; 32], IndexedApplyError> {
         Ok(checksum(PROPOSAL_HASH_SCOPE, &proposal.encode()?))
     }
 
@@ -264,6 +298,15 @@ impl<S: StateStore> IndexedWriter<S> {
         self.verify_digest(Self::retirement_digest(proposal)?)
     }
 
+    /// Checks a standalone V16 managed checkpoint without reading domain state.
+    pub fn verify_latest_managed(
+        &self,
+        proposal: &ManagedProposal,
+    ) -> Result<(), IndexedApplyError> {
+        self.require_usable()?;
+        self.verify_digest(Self::managed_digest(proposal)?)
+    }
+
     fn verify_digest(&self, digest: [u8; 32]) -> Result<(), IndexedApplyError> {
         self.require_usable()?;
         let latest = self
@@ -318,6 +361,179 @@ impl<S: StateStore> IndexedWriter<S> {
                 None => machine.prepare(command),
             },
         )
+    }
+
+    /// Applies standalone V16 managed policy mutations and policy-gated broker
+    /// commands through the same atomic `0xF1` checkpoint boundary.
+    ///
+    /// Deterministic policy denials and revision conflicts advance the applied
+    /// checkpoint without modifying namespace policy or broker business state.
+    pub fn apply_managed<A, R>(
+        &mut self,
+        index: u64,
+        proposal: &ManagedProposal,
+        apply_policy: impl FnOnce(
+            &NamespaceName,
+            Timestamp,
+            Option<&[u8]>,
+            &[u8],
+        ) -> ManagedPolicyWrite<A, R>,
+        authorize_command: impl FnOnce(&Command, Option<&[u8]>, &[u8]) -> ManagedCommandGate<R>,
+    ) -> Result<ManagedApplyOutcome<A, R>, IndexedApplyError> {
+        self.require_usable()?;
+        if index == 0 {
+            return Err(IndexedApplyError::ZeroIndex);
+        }
+        let proposal_hash = Self::managed_digest(proposal)?;
+        if let Some(latest) = self.checkpoint
+            && index == latest.index
+        {
+            return if proposal_hash == latest.proposal_hash {
+                Ok(ManagedApplyOutcome::AlreadyApplied)
+            } else {
+                Err(IndexedApplyError::ConflictingProposal { index })
+            };
+        }
+        let expected = self
+            .checkpoint
+            .map_or(Some(1), |checkpoint| checkpoint.index.checked_add(1))
+            .ok_or(IndexedApplyError::IndexExhausted)?;
+        if index != expected {
+            return Err(IndexedApplyError::UnexpectedIndex {
+                requested: index,
+                expected,
+            });
+        }
+
+        let (result, mut batch) = match proposal.kind() {
+            ManagedProposalKind::PolicyMutation {
+                namespace,
+                issued_at,
+                payload,
+            } => {
+                let last_clock = self
+                    .machine
+                    .last_applied_time()
+                    .map_err(IndexedApplyError::Domain)?;
+                if *issued_at < last_clock {
+                    (
+                        ManagedApplyOutcome::Command(Box::new(IndexedApplyOutcome::Refused(
+                            BrokerError::ClockRegression {
+                                last_applied: last_clock,
+                                proposed: *issued_at,
+                            },
+                        ))),
+                        WriteBatch::default(),
+                    )
+                } else {
+                    let current = self
+                        .machine
+                        .namespace_policy_bytes(namespace)
+                        .map_err(IndexedApplyError::Domain)?;
+                    match apply_policy(namespace, *issued_at, current.as_deref(), payload) {
+                        ManagedPolicyWrite::Applied {
+                            next_policy_bytes,
+                            receipt,
+                        } => {
+                            if next_policy_bytes.is_empty()
+                                || next_policy_bytes.len() > MAX_NAMESPACE_POLICY_PAYLOAD_BYTES
+                            {
+                                return Err(IndexedApplyError::Proposal(
+                                    DurableProposalError::TooLarge,
+                                ));
+                            }
+                            let mut batch = WriteBatch::default();
+                            batch.push_put(keys::namespace_policy(namespace), next_policy_bytes);
+                            batch.push_put(
+                                keys::clock(),
+                                codec::encode(issued_at)
+                                    .map_err(|error| IndexedApplyError::Domain(error.into()))?,
+                            );
+                            (ManagedApplyOutcome::PolicyApplied(receipt), batch)
+                        }
+                        ManagedPolicyWrite::Refused(reason) => (
+                            ManagedApplyOutcome::PolicyRefused(reason),
+                            WriteBatch::default(),
+                        ),
+                    }
+                }
+            }
+            ManagedProposalKind::AuthorizedCommand {
+                actor_evidence,
+                inner,
+            } => {
+                let command = inner.command();
+                let current = self
+                    .machine
+                    .namespace_policy_bytes(&command.namespace)
+                    .map_err(IndexedApplyError::Domain)?;
+                match authorize_command(command, current.as_deref(), actor_evidence) {
+                    ManagedCommandGate::Refused(reason) => (
+                        ManagedApplyOutcome::PolicyRefused(reason),
+                        WriteBatch::default(),
+                    ),
+                    ManagedCommandGate::Allowed => {
+                        let prepared = match inner.authority() {
+                            DurableProposalAuthority::Unbound => self.machine.prepare(command),
+                            DurableProposalAuthority::Bound(binding) => {
+                                self.machine.prepare_bound(command, binding)
+                            }
+                        };
+                        match prepared {
+                            Ok((outcome, batch)) => (
+                                ManagedApplyOutcome::Command(Box::new(
+                                    IndexedApplyOutcome::Applied(outcome),
+                                )),
+                                batch,
+                            ),
+                            Err(error) if deterministic_refusal(&command.kind, &error) => (
+                                ManagedApplyOutcome::Command(Box::new(
+                                    IndexedApplyOutcome::Refused(error.into_broker()),
+                                )),
+                                WriteBatch::default(),
+                            ),
+                            Err(error) => {
+                                return Err(IndexedApplyError::Domain(error.into_broker()));
+                            }
+                        }
+                    }
+                }
+            }
+            ManagedProposalKind::MaintenanceCommand { inner } => {
+                let command = inner.command();
+                match self.machine.prepare(command) {
+                    Ok((outcome, batch)) => (
+                        ManagedApplyOutcome::Command(Box::new(IndexedApplyOutcome::Applied(
+                            outcome,
+                        ))),
+                        batch,
+                    ),
+                    Err(error) if deterministic_refusal(&command.kind, &error) => (
+                        ManagedApplyOutcome::Command(Box::new(IndexedApplyOutcome::Refused(
+                            error.into_broker(),
+                        ))),
+                        WriteBatch::default(),
+                    ),
+                    Err(error) => return Err(IndexedApplyError::Domain(error.into_broker())),
+                }
+            }
+        };
+
+        let checkpoint = Checkpoint {
+            index,
+            proposal_hash,
+        };
+        if self.checkpoint.is_none() {
+            batch.push_put(key(OWNER_TAG), encode_owner_version(self.owner_version));
+        }
+        batch.push_put(key(CHECKPOINT_TAG), encode_checkpoint(checkpoint));
+        self.usable = false;
+        if let Err(error) = self.machine.store().apply(batch) {
+            return Err(IndexedApplyError::Storage(error));
+        }
+        self.checkpoint = Some(checkpoint);
+        self.usable = true;
+        Ok(result)
     }
 
     // Private shared commit/duplicate/refusal core, not a caller-injected writer.

@@ -317,6 +317,7 @@ async fn scenario(durable: bool, tag: u8, skip: usize, fault: u8, retire_held: b
         local,
         options,
         limits,
+        managed,
     } = owner.into_closed().ok().unwrap();
     // All original backend/transport tasks have returned/joined. Consume the
     // sole backend into fresh siblings; never read through a failed old view.
@@ -408,6 +409,7 @@ async fn scenario(durable: bool, tag: u8, skip: usize, fault: u8, retire_held: b
         local,
         options,
         limits,
+        managed,
     };
     let (mut reopened, handle) = closed.reopen().await.unwrap();
     assert_eq!(

@@ -1,13 +1,24 @@
-use domain::{BoundCommand, DurableProposal, DurableProposalAuthority, Timestamp};
+use auth::policy_admin::PolicyAdminError;
+use domain::{
+    BoundCommand, DurableProposal, DurableProposalAuthority, ManagedCommandGate,
+    ManagedPolicyWrite, ManagedProposal, ManagedProposalKind, Timestamp,
+};
 use raft::{ReadState, StateRole};
 use storage::ConsensusBackend;
 use tokio::time::Instant;
 
 use super::{
     PrimaryClock, PrimaryError, ReadResult,
-    request::{Answer, AttemptError, Request, Work},
+    request::{Answer, AttemptError, Request, RequestWork},
 };
-use crate::consensus::driver::{DriverError, application::Original, engine::Engine};
+use crate::consensus::driver::{
+    DriverError,
+    application::{
+        Original,
+        managed_policy::{evaluate_command_authorization, evaluate_policy_mutation},
+    },
+    engine::Engine,
+};
 
 struct Waiting {
     context: [u8; 16],
@@ -85,7 +96,7 @@ impl Pending {
 
     fn can_serve(waiting: &Waiting, applied: u64, committed: u64) -> bool {
         waiting.index.is_some_and(|index| index <= applied)
-            && (matches!(waiting.request.work, Work::Read(_)) || applied >= committed)
+            && (matches!(waiting.request.work, RequestWork::Read(_)) || applied >= committed)
     }
 }
 
@@ -195,27 +206,76 @@ impl<B: ConsensusBackend> Engine<B> {
                 request.reject(AttemptError::Reroute);
                 return Ok(());
             }
+            let managed = e.application.managed_profile().is_some();
             match request.work {
-                Work::Read(query) => {
-                    let namespace = e.core.store().identity().namespace();
-                    let result = e
-                        .application
-                        .read(namespace, query)?
-                        .map(|value| {
-                            Answer::Read(ReadResult {
-                                term,
-                                read_index,
-                                applied_index: applied,
-                                value,
+                RequestWork::Read(query) => {
+                    let namespace = e.core.store().identity().namespace().clone();
+                    let result = if managed {
+                        let mut floor = e.application.max_applied_time();
+                        if let Some((stamp_term, stamp)) = e.primary.last_stamp
+                            && stamp_term == term
+                        {
+                            floor = floor.max(stamp);
+                        }
+                        let clock = e
+                            .primary
+                            .clock
+                            .as_ref()
+                            .ok_or(DriverError::Bound("missing primary clock"))?;
+                        match clock.stamp(floor) {
+                            Ok(owner_time) => e
+                                .application
+                                .read_managed(
+                                    &namespace,
+                                    query,
+                                    request.actor.as_deref(),
+                                    request.maintenance,
+                                    owner_time.as_millis(),
+                                )?
+                                .map(|value| {
+                                    Answer::Read(ReadResult {
+                                        term,
+                                        read_index,
+                                        applied_index: applied,
+                                        value,
+                                    })
+                                })
+                                .map_err(AttemptError::Terminal),
+                            Err(error) => Err(AttemptError::Terminal(error)),
+                        }
+                    } else {
+                        e.application
+                            .read(&namespace, query)?
+                            .map(|value| {
+                                Answer::Read(ReadResult {
+                                    term,
+                                    read_index,
+                                    applied_index: applied,
+                                    value,
+                                })
                             })
-                        })
-                        .map_err(AttemptError::Terminal);
+                            .map_err(AttemptError::Terminal)
+                    };
                     let _ = request.reply.send(result);
                     Ok(())
                 }
-                Work::Mutate(ref bytes) => {
+                RequestWork::Mutate(ref bytes) => {
+                    if managed {
+                        request.reject(AttemptError::Terminal(PrimaryError::Policy(
+                            PolicyAdminError::Unauthenticated,
+                        )));
+                        return Ok(());
+                    }
                     let bytes = bytes.clone();
                     e.admit_primary(&bytes, request)
+                }
+                RequestWork::ManagedMutate(ref bytes) => {
+                    if !managed {
+                        request.reject(AttemptError::Terminal(PrimaryError::Unavailable));
+                        return Ok(());
+                    }
+                    let bytes = bytes.clone();
+                    e.admit_managed_primary(&bytes, request)
                 }
             }
         });
@@ -300,6 +360,173 @@ impl<B: ConsensusBackend> Engine<B> {
                     "owner persisted proposal and offered receipt");
             });
         }
+        Ok(())
+    }
+
+    fn admit_managed_primary(&mut self, bytes: &[u8], request: Request) -> Result<(), DriverError> {
+        let term = self.core.raft.term;
+        let namespace = self.core.store().identity().namespace().clone();
+        let profile = self
+            .application
+            .managed_profile()
+            .ok_or(DriverError::Bound("missing managed policy profile"))?
+            .clone();
+        let mut floor = self.application.max_applied_time();
+        if let Some((stamp_term, stamp)) = self.primary.last_stamp
+            && stamp_term == term
+        {
+            floor = floor.max(stamp);
+        }
+        let clock = self
+            .primary
+            .clock
+            .as_ref()
+            .ok_or(DriverError::Bound("missing primary clock"))?;
+        let issued_at = match clock.stamp(floor) {
+            Ok(stamp) => stamp,
+            Err(error) => {
+                request.reject(AttemptError::Terminal(error));
+                return Ok(());
+            }
+        };
+        let intent = match ManagedProposal::decode(bytes) {
+            Ok(proposal) => proposal,
+            Err(error) => {
+                request.reject(AttemptError::Terminal(error.into()));
+                return Ok(());
+            }
+        };
+        if intent.namespace() != &namespace {
+            request.reject(AttemptError::Terminal(PrimaryError::WrongNamespace));
+            return Ok(());
+        }
+        if intent.issued_at() != Timestamp::UNIX_EPOCH {
+            request.reject(AttemptError::Terminal(
+                domain::DurableProposalError::InvalidAuthority.into(),
+            ));
+            return Ok(());
+        }
+        let stamped = match intent.with_issued_at(issued_at) {
+            Ok(proposal) => proposal,
+            Err(error) => {
+                request.reject(AttemptError::Terminal(error.into()));
+                return Ok(());
+            }
+        };
+        let current_bytes = self.application.namespace_policy_bytes(&namespace)?;
+        let gate_result = match stamped.kind() {
+            ManagedProposalKind::PolicyMutation { payload, .. } => {
+                match auth::policy_admin::PolicyMutation::decode(payload) {
+                    Ok(auth::policy_admin::PolicyMutation::Bootstrap { .. }) => {
+                        if request.actor.is_some() {
+                            Err(PrimaryError::Policy(PolicyAdminError::InvalidInput))
+                        } else {
+                            match evaluate_policy_mutation(
+                                &profile,
+                                issued_at,
+                                current_bytes.as_deref(),
+                                payload,
+                            ) {
+                                ManagedPolicyWrite::Applied { .. } => Ok(()),
+                                ManagedPolicyWrite::Refused(error) => {
+                                    Err(PrimaryError::Policy(error))
+                                }
+                            }
+                        }
+                    }
+                    Ok(auth::policy_admin::PolicyMutation::Steward { actor, .. }) => {
+                        if request.actor.as_deref() != Some(&actor) {
+                            Err(PrimaryError::Policy(PolicyAdminError::Unauthenticated))
+                        } else {
+                            match evaluate_policy_mutation(
+                                &profile,
+                                issued_at,
+                                current_bytes.as_deref(),
+                                payload,
+                            ) {
+                                ManagedPolicyWrite::Applied { .. } => Ok(()),
+                                ManagedPolicyWrite::Refused(error) => {
+                                    Err(PrimaryError::Policy(error))
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => Err(PrimaryError::Policy(error)),
+                }
+            }
+            ManagedProposalKind::AuthorizedCommand {
+                actor_evidence,
+                inner,
+            } => {
+                let Some(req_actor) = request.actor.as_deref() else {
+                    request.reject(AttemptError::Terminal(PrimaryError::Policy(
+                        PolicyAdminError::Unauthenticated,
+                    )));
+                    return Ok(());
+                };
+                match req_actor.encode_evidence() {
+                    Ok(expected) if expected == *actor_evidence => {}
+                    _ => {
+                        request.reject(AttemptError::Terminal(PrimaryError::Policy(
+                            PolicyAdminError::Unauthenticated,
+                        )));
+                        return Ok(());
+                    }
+                }
+                match evaluate_command_authorization(
+                    &profile,
+                    inner.command(),
+                    current_bytes.as_deref(),
+                    actor_evidence,
+                ) {
+                    ManagedCommandGate::Allowed => Ok(()),
+                    ManagedCommandGate::Refused(error) => Err(PrimaryError::Policy(error)),
+                }
+            }
+            ManagedProposalKind::MaintenanceCommand { .. } => {
+                if request.maintenance && request.actor.is_none() {
+                    Ok(())
+                } else {
+                    Err(PrimaryError::Policy(PolicyAdminError::Denied))
+                }
+            }
+        };
+        if let Err(error) = gate_result {
+            request.reject(AttemptError::Terminal(error));
+            return Ok(());
+        }
+        let encoded = match stamped.encode() {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                request.reject(AttemptError::Terminal(error.into()));
+                return Ok(());
+            }
+        };
+        if !request.begin_mutation() {
+            self.trace_primary_refusal(&request, "expired or canceled before append", None);
+            return Ok(());
+        }
+        let before = self.core.raft.raft_log.last_index();
+        match self.core.propose(Vec::new(), encoded.clone()) {
+            Ok(()) => {}
+            Err(raft::Error::ProposalDropped) => {
+                self.trace_primary_refusal(&request, "Raft dropped proposal before append", None);
+                request.reject(AttemptError::Terminal(PrimaryError::Unavailable));
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let index = self.core.raft.raft_log.last_index();
+        if index != before + 1 {
+            return Err(DriverError::Bound("primary proposal index"));
+        }
+        self.primary.last_stamp = Some((term, issued_at));
+        let receipt_trace = request.receipt_trace;
+        let (original, receipt) = receipt_trace
+            .in_scope(|| Original::new_managed(encoded, Vec::new(), term, request.credit));
+        self.application.track(original, index)?;
+        self.persist_ready()?;
+        let _ = request.reply.send(Ok(Answer::ManagedAdmitted(receipt)));
         Ok(())
     }
 }

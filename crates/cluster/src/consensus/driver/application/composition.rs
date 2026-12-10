@@ -1,7 +1,16 @@
-use super::{ApplicationError, ApplicationLimits};
+use super::{
+    ApplicationError, ApplicationLimits,
+    managed_policy::{
+        ManagedPolicyProfile, evaluate_command_authorization, evaluate_policy_mutation,
+    },
+};
+use auth::policy_admin::{NamespacePolicyRecord, PolicyAdminError, PolicyMutationReceipt};
 #[cfg(any(test, feature = "protected-peer-fixture"))]
 use domain::index_encoding::{LogFamily, ProtectedIndexFixture};
-use domain::{DurableProposal, IndexedApplyOutcome, IndexedWriter};
+use domain::{
+    DurableProposal, IndexedApplyOutcome, IndexedWriter, ManagedApplyOutcome, ManagedProposal,
+    keys::TAG_NAMESPACE_POLICY,
+};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -22,6 +31,7 @@ struct Physical {
     bytes: usize,
     rows: usize,
     limits: ApplicationLimits,
+    managed_policy: bool,
 }
 enum Backend {
     Ordinary(Box<dyn ConsensusBackend>),
@@ -72,6 +82,7 @@ pub(super) struct F2View {
     hub: Hub,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Writer {
     Ordinary(IndexedWriter<View>),
     #[cfg(any(test, feature = "protected-peer-fixture"))]
@@ -88,6 +99,33 @@ impl Writer {
             Self::Ordinary(writer) => Ok(writer.apply(index, proposal)?),
             #[cfg(any(test, feature = "protected-peer-fixture"))]
             Self::Protected(hub) => hub.apply_protected(index, proposal),
+        }
+    }
+
+    pub fn apply_managed(
+        &mut self,
+        index: u64,
+        proposal: &ManagedProposal,
+        profile: &ManagedPolicyProfile,
+    ) -> Result<
+        ManagedApplyOutcome<(PolicyMutationReceipt, Arc<NamespacePolicyRecord>), PolicyAdminError>,
+        ApplicationError,
+    > {
+        match self {
+            Self::Ordinary(writer) => Ok(writer.apply_managed(
+                index,
+                proposal,
+                |_ns, issued_at, current, payload| {
+                    evaluate_policy_mutation(profile, issued_at, current, payload)
+                },
+                |command, current, actor_evidence| {
+                    evaluate_command_authorization(profile, command, current, actor_evidence)
+                },
+            )?),
+            #[cfg(any(test, feature = "protected-peer-fixture"))]
+            Self::Protected(_) => Err(ApplicationError::Corrupt(
+                "managed policy application is unsupported on protected index fixtures",
+            )),
         }
     }
 
@@ -115,21 +153,26 @@ impl Writer {
 
 impl Hub {
     pub fn new(backend: Box<dyn ConsensusBackend>, limits: ApplicationLimits) -> Self {
-        Self::with_backend(Backend::Ordinary(backend), limits)
+        Self::with_backend(Backend::Ordinary(backend), limits, false)
+    }
+
+    pub fn new_managed(backend: Box<dyn ConsensusBackend>, limits: ApplicationLimits) -> Self {
+        Self::with_backend(Backend::Ordinary(backend), limits, true)
     }
 
     #[cfg(any(test, feature = "protected-peer-fixture"))]
     pub fn protected(index: ProtectedIndexFixture, limits: ApplicationLimits) -> Self {
-        Self::with_backend(Backend::Protected(Box::new(index)), limits)
+        Self::with_backend(Backend::Protected(Box::new(index)), limits, false)
     }
 
-    fn with_backend(backend: Backend, limits: ApplicationLimits) -> Self {
+    fn with_backend(backend: Backend, limits: ApplicationLimits, managed_policy: bool) -> Self {
         Self(Arc::new(Mutex::new(Physical {
             backend,
             usable: true,
             bytes: 0,
             rows: 0,
             limits,
+            managed_policy,
         })))
     }
     pub fn readonly(&self) -> View {
@@ -348,7 +391,10 @@ impl Hub {
             let allowed = match capability {
                 Capability::Consensus => k.first() == Some(&0xf2),
                 Capability::Journal => k.first() == Some(&0xf0),
-                Capability::Indexed => matches!(k.first(), Some(0x00..=0x11 | 0xf1)),
+                Capability::Indexed => {
+                    matches!(k.first(), Some(0x00..=0x11 | 0xf1))
+                        || (p.managed_policy && k.first() == Some(&TAG_NAMESPACE_POLICY))
+                }
                 Capability::ReadOnly => false,
             };
             if !allowed

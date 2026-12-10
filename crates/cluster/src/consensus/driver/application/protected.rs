@@ -226,6 +226,7 @@ async fn bind(
             identity: identity.clone(),
             local: claim.voter,
             options: options.clone(),
+            managed: None,
         });
         peers.push((peer, handle));
     }

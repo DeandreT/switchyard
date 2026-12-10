@@ -1,4 +1,8 @@
-use super::{ApplicationError, ApplicationResult, ApplicationStatus};
+use super::{
+    ApplicationError, ApplicationResult, ApplicationStatus,
+    managed_policy::{PolicyMutationOutcome, PolicyMutationResult},
+};
+use auth::policy_admin::{PolicyAdminError, PolicyMutationReceipt};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -46,12 +50,39 @@ impl Drop for Credit {
         s.1 -= self.bytes;
     }
 }
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub(in crate::consensus::driver) enum ManagedCompletion {
+    Command(ApplicationResult),
+    PolicyMutation(PolicyMutationResult),
+    AuthorizedPolicyRefused {
+        term: u64,
+        raft_index: u64,
+        application_ordinal: u64,
+        error: PolicyAdminError,
+    },
+}
+
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub(super) enum ManagedAppliedOutcome {
+    Command(domain::IndexedApplyOutcome),
+    PolicyApplied(PolicyMutationReceipt),
+    PolicyMutationRefused(PolicyAdminError),
+    AuthorizedCommandRefused(PolicyAdminError),
+}
+
+enum ReplyChannel {
+    Ordinary(oneshot::Sender<Result<ApplicationResult, ApplicationError>>),
+    Managed(oneshot::Sender<Result<ManagedCompletion, ApplicationError>>),
+}
+
 pub(in crate::consensus::driver) struct Original {
     pub data: Vec<u8>,
     pub context: Vec<u8>,
     pub term: u64,
     pub index: AtomicU64,
-    reply: Mutex<Option<oneshot::Sender<Result<ApplicationResult, ApplicationError>>>>,
+    reply: Mutex<Option<ReplyChannel>>,
     receipt_trace: tracing::Span,
     _credit: Credit,
 }
@@ -68,7 +99,7 @@ impl Original {
             context,
             term,
             index: AtomicU64::new(0),
-            reply: Mutex::new(Some(tx)),
+            reply: Mutex::new(Some(ReplyChannel::Ordinary(tx))),
             receipt_trace: crate::consensus::driver::receipt_span(),
             _credit: credit,
         });
@@ -80,45 +111,108 @@ impl Original {
             },
         )
     }
+
+    pub(in crate::consensus::driver) fn new_managed(
+        data: Vec<u8>,
+        context: Vec<u8>,
+        term: u64,
+        credit: Credit,
+    ) -> (Arc<Self>, ManagedReceipt) {
+        let (tx, rx) = oneshot::channel();
+        let original = Arc::new(Self {
+            data,
+            context,
+            term,
+            index: AtomicU64::new(0),
+            reply: Mutex::new(Some(ReplyChannel::Managed(tx))),
+            receipt_trace: crate::consensus::driver::receipt_span(),
+            _credit: credit,
+        });
+        (
+            original.clone(),
+            ManagedReceipt {
+                receiver: Some(rx),
+                original: Some(original),
+            },
+        )
+    }
+
     pub fn finish(&self, result: Result<ApplicationResult, ApplicationError>) {
         self.publish(result, "driver refusal");
     }
 
+    fn publish_managed(
+        &self,
+        result: Result<ManagedCompletion, ApplicationError>,
+        frontier: &'static str,
+    ) {
+        let Some(channel) = self
+            .reply
+            .lock()
+            .expect("original application reply")
+            .take()
+        else {
+            return;
+        };
+        match channel {
+            ReplyChannel::Managed(reply) => {
+                let _ = reply.send(result);
+            }
+            ReplyChannel::Ordinary(reply) => {
+                let ordinary = match result {
+                    Ok(ManagedCompletion::Command(value)) => Ok(value),
+                    Ok(_) => Err(ApplicationError::Unknown),
+                    Err(error) => Err(error),
+                };
+                let _ = Self::send_result(reply, ordinary);
+            }
+        }
+        let _ = frontier;
+    }
+
     fn publish(&self, result: Result<ApplicationResult, ApplicationError>, frontier: &'static str) {
-        if let Some(reply) = self
+        if let Some(channel) = self
             .reply
             .lock()
             .expect("original application reply")
             .take()
         {
-            if self.receipt_trace.is_disabled() {
-                Self::send_result(reply, result);
-                return;
-            }
-            let ordinal = result.as_ref().ok().map(|value| value.application_ordinal);
-            let outcome = match &result {
-                Ok(value) => match &value.outcome {
-                    domain::IndexedApplyOutcome::Applied(domain::CommandOutcome::Received(
-                        Some(_),
-                    )) => "delivery granted",
-                    domain::IndexedApplyOutcome::Applied(domain::CommandOutcome::Received(
-                        None,
-                    )) => "empty",
-                    domain::IndexedApplyOutcome::Applied(domain::CommandOutcome::QueueCreated) => {
-                        "queue created"
+            match channel {
+                ReplyChannel::Managed(reply) => {
+                    let mapped = result.map(ManagedCompletion::Command);
+                    let _ = reply.send(mapped);
+                }
+                ReplyChannel::Ordinary(reply) => {
+                    if self.receipt_trace.is_disabled() {
+                        Self::send_result(reply, result);
+                        return;
                     }
-                    domain::IndexedApplyOutcome::Applied(_) => "applied",
-                    domain::IndexedApplyOutcome::Refused(_) => "indexed refusal",
-                    domain::IndexedApplyOutcome::AlreadyApplied => "already applied",
-                },
-                Err(_) => "no receipt",
-            };
-            let delivered = Self::send_result(reply, result);
-            self.receipt_trace.in_scope(|| {
-                tracing::debug!(target: "switchyard_receipt", term = self.term,
-                    index = self.index.load(Ordering::Acquire), ?ordinal, outcome, frontier, delivered,
-                    "original completion");
-            });
+                    let ordinal = result.as_ref().ok().map(|value| value.application_ordinal);
+                    let outcome = match &result {
+                        Ok(value) => match &value.outcome {
+                            domain::IndexedApplyOutcome::Applied(
+                                domain::CommandOutcome::Received(Some(_)),
+                            ) => "delivery granted",
+                            domain::IndexedApplyOutcome::Applied(
+                                domain::CommandOutcome::Received(None),
+                            ) => "empty",
+                            domain::IndexedApplyOutcome::Applied(
+                                domain::CommandOutcome::QueueCreated,
+                            ) => "queue created",
+                            domain::IndexedApplyOutcome::Applied(_) => "applied",
+                            domain::IndexedApplyOutcome::Refused(_) => "indexed refusal",
+                            domain::IndexedApplyOutcome::AlreadyApplied => "already applied",
+                        },
+                        Err(_) => "no receipt",
+                    };
+                    let delivered = Self::send_result(reply, result);
+                    self.receipt_trace.in_scope(|| {
+                        tracing::debug!(target: "switchyard_receipt", term = self.term,
+                            index = self.index.load(Ordering::Acquire), ?ordinal, outcome, frontier, delivered,
+                            "original completion");
+                    });
+                }
+            }
         }
     }
 
@@ -154,6 +248,23 @@ pub struct ApplicationReceipt {
 }
 impl ApplicationReceipt {
     pub async fn wait(&mut self) -> Result<ApplicationResult, ApplicationError> {
+        let value = self
+            .receiver
+            .as_mut()
+            .ok_or(ApplicationError::Receipt)?
+            .await;
+        self.receiver = None;
+        self.original = None;
+        value.map_err(|_| ApplicationError::Unknown)?
+    }
+}
+
+pub(in crate::consensus::driver) struct ManagedReceipt {
+    receiver: Option<oneshot::Receiver<Result<ManagedCompletion, ApplicationError>>>,
+    original: Option<Arc<Original>>,
+}
+impl ManagedReceipt {
+    pub async fn wait(&mut self) -> Result<ManagedCompletion, ApplicationError> {
         let value = self
             .receiver
             .as_mut()
@@ -271,6 +382,73 @@ impl Shared {
                     }),
                     "indexed completion",
                 );
+            }
+        }
+    }
+
+    pub fn complete_managed(
+        &self,
+        entry: &raft::eraftpb::Entry,
+        ordinal: u64,
+        term: u64,
+        leader: bool,
+        outcome: ManagedAppliedOutcome,
+    ) {
+        let publication = self.publication.lock().expect("application originals");
+        if let Some(o) = publication
+            .pending
+            .iter()
+            .find(|o| o.index.load(Ordering::Acquire) == entry.index && o.term == entry.term)
+        {
+            if publication.retired
+                || !leader
+                || o.term != term
+                || o.term != entry.term
+                || o.data.as_slice() != entry.data.as_ref()
+                || o.context.as_slice() != entry.context.as_ref()
+            {
+                let frontier = if publication.retired || !leader || o.term != term {
+                    "indexed completion fenced"
+                } else {
+                    "indexed completion did not match original"
+                };
+                o.publish_managed(Err(ApplicationError::Unknown), frontier);
+            } else {
+                let completion = match outcome {
+                    ManagedAppliedOutcome::Command(outcome) => {
+                        ManagedCompletion::Command(ApplicationResult {
+                            term,
+                            raft_index: entry.index,
+                            application_ordinal: ordinal,
+                            outcome,
+                        })
+                    }
+                    ManagedAppliedOutcome::PolicyApplied(receipt) => {
+                        ManagedCompletion::PolicyMutation(PolicyMutationResult {
+                            term,
+                            raft_index: entry.index,
+                            application_ordinal: ordinal,
+                            outcome: PolicyMutationOutcome::Applied(receipt),
+                        })
+                    }
+                    ManagedAppliedOutcome::PolicyMutationRefused(error) => {
+                        ManagedCompletion::PolicyMutation(PolicyMutationResult {
+                            term,
+                            raft_index: entry.index,
+                            application_ordinal: ordinal,
+                            outcome: PolicyMutationOutcome::Refused(error),
+                        })
+                    }
+                    ManagedAppliedOutcome::AuthorizedCommandRefused(error) => {
+                        ManagedCompletion::AuthorizedPolicyRefused {
+                            term,
+                            raft_index: entry.index,
+                            application_ordinal: ordinal,
+                            error,
+                        }
+                    }
+                };
+                o.publish_managed(Ok(completion), "managed indexed completion");
             }
         }
     }

@@ -376,6 +376,7 @@ fn authorization() -> LinkAuthorization {
         ),
         resource: ResourceScope::entity("tenant.servicebus.windows.net", "orders").unwrap(),
         permission: Permission::Send,
+        pinned_binding: None,
     }
 }
 

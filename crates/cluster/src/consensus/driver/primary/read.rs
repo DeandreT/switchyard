@@ -42,6 +42,9 @@ pub enum ReadQuery {
         limit: usize,
     },
     LastAppliedTime,
+    /// Consistent redacted namespace policy read (managed mode only; rejected
+    /// on unauthenticated `SWLOCAL1` loopback).
+    NamespacePolicy,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -52,6 +55,7 @@ pub enum ReadValue {
     AdminPage(AdminCatalogPage),
     TimerEntities(Vec<EntityPath>),
     LastAppliedTime(Timestamp),
+    NamespacePolicy(auth::policy_admin::RedactedPolicyView),
 }
 
 impl ReadQuery {
@@ -67,7 +71,7 @@ impl ReadQuery {
             Self::TimerEntities { after, .. } => {
                 after.as_ref().map_or(0, |entity| entity.as_str().len())
             }
-            Self::LastAppliedTime => 0,
+            Self::LastAppliedTime | Self::NamespacePolicy => 0,
         }
     }
 
@@ -134,6 +138,7 @@ impl ReadQuery {
                 Ok(ReadValue::TimerEntities(entities))
             }
             Self::LastAppliedTime => Ok(ReadValue::LastAppliedTime(machine.last_applied_time()?)),
+            Self::NamespacePolicy => Err(PrimaryError::InvalidRead),
         }
     }
 }

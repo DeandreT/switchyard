@@ -78,16 +78,36 @@ pub struct ConsensusStore<B> {
     last: u64,
     bytes: u64,
     usable: bool,
+    managed_proposals: bool,
 }
 
 impl<B: ConsensusBackend> ConsensusStore<B> {
     /// Only an entirely empty record space is eligible. Writes root and empty
     /// hard state in one batch; never adopts F0/F1, domain rows or partial F2.
     pub fn bootstrap(
+        backend: B,
+        identity: ConsensusIdentity,
+        local_id: u64,
+        limits: RetainedLogLimits,
+    ) -> Result<Self, ConsensusError> {
+        Self::bootstrap_with_mode(backend, identity, local_id, limits, false)
+    }
+
+    pub(crate) fn bootstrap_managed(
+        backend: B,
+        identity: ConsensusIdentity,
+        local_id: u64,
+        limits: RetainedLogLimits,
+    ) -> Result<Self, ConsensusError> {
+        Self::bootstrap_with_mode(backend, identity, local_id, limits, true)
+    }
+
+    fn bootstrap_with_mode(
         mut backend: B,
         identity: ConsensusIdentity,
         local_id: u64,
         limits: RetainedLogLimits,
+        managed_proposals: bool,
     ) -> Result<Self, ConsensusError> {
         let limits = limits.validate()?;
         let root = identity.replica_bytes(local_id)?;
@@ -114,6 +134,7 @@ impl<B: ConsensusBackend> ConsensusStore<B> {
             last: 0,
             bytes: 0,
             usable: true,
+            managed_proposals,
         })
     }
 
@@ -125,6 +146,25 @@ impl<B: ConsensusBackend> ConsensusStore<B> {
         identity: ConsensusIdentity,
         local_id: u64,
         limits: RetainedLogLimits,
+    ) -> Result<Self, ConsensusError> {
+        Self::open_with_mode(backend, identity, local_id, limits, false)
+    }
+
+    pub(crate) fn open_managed(
+        backend: B,
+        identity: ConsensusIdentity,
+        local_id: u64,
+        limits: RetainedLogLimits,
+    ) -> Result<Self, ConsensusError> {
+        Self::open_with_mode(backend, identity, local_id, limits, true)
+    }
+
+    fn open_with_mode(
+        backend: B,
+        identity: ConsensusIdentity,
+        local_id: u64,
+        limits: RetainedLogLimits,
+        managed_proposals: bool,
     ) -> Result<Self, ConsensusError> {
         let limits = limits.validate()?;
         let expected = identity.replica_bytes(local_id)?;
@@ -166,7 +206,7 @@ impl<B: ConsensusBackend> ConsensusStore<B> {
                     [ENTRY, index @ ..] if index.len() == 8 => {
                         let hs = hard_state.as_ref().ok_or(ConsensusError::MissingMetadata)?;
                         let entry = codec::decode_entry(&k, &value)?;
-                        validate_entry(&entry, &identity)?;
+                        validate_entry(&entry, &identity, managed_proposals)?;
                         if !root
                             || entry.index != last + 1
                             || entry.term < previous_term
@@ -205,13 +245,20 @@ impl<B: ConsensusBackend> ConsensusStore<B> {
             last,
             bytes,
             usable: true,
+            managed_proposals,
         })
     }
 
     /// Consumes even a retired owner and revalidates its original backend. No
     /// old cached frontier or outcome is reused, and no raw handle is returned.
     pub fn reopen(self) -> Result<Self, ConsensusError> {
-        Self::open(self.backend, self.identity, self.local_id, self.limits)
+        Self::open_with_mode(
+            self.backend,
+            self.identity,
+            self.local_id,
+            self.limits,
+            self.managed_proposals,
+        )
     }
 
     pub fn is_retired(&self) -> bool {
@@ -251,7 +298,7 @@ impl<B: ConsensusBackend> ConsensusStore<B> {
             .get(&k)?
             .ok_or(ConsensusError::Corrupt("missing retained entry"))?;
         let entry = codec::decode_entry(&k, &raw)?;
-        validate_entry(&entry, &self.identity)?;
+        validate_entry(&entry, &self.identity, self.managed_proposals)?;
         Ok(entry)
     }
 
@@ -326,7 +373,7 @@ impl<B: ConsensusBackend> ConsensusStore<B> {
             0
         };
         for (offset, entry) in entries.iter().enumerate() {
-            validate_entry(entry, &self.identity)?;
+            validate_entry(entry, &self.identity, self.managed_proposals)?;
             if entry.index != entries[0].index + offset as u64
                 || entry.term < prev_term
                 || entry.term > hs.term
@@ -416,7 +463,11 @@ impl<B: ConsensusBackend> ConsensusStore<B> {
     }
 }
 
-fn validate_entry(entry: &Entry, identity: &ConsensusIdentity) -> Result<(), ConsensusError> {
+fn validate_entry(
+    entry: &Entry,
+    identity: &ConsensusIdentity,
+    managed_proposals: bool,
+) -> Result<(), ConsensusError> {
     if entry.index == 0
         || entry.index == u64::MAX
         || entry.term == 0
@@ -435,9 +486,16 @@ fn validate_entry(entry: &Entry, identity: &ConsensusIdentity) -> Result<(), Con
     }
     match entry.get_entry_type() {
         EntryType::EntryNormal if !entry.data.is_empty() => {
-            let proposal = domain::DurableProposal::decode(&entry.data)?;
-            if &proposal.command().namespace != identity.namespace() {
-                return Err(ConsensusError::ForeignIdentity);
+            if managed_proposals {
+                let proposal = domain::ManagedProposal::decode(&entry.data)?;
+                if proposal.namespace() != identity.namespace() {
+                    return Err(ConsensusError::ForeignIdentity);
+                }
+            } else {
+                let proposal = domain::DurableProposal::decode(&entry.data)?;
+                if &proposal.command().namespace != identity.namespace() {
+                    return Err(ConsensusError::ForeignIdentity);
+                }
             }
         }
         EntryType::EntryNormal => {}

@@ -290,8 +290,8 @@ async fn prepare_link(
                 Role::Sender => Permission::Send,
                 Role::Receiver => Permission::Listen,
             };
-            let resource = authorization
-                .authorize_entity(entity.as_str(), permission)
+            let (resource, pinned_binding) = authorization
+                .authorize_entity_pinned(entity.as_str(), permission)
                 .await
                 .map_err(|_| {
                     unauthorized_error(format!("{permission:?} is not authorized for {entity}"))
@@ -300,6 +300,7 @@ async fn prepare_link(
                 connection: Arc::clone(authorization),
                 resource,
                 permission,
+                pinned_binding,
             })
         }
         None => None,

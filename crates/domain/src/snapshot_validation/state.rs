@@ -293,6 +293,63 @@ pub fn validate_complete_state(
     Ok(report)
 }
 
+/// Opt-in managed-profile complete-state validation that additionally checks
+/// canonical namespace policy rows at tag `0x17` via `validate_policy`.
+///
+/// Ordinary `validate_complete_state` remains unchanged and continues refusing
+/// tag `0x17` on unmanaged images.
+pub fn validate_complete_state_with_namespace_policy(
+    records: &[(Key, Value)],
+    mut validate_policy: impl FnMut(&NamespaceName, &[u8]) -> Result<(), &'static str>,
+) -> Result<CompleteStateValidation, SnapshotCompleteStateError> {
+    let mut filtered = Vec::with_capacity(records.len());
+    let mut has_policy = false;
+    for (row, (key, value)) in records.iter().enumerate() {
+        if key.is_empty() {
+            return Err(SnapshotCompleteStateError::State(
+                SnapshotStateError::Catalog(SnapshotCatalogError::EmptyKey { row }),
+            ));
+        }
+        if row > 0 && records[row - 1].0.as_slice() >= key.as_slice() {
+            return Err(SnapshotCompleteStateError::State(
+                SnapshotStateError::Catalog(SnapshotCatalogError::InputOrder { row }),
+            ));
+        }
+        if key[0] == keys::TAG_NAMESPACE_POLICY {
+            let namespace =
+                keys::namespace_policy_parts(key).ok_or(SnapshotCompleteStateError::State(
+                    SnapshotStateError::Catalog(SnapshotCatalogError::InvalidKey {
+                        row,
+                        detail: "namespace policy key is not canonical",
+                    }),
+                ))?;
+            if value.is_empty() || value.len() > crate::MAX_NAMESPACE_POLICY_PAYLOAD_BYTES {
+                return Err(SnapshotCompleteStateError::State(
+                    SnapshotStateError::Catalog(SnapshotCatalogError::InvalidValue {
+                        row,
+                        detail: "namespace policy value exceeds V1 size bounds",
+                    }),
+                ));
+            }
+            validate_policy(&namespace, value).map_err(|detail| {
+                SnapshotCompleteStateError::State(SnapshotStateError::Catalog(
+                    SnapshotCatalogError::InvalidValue { row, detail },
+                ))
+            })?;
+            has_policy = true;
+        } else {
+            filtered.push((key.clone(), value.clone()));
+        }
+    }
+    let report = validate_complete_state(&filtered)?;
+    if has_policy && report.catalog().clock().is_none() {
+        return Err(SnapshotCompleteStateError::State(
+            SnapshotStateError::Catalog(SnapshotCatalogError::MissingClock),
+        ));
+    }
+    Ok(report)
+}
+
 impl<'a> Facts<'a> {
     fn read(records: &'a [(Key, Value)]) -> Result<Self, SnapshotStateError> {
         // Keep the public catalog error order unchanged, on this exact slice.

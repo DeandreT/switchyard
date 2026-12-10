@@ -64,6 +64,14 @@ impl AccessGrant {
         &self.subject
     }
 
+    /// Returns the exact verified JWT issuer when this grant came from JWT verification.
+    pub fn jwt_issuer(&self) -> Option<&str> {
+        match &self.issuer {
+            GrantIssuer::Jwt(issuer) => Some(issuer.as_str()),
+            GrantIssuer::SharedAccess(_) => None,
+        }
+    }
+
     pub fn scope(&self) -> &ResourceScope {
         &self.scope
     }

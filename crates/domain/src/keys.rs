@@ -47,6 +47,8 @@ const TAG_TOPIC_SUBSCRIPTION: u8 = 0x0F;
 const TAG_SUBSCRIPTION_RULE: u8 = 0x10;
 const TAG_ENTITY_METADATA: u8 = 0x11;
 pub(crate) const TAG_ENTITY_RETIREMENT: u8 = 0x14;
+/// Reserved namespace RBAC policy metadata record (#534).
+pub const TAG_NAMESPACE_POLICY: u8 = 0x17;
 
 const SEPARATOR: u8 = 0x00;
 
@@ -82,6 +84,26 @@ fn with_u64(mut key: Vec<u8>, value: u64) -> Vec<u8> {
 /// The single record holding the highest timestamp the machine has applied.
 pub fn clock() -> Vec<u8> {
     vec![TAG_CLOCK]
+}
+
+/// Canonical committed namespace policy record (`0x17 || namespace || 0x00`).
+pub fn namespace_policy(namespace: &NamespaceName) -> Vec<u8> {
+    let bytes = namespace.as_str().as_bytes();
+    let mut key = Vec::with_capacity(bytes.len() + 2);
+    key.push(TAG_NAMESPACE_POLICY);
+    key.extend_from_slice(bytes);
+    key.push(SEPARATOR);
+    key
+}
+
+/// Parses a canonical namespace-policy key back into its validated namespace.
+pub fn namespace_policy_parts(key: &[u8]) -> Option<NamespaceName> {
+    if key.len() < 3 || key[0] != TAG_NAMESPACE_POLICY || key[key.len() - 1] != SEPARATOR {
+        return None;
+    }
+    let raw = std::str::from_utf8(&key[1..key.len() - 1]).ok()?;
+    let namespace = NamespaceName::new(raw).ok()?;
+    (namespace_policy(&namespace) == key).then_some(namespace)
 }
 
 pub fn queue_config(namespace: &NamespaceName, entity: &EntityPath) -> Vec<u8> {

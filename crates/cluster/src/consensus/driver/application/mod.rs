@@ -1,6 +1,7 @@
 //! Explicit committed application mode. No server activation, transparent
 //! retry or historical-outcome recovery.
 mod composition;
+pub(crate) mod managed_policy;
 mod original;
 mod projection;
 #[cfg(any(test, feature = "protected-peer-fixture"))]
@@ -18,8 +19,12 @@ use crate::consensus::{
     MAX_CONSENSUS_PROPOSAL_BYTES,
 };
 use composition::{F2View, Hub};
+pub use managed_policy::{
+    AuthorizedMutationOutcome, AuthorizedMutationResult, ManagedPolicyProfile,
+    PolicyMutationOutcome, PolicyMutationResult,
+};
 pub use original::ApplicationReceipt;
-pub(super) use original::{Credit, Original};
+pub(super) use original::{Credit, ManagedCompletion, ManagedReceipt, Original};
 pub(super) use projection::Policy;
 use std::sync::Arc;
 use storage::ConsensusBackend;
@@ -230,6 +235,32 @@ impl ApplicationHandle {
         })?;
         Ok(receipt)
     }
+
+    /// Queue one exact V16 managed proposal directly on the leader's committed
+    /// application stream. Fails closed on unmanaged owners and foreign namespaces.
+    pub fn submit_managed(
+        &self,
+        proposal: &domain::ManagedProposal,
+        expected_term: u64,
+    ) -> Result<ManagedApplicationReceipt, ApplicationError> {
+        if proposal.namespace() != self.driver.shared.identity.namespace() {
+            return Err(ApplicationError::InvalidProposal);
+        }
+        let data = proposal
+            .encode()
+            .map_err(|_| ApplicationError::InvalidProposal)?;
+        if data.is_empty() || data.len() > MAX_CONSENSUS_PROPOSAL_BYTES {
+            return Err(ApplicationError::InvalidProposal);
+        }
+        let credit = self.reserve_original()?;
+        let (original, receipt) = Original::new_managed(data, Vec::new(), expected_term, credit);
+        self.driver.application(original).map_err(|e| match e {
+            AdmissionError::Busy => ApplicationError::Busy,
+            AdmissionError::NotLeader => ApplicationError::NotLeader,
+            _ => ApplicationError::Unavailable,
+        })?;
+        Ok(ManagedApplicationReceipt(receipt))
+    }
     pub fn status(&self) -> ApplicationStatus {
         let mut s = self
             .shared
@@ -270,6 +301,45 @@ impl ApplicationHandle {
 ///     requires_store(owner);
 /// }
 /// ```
+/// Outcome observed from a directly submitted V16 managed proposal.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum ManagedSubmissionOutcome {
+    Command(ApplicationResult),
+    PolicyMutation(PolicyMutationResult),
+    AuthorizedPolicyRefused {
+        term: u64,
+        raft_index: u64,
+        application_ordinal: u64,
+        error: auth::policy_admin::PolicyAdminError,
+    },
+}
+
+/// Receipt for a directly submitted V16 managed proposal.
+pub struct ManagedApplicationReceipt(ManagedReceipt);
+
+impl ManagedApplicationReceipt {
+    pub async fn wait(&mut self) -> Result<ManagedSubmissionOutcome, ApplicationError> {
+        match self.0.wait().await? {
+            ManagedCompletion::Command(result) => Ok(ManagedSubmissionOutcome::Command(result)),
+            ManagedCompletion::PolicyMutation(result) => {
+                Ok(ManagedSubmissionOutcome::PolicyMutation(result))
+            }
+            ManagedCompletion::AuthorizedPolicyRefused {
+                term,
+                raft_index,
+                application_ordinal,
+                error,
+            } => Ok(ManagedSubmissionOutcome::AuthorizedPolicyRefused {
+                term,
+                raft_index,
+                application_ordinal,
+                error,
+            }),
+        }
+    }
+}
+
 pub struct ApplicationOwner {
     driver: ConsensusDriver<F2View>,
     hub: Hub,
@@ -277,6 +347,7 @@ pub struct ApplicationOwner {
     identity: ConsensusIdentity,
     local: u64,
     options: DriverOptions,
+    managed: Option<ManagedPolicyProfile>,
 }
 /// Opaque original backend custody after actual finish. Consuming reopen fully
 /// validates it again and preserves credits held by old unobserved receipts.
@@ -287,6 +358,7 @@ pub struct ClosedApplicationOwner {
     local: u64,
     options: DriverOptions,
     limits: ApplicationLimits,
+    managed: Option<ManagedPolicyProfile>,
 }
 /// Fixed latest-contextual-entry diagnostics for controlled fixtures, not a generic reader
 /// or application/quorum authority. Original context is never projected to F0.
@@ -348,6 +420,40 @@ impl ApplicationOwner {
             fresh,
             || Ok(Box::new(factory()?) as Box<dyn ConsensusBackend>),
             None,
+            None,
+        )
+        .await
+    }
+
+    /// Opt-in managed namespace policy mode. Keeps production unactivated and
+    /// refuses legacy unauthenticated proposals on this owner.
+    pub async fn bind_managed<B: ConsensusBackend>(
+        identity: ConsensusIdentity,
+        local: u64,
+        options: DriverOptions,
+        limits: ApplicationLimits,
+        fresh: bool,
+        profile: ManagedPolicyProfile,
+        factory: impl FnOnce() -> Result<B, storage::StorageError>,
+    ) -> Result<(Self, ApplicationHandle), DriverError> {
+        if profile.authority().cluster() != identity.cluster()
+            || profile.authority().group() != identity.group()
+            || profile.authority().namespace() != identity.namespace().as_str()
+        {
+            return Err(ApplicationError::Corrupt(
+                "managed policy profile does not match consensus identity",
+            )
+            .into());
+        }
+        Self::bind_boxed(
+            identity,
+            local,
+            options,
+            limits,
+            fresh,
+            || Ok(Box::new(factory()?) as Box<dyn ConsensusBackend>),
+            None,
+            Some(profile),
         )
         .await
     }
@@ -356,6 +462,7 @@ impl ApplicationOwner {
         self.driver.set_primary_clock(clock);
     }
 
+    #[expect(clippy::too_many_arguments)]
     async fn bind_boxed(
         identity: ConsensusIdentity,
         local: u64,
@@ -364,6 +471,7 @@ impl ApplicationOwner {
         fresh: bool,
         factory: impl FnOnce() -> Result<Box<dyn ConsensusBackend>, storage::StorageError>,
         pool: Option<Arc<original::Pool>>,
+        managed: Option<ManagedPolicyProfile>,
     ) -> Result<(Self, ApplicationHandle), DriverError> {
         limits.validate(&options)?;
         let shared =
@@ -374,6 +482,7 @@ impl ApplicationOwner {
         let expected = identity.clone();
         let shared_factory = shared.clone();
         let retention = options.retained;
+        let managed_for_factory = managed.clone();
         let (driver, handle) =
             ConsensusDriver::bind_with_store(identity.clone(), local, options.clone(), || {
                 let backend = factory()?;
@@ -381,10 +490,21 @@ impl ApplicationOwner {
                 if fresh && super::publication_observation::record() {
                     tracing::debug!(target: "switchyard_publication", event = "startup_store_opened", voter = local);
                 }
-                let hub = Hub::new(backend, limits);
-                let validated = validation::open(&hub, expected, local, retention, fresh)?;
-                let (store, mut projection) =
-                    projection::Projection::new(validated, shared_factory)?;
+                let (hub, store, mut projection) = if let Some(profile) = managed_for_factory {
+                    let hub = Hub::new_managed(backend, limits);
+                    let validated = validation::open_managed(
+                        &hub, expected, local, retention, fresh, &profile,
+                    )?;
+                    let (store, projection) =
+                        projection::Projection::new_managed(validated, shared_factory, profile)?;
+                    (hub, store, projection)
+                } else {
+                    let hub = Hub::new(backend, limits);
+                    let validated = validation::open(&hub, expected, local, retention, fresh)?;
+                    let (store, projection) =
+                        projection::Projection::new(validated, shared_factory)?;
+                    (hub, store, projection)
+                };
                 projection.recover(&store)?;
                 retained = Some(hub);
                 Ok((store, Policy::Committed(Box::new(projection))))
@@ -403,6 +523,7 @@ impl ApplicationOwner {
                 identity,
                 local,
                 options,
+                managed,
             },
             handle,
         ))
@@ -439,6 +560,7 @@ impl ApplicationOwner {
             identity,
             local,
             options,
+            managed,
         } = self;
         drop(driver);
         Ok(ClosedApplicationOwner {
@@ -448,6 +570,7 @@ impl ApplicationOwner {
             local,
             options,
             limits: handle.limits,
+            managed,
         })
     }
     #[cfg(feature = "consensus-driver-testkit")]
@@ -468,6 +591,7 @@ impl ClosedApplicationOwner {
             local,
             options,
             limits,
+            managed,
         } = self;
         let backend = hub.into_backend()?;
         ApplicationOwner::bind_boxed(
@@ -478,6 +602,7 @@ impl ClosedApplicationOwner {
             false,
             || Ok(backend),
             Some(pool),
+            managed,
         )
         .await
     }

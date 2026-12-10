@@ -3,13 +3,13 @@ use x509_parser::{extensions::ParsedExtension, prelude::*};
 use super::{MAX_CERT_BYTES, MAX_CHAIN_BYTES, WorkloadError};
 
 #[derive(Clone, Copy)]
-pub(super) struct Interval {
-    pub(super) from: u64,
-    pub(super) until: u64,
+pub(crate) struct Interval {
+    pub(crate) from: u64,
+    pub(crate) until: u64,
 }
 
 impl Interval {
-    pub(super) fn intersection(self, other: Self) -> Result<Self, WorkloadError> {
+    pub(crate) fn intersection(self, other: Self) -> Result<Self, WorkloadError> {
         let interval = Self {
             from: self.from.max(other.from),
             until: self.until.min(other.until),
@@ -21,7 +21,7 @@ impl Interval {
     }
 
     #[cfg(feature = "workload-tls")]
-    pub(super) fn check(self, now: u64) -> Result<(), WorkloadError> {
+    pub(crate) fn check(self, now: u64) -> Result<(), WorkloadError> {
         if self.from <= now && now < self.until {
             Ok(())
         } else {
@@ -30,7 +30,7 @@ impl Interval {
     }
 }
 
-pub(super) fn certificate(der: &[u8]) -> Result<X509Certificate<'_>, WorkloadError> {
+pub(crate) fn certificate(der: &[u8]) -> Result<X509Certificate<'_>, WorkloadError> {
     if der.len() > MAX_CERT_BYTES {
         return Err(WorkloadError::TooLarge);
     }
@@ -51,7 +51,7 @@ pub(super) fn certificate(der: &[u8]) -> Result<X509Certificate<'_>, WorkloadErr
     Ok(cert)
 }
 
-pub(super) fn interval(cert: &X509Certificate<'_>) -> Result<Interval, WorkloadError> {
+pub(crate) fn interval(cert: &X509Certificate<'_>) -> Result<Interval, WorkloadError> {
     let from = u64::try_from(cert.validity().not_before.timestamp())
         .map_err(|_| WorkloadError::InvalidCertificate)?;
     let until = u64::try_from(cert.validity().not_after.timestamp())
@@ -62,7 +62,7 @@ pub(super) fn interval(cert: &X509Certificate<'_>) -> Result<Interval, WorkloadE
     Ok(Interval { from, until })
 }
 
-pub(super) fn require_ca(cert: &X509Certificate<'_>) -> Result<(), WorkloadError> {
+pub(crate) fn require_ca(cert: &X509Certificate<'_>) -> Result<(), WorkloadError> {
     let ca = cert
         .basic_constraints()
         .map_err(|_| WorkloadError::InvalidCertificate)?;
@@ -75,7 +75,7 @@ pub(super) fn require_ca(cert: &X509Certificate<'_>) -> Result<(), WorkloadError
     Ok(())
 }
 
-pub(super) fn pem_certificates(pem: &[u8], maximum: usize) -> Result<Vec<Vec<u8>>, WorkloadError> {
+pub(crate) fn pem_certificates(pem: &[u8], maximum: usize) -> Result<Vec<Vec<u8>>, WorkloadError> {
     // Framing guard only; PEM/base64 and DER are parsed by maintained libraries.
     if pem.len() > MAX_CHAIN_BYTES * 2 {
         return Err(WorkloadError::TooLarge);

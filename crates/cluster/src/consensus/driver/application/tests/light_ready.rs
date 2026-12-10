@@ -307,6 +307,7 @@ async fn application_light_ready_second_commit_ambiguity_fences_all_views_then_c
                 local: 1,
                 options: options(),
                 limits: limits(),
+                managed: None,
             };
             let (mut reopened, handle) = closed.reopen().await.unwrap();
             let expected_a = u64::from(expected_commit == 2);
