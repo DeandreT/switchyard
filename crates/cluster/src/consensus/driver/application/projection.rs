@@ -219,6 +219,11 @@ impl Projection {
                             .apply_transaction(*n, transaction, &self.placement)?,
                         transaction.issued_at(),
                     ),
+                    ReplicatedProposal::ForwardingOutbox(outbox) => (
+                        self.writer
+                            .apply_forwarding_outbox(*n, outbox, &self.placement)?,
+                        outbox.issued_at(),
+                    ),
                 };
                 if matches!(outcome, IndexedApplyOutcome::AlreadyApplied) {
                     return Err(ApplicationError::Corrupt(

@@ -46,13 +46,14 @@ pub use command::{
 };
 pub use content::{CONTENT_LIMITS, MessageContentError, PROPERTY_PATCH_HEADROOM_BYTES};
 pub use durable_proposal::{
-    DurableProposal, DurableProposalAuthority, DurableProposalError, IndexedRetirementProposal,
+    DurableProposal, DurableProposalAuthority, DurableProposalError,
+    FORWARDING_OUTBOX_PROPOSAL_VERSION, ForwardingOutboxProposal, IndexedRetirementProposal,
     MAX_ACTOR_EVIDENCE_BYTES, MAX_DURABLE_PROPOSAL_BYTES, MAX_NAMESPACE_POLICY_PAYLOAD_BYTES,
     MAX_TRANSACTION_PROPOSAL_BYTES, ManagedProposal, ManagedProposalKind, ReplicatedProposal,
     TRANSACTION_PROPOSAL_VERSION, TransactionProposal, is_maintenance_command,
 };
 pub use entity_binding::{BoundCommand, EntityBinding, EntityBindingKind};
-pub use error::BrokerError;
+pub use error::{BrokerError, ForwardingCompletionRejectionKind};
 pub use identifier::{
     DEAD_LETTER_QUEUE_SUFFIX, EntityPath, IdentifierError, MAX_ENTITY_PATH_BYTES,
     MAX_NAMESPACE_NAME_BYTES, MAX_PLACEMENT_GROUP_ID_BYTES, MAX_RULE_NAME_CHARACTERS,
@@ -62,6 +63,10 @@ pub use identifier::{
 pub use indexed::{
     IndexedApplyError, IndexedApplyOutcome, IndexedWriter, ManagedApplyOutcome, ManagedCommandGate,
     ManagedPolicyWrite,
+};
+pub use machine::forwarding::outbox::{
+    ForwardingOutboxEntry, ForwardingOutboxLedger, ForwardingOutboxOperation,
+    ForwardingOutboxPayload, ForwardingSourceMutation, MAX_FORWARDING_OUTBOX_PAYLOAD_BYTES,
 };
 pub use machine::{
     AdminCatalogCursor, AdminCatalogEntry, AdminCatalogError, AdminCatalogKind, AdminCatalogPage,

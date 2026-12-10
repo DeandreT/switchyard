@@ -5,6 +5,9 @@
 
 #![recursion_limit = "256"]
 
+#[path = "forwarding_placement/source_outbox.rs"]
+mod source_outbox;
+
 use std::{
     net::SocketAddr,
     sync::{

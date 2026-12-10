@@ -7,6 +7,26 @@ use crate::{
     TopicConfigError, TransactionBudgetKind,
 };
 
+/// Specific deterministic refusal reason when a destination delivery outcome
+/// cannot retire a pending forwarding source outbox obligation (#514).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub enum ForwardingCompletionRejectionKind {
+    MissingAcknowledgement,
+    AmbiguousOutcome,
+    RetryableRefusal,
+    TerminalRefusalRequiresDisposition,
+    OperationIdMismatch,
+    DestinationAuthorityMismatch,
+    InvalidCommitProof,
+    EffectKindMismatch,
+    InconsistentQuotaCharge,
+    StaleDestinationTerm,
+}
+
 /// Every rejection the state machine can produce.
 ///
 /// These are decided from replicated state alone, so a follower replaying a
@@ -171,6 +191,27 @@ pub enum BrokerError {
     DanglingIndexEntry { sequence: SequenceNumber },
     #[error("index key is malformed")]
     MalformedIndexKey,
+    #[error(
+        "forwarding source outbox quota commitment {committed} exceeds the owner limit {limit}"
+    )]
+    ForwardingOutboxQuotaExceeded { committed: u64, limit: u64 },
+    #[error(
+        "forwarding source outbox quota limit {requested:?} conflicts with persisted owner limit {persisted:?}"
+    )]
+    ForwardingOutboxLimitConflict {
+        persisted: Option<u64>,
+        requested: Option<u64>,
+    },
+    #[error("forwarding hop count {hops} reached the maximum ceiling of {maximum} hops")]
+    ForwardingHopLimitExceeded { hops: u8, maximum: u8 },
+    #[error("forwarding outbox completion rejected: {kind:?}")]
+    ForwardingCompletionRejected {
+        kind: ForwardingCompletionRejectionKind,
+    },
+    #[error("forwarding outbox obligation {sequence} is not pending")]
+    ForwardingObligationNotPending { sequence: SequenceNumber },
+    #[error("forwarding source outbox persistence metadata is corrupt")]
+    ForwardingOutboxCorrupt,
     #[error(transparent)]
     #[cfg_attr(feature = "local-primary-replies", serde(skip))]
     Codec(#[from] CodecError),

@@ -8,12 +8,14 @@ use sha2::{Digest, Sha256};
 use storage::{StateStore, StorageError, WriteBatch};
 use thiserror::Error;
 
+use crate::machine::forwarding::outbox::{ForwardingOutboxFailure, validate_forwarding_outbox};
 use crate::machine::{GroupTransactionFailure, PreparationFailure};
 use crate::{
     BrokerError, Command, CommandKind, CommandOutcome, DurableProposal, DurableProposalAuthority,
-    DurableProposalError, GroupTransactionLimits, IndexedRetirementProposal,
-    MAX_NAMESPACE_POLICY_PAYLOAD_BYTES, ManagedProposal, ManagedProposalKind, NamespaceName,
-    StateMachine, Timestamp, TransactionPlacement, TransactionProposal, codec, keys,
+    DurableProposalError, ForwardingOutboxProposal, GroupTransactionLimits,
+    IndexedRetirementProposal, MAX_NAMESPACE_POLICY_PAYLOAD_BYTES, ManagedProposal,
+    ManagedProposalKind, NamespaceName, StateMachine, Timestamp, TransactionPlacement,
+    TransactionProposal, codec, keys,
 };
 
 const PREFIX: &[u8] = b"\xF1switchyard/replay\0";
@@ -125,6 +127,15 @@ impl<S: StateStore> IndexedWriter<S> {
         Self::open_core(store, OpenPolicy::Ordinary)
     }
 
+    pub fn validate_outbox_placement(
+        &self,
+        placement: &TransactionPlacement,
+    ) -> Result<(), IndexedApplyError> {
+        self.require_usable()?;
+        validate_forwarding_outbox(&self.machine, Some(placement))
+            .map_err(IndexedApplyError::Domain)
+    }
+
     fn open_core(store: S, policy: OpenPolicy) -> Result<Self, IndexedApplyError> {
         let entries = store.scan_prefix(&[0xF1], 3)?;
         if entries.len() > 2 {
@@ -183,8 +194,12 @@ impl<S: StateStore> IndexedWriter<S> {
             }
             Some(checkpoint)
         };
+        let machine = StateMachine::new(store);
+        if matches!(policy, OpenPolicy::Ordinary) && checkpoint.is_some() {
+            validate_forwarding_outbox(&machine, None).map_err(IndexedApplyError::Domain)?;
+        }
         Ok(Self {
-            machine: StateMachine::new(store),
+            machine,
             checkpoint,
             owner_version,
             usable: true,
@@ -192,9 +207,11 @@ impl<S: StateStore> IndexedWriter<S> {
     }
 
     fn require_empty(store: &S) -> Result<(), IndexedApplyError> {
-        for tag in
-            (0x00..=crate::keys::TAG_ENTITY_RETIREMENT).chain([crate::keys::TAG_NAMESPACE_POLICY])
-        {
+        for tag in (0x00..=keys::TAG_ENTITY_RETIREMENT).chain([
+            keys::TAG_NAMESPACE_POLICY,
+            keys::TAG_FORWARDING_OUTBOX_LEDGER,
+            keys::TAG_FORWARDING_OUTBOX_RECORD,
+        ]) {
             if !store.scan_prefix(&[tag], 1)?.is_empty() {
                 return Err(IndexedApplyError::PopulatedStore);
             }
@@ -322,6 +339,13 @@ impl<S: StateStore> IndexedWriter<S> {
     ) -> Result<(), IndexedApplyError> {
         self.require_usable()?;
         self.verify_digest(Self::transaction_digest(proposal)?)
+    }
+
+    pub fn verify_latest_forwarding_outbox(
+        &self,
+        proposal: &ForwardingOutboxProposal,
+    ) -> Result<(), IndexedApplyError> {
+        self.verify_digest(checksum(PROPOSAL_HASH_SCOPE, &proposal.encode()?))
     }
 
     fn verify_digest(&self, digest: [u8; 32]) -> Result<(), IndexedApplyError> {
@@ -603,6 +627,35 @@ impl<S: StateStore> IndexedWriter<S> {
             }
         };
         self.commit_indexed_batch(index, proposal_hash, batch, result)
+    }
+
+    /// Commits one V18 source transition, outbox and quota rows, Clock, and
+    /// checkpoint in the same atomic batch.
+    pub fn apply_forwarding_outbox(
+        &mut self,
+        index: u64,
+        proposal: &ForwardingOutboxProposal,
+        expected_placement: Option<&TransactionPlacement>,
+    ) -> Result<IndexedApplyOutcome, IndexedApplyError> {
+        self.require_usable()?;
+        let proposal_hash = checksum(PROPOSAL_HASH_SCOPE, &proposal.encode()?);
+        if let Some(outcome) = self.check_next_index(index, proposal_hash)? {
+            return Ok(outcome);
+        }
+        let (outcome, batch) = match self.machine.prepare_forwarding_outbox(
+            proposal.operation(),
+            proposal.issued_at(),
+            expected_placement,
+        ) {
+            Ok((outcome, batch)) => (IndexedApplyOutcome::Applied(outcome), batch),
+            Err(ForwardingOutboxFailure::Refused(error)) => {
+                (IndexedApplyOutcome::Refused(error), WriteBatch::default())
+            }
+            Err(ForwardingOutboxFailure::Fault(error)) => {
+                return Err(IndexedApplyError::Domain(error));
+            }
+        };
+        self.commit_indexed_batch(index, proposal_hash, batch, outcome)
     }
 
     fn check_next_index(

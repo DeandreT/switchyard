@@ -49,6 +49,10 @@ const TAG_ENTITY_METADATA: u8 = 0x11;
 pub(crate) const TAG_ENTITY_RETIREMENT: u8 = 0x14;
 /// Reserved namespace RBAC policy metadata record (#534).
 pub const TAG_NAMESPACE_POLICY: u8 = 0x17;
+/// Persisted per-source-incarnation forwarding outbox ledger (#514).
+pub const TAG_FORWARDING_OUTBOX_LEDGER: u8 = 0x18;
+/// Persisted pending forwarding source outbox obligation record (#514).
+pub const TAG_FORWARDING_OUTBOX_RECORD: u8 = 0x19;
 
 const SEPARATOR: u8 = 0x00;
 
@@ -104,6 +108,100 @@ pub fn namespace_policy_parts(key: &[u8]) -> Option<NamespaceName> {
     let raw = std::str::from_utf8(&key[1..key.len() - 1]).ok()?;
     let namespace = NamespaceName::new(raw).ok()?;
     (namespace_policy(&namespace) == key).then_some(namespace)
+}
+
+/// Canonical persisted forwarding source outbox ledger key:
+/// `0x18 || namespace || 0x00 || source_owner || 0x00 || source_generation:u64be`.
+pub fn forwarding_outbox_ledger(
+    namespace: &NamespaceName,
+    source_owner: &EntityPath,
+    source_generation: u64,
+) -> Vec<u8> {
+    with_u64(
+        entity_scope(TAG_FORWARDING_OUTBOX_LEDGER, namespace, source_owner),
+        source_generation,
+    )
+}
+
+/// Prefix matching every pending forwarding outbox record for one source owner
+/// incarnation:
+/// `0x19 || namespace || 0x00 || source_owner || 0x00 || source_generation:u64be`.
+pub fn forwarding_outbox_record_prefix(
+    namespace: &NamespaceName,
+    source_owner: &EntityPath,
+    source_generation: u64,
+) -> Vec<u8> {
+    with_u64(
+        entity_scope(TAG_FORWARDING_OUTBOX_RECORD, namespace, source_owner),
+        source_generation,
+    )
+}
+
+/// Canonical persisted pending forwarding source outbox obligation record key:
+/// `0x19 || namespace || 0x00 || source_owner || 0x00 || source_generation:u64be || obligation_sequence:u64be`.
+pub fn forwarding_outbox_record(
+    namespace: &NamespaceName,
+    source_owner: &EntityPath,
+    source_generation: u64,
+    obligation_sequence: SequenceNumber,
+) -> Vec<u8> {
+    with_u64(
+        forwarding_outbox_record_prefix(namespace, source_owner, source_generation),
+        obligation_sequence.as_u64(),
+    )
+}
+
+/// Parses a canonical forwarding outbox ledger key (`0x18`), rejecting zero
+/// generations, shadow `/$deadletterqueue` paths, and `/$management` paths.
+pub fn forwarding_outbox_ledger_parts(key: &[u8]) -> Option<(NamespaceName, EntityPath, u64)> {
+    if key.len() < 12 || key[0] != TAG_FORWARDING_OUTBOX_LEDGER {
+        return None;
+    }
+    let split = key.len() - 8;
+    let generation = u64::from_be_bytes(key[split..].try_into().ok()?);
+    if generation == 0 {
+        return None;
+    }
+    let (namespace, owner) = parse_primary_owner_scope(&key[1..split])?;
+    (forwarding_outbox_ledger(&namespace, &owner, generation) == key)
+        .then_some((namespace, owner, generation))
+}
+
+/// Parses a canonical forwarding outbox obligation record key (`0x19`),
+/// rejecting zero generations, zero sequences, shadow paths, and management paths.
+pub fn forwarding_outbox_record_parts(
+    key: &[u8],
+) -> Option<(NamespaceName, EntityPath, u64, SequenceNumber)> {
+    if key.len() < 20 || key[0] != TAG_FORWARDING_OUTBOX_RECORD {
+        return None;
+    }
+    let seq_split = key.len() - 8;
+    let gen_split = seq_split - 8;
+    let generation = u64::from_be_bytes(key[gen_split..seq_split].try_into().ok()?);
+    let sequence = u64::from_be_bytes(key[seq_split..].try_into().ok()?);
+    if generation == 0 || sequence == 0 {
+        return None;
+    }
+    let (namespace, owner) = parse_primary_owner_scope(&key[1..gen_split])?;
+    let sequence = SequenceNumber::new(sequence);
+    (forwarding_outbox_record(&namespace, &owner, generation, sequence) == key)
+        .then_some((namespace, owner, generation, sequence))
+}
+
+fn parse_primary_owner_scope(body: &[u8]) -> Option<(NamespaceName, EntityPath)> {
+    if *body.last()? != SEPARATOR {
+        return None;
+    }
+    let without_trailing = &body[..body.len() - 1];
+    let sep = without_trailing.iter().position(|&b| b == SEPARATOR)?;
+    let ns_raw = std::str::from_utf8(&without_trailing[..sep]).ok()?;
+    let owner_raw = std::str::from_utf8(&without_trailing[sep + 1..]).ok()?;
+    let namespace = NamespaceName::new(ns_raw).ok()?;
+    let owner = EntityPath::from_internal(owner_raw).ok()?;
+    if owner.is_dead_letter_queue() || owner.is_management() {
+        return None;
+    }
+    Some((namespace, owner))
 }
 
 pub fn queue_config(namespace: &NamespaceName, entity: &EntityPath) -> Vec<u8> {

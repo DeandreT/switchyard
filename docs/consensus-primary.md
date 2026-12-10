@@ -89,6 +89,28 @@ traffic. Other operations and the byte limit can stop an owner sooner. Use short
 fixture runs with disposable stores; longer-lived operation requires compatible
 retention and recovery.
 
+## Durable forwarding source custody
+
+The trusted in-process primary accepts V18 source outbox operations. A source
+send reserves its ordinary sequence and applies duplicate detection; a source
+lock disposition removes the held message and its indexes. The source change,
+pending obligation, owner-incarnation quota ledger, clock and indexed checkpoint
+commit in one batch. An ordinary refusal leaves only the indexed refusal
+checkpoint. Direct AMQP and private loopback ingress do not accept V18.
+
+The outbox charges the bytes it retains for each obligation: the original AMQP
+bytes for a send, or the complete versioned message record for a locked
+disposition, including copy-local properties. Cold reopen validates each ledger
+against its pending rows. A matching destination commit acknowledgement releases
+the exact recorded charge once; missing, ambiguous or refused outcomes leave
+custody with the source. The source validates the stored route and operation
+identity. Authenticating the destination commit and deduplicating delivery are
+the delivery worker's responsibility.
+
+The fixed-group owner reopens from its retained log and private store. Portable
+snapshot capture fences outbox rows; the existing snapshot layout does not
+describe them.
+
 ## Private loopback forwarding
 
 `ForwardOwner::bind` is an explicit alternative to the process-local

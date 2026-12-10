@@ -771,10 +771,9 @@ impl ForwardingClusterPlacement {
 /// [`QuorumObservation`], and the caller's original admission deadline (which
 /// may only be tightened, never extended).
 ///
-/// This type intentionally exposes NO mutation or execution method on
-/// [`PrimaryRouter`]: #362/#536 fixed routing does not itself authorize
-/// forwarding execution, durable outbox writes (#514), or delivery workers
-/// (#515).
+/// The proof is read-only and does not authorize a delivery. Trusted
+/// source-side callers may use the plan to construct an outbox operation
+/// for the in-process primary.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QuorumForwardingPlan {
     plan: ForwardingPlan,

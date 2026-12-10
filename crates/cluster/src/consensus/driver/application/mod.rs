@@ -223,6 +223,9 @@ impl ApplicationHandle {
         }
         let p = domain::ReplicatedProposal::decode(&data)
             .map_err(|_| ApplicationError::InvalidProposal)?;
+        if matches!(p, domain::ReplicatedProposal::ForwardingOutbox(_)) {
+            return Err(ApplicationError::InvalidProposal);
+        }
         let expected = domain::TransactionPlacement::new(
             self.driver.shared.identity.namespace().clone(),
             self.driver.shared.identity.fingerprint(),

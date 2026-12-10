@@ -10,8 +10,9 @@
 use std::sync::Arc;
 
 use domain::{
-    DurableProposal, DurableProposalError, IndexedApplyError, IndexedApplyOutcome, IndexedWriter,
-    ReplicatedProposal, TransactionProposal,
+    DurableProposal, DurableProposalError, ForwardingOutboxProposal, IndexedApplyError,
+    IndexedApplyOutcome, IndexedWriter, ReplicatedProposal, TransactionPlacement,
+    TransactionProposal,
 };
 use storage::{Key, StateStore, StorageError, StoreSnapshot, Value, WriteBatch};
 use thiserror::Error;
@@ -152,6 +153,20 @@ impl<S: StateStore> CommittedReplay<S> {
         Ok(self.writer.latest_applied_digest()?)
     }
 
+    pub(crate) fn validate_outbox_placement(
+        &self,
+        placement: &TransactionPlacement,
+    ) -> Result<(), ReplayError> {
+        self.require_usable()?;
+        match &self.writer {
+            ReplayWriter::Ordinary(writer) => Ok(writer.validate_outbox_placement(placement)?),
+            #[cfg(feature = "capacity-conservation-test-support")]
+            ReplayWriter::Conservation(_) => {
+                Err(corrupt("forwarding outbox requires ordinary replay"))
+            }
+        }
+    }
+
     /// Applies up to 64 next originals with their recorded time and authority.
     ///
     /// Invalid limits leave a usable owner unchanged; caught-up replay performs
@@ -258,6 +273,9 @@ fn decode_proposal(
             ReplicatedProposal::Transaction(transaction) => {
                 ReplayOriginal::Transaction(transaction)
             }
+            ReplicatedProposal::ForwardingOutbox(proposal) => {
+                ReplayOriginal::ForwardingOutbox(proposal)
+            }
         }),
         #[cfg(feature = "capacity-conservation-test-support")]
         ReplayMode::Conservation(_) => domain::capacity_conservation::TestOriginal::decode(bytes)
@@ -277,6 +295,7 @@ enum ReplayMode {
 enum ReplayOriginal {
     Ordinary(DurableProposal),
     Transaction(TransactionProposal),
+    ForwardingOutbox(ForwardingOutboxProposal),
     #[cfg(feature = "capacity-conservation-test-support")]
     Conservation(domain::capacity_conservation::TestOriginal),
 }
@@ -311,6 +330,9 @@ impl<S: StateStore> ReplayWriter<S> {
             (Self::Ordinary(writer), ReplayOriginal::Transaction(proposal)) => {
                 writer.verify_latest_transaction(proposal)
             }
+            (Self::Ordinary(writer), ReplayOriginal::ForwardingOutbox(proposal)) => {
+                writer.verify_latest_forwarding_outbox(proposal)
+            }
             #[cfg(feature = "capacity-conservation-test-support")]
             (Self::Conservation(writer), ReplayOriginal::Conservation(proposal)) => {
                 writer.verify_latest_applied(proposal)
@@ -332,6 +354,9 @@ impl<S: StateStore> ReplayWriter<S> {
             }
             (Self::Ordinary(writer), ReplayOriginal::Transaction(proposal)) => {
                 writer.apply_transaction(index, proposal, None)
+            }
+            (Self::Ordinary(writer), ReplayOriginal::ForwardingOutbox(proposal)) => {
+                writer.apply_forwarding_outbox(index, proposal, None)
             }
             #[cfg(feature = "capacity-conservation-test-support")]
             (Self::Conservation(writer), ReplayOriginal::Conservation(proposal)) => {

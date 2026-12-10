@@ -28,8 +28,9 @@ use auth::policy_admin::{
     PolicyAdminError, PolicyAuthority, PolicyMutation, PrincipalTuple, SealedActor, StewardCommand,
 };
 use domain::{
-    AdminCatalogError, BrokerError, CommandKind, EntityBinding, EntityPath, ManagedProposal,
-    NamespaceName, PlacementGroupTransaction, Timestamp, TransactionPlacement,
+    AdminCatalogError, BrokerError, CommandKind, EntityBinding, EntityPath,
+    ForwardingOutboxOperation, ManagedProposal, NamespaceName, PlacementGroupTransaction,
+    Timestamp, TransactionPlacement,
 };
 use storage::ConsensusBackend;
 use tokio::time::{Instant, timeout_at};
@@ -370,6 +371,25 @@ impl PrimaryRouter {
             return Err(PrimaryError::PlacementMismatch);
         }
         self.mutate(Intent::Transaction(transaction), deadline)
+            .await
+    }
+
+    /// Trusted in-process source outbox ingress. In particular, acknowledgement
+    /// coordinates presented here must come from the destination commit
+    /// boundary; the source verifies them against the exact stored route.
+    pub async fn propose_forwarding_outbox(
+        &self,
+        operation: ForwardingOutboxOperation,
+        deadline: Instant,
+    ) -> Result<ApplicationResult, PrimaryError> {
+        if !matches!(self.target, Target::InProcess { .. }) {
+            return Err(PrimaryError::Unavailable);
+        }
+        self.check_namespace(operation.placement().namespace())?;
+        if operation.placement().fingerprint() != &self.placement.fingerprint() {
+            return Err(PrimaryError::PlacementMismatch);
+        }
+        self.mutate(Intent::ForwardingOutbox(Box::new(operation)), deadline)
             .await
     }
 

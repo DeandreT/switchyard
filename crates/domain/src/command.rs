@@ -496,6 +496,33 @@ pub enum CommandOutcome {
         deleted: u32,
         rescheduled: u32,
     },
+    /// One forwarding source operation committed atomically with its durable
+    /// source outbox obligation and exact source owner quota charge (#514).
+    ///
+    /// Placed before the `serde(skip)` retirement variants for the same binary
+    /// serde (`postcard`) variant-index reason as [`Self::TransactionCommitted`].
+    ForwardingSourceCommitted {
+        source_sequence: SequenceNumber,
+        obligation_sequence: SequenceNumber,
+        charged_bytes: u64,
+        committed_bytes: u64,
+        active_obligations: u64,
+        hop_count: u8,
+    },
+    /// A forwarded send was suppressed by the source entity's duplicate
+    /// detection history, leaving zero outbox obligation and zero outbox charge.
+    ForwardingSourceDuplicateSuppressed {
+        source_sequence: SequenceNumber,
+    },
+    /// One pending source outbox obligation was completed after verifying its
+    /// matching destination acknowledgement, releasing only its recorded charge.
+    ForwardingObligationCompleted {
+        obligation_sequence: SequenceNumber,
+        released_bytes: u64,
+        remaining_committed_bytes: u64,
+        remaining_obligations: u64,
+        destination_status: crate::DestinationDeliveryStatus,
+    },
     #[cfg_attr(feature = "local-primary-replies", serde(skip))]
     EntityRetirementStarted {
         generation: u64,

@@ -18,7 +18,7 @@ mod catalog;
 mod deferred;
 mod duplicate;
 mod expiry;
-mod forwarding;
+pub(crate) mod forwarding;
 mod incarnations;
 mod patch;
 mod peek;
@@ -988,19 +988,28 @@ impl<S: StateStore> StateMachine<S> {
         lock_token: LockToken,
         batch: &mut WriteBatch,
     ) -> Result<CommandOutcome, BrokerError> {
-        let HeldDelivery {
-            record, check_at, ..
-        } = self.held_lock(command, sequence, lock_token)?;
+        let held = self.held_lock(command, sequence, lock_token)?;
+        self.stage_completed_delivery(command, sequence, &held, batch)?;
+        Ok(CommandOutcome::Completed)
+    }
+
+    fn stage_completed_delivery(
+        &self,
+        command: &Command,
+        sequence: SequenceNumber,
+        held: &HeldDelivery,
+        batch: &mut WriteBatch,
+    ) -> Result<(), BrokerError> {
         let namespace = &command.namespace;
         let entity = &command.entity;
         self.fence_retired_target(namespace, entity)?;
 
         batch.push_delete(keys::message(namespace, entity, sequence));
-        batch.push_delete(keys::lock(namespace, entity, check_at, sequence));
-        if let Some(expires_at) = record.expires_at {
+        batch.push_delete(keys::lock(namespace, entity, held.check_at, sequence));
+        if let Some(expires_at) = held.record.expires_at {
             batch.push_delete(keys::expiry(namespace, entity, expires_at, sequence));
         }
-        Ok(CommandOutcome::Completed)
+        Ok(())
     }
 
     fn abandon(
