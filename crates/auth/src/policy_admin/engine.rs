@@ -275,6 +275,7 @@ pub fn apply_policy_mutation(
             if record.encode()?.len() > MAX_RECORD_BYTES {
                 return Err(PolicyAdminError::TooLarge);
             }
+            let _ = record.redacted_view()?;
             Ok((
                 record,
                 PolicyMutationReceipt {
@@ -387,6 +388,7 @@ pub fn apply_policy_mutation(
             if next.encode()?.len() > MAX_RECORD_BYTES {
                 return Err(PolicyAdminError::TooLarge);
             }
+            let _ = next.redacted_view()?;
             Ok((
                 next.clone(),
                 PolicyMutationReceipt {

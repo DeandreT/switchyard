@@ -9,8 +9,9 @@ use amqp::{SaslAuthenticator, SaslCode, SaslInit};
 use auth::{
     AccessGrant, JwtPolicy, Permission, ResourceScope, ResourceScopeError, SharedAccessPolicy,
     policy_admin::{
-        BindingEpoch, BindingId, NamespacePolicyRecord, OperationalRole, PrincipalTuple,
-        SealedActor, VerifyProfile, authorize_operational, authorize_operational_any,
+        BindingEpoch, BindingId, BindingState, NamespacePolicyRecord, OperationalRole,
+        PrincipalTuple, SealedActor, VerifyProfile, authorize_operational,
+        authorize_operational_any,
     },
 };
 use serde_amqp::primitives::Symbol;
@@ -21,6 +22,7 @@ use crate::cbs::CbsResponse;
 const DEFAULT_CBS_AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(20);
 const CBS_REPLY_ROUTE_TIMEOUT: Duration = Duration::from_secs(2);
 const CBS_REPLY_BUFFER: usize = 16;
+const MAX_RETAINED_MANAGED_GRANTS: usize = 64;
 const MICROSOFT_CBS_SASL_MECHANISM: &str = "MSSBCBS";
 // SAS expiry values can exceed the timer's representable Instant range. Bound
 // each sleep, not the grant interval, and recheck authorization after waking.
@@ -139,8 +141,25 @@ impl ManagedConnectionActor {
         role: OperationalRole,
     ) -> Option<SealedActor> {
         let requested = ResourceScope::entity(&self.state.audience_host, entity_path).ok()?;
-        let _ = role;
+        let now_ms = epoch_seconds().saturating_mul(1000);
+        let policy = self.state.policy_source.current_policy();
         let guard = self.state.inner.read().expect("managed grants lock");
+        if let Some(policy) = policy.as_deref()
+            && let Some(grant) = guard.grants.iter().rev().find(|grant| {
+                grant.resource.contains(&requested)
+                    && authorize_operational(
+                        policy.authority(),
+                        policy,
+                        &grant.actor,
+                        &requested,
+                        role,
+                        now_ms,
+                    )
+                    .is_ok()
+            })
+        {
+            return Some(grant.actor.clone());
+        }
         guard
             .grants
             .iter()
@@ -387,16 +406,23 @@ impl ConnectionAuthorization {
             if self.has_valid_grant().await {
                 return;
             }
+            let mut policy_closed = false;
             tokio::select! {
                 () = changed => {}
-                _ = async {
-                    if let Some(rx) = policy_rx.as_mut() {
-                        let _ = rx.changed().await;
-                    } else {
-                        std::future::pending::<()>().await;
+                result = async {
+                    match policy_rx.as_mut() {
+                        Some(rx) => rx.changed().await,
+                        None => std::future::pending().await,
                     }
-                } => {}
+                } => {
+                    if result.is_err() {
+                        policy_closed = true;
+                    }
+                }
                 () = self.session_expired() => std::future::pending().await,
+            }
+            if policy_closed {
+                policy_rx = None;
             }
         }
     }
@@ -473,9 +499,20 @@ impl ConnectionAuthorization {
             } else {
                 guard.locked_principal = Some(pinned_actor.principal().clone());
             }
-            guard
-                .grants
-                .retain(|existing| existing.resource != requested);
+            let now_ms = now.saturating_mul(1000);
+            guard.grants.retain(|existing| {
+                existing.resource != requested
+                    && existing.actor.is_valid_at_millis(now_ms)
+                    && policy
+                        .binding_by_id(existing.binding_id)
+                        .is_some_and(|slot| {
+                            slot.state() == BindingState::Active
+                                && slot.epoch() == existing.binding_epoch
+                        })
+            });
+            if guard.grants.len() >= MAX_RETAINED_MANAGED_GRANTS {
+                return Err(AuthorizationError);
+            }
             guard.grants.push(RetainedManagedGrant {
                 actor: pinned_actor,
                 resource: requested,
@@ -818,7 +855,11 @@ impl ConnectionAuthorization {
                     Duration::from_secs(expiry.saturating_sub(now_sec)).min(MAX_AUTHORIZATION_WAIT),
                 ) => {}
                 () = changed => {}
-                _ = policy_rx.changed() => {}
+                result = policy_rx.changed() => {
+                    if result.is_err() {
+                        return;
+                    }
+                }
                 () = self.session_expired() => return,
             }
         }
@@ -1074,6 +1115,230 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn managed_policy_watch_drop_fails_closed_and_grants_stay_capped() {
+        use auth::policy_admin::{
+            CanonicalGrant, PolicyAuthority, PolicyMutation, VerifyProfileId, apply_policy_mutation,
+        };
+        use base64::{
+            Engine,
+            engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+        };
+        use ring::{
+            rand::SystemRandom,
+            signature::{RSA_PKCS1_SHA256, RsaKeyPair},
+        };
+        use serde_json::json;
+
+        const ROOT: &str = "amqps://tenant.servicebus.windows.net";
+        const ISSUER: &str = "https://issuer.example/";
+        const AUDIENCE: &str = "urn:switchyard:tenant";
+        const MODULUS: &str = "yRE6rHuNR0QbHO3H3Kt2pOKGVhQqGZXInOduQNxXzuKlvQTLUTv4l4sggh5_CYYi_cvI-SXVT9kPWSKXxJXBXd_4LkvcPuUakBoAkfh-eiFVMh2VrUyWyj3MFl0HTVF9KwRXLAcwkREiS3npThHRyIxuy0ZMeZfxVL5arMhw1SRELB8HoGfG_AtH89BIE9jDBHZ9dLelK9a184zAf8LwoPLxvJb3Il5nncqPcSfKDDodMFBIMc4lQzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi-yUod-j8MtvIj812dkS4QMiRVN_by2h3ZY8LYVGrqZXZTcgn2ujn8uKjXLZVD5TdQ";
+        const PRIVATE_DER: &str = concat!(
+            "MIIEpAIBAAKCAQEAyRE6rHuNR0QbHO3H3Kt2pOKGVhQqGZXInOduQNxXzuKlvQTL",
+            "UTv4l4sggh5/CYYi/cvI+SXVT9kPWSKXxJXBXd/4LkvcPuUakBoAkfh+eiFVMh2V",
+            "rUyWyj3MFl0HTVF9KwRXLAcwkREiS3npThHRyIxuy0ZMeZfxVL5arMhw1SRELB8H",
+            "oGfG/AtH89BIE9jDBHZ9dLelK9a184zAf8LwoPLxvJb3Il5nncqPcSfKDDodMFBI",
+            "Mc4lQzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/",
+            "by2h3ZY8LYVGrqZXZTcgn2ujn8uKjXLZVD5TdQIDAQABAoIBAHREk0I0O9DvECKd",
+            "WUpAmF3mY7oY9PNQiu44Yaf+AoSuyRpRUGTMIgc3u3eivOE8ALX0BmYUO5JtuRNZ",
+            "Dpvt4SAwqCnVUinIf6C+eH/wSurCpapSM0BAHp4aOA7igptyOMgMPYBHNA1e9A7j",
+            "E0dCxKWMl3DSWNyjQTk4zeRGEAEfbNjHrq6YCtjHSZSLmWiG80hnfnYos9hOr5Jn",
+            "LnyS7ZmFE/5P3XVrxLc/tQ5zum0R4cbrgzHiQP5RgfxGJaEi7XcgherCCOgurJSS",
+            "bYH29Gz8u5fFbS+Yg8s+OiCss3cs1rSgJ9/eHZuzGEdUZVARH6hVMjSuwvqVTFaE",
+            "8AgtleECgYEA+uLMn4kNqHlJS2A5uAnCkj90ZxEtNm3E8hAxUrhssktY5XSOAPBl",
+            "xyf5RuRGIImGtUVIr4HuJSa5TX48n3Vdt9MYCprO/iYl6moNRSPt5qowIIOJmIjY",
+            "2mqPDfDt/zw+fcDD3lmCJrFlzcnh0uea1CohxEbQnL3cypeLt+WbU6kCgYEAzSp1",
+            "9m1ajieFkqgoB0YTpt/OroDx38vvI5unInJlEeOjQ+oIAQdN2wpxBvTrRorMU6P0",
+            "7mFUbt1j+Co6CbNiw+X8HcCaqYLR5clbJOOWNR36PuzOpQLkfK8woupBxzW9B8gZ",
+            "mY8rB1mbJ+/WTPrEJy6YGmIEBkWylQ2VpW8O4O0CgYEApdbvvfFBlwD9YxbrcGz7",
+            "MeNCFbMz+MucqQntIKoKJ91ImPxvtc0y6e/Rhnv0oyNlaUOwJVu0yNgNG117w0g4",
+            "t/+Q38mvVC5xV7/cn7x9UMFk6MkqVir3dYGEqIl/OP1grY2Tq9HtB5iyG9L8NIam",
+            "QOLMyUqqMUILxdthHyFmiGkCgYEAn9+PjpjGMPHxL0gj8Q8VbzsFtou6b1deIRRA",
+            "2CHmSltltR1gYVTMwXxQeUhPMmgkMqUXzs4/WijgpthY44hK1TaZEKIuoxrS70nJ",
+            "4WQLf5a9k1065fDsFZD6yGjdGxvwEmlGMZgTwqV7t1I4X0Ilqhav5hcs5apYL7gn",
+            "PYPeRz0CgYALHCj/Ji8XSsDoF/MhVhnGdIs2P99NNdmo3R2Pv0CuZbDKMU559LJH",
+            "UvrKS8WkuWRDuKrz1W/EQKApFjDGpdqToZqriUFQzwy7mR3ayIiogzNtHcvbDHx8",
+            "oFnGY0OFksX/ye0/XGpy2SFxYRwGU98HPYeBvAQQrVjdkzfy7BmXQQ==",
+        );
+
+        let sign = |subject: &str, iat: u64, exp: u64| {
+            let header = json!({"alg": "RS256", "kid": "key-1", "typ": "switchyard+jwt"});
+            let claims = json!({
+                "iss": ISSUER,
+                "sub": subject,
+                "aud": AUDIENCE,
+                "iat": iat,
+                "exp": exp
+            });
+            let input = format!(
+                "{}.{}",
+                URL_SAFE_NO_PAD.encode(header.to_string()),
+                URL_SAFE_NO_PAD.encode(claims.to_string())
+            );
+            let key = RsaKeyPair::from_der(&STANDARD.decode(PRIVATE_DER).unwrap()).unwrap();
+            let mut sig = vec![0; key.public().modulus_len()];
+            key.sign(
+                &RSA_PKCS1_SHA256,
+                &SystemRandom::new(),
+                input.as_bytes(),
+                &mut sig,
+            )
+            .unwrap();
+            format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig))
+        };
+
+        let now = epoch_seconds();
+        let now_ms = now.saturating_mul(1000);
+        let root = ResourceScope::parse(ROOT).unwrap();
+        let jwt = JwtPolicy::from_json(
+            &json!({
+                "version": 1,
+                "issuer": ISSUER,
+                "audience": AUDIENCE,
+                "keys": [{"kid": "key-1", "kty": "RSA", "alg": "RS256", "use": "sig", "n": MODULUS, "e": "AQAB"}],
+                "bindings": [
+                    {"subject": "steward", "scope": ROOT, "permissions": ["manage"]},
+                    {"subject": "sender", "scope": ROOT, "permissions": ["send"]}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let profile = VerifyProfile::new(
+            VerifyProfileId::new("profile-1").unwrap(),
+            jwt,
+            root.clone(),
+        )
+        .unwrap();
+        let authority =
+            PolicyAuthority::new("c", "g", "tenant", root.clone(), profile.id().clone()).unwrap();
+        let (record, _) = apply_policy_mutation(
+            &authority,
+            &profile,
+            None,
+            &PolicyMutation::Bootstrap {
+                authority: authority.clone(),
+                stewards: vec![profile.principal_for_subject("steward").unwrap()],
+            },
+            now_ms,
+        )
+        .unwrap();
+        let steward_actor = profile
+            .authenticate_jwt(&sign("steward", now - 10, now + 600), now)
+            .unwrap();
+        let (record, _) = apply_policy_mutation(
+            &authority,
+            &profile,
+            Some(&record),
+            &PolicyMutation::Steward {
+                actor: steward_actor,
+                command: auth::policy_admin::StewardCommand::EnrollBinding {
+                    expected_revision: record.revision(),
+                    principal: profile.principal_for_subject("sender").unwrap(),
+                    grants: vec![
+                        CanonicalGrant::new(&root, root.clone(), OperationalRole::Send).unwrap(),
+                    ],
+                },
+            },
+            now_ms,
+        )
+        .unwrap();
+
+        struct DroppingSource {
+            policy: Arc<NamespacePolicyRecord>,
+            tx: std::sync::Mutex<Option<watch::Sender<u64>>>,
+        }
+        impl ManagedPolicySource for DroppingSource {
+            fn current_policy(&self) -> Option<Arc<NamespacePolicyRecord>> {
+                Some(Arc::clone(&self.policy))
+            }
+            fn subscribe(&self) -> watch::Receiver<u64> {
+                self.tx
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .expect("sender alive")
+                    .subscribe()
+            }
+        }
+
+        let (tx, _) = watch::channel(record.revision().get());
+        let source = Arc::new(DroppingSource {
+            policy: Arc::new(record),
+            tx: std::sync::Mutex::new(Some(tx)),
+        });
+        let managed = Arc::new(ManagedConnectionState {
+            verify_profile: profile.clone(),
+            policy_source: source.clone(),
+            audience_host: "tenant.servicebus.windows.net".to_owned(),
+            tls_admitted: true,
+            inner: std::sync::RwLock::new(ManagedGrants::default()),
+        });
+        let auth = ConnectionAuthorization::new(
+            SharedAccessAuthentication::managed_jwt(profile, source.clone()).unwrap(),
+            None,
+        );
+        let token = sign("sender", now - 10, now + 600);
+        for i in 0..MAX_RETAINED_MANAGED_GRANTS {
+            auth.validate_managed_token_and_add(
+                &managed,
+                crate::cbs::JWT_TOKEN_TYPE,
+                &token,
+                &format!("{ROOT}/q{i}"),
+                now,
+            )
+            .await
+            .expect("up to 64 distinct retained managed grants succeed");
+        }
+        // 65th distinct live resource is capped cleanly.
+        assert!(
+            auth.validate_managed_token_and_add(
+                &managed,
+                crate::cbs::JWT_TOKEN_TYPE,
+                &token,
+                &format!("{ROOT}/q-overflow"),
+                now,
+            )
+            .await
+            .is_err()
+        );
+        // Refreshing an existing resource still succeeds at cap.
+        auth.validate_managed_token_and_add(
+            &managed,
+            crate::cbs::JWT_TOKEN_TYPE,
+            &token,
+            &format!("{ROOT}/q0"),
+            now,
+        )
+        .await
+        .expect("refreshing existing resource at cap succeeds");
+
+        // Dropping the custom ManagedPolicySource's watch sender causes
+        // wait_until_managed_unauthorized to fail closed immediately.
+        let orders = ResourceScope::parse(&format!("{ROOT}/q0")).unwrap();
+        let waiter = tokio::spawn({
+            let auth = Arc::clone(&auth);
+            let managed = Arc::clone(&managed);
+            async move {
+                auth.wait_until_managed_unauthorized(
+                    &managed,
+                    &orders,
+                    Permission::Send,
+                    None,
+                    epoch_seconds,
+                )
+                .await;
+            }
+        });
+        tokio::task::yield_now().await;
+        source.tx.lock().unwrap().take();
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("wait_until_managed_unauthorized must fail closed on dropped watch")
+            .unwrap();
     }
 }
 
