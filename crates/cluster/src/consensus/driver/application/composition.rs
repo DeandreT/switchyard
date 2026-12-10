@@ -8,9 +8,12 @@ use auth::policy_admin::{NamespacePolicyRecord, PolicyAdminError, PolicyMutation
 #[cfg(any(test, feature = "protected-peer-fixture"))]
 use domain::index_encoding::{LogFamily, ProtectedIndexFixture};
 use domain::{
-    DurableProposal, ForwardingOutboxProposal, IndexedApplyOutcome, IndexedWriter,
-    ManagedApplyOutcome, ManagedProposal, TransactionPlacement, TransactionProposal,
-    keys::{TAG_FORWARDING_OUTBOX_LEDGER, TAG_FORWARDING_OUTBOX_RECORD, TAG_NAMESPACE_POLICY},
+    DurableProposal, ForwardingDeliveryProposal, ForwardingOutboxProposal, IndexedApplyOutcome,
+    IndexedWriter, ManagedApplyOutcome, ManagedProposal, TransactionPlacement, TransactionProposal,
+    keys::{
+        TAG_FORWARDING_DESTINATION_LEDGER, TAG_FORWARDING_DESTINATION_RECEIPT,
+        TAG_FORWARDING_OUTBOX_LEDGER, TAG_FORWARDING_OUTBOX_RECORD, TAG_NAMESPACE_POLICY,
+    },
 };
 use std::{
     collections::BTreeMap,
@@ -154,6 +157,21 @@ impl Writer {
         match self {
             Self::Ordinary(writer) => {
                 Ok(writer.apply_forwarding_outbox(index, proposal, Some(placement))?)
+            }
+            #[cfg(any(test, feature = "protected-peer-fixture"))]
+            Self::Protected(_) => Err(ApplicationError::InvalidProposal),
+        }
+    }
+
+    pub fn apply_forwarding_delivery(
+        &mut self,
+        index: u64,
+        proposal: &ForwardingDeliveryProposal,
+        placement: &TransactionPlacement,
+    ) -> Result<IndexedApplyOutcome, ApplicationError> {
+        match self {
+            Self::Ordinary(writer) => {
+                Ok(writer.apply_forwarding_delivery(index, proposal, Some(placement))?)
             }
             #[cfg(any(test, feature = "protected-peer-fixture"))]
             Self::Protected(_) => Err(ApplicationError::InvalidProposal),
@@ -428,7 +446,12 @@ impl Hub {
                         || (!p.managed_policy
                             && matches!(
                                 k.first(),
-                                Some(&TAG_FORWARDING_OUTBOX_LEDGER | &TAG_FORWARDING_OUTBOX_RECORD)
+                                Some(
+                                    &TAG_FORWARDING_OUTBOX_LEDGER
+                                        | &TAG_FORWARDING_OUTBOX_RECORD
+                                        | &TAG_FORWARDING_DESTINATION_LEDGER
+                                        | &TAG_FORWARDING_DESTINATION_RECEIPT
+                                )
                             ))
                 }
                 Capability::ReadOnly => false,

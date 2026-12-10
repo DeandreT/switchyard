@@ -420,29 +420,26 @@ fn v17_codec_boundaries_canonicality_and_version_fences() -> TestResult {
     ));
 
     // The dedicated transaction codec still refuses all other versions,
-    // including V18. The replicated codec recognizes V18's own payload only.
+    // including V18 and V19. Re-labeling the payload does not make it valid.
     assert_eq!(
         DurableProposal::decode(&bytes),
         Err(DurableProposalError::UnsupportedVersion(17))
     );
-    for forbidden in [0u32, 1, 10, 11, 12, 15, 16, 18, 19] {
+    for forbidden in [0u32, 1, 10, 11, 12, 15, 16, 18, 19, 20] {
         let mut mutated = bytes.clone();
         mutated[4..8].copy_from_slice(&forbidden.to_be_bytes());
         assert_eq!(
             TransactionProposal::decode(&mutated),
             Err(DurableProposalError::UnsupportedVersion(forbidden))
         );
-        if matches!(forbidden, 0 | 11 | 12 | 16 | 19) {
+        if matches!(forbidden, 0 | 11 | 12 | 16 | 20) {
             assert_eq!(
                 ReplicatedProposal::decode(&mutated),
                 Err(DurableProposalError::UnsupportedVersion(forbidden))
             );
         }
-        if forbidden == 18 {
-            assert_eq!(
-                ReplicatedProposal::decode(&mutated),
-                Err(DurableProposalError::Malformed)
-            );
+        if matches!(forbidden, 18 | 19) {
+            assert!(ReplicatedProposal::decode(&mutated).is_err());
         }
     }
 

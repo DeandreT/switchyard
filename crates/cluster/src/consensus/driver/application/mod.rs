@@ -223,7 +223,11 @@ impl ApplicationHandle {
         }
         let p = domain::ReplicatedProposal::decode(&data)
             .map_err(|_| ApplicationError::InvalidProposal)?;
-        if matches!(p, domain::ReplicatedProposal::ForwardingOutbox(_)) {
+        if matches!(
+            p,
+            domain::ReplicatedProposal::ForwardingOutbox(_)
+                | domain::ReplicatedProposal::ForwardingDelivery(_)
+        ) {
             return Err(ApplicationError::InvalidProposal);
         }
         let expected = domain::TransactionPlacement::new(

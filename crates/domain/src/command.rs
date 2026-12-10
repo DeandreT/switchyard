@@ -537,6 +537,17 @@ pub enum CommandOutcome {
         deleted: u32,
         complete: bool,
     },
+    /// The destination owner updated its forwarding allowlist and byte limit.
+    #[cfg_attr(feature = "local-primary-replies", serde(skip))]
+    ForwardingDestinationConfigured,
+    /// Result of the destination-owner delivery, carrying the original effect's
+    /// commit coordinates on both the first commit and a matching retry.
+    #[cfg_attr(feature = "local-primary-replies", serde(skip))]
+    ForwardingDestinationCommitted {
+        proof: crate::DestinationCommitProof,
+        status: crate::DestinationDeliveryStatus,
+        quota_charge: crate::DestinationQuotaCharge,
+    },
 }
 
 /// Compact per-operation outcome returned inside

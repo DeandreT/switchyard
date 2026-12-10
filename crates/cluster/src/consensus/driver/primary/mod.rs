@@ -29,9 +29,9 @@ use auth::policy_admin::{
 };
 use domain::{
     AdminCatalogError, BrokerError, CommandKind, DestinationDeliveryOutcome, EntityBinding,
-    EntityPath, ForwardingOutboxOperation, ForwardingSourceMutation, ManagedProposal,
-    NamespaceName, PlacementBoundAuthority, PlacementGroupTransaction, SequenceNumber, Timestamp,
-    TransactionPlacement,
+    EntityPath, ForwardingDestinationOperation, ForwardingOutboxEntry, ForwardingOutboxOperation,
+    ForwardingSourceMutation, ManagedProposal, NamespaceName, PlacementBoundAuthority,
+    PlacementGroupTransaction, SequenceNumber, Timestamp, TransactionPlacement,
 };
 use storage::ConsensusBackend;
 use tokio::time::{Instant, timeout_at};
@@ -417,15 +417,56 @@ impl PrimaryRouter {
         operation: ForwardingOutboxOperation,
         deadline: Instant,
     ) -> Result<ApplicationResult, PrimaryError> {
+        self.check_private_forwarding_placement(operation.placement())?;
+        self.mutate(Intent::ForwardingOutbox(Box::new(operation)), deadline)
+            .await
+    }
+
+    /// Trusted in-process provisioning by the destination owner. Delivery
+    /// attempts do not carry a quota override or a new forwarding grant.
+    pub async fn configure_forwarding_destination(
+        &self,
+        destination: PlacementBoundAuthority,
+        sources: &[TransactionPlacement],
+        limit_bytes: u64,
+        deadline: Instant,
+    ) -> Result<ApplicationResult, PrimaryError> {
+        let operation =
+            ForwardingDestinationOperation::configure(destination, sources, limit_bytes)?;
+        self.propose_forwarding_delivery(operation, deadline).await
+    }
+
+    pub(in crate::consensus) async fn deliver_forwarding(
+        &self,
+        entry: ForwardingOutboxEntry,
+        deadline: Instant,
+    ) -> Result<ApplicationResult, PrimaryError> {
+        self.propose_forwarding_delivery(ForwardingDestinationOperation::deliver(entry), deadline)
+            .await
+    }
+
+    async fn propose_forwarding_delivery(
+        &self,
+        operation: ForwardingDestinationOperation,
+        deadline: Instant,
+    ) -> Result<ApplicationResult, PrimaryError> {
+        self.check_private_forwarding_placement(operation.placement())?;
+        self.mutate(Intent::ForwardingDelivery(Box::new(operation)), deadline)
+            .await
+    }
+
+    pub(in crate::consensus) fn check_private_forwarding_placement(
+        &self,
+        placement: &TransactionPlacement,
+    ) -> Result<(), PrimaryError> {
         if !matches!(self.target, Target::InProcess { .. }) {
             return Err(PrimaryError::Unavailable);
         }
-        self.check_namespace(operation.placement().namespace())?;
-        if operation.placement().fingerprint() != &self.placement.fingerprint() {
+        self.check_namespace(placement.namespace())?;
+        if placement.fingerprint() != &self.placement.fingerprint() {
             return Err(PrimaryError::PlacementMismatch);
         }
-        self.mutate(Intent::ForwardingOutbox(Box::new(operation)), deadline)
-            .await
+        Ok(())
     }
 
     pub async fn read(
@@ -435,6 +476,9 @@ impl PrimaryRouter {
         deadline: Instant,
     ) -> Result<ReadResult, PrimaryError> {
         self.check_namespace(namespace)?;
+        if let Some(authority) = query.forwarding_authority() {
+            self.check_private_forwarding_placement(authority.placement())?;
+        }
         if matches!(
             query,
             ReadQuery::NamespacePolicy

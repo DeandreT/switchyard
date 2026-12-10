@@ -3,7 +3,10 @@ use std::sync::Arc;
 use auth::policy_admin::NamespacePolicyRecord;
 use domain::{
     IndexedWriter, ManagedProposal, ReplicatedProposal, TransactionPlacement,
-    keys::{TAG_FORWARDING_OUTBOX_LEDGER, TAG_FORWARDING_OUTBOX_RECORD, TAG_NAMESPACE_POLICY},
+    keys::{
+        TAG_FORWARDING_DESTINATION_LEDGER, TAG_FORWARDING_DESTINATION_RECEIPT,
+        TAG_FORWARDING_OUTBOX_LEDGER, TAG_FORWARDING_OUTBOX_RECORD, TAG_NAMESPACE_POLICY,
+    },
     legacy_content::validate_legacy_content,
     snapshot_validation::{validate_complete_state, validate_complete_state_with_namespace_policy},
 };
@@ -90,7 +93,11 @@ fn open_core(
         match k[0] {
             0..=0x11 | 0xf1 | 0xf2 => {}
             TAG_NAMESPACE_POLICY if managed.is_some() => {}
-            TAG_FORWARDING_OUTBOX_LEDGER | TAG_FORWARDING_OUTBOX_RECORD if managed.is_none() => {}
+            TAG_FORWARDING_OUTBOX_LEDGER
+            | TAG_FORWARDING_OUTBOX_RECORD
+            | TAG_FORWARDING_DESTINATION_LEDGER
+            | TAG_FORWARDING_DESTINATION_RECEIPT
+                if managed.is_none() => {}
             0xf0 => crate::journal::validate_snapshot_namespace(k)?,
             _ => {
                 return Err(ApplicationError::Corrupt(
@@ -189,7 +196,7 @@ fn open_core(
         (applied, committed, last_appended)
     } else {
         let replay = CommittedReplay::open(readonly.clone())?;
-        replay.validate_outbox_placement(&expected_placement)?;
+        replay.validate_forwarding_placement(&expected_placement)?;
         (
             replay.applied_index()?,
             replay.committed_index()?,

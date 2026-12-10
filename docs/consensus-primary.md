@@ -111,12 +111,42 @@ parent owner's quota. Cold reopen validates each ledger
 against its pending rows. A matching destination commit acknowledgement releases
 the exact recorded charge once; missing, ambiguous or refused outcomes leave
 custody with the source. The source validates the stored route and operation
-identity. The delivery worker that will authenticate destination commits and
-deduplicate delivery is not wired.
+identity.
 
-The fixed-group owner reopens from its retained log and private store. Portable
-snapshot capture fences outbox rows; the existing snapshot layout does not
-describe them.
+## Private destination delivery worker
+
+`ForwardingDeliveryWorker::run_page` reads up to four pending obligations for
+one retained source incarnation from its fixed primary. It submits each to the
+destination primary bound in the stored route. The caller schedules worker
+turns and supplies the deadline. Each sweep stops at the sequence frontier it
+read at the start, so a continuing stream of new obligations cannot postpone
+retries indefinitely. A restarted worker begins at the oldest pending
+obligation. It re-presents the retained forwarding identity, without replaying
+the original source client command.
+
+The destination owner configures a bounded allowlist of source placements and
+a byte limit for a destination incarnation. A new delivery revalidates the
+live destination, applies the queue send or bounded topic fanout, and commits
+its effect, byte charge and receipt in one indexed batch. Forwarding uses the
+full source operation identity, independently of ordinary message-ID duplicate
+detection. The destination charges the effective payload bytes once (at least
+one byte); this is a committed forwarding budget, not a retained-capacity
+meter. A retry must match the exact retained route and payload digest. It
+returns the original effect and its Raft term/index with no second charge,
+even when the destination byte limit is full.
+
+New destination copies keep the original content and stored property overlays.
+They get a new local sequence and delivery state; source lock and dead-letter
+state remain source metadata.
+
+The worker trusts the result of the in-process destination apply receipt and
+checks it against the source's retained route before completing V18. V19 is
+confined to the ordinary in-process primary and its replication and replay
+paths. There is no broker, client, timer, or network worker ingress, automatic
+terminal disposition, or destination receipt reclamation. An obligation too
+large for the existing one-MiB proposal envelope remains pending with the
+source. The fixed-group owners reopen from their private stores and retained
+logs; portable snapshots fence both the source and destination forwarding rows.
 
 ## Private loopback forwarding
 

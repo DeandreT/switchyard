@@ -27,6 +27,7 @@
 //! durable outbox (#514) or delivery worker (#515) state or wire formats.
 
 mod accounting;
+pub(crate) mod delivery;
 pub(crate) mod outbox;
 
 pub use accounting::{

@@ -82,6 +82,7 @@ pub fn condition_for(error: &BrokerError) -> &'static str {
         | BrokerError::LockTokenExhausted
         | BrokerError::TransactionBudgetExceeded { .. }
         | BrokerError::ForwardingOutboxQuotaExceeded { .. }
+        | BrokerError::ForwardingDestinationQuotaExceeded { .. }
         | BrokerError::ForwardingHopLimitExceeded { .. } => RESOURCE_LIMIT_EXCEEDED,
 
         BrokerError::MessageTooLarge { .. } => MESSAGE_SIZE_EXCEEDED,
@@ -94,7 +95,11 @@ pub fn condition_for(error: &BrokerError) -> &'static str {
         | BrokerError::TransactionUnsupportedAmqp { .. } => INVALID_FIELD,
         BrokerError::TransactionUnsupportedProfile
         | BrokerError::ForwardingCompletionRejected { .. }
-        | BrokerError::ForwardingObligationNotPending { .. } => NOT_ALLOWED,
+        | BrokerError::ForwardingObligationNotPending { .. }
+        | BrokerError::ForwardingDestinationNotAuthorized => NOT_ALLOWED,
+        BrokerError::ForwardingDeliveryConflict | BrokerError::ForwardingDestinationTerm { .. } => {
+            PRECONDITION_FAILED
+        }
         BrokerError::QueueConfig(_)
         | BrokerError::TopicConfig(_)
         | BrokerError::SubscriptionConfig(_)
@@ -121,6 +126,7 @@ pub fn condition_for(error: &BrokerError) -> &'static str {
         | BrokerError::ScheduledEnqueueTimeMissing { .. }
         | BrokerError::Codec(_)
         | BrokerError::ForwardingOutboxCorrupt
+        | BrokerError::ForwardingDestinationCorrupt
         | BrokerError::Identifier(_)
         | BrokerError::Storage(_) => INTERNAL_ERROR,
     }

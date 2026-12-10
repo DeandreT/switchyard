@@ -6,8 +6,9 @@ use std::sync::{
 use auth::policy_admin::SealedActor;
 use domain::{
     BoundCommand, Command, CommandKind, DurableProposal, EntityBinding, EntityPath,
-    ForwardingOutboxOperation, ForwardingOutboxProposal, NamespaceName, PlacementGroupTransaction,
-    Timestamp, TransactionProposal,
+    ForwardingDeliveryProposal, ForwardingDestinationOperation, ForwardingOutboxOperation,
+    ForwardingOutboxProposal, NamespaceName, PlacementGroupTransaction, Timestamp,
+    TransactionProposal,
 };
 use tokio::{
     sync::oneshot,
@@ -25,13 +26,14 @@ pub(super) enum Intent {
     Bound(EntityBinding, CommandKind),
     Transaction(PlacementGroupTransaction),
     ForwardingOutbox(Box<ForwardingOutboxOperation>),
+    ForwardingDelivery(Box<ForwardingDestinationOperation>),
 }
 
 impl Intent {
     pub(super) fn kind(&self) -> Option<&CommandKind> {
         match self {
             Self::Named(_, kind) | Self::Bound(_, kind) => Some(kind),
-            Self::Transaction(_) | Self::ForwardingOutbox(_) => None,
+            Self::Transaction(_) | Self::ForwardingOutbox(_) | Self::ForwardingDelivery(_) => None,
         }
     }
 
@@ -68,6 +70,11 @@ impl Intent {
             )
             .encode()?
             .into()),
+            Self::ForwardingDelivery(operation) => {
+                Ok(ForwardingDeliveryProposal::unstamped(*operation)
+                    .encode()?
+                    .into())
+            }
         }
     }
 }

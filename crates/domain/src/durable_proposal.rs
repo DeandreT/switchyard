@@ -22,6 +22,7 @@ mod v15;
 mod v16;
 mod v17;
 mod v18;
+mod v19;
 mod v2;
 mod v3;
 mod v4;
@@ -42,20 +43,23 @@ pub use v16::{
 };
 pub use v17::{MAX_TRANSACTION_PROPOSAL_BYTES, TRANSACTION_PROPOSAL_VERSION, TransactionProposal};
 pub use v18::{FORWARDING_OUTBOX_PROPOSAL_VERSION, ForwardingOutboxProposal};
+pub use v19::{FORWARDING_DELIVERY_PROPOSAL_VERSION, ForwardingDeliveryProposal};
 
 /// Replicated consensus/journal original accepting either an ordinary
 /// single-command [`DurableProposal`] (V1..=10, V13..=15) or an immutable
-/// placement-group [`TransactionProposal`] (V17) or source [`ForwardingOutboxProposal`] (V18).
+/// placement-group [`TransactionProposal`] (V17), source [`ForwardingOutboxProposal`] (V18),
+/// or destination [`ForwardingDeliveryProposal`] (V19).
 ///
 /// Standalone V11/V12 and V16 (`ManagedProposal`) remain fenced here and use
 /// their dedicated codecs. Older readers and narrow owners that decode only
-/// [`DurableProposal`] continue to fence V17 and V18.
+/// [`DurableProposal`] continue to fence V17–V19.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[expect(clippy::large_enum_variant)]
 pub enum ReplicatedProposal {
     Command(DurableProposal),
     Transaction(TransactionProposal),
     ForwardingOutbox(ForwardingOutboxProposal),
+    ForwardingDelivery(ForwardingDeliveryProposal),
 }
 
 impl ReplicatedProposal {
@@ -68,6 +72,9 @@ impl ReplicatedProposal {
             if version == FORWARDING_OUTBOX_PROPOSAL_VERSION {
                 return ForwardingOutboxProposal::decode(bytes).map(Self::ForwardingOutbox);
             }
+            if version == FORWARDING_DELIVERY_PROPOSAL_VERSION {
+                return ForwardingDeliveryProposal::decode(bytes).map(Self::ForwardingDelivery);
+            }
         }
         DurableProposal::decode(bytes).map(Self::Command)
     }
@@ -77,6 +84,7 @@ impl ReplicatedProposal {
             Self::Command(proposal) => proposal.encode(),
             Self::Transaction(proposal) => proposal.encode(),
             Self::ForwardingOutbox(proposal) => proposal.encode(),
+            Self::ForwardingDelivery(proposal) => proposal.encode(),
         }
     }
 
@@ -85,6 +93,7 @@ impl ReplicatedProposal {
             Self::Command(proposal) => &proposal.command().namespace,
             Self::Transaction(proposal) => proposal.namespace(),
             Self::ForwardingOutbox(proposal) => proposal.namespace(),
+            Self::ForwardingDelivery(proposal) => proposal.namespace(),
         }
     }
 
@@ -93,11 +102,12 @@ impl ReplicatedProposal {
             Self::Command(proposal) => proposal.command().issued_at,
             Self::Transaction(proposal) => proposal.issued_at(),
             Self::ForwardingOutbox(proposal) => proposal.issued_at(),
+            Self::ForwardingDelivery(proposal) => proposal.issued_at(),
         }
     }
 
     /// Verifies namespace agreement for ordinary commands and exact namespace +
-    /// 32-byte placement fingerprint agreement for V17 and V18 originals.
+    /// 32-byte placement fingerprint agreement for V17–V19 originals.
     pub fn check_placement(
         &self,
         expected: &TransactionPlacement,
@@ -111,6 +121,7 @@ impl ReplicatedProposal {
             }
             Self::Transaction(proposal) if proposal.placement() == expected => Ok(()),
             Self::ForwardingOutbox(proposal) if proposal.placement() == expected => Ok(()),
+            Self::ForwardingDelivery(proposal) if proposal.placement() == expected => Ok(()),
             _ => Err(DurableProposalError::InvalidAuthority),
         }
     }

@@ -2,9 +2,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use storage::StateStore;
 
 use crate::{
-    BrokerError, ForwardingOperationId, ForwardingPlan, MessageRecord, MessageState, NamespaceName,
-    PlacementBoundAuthority, SequenceNumber, StateMachine, Timestamp, TransactionPlacement, codec,
-    keys, validate_transaction_amqp_bytes,
+    BrokerError, DurableProposalError, ForwardingOperationId, ForwardingPlan, MessageRecord,
+    MessageState, NamespaceName, PlacementBoundAuthority, SequenceNumber, StateMachine, Timestamp,
+    TransactionPlacement, codec, keys, validate_transaction_amqp_bytes,
 };
 
 use super::{MAX_FORWARDING_OUTBOX_PAYLOAD_BYTES, require_size, wire};
@@ -91,6 +91,23 @@ impl ForwardingOutboxEntry {
     pub fn payload(&self) -> &ForwardingOutboxPayload {
         &self.record.payload
     }
+
+    pub(in crate::machine::forwarding) fn delivery_bytes(
+        &self,
+    ) -> Result<Vec<u8>, DurableProposalError> {
+        codec::encode(&self.record).map_err(|_| DurableProposalError::Malformed)
+    }
+
+    pub(in crate::machine::forwarding) fn from_delivery_bytes(
+        namespace: &NamespaceName,
+        sequence: SequenceNumber,
+        raw: &[u8],
+    ) -> Result<Self, DurableProposalError> {
+        let record =
+            decode_canonical(raw, MAX_RECORD_BYTES).map_err(|_| DurableProposalError::Malformed)?;
+        validate_record(namespace, sequence, record)
+            .map_err(|_| DurableProposalError::InvalidAuthority)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -165,10 +182,22 @@ fn decode_entry(
 ) -> Result<ForwardingOutboxEntry, BrokerError> {
     let bad = || BrokerError::ForwardingOutboxCorrupt;
     let record: Record = decode_canonical(raw, MAX_RECORD_BYTES)?;
+    let entry = validate_record(namespace, sequence, record)?;
+    let source = entry.operation_id().source_authority();
+    if source.owner() != owner || source.generation() != generation {
+        return Err(bad());
+    }
+    Ok(entry)
+}
+
+fn validate_record(
+    namespace: &NamespaceName,
+    sequence: SequenceNumber,
+    record: Record,
+) -> Result<ForwardingOutboxEntry, BrokerError> {
+    let bad = || BrokerError::ForwardingOutboxCorrupt;
     let source = record.source.resolve(namespace).map_err(|_| bad())?;
-    if source.owner() != owner
-        || source.generation() != generation
-        || record.source_sequence.as_u64() == 0
+    if record.source_sequence.as_u64() == 0
         || !(1..=crate::MAX_FORWARDING_HOPS).contains(&record.hop_count)
     {
         return Err(bad());

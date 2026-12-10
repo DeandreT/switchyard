@@ -108,7 +108,8 @@ impl Request {
                     }
                     Ok((Work::Mutate(Arc::from(bytes)), ReceiptTrace::None))
                 }
-                ReplicatedProposal::ForwardingOutbox(_) => Err(PrimaryError::Unavailable),
+                ReplicatedProposal::ForwardingOutbox(_)
+                | ReplicatedProposal::ForwardingDelivery(_) => Err(PrimaryError::Unavailable),
             },
         }
     }
@@ -180,7 +181,12 @@ impl Response {
                     ReadValue::AdminPage(page) => Value::AdminPage(page),
                     ReadValue::TimerEntities(entities) => Value::TimerEntities(entities),
                     ReadValue::LastAppliedTime(time) => Value::LastAppliedTime(time),
-                    ReadValue::NamespacePolicy(_) => return Err(PrimaryError::InvalidRead),
+                    ReadValue::NamespacePolicy(_)
+                    | ReadValue::ForwardingPending(_)
+                    | ReadValue::ForwardingSourceLedger(_)
+                    | ReadValue::ForwardingDestinationQuota(_) => {
+                        return Err(PrimaryError::InvalidRead);
+                    }
                     ReadValue::TransactionTargetValid => Value::TransactionTargetValid,
                 };
                 Self::Read {

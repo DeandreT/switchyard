@@ -2,7 +2,7 @@
 //! route can release its pending row and source quota charge.
 
 mod rows;
-mod wire;
+pub(super) mod wire;
 
 use serde::{Deserialize, Serialize};
 use storage::{StateStore, WriteBatch};
@@ -22,7 +22,10 @@ use crate::{
 };
 
 pub(crate) use rows::validate_forwarding_outbox;
-pub use rows::{ForwardingOutboxEntry, ForwardingOutboxLedger, ForwardingOutboxPayload};
+pub use rows::{
+    ForwardingOutboxEntry, ForwardingOutboxLedger, ForwardingOutboxPayload,
+    MAX_FORWARDING_OUTBOX_PAGE,
+};
 use rows::{Ledger, Record};
 use wire::{Authority, Outcome, Route};
 
@@ -162,6 +165,7 @@ impl From<BrokerError> for ForwardingOutboxFailure {
             | BrokerError::Codec(_)
             | BrokerError::Identifier(_)
             | BrokerError::ForwardingOutboxCorrupt
+            | BrokerError::ForwardingDestinationCorrupt
             | BrokerError::EntityMetadataCorrupt
             | BrokerError::MalformedIndexKey
             | BrokerError::DanglingIndexEntry { .. } => Fault(error),

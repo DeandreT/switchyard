@@ -500,6 +500,13 @@ fn validate_entry(
                 proposal
                     .check_placement(&expected)
                     .map_err(|_| ConsensusError::ForeignIdentity)?;
+                if let domain::ReplicatedProposal::ForwardingDelivery(proposal) = proposal
+                    && proposal.position() != Some((entry.term, entry.index))
+                {
+                    return Err(ConsensusError::InvalidUpdate(
+                        "forwarding delivery position",
+                    ));
+                }
             }
         }
         EntryType::EntryNormal => {}
