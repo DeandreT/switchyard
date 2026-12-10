@@ -137,7 +137,11 @@ even when the destination byte limit is full.
 
 New destination copies keep the original content and stored property overlays.
 They get a new local sequence and delivery state; source lock and dead-letter
-state remain source metadata.
+state remain source metadata. The worker delivers one persisted hop. A
+destination copy does not carry a forwarding hop count. Callers that compose
+another V18 source operation must supply the previous hop count from their own
+retained context; the V18 limit applies to that supplied count. Without that
+context, the destination copy alone cannot support a bounded forwarding chain.
 
 The worker trusts the result of the in-process destination apply receipt and
 checks it against the source's retained route before completing V18. V19 is
