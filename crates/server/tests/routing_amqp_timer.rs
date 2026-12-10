@@ -1834,6 +1834,7 @@ async fn ingress_batch_filtered_fanout_refusals_and_staged_receive_delete() -> T
         ["b-3"],
         "direct unstaged refusal must leave b-3 untouched"
     );
+    drop(raw_direct);
 
     // Oversized staged pre-settled link refuses with MESSAGE_SIZE_EXCEEDED without deleting.
     assert!(matches!(
@@ -3609,7 +3610,7 @@ async fn scheduled_boundary_and_bounded_timer_sweeps_across_failover_and_reopen(
     );
 
     // 3. Saturated-page fairness across bounded queue pages AND cold store reopen!
-    let saturated_total = TIMER_SCAN_LIMIT * 2 + 5; // 133 due messages on page-q-a
+    let saturated_total = TIMER_SCAN_LIMIT * 2 + 5; // 517 due messages on page-q-a
     let page_a = EntityPath::new("page-q-a")?;
     let page_b = EntityPath::new("page-q-b")?;
     let mut remaining = saturated_total;
@@ -3655,7 +3656,7 @@ async fn scheduled_boundary_and_bounded_timer_sweeps_across_failover_and_reopen(
         .await?;
 
     // Bounded worker: 2 queues per page, 2 rounds per index -> page 1 (`page-q-a` + DLQ) saturates
-    // at 2 * 64 = 128 activations; page 2 (`page-q-b` + DLQ) activates `page-b-due` without starvation!
+    // at 2 * TIMER_SCAN_LIMIT activations; page 2 (`page-q-b` + DLQ) activates `page-b-due` without starvation!
     let bounded_handle = handle.clone();
     let (first_page, second_page) = tokio::task::spawn_blocking(move || {
         let worker = TimerWorker::with_bounds(&bounded_handle, 2, 2, 2);

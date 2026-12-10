@@ -680,6 +680,10 @@ async fn entity_attachment_pump<'a, B: Broker>(
             tokio::select! {
                 biased;
                 () = pump_fault(PumpPoint::Grant) => unreachable!("attachment fault checkpoint panics"),
+                () = &mut ended => {
+                    custody.handoff.retire();
+                    return Ok(false);
+                }
                 _ = custody.handoff.observe() => {},
             }
             custody.capture_grant();
