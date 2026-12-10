@@ -9,6 +9,10 @@ use domain::{
 
 use super::*;
 
+#[cfg(unix)]
+#[path = "process_crash.rs"]
+mod process_crash;
+
 async fn create_queue(router: &PrimaryRouter, entity: &EntityPath, duplicate_detection: bool) {
     let result = router
         .propose(
