@@ -8,14 +8,17 @@ use amqp::{
     transaction::{Control, Declared, TransactionalState},
 };
 use auth::Permission;
-use domain::{EntityBinding, MAX_TRANSACTION_SEND_BYTES, TransactionOperation};
+use domain::{
+    EntityBinding, EntityBindingKind, MAX_TRANSACTION_SEND_BYTES, TransactionOperation,
+    TransactionTargetRole, validate_transaction_amqp_bytes,
+};
 use futures_util::FutureExt;
 use tokio::time::Instant;
 
 use crate::{
     Broker, BrokerRejection,
     authorization::ConnectionAuthorization,
-    transaction::{Discharge, Refusal, Registry},
+    transaction::{Discharge, DischargePlan, Refusal, Registry},
 };
 
 use super::{
@@ -25,7 +28,7 @@ use super::{
 
 pub(super) const CONTROL_MESSAGE_BYTES: u64 = 4096;
 
-pub(super) fn refusal_error(refusal: &Refusal) -> Error {
+pub(crate) fn refusal_error(refusal: &Refusal) -> Error {
     let condition = match refusal {
         Refusal::Unknown | Refusal::Reused => "amqp:transaction:unknown-id",
         Refusal::Expired => "amqp:transaction:timeout",
@@ -35,6 +38,30 @@ pub(super) fn refusal_error(refusal: &Refusal) -> Error {
         Refusal::InvalidOperation => "amqp:invalid-field",
         Refusal::Unauthorized => return unauthorized_error(refusal.to_string()),
         Refusal::Broker(error) => return rejection_error(error),
+    };
+    Error::new(
+        ErrorCondition::Custom(Symbol::from(condition)),
+        refusal.to_string(),
+        None,
+    )
+}
+
+/// Non-fallback rejection mapping for transactional on-link `Complete`.
+///
+/// Known active-transaction operation failures (including stale bindings and
+/// missing/ineligible targets) report `amqp:transaction:rollback` rather than
+/// `amqp:not-found`, preventing SDK fallback to management `update-disposition`.
+pub(super) fn complete_refusal_error(refusal: &Refusal) -> Error {
+    let condition = match refusal {
+        Refusal::Unknown | Refusal::Reused => "amqp:transaction:unknown-id",
+        Refusal::Expired => "amqp:transaction:timeout",
+        Refusal::Unauthorized => return unauthorized_error(refusal.to_string()),
+        Refusal::Busy => "amqp:illegal-state",
+        Refusal::Capacity => "amqp:resource-limit-exceeded",
+        Refusal::Rollback
+        | Refusal::Scope
+        | Refusal::InvalidOperation
+        | Refusal::Broker(_) => "amqp:transaction:rollback",
     };
     Error::new(
         ErrorCondition::Custom(Symbol::from(condition)),
@@ -185,27 +212,55 @@ async fn discharge<B: Broker>(
     retirement: Option<&ConnectionRetirementRequest>,
 ) -> Result<(), Refusal> {
     let Discharge::Apply {
-        transaction,
+        plan,
         original,
         deadline,
-        needs_send,
-        needs_listen,
     } = plan?
     else {
         return Ok(());
     };
-    let path = transaction.binding().target().as_str();
-    for (required, permission) in [
-        (needs_send, Permission::Send),
-        (needs_listen, Permission::Listen),
-    ] {
-        if required
-            && authorization
-                .authorize_entity(path, permission)
-                .await
-                .is_err()
-        {
-            return original.finish(Err(Refusal::Unauthorized));
+    match &plan {
+        DischargePlan::LocalQueue {
+            transaction,
+            needs_send,
+            needs_listen,
+        } => {
+            let path = transaction.binding().target().as_str();
+            for (required, permission) in [
+                (*needs_send, Permission::Send),
+                (*needs_listen, Permission::Listen),
+            ] {
+                if required
+                    && authorization
+                        .authorize_entity(path, permission)
+                        .await
+                        .is_err()
+                {
+                    return original.finish(Err(Refusal::Unauthorized));
+                }
+            }
+        }
+        DischargePlan::PlacementGroup { permissions, .. } => {
+            // One bounded authorization check of every explicit send target
+            // (Send) and every explicit completion target (Listen) against the
+            // currently valid grant/identity before submission. Topic fanout
+            // inherits topic Send and never requires direct child grants.
+            for (entity, needs_send, needs_listen) in permissions {
+                let path = entity.as_str();
+                for (required, permission) in [
+                    (*needs_send, Permission::Send),
+                    (*needs_listen, Permission::Listen),
+                ] {
+                    if required
+                        && authorization
+                            .authorize_entity(path, permission)
+                            .await
+                            .is_err()
+                    {
+                        return original.finish(Err(Refusal::Unauthorized));
+                    }
+                }
+            }
         }
     }
     if Instant::now() >= deadline {
@@ -220,28 +275,70 @@ async fn discharge<B: Broker>(
     // Once begun, this is the one original submission. The session family
     // joins this coordinator leaf after native retirement, even if the reply
     // can no longer be sent. No transport wait races the owner's result.
-    original.finish(
-        broker
-            .submit_queue_transaction(transaction)
-            .await
-            .map_err(Refusal::from),
-    )
+    let submitted = match plan {
+        DischargePlan::LocalQueue { transaction, .. } => {
+            broker.submit_queue_transaction(transaction).await
+        }
+        DischargePlan::PlacementGroup { transaction, .. } => {
+            broker
+                .submit_placement_group_transaction(transaction, deadline)
+                .await
+        }
+    };
+    original.finish(submitted.map_err(Refusal::from))
 }
 
 pub(super) async fn stage_send<B: Broker>(
     receiver: &Receiver,
     delivery: &Delivery,
     binding: &EntityBinding,
+    has_transfer_destination: bool,
     registry: Option<&Registry>,
     state: &TransactionalState,
     broker: &B,
 ) -> Result<(), EngineError> {
-    let operation =
-        if delivery.is_settled() || delivery.message_format() != 0 || state.outcome.is_some() {
-            Err(Refusal::InvalidOperation)
-        } else if delivery.encoded_message().len() > MAX_TRANSACTION_SEND_BYTES {
-            Err(Refusal::Capacity)
-        } else if let Err(error) = broker
+    let operation = if has_transfer_destination
+        || delivery.is_settled()
+        || delivery.message_format() != 0
+        || state.outcome.is_some()
+    {
+        Err(Refusal::InvalidOperation)
+    } else if delivery.encoded_message().len() > MAX_TRANSACTION_SEND_BYTES {
+        Err(Refusal::Capacity)
+    } else if let Err(error) = validate_transaction_amqp_bytes(delivery.encoded_message()) {
+        match error {
+            domain::TransactionError::UnsupportedAmqp { .. } => Err(Refusal::InvalidOperation),
+            domain::TransactionError::Operation { source, .. } => {
+                Err(BrokerRejection::Refused(source).into())
+            }
+            _ => Err(Refusal::InvalidOperation),
+        }
+    } else if let Some(placement) = registry.and_then(Registry::placement) {
+        let role = match binding.kind() {
+            EntityBindingKind::Queue => Ok(TransactionTargetRole::QueueSend),
+            EntityBindingKind::Topic => Ok(TransactionTargetRole::TopicPublish),
+            EntityBindingKind::Subscription => Err(Refusal::Scope),
+        };
+        match role.and_then(|role| {
+            if binding.target() != binding.owner() || binding.target().is_dead_letter_queue() {
+                return Err(Refusal::Scope);
+            }
+            let authority = placement
+                .bind_authority(binding.clone())
+                .map_err(|_| Refusal::Scope)?;
+            Ok((authority, role))
+        }) {
+            Ok((authority, role)) => match broker.validate_transaction_target(authority, role).await
+            {
+                Ok(()) => Ok(TransactionOperation::SendAmqp {
+                    bytes: delivery.encoded_message().to_vec(),
+                }),
+                Err(error) => Err(error.into()),
+            },
+            Err(refusal) => Err(refusal),
+        }
+    } else if registry.is_some() {
+        if let Err(error) = broker
             .validate_queue_transaction_binding(binding.clone())
             .await
         {
@@ -250,7 +347,10 @@ pub(super) async fn stage_send<B: Broker>(
             Ok(TransactionOperation::SendAmqp {
                 bytes: delivery.encoded_message().to_vec(),
             })
-        };
+        }
+    } else {
+        Err(Refusal::Unknown)
+    };
     if receiver.on_detach_owned().now_or_never().is_some() {
         return Err(EngineError::RemoteDetached);
     }
@@ -279,5 +379,59 @@ pub(super) fn staged_outcome(result: Result<(), Refusal>) -> Outcome {
         Err(refusal) => Outcome::Rejected(Rejected {
             error: Some(refusal_error(&refusal)),
         }),
+    }
+}
+
+pub(super) fn staged_complete_outcome(result: Result<(), Refusal>) -> Outcome {
+    match result {
+        Ok(()) => Outcome::Accepted(Accepted),
+        Err(refusal) => Outcome::Rejected(Rejected {
+            error: Some(complete_refusal_error(&refusal)),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use domain::BrokerError;
+
+    use super::*;
+
+    #[test]
+    fn transactional_complete_refusals_never_emit_amqp_not_found() {
+        let cases = [
+            (
+                Refusal::Broker(BrokerRejection::Refused(BrokerError::StaleEntityBinding)),
+                "amqp:transaction:rollback",
+            ),
+            (
+                Refusal::Broker(BrokerRejection::Refused(BrokerError::QueueNotFound)),
+                "amqp:transaction:rollback",
+            ),
+            (
+                Refusal::Broker(BrokerRejection::Refused(BrokerError::SubscriptionNotFound)),
+                "amqp:transaction:rollback",
+            ),
+            (
+                Refusal::Broker(BrokerRejection::Refused(
+                    BrokerError::TransactionUnsupportedProfile,
+                )),
+                "amqp:transaction:rollback",
+            ),
+            (Refusal::Scope, "amqp:transaction:rollback"),
+            (Refusal::InvalidOperation, "amqp:transaction:rollback"),
+            (Refusal::Rollback, "amqp:transaction:rollback"),
+            (Refusal::Unknown, "amqp:transaction:unknown-id"),
+            (Refusal::Expired, "amqp:transaction:timeout"),
+            (Refusal::Busy, "amqp:illegal-state"),
+            (Refusal::Capacity, "amqp:resource-limit-exceeded"),
+            (Refusal::Unauthorized, "amqp:unauthorized-access"),
+        ];
+        for (refusal, expected) in cases {
+            let error = complete_refusal_error(&refusal);
+            let condition = error.condition.as_symbol().as_str();
+            assert_ne!(condition, crate::NOT_FOUND, "must never trigger SDK fallback");
+            assert_eq!(condition, expected);
+        }
     }
 }

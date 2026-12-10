@@ -273,6 +273,7 @@ impl<B: Broker> AmqpListenerService<B> {
                             .clone(),
                         max_connections: self.config.max_connections,
                         local_queue_transactions: self.config.local_queue_transactions,
+                        placement_group_transactions: self.config.placement_group_transactions,
                         admission_timeout: self.config.admission_timeout,
                     };
                     self.prepared = Some(PreparedConnection {
@@ -472,14 +473,17 @@ async fn serve_binding_task<B: Broker>(
     binding: Binding,
     deadline: Instant,
 ) -> ConnectionTaskExit {
-    config.local_queue_transactions &= matches!(binding, Binding::Tcp)
+    let loopback_tcp = matches!(binding, Binding::Tcp)
         && stream
             .local_addr()
             .is_ok_and(|addr| addr.ip().is_loopback())
         && stream.peer_addr().is_ok_and(|addr| addr.ip().is_loopback());
+    config.local_queue_transactions &= loopback_tcp;
+    config.placement_group_transactions &= loopback_tcp;
     #[cfg(feature = "workload-tls")]
     if let Some(endpoint) = config.workload_endpoint.clone() {
         config.local_queue_transactions = false;
+        config.placement_group_transactions = false;
         return serve_workload_task(stream, config, retirement, binding, deadline, endpoint).await;
     }
     match binding {
@@ -680,10 +684,24 @@ where
     let authenticator = sasl
         .as_ref()
         .map(|sasl| Arc::new(sasl.clone()) as Arc<dyn amqp::SaslAuthenticator>);
-    let transactions = (config.local_queue_transactions
-        && authenticator.is_some()
-        && config.broker.supports_queue_transactions())
-    .then(|| Arc::new(crate::transaction::Registry::new(config.namespace.clone())));
+    let reject_management_dispositions = config.placement_group_transactions;
+    let transactions = if config.placement_group_transactions {
+        if authenticator.is_some()
+            && let Some(placement) = config.broker.transaction_placement()
+            && placement.namespace() == &config.namespace
+        {
+            Some(Arc::new(crate::transaction::Registry::new_placement_group(
+                placement,
+            )))
+        } else {
+            None
+        }
+    } else {
+        (config.local_queue_transactions
+            && authenticator.is_some()
+            && config.broker.supports_queue_transactions())
+        .then(|| Arc::new(crate::transaction::Registry::new(config.namespace.clone())))
+    };
     let deadline = admission.deadline(deadline);
     let accepted = until_admitted(
         &retirement,
@@ -705,8 +723,10 @@ where
         None => return ConnectionTaskExit::Complete(Ok(())),
     };
     let mut custody = ConnectionCustody::new(connection);
-    let management =
-        crate::management::ConnectionManagement::with_transactions(transactions.clone());
+    let management = crate::management::ConnectionManagement::with_transaction_policy(
+        transactions.clone(),
+        reject_management_dispositions,
+    );
     let primary = AssertUnwindSafe(async {
         #[cfg(test)]
         test_support::native_accepted();

@@ -152,6 +152,41 @@ impl<B: Broker> Broker for LeaseBroker<B> {
         self.inner.submit_queue_transaction(transaction).await
     }
 
+    fn transaction_placement(&self) -> Option<domain::TransactionPlacement> {
+        self.peer
+            .is_none()
+            .then(|| self.inner.transaction_placement())
+            .flatten()
+    }
+
+    async fn validate_transaction_target(
+        &self,
+        authority: domain::PlacementBoundAuthority,
+        role: domain::TransactionTargetRole,
+    ) -> Result<(), BrokerRejection> {
+        if self.peer.is_some() {
+            return Err(BrokerRejection::InvalidRequest(
+                "placement-group transactions are unsupported".into(),
+            ));
+        }
+        self.inner.validate_transaction_target(authority, role).await
+    }
+
+    async fn submit_placement_group_transaction(
+        &self,
+        transaction: domain::PlacementGroupTransaction,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), BrokerRejection> {
+        if self.peer.is_some() {
+            return Err(BrokerRejection::InvalidRequest(
+                "placement-group transactions are unsupported".into(),
+            ));
+        }
+        self.inner
+            .submit_placement_group_transaction(transaction, deadline)
+            .await
+    }
+
     async fn bind_entity(
         &self,
         namespace: NamespaceName,

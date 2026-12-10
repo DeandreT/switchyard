@@ -98,6 +98,22 @@ impl ManagementResponse {
         }
     }
 
+    pub(super) fn not_allowed(
+        correlation_id: MessageId,
+        tracking_id: Option<String>,
+        description: impl Into<String>,
+    ) -> Self {
+        Self {
+            correlation_id,
+            status_code: 400,
+            status_description: description.into(),
+            error_condition: Some(crate::NOT_ALLOWED),
+            tracking_id,
+            body: Value::Null,
+            unpublished_deferred: None,
+        }
+    }
+
     pub(super) fn unauthorized(
         correlation_id: MessageId,
         tracking_id: Option<String>,

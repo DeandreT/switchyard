@@ -51,6 +51,8 @@ pub(crate) mod session_custody;
 mod settlement;
 mod transaction_link;
 
+pub(crate) use transaction_link::refusal_error;
+
 use attachments::{EntityAdmissionExit, serve_entity_attachment_into_family};
 #[cfg(test)]
 use connection_custody::ConnectionTaskExit;
@@ -75,6 +77,7 @@ pub struct AmqpListener<B> {
     workload_endpoint: Option<auth::workload::PreparedWorkloadTls>,
     shared_access_authentication: Option<SharedAccessAuthentication>,
     local_queue_transactions: bool,
+    placement_group_transactions: bool,
     max_connections: Option<NonZeroUsize>,
     admission_timeout: Duration,
 }
@@ -93,6 +96,7 @@ impl<B: Broker> AmqpListener<B> {
             workload_endpoint: None,
             shared_access_authentication: None,
             local_queue_transactions: false,
+            placement_group_transactions: false,
             max_connections: None,
             admission_timeout: DEFAULT_ADMISSION_TIMEOUT,
         }
@@ -193,6 +197,18 @@ impl<B: Broker> AmqpListener<B> {
     /// loopback TCP connections to a supporting local broker. Off by default.
     pub fn with_local_queue_transactions(mut self) -> Self {
         self.local_queue_transactions = true;
+        self.placement_group_transactions = false;
+        self
+    }
+
+    /// Installs the immutable placement-group transaction coordinator (#537 / V17)
+    /// on authenticated loopback TCP connections to a fixed-group replicated
+    /// broker without falling back to standalone local queue transactions.
+    /// Also refuses management `com.microsoft:update-disposition` requests
+    /// before broker dispatch on this isolated listener. Off by default.
+    pub fn with_placement_group_transactions(mut self) -> Self {
+        self.placement_group_transactions = true;
+        self.local_queue_transactions = false;
         self
     }
 
@@ -741,6 +757,7 @@ async fn serve_sending_client_with_retirement<B: Broker>(
     serve_bound_sending_client_with_retirement(
         receiver,
         binding,
+        false,
         broker,
         authorization,
         notice,
@@ -752,6 +769,7 @@ async fn serve_sending_client_with_retirement<B: Broker>(
 async fn serve_bound_sending_client_with_retirement<B: Broker>(
     mut receiver: Receiver,
     binding: EntityBinding,
+    has_transfer_destination: bool,
     broker: B,
     authorization: Option<LinkAuthorization>,
     notice: Option<ConnectionRetirementRequest>,
@@ -807,6 +825,7 @@ async fn serve_bound_sending_client_with_retirement<B: Broker>(
                 &receiver,
                 &delivery,
                 &binding,
+                has_transfer_destination,
                 transactions.as_deref(),
                 transaction,
                 &broker,

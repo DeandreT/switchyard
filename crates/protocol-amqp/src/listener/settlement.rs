@@ -10,8 +10,8 @@ use amqp::{
     PendingDelivery, Sender,
 };
 use domain::{
-    CommandKind, CommandOutcome, Delivery, EntityPath, LockToken, NamespaceName, ReceiveMode,
-    SessionHold, TransactionOperation,
+    CommandKind, CommandOutcome, Delivery, EntityBindingKind, EntityPath, LockToken, NamespaceName,
+    ReceiveMode, SessionHold, TransactionOperation, TransactionTargetRole,
 };
 use futures_util::FutureExt;
 use serde_amqp::{Value, primitives::Symbol};
@@ -26,7 +26,9 @@ use crate::{
 use super::{
     ConnectionRetirementRequest, LinkAuthorization, ReceivingLinkProtocol, error_for,
     rejection_error,
-    transaction_link::{refusal_error, staged_outcome},
+    transaction_link::{
+        complete_refusal_error, refusal_error, staged_complete_outcome, staged_outcome,
+    },
     unauthorized_error,
 };
 use crate::transaction::{Refusal, Registry};
@@ -739,6 +741,7 @@ async fn settle_started_delivery<B: Broker>(
 ) -> Result<(), SettlementFailure> {
     let SettlementContext {
         authority,
+        entity,
         broker,
         authorization,
         management,
@@ -766,6 +769,10 @@ async fn settle_started_delivery<B: Broker>(
     };
     if let DeliveryState::Transactional(mut state) = state {
         let binding = authority.binding();
+        let placement = management
+            .transactions
+            .as_deref()
+            .and_then(Registry::placement);
         let operation = match (delivery.lock, registration.as_ref(), &state.outcome) {
             _ if !authorized => Err(Refusal::Unauthorized),
             // In first mode or after a settled disposition the peer cannot
@@ -773,17 +780,55 @@ async fn settle_started_delivery<B: Broker>(
             // of racing an immediately following discharge.
             _ if confirmation.is_none() => Err(Refusal::InvalidOperation),
             (Some(lock), Some(registration), Some(Outcome::Accepted(_)))
-                if registration.session().is_none() && registration.lock_token() == lock.token =>
+                if registration.session().is_none()
+                    && registration.lock_token() == lock.token
+                    && registration.sequence() == delivery.sequence
+                    && registration.binding() == binding
+                    && registration.entity() == &entity =>
             {
-                broker
-                    .validate_queue_transaction_binding(binding.clone())
-                    .await
-                    .map_err(Refusal::from)
-                    .map(|()| TransactionOperation::Complete {
-                        binding: registration.binding().clone(),
-                        sequence: delivery.sequence,
-                        lock_token: lock.token,
-                    })
+                if let Some(placement) = placement {
+                    let role = match binding.kind() {
+                        EntityBindingKind::Queue => Ok(TransactionTargetRole::QueueSettle),
+                        EntityBindingKind::Subscription => {
+                            Ok(TransactionTargetRole::SubscriptionSettle)
+                        }
+                        EntityBindingKind::Topic => Err(Refusal::Scope),
+                    };
+                    match role.and_then(|role| {
+                        if binding.target() != binding.owner()
+                            || binding.target().is_dead_letter_queue()
+                        {
+                            return Err(Refusal::Scope);
+                        }
+                        let authority = placement
+                            .bind_authority(binding.clone())
+                            .map_err(|_| Refusal::Scope)?;
+                        Ok((authority, role))
+                    }) {
+                        Ok((authority, role)) => broker
+                            .validate_transaction_target(authority, role)
+                            .await
+                            .map_err(Refusal::from)
+                            .map(|()| TransactionOperation::Complete {
+                                binding: registration.binding().clone(),
+                                sequence: delivery.sequence,
+                                lock_token: lock.token,
+                            }),
+                        Err(refusal) => Err(refusal),
+                    }
+                } else if management.transactions.is_some() {
+                    broker
+                        .validate_queue_transaction_binding(binding.clone())
+                        .await
+                        .map_err(Refusal::from)
+                        .map(|()| TransactionOperation::Complete {
+                            binding: registration.binding().clone(),
+                            sequence: delivery.sequence,
+                            lock_token: lock.token,
+                        })
+                } else {
+                    Err(Refusal::Unknown)
+                }
             }
             _ => Err(Refusal::InvalidOperation),
         };
@@ -806,9 +851,18 @@ async fn settle_started_delivery<B: Broker>(
         if confirmation.is_none()
             && let Err(refusal) = &result
         {
-            return Err(SettlementFailure::Transaction(refusal_error(refusal)));
+            let error = if placement.is_some() {
+                complete_refusal_error(refusal)
+            } else {
+                refusal_error(refusal)
+            };
+            return Err(SettlementFailure::Transaction(error));
         }
-        state.outcome = Some(staged_outcome(result));
+        state.outcome = Some(if placement.is_some() {
+            staged_complete_outcome(result)
+        } else {
+            staged_outcome(result)
+        });
         return confirm_if_needed(
             confirmation,
             DeliveryState::Transactional(state),
