@@ -79,7 +79,8 @@ pub fn condition_for(error: &BrokerError) -> &'static str {
         | BrokerError::SqlRuleLimitExceeded { .. }
         | BrokerError::RetainedCapacityExceeded { .. }
         | BrokerError::SequenceNumberExhausted
-        | BrokerError::LockTokenExhausted => RESOURCE_LIMIT_EXCEEDED,
+        | BrokerError::LockTokenExhausted
+        | BrokerError::TransactionBudgetExceeded { .. } => RESOURCE_LIMIT_EXCEEDED,
 
         BrokerError::MessageTooLarge { .. } => MESSAGE_SIZE_EXCEEDED,
         BrokerError::MessageIdTooLong { .. }
@@ -87,7 +88,9 @@ pub fn condition_for(error: &BrokerError) -> &'static str {
         | BrokerError::EmptyRulePage
         | BrokerError::RulePageTooLarge { .. }
         | BrokerError::RuleConfig(_)
-        | BrokerError::MessageContent(_) => INVALID_FIELD,
+        | BrokerError::MessageContent(_)
+        | BrokerError::TransactionUnsupportedAmqp { .. } => INVALID_FIELD,
+        BrokerError::TransactionUnsupportedProfile => NOT_ALLOWED,
         BrokerError::QueueConfig(_)
         | BrokerError::TopicConfig(_)
         | BrokerError::SubscriptionConfig(_) => PRECONDITION_FAILED,

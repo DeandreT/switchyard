@@ -492,10 +492,14 @@ fn validate_entry(
                     return Err(ConsensusError::ForeignIdentity);
                 }
             } else {
-                let proposal = domain::DurableProposal::decode(&entry.data)?;
-                if &proposal.command().namespace != identity.namespace() {
-                    return Err(ConsensusError::ForeignIdentity);
-                }
+                let proposal = domain::ReplicatedProposal::decode(&entry.data)?;
+                let expected = domain::TransactionPlacement::new(
+                    identity.namespace().clone(),
+                    identity.fingerprint(),
+                );
+                proposal
+                    .check_placement(&expected)
+                    .map_err(|_| ConsensusError::ForeignIdentity)?;
             }
         }
         EntryType::EntryNormal => {}

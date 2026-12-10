@@ -1,7 +1,8 @@
 use auth::policy_admin::PolicyAdminError;
 use domain::{
     BoundCommand, DurableProposal, DurableProposalAuthority, ManagedCommandGate,
-    ManagedPolicyWrite, ManagedProposal, ManagedProposalKind, Timestamp,
+    ManagedPolicyWrite, ManagedProposal, ManagedProposalKind, ReplicatedProposal, Timestamp,
+    TransactionPlacement,
 };
 use raft::{ReadState, StateRole};
 use storage::ConsensusBackend;
@@ -289,23 +290,41 @@ impl<B: ConsensusBackend> Engine<B> {
         {
             floor = floor.max(stamp);
         }
+        let expected_placement = TransactionPlacement::new(
+            self.core.store().identity().namespace().clone(),
+            self.core.store().identity().fingerprint(),
+        );
         let clock = self
             .primary
             .clock
             .as_ref()
             .ok_or(DriverError::Bound("missing primary clock"))?;
-        let encoded = clock.stamp(floor).and_then(|issued_at| {
-            let intent = DurableProposal::decode(bytes)?;
-            let mut command = intent.command().clone();
-            command.issued_at = issued_at;
-            let proposal = match intent.authority() {
-                DurableProposalAuthority::Unbound => DurableProposal::unbound(command),
-                DurableProposalAuthority::Bound(binding) => {
-                    DurableProposal::bound(BoundCommand::new(binding.clone(), command))?
-                }
-            };
-            Ok((issued_at, proposal.encode()?))
-        });
+        let encoded =
+            clock
+                .stamp(floor)
+                .and_then(|issued_at| match ReplicatedProposal::decode(bytes)? {
+                    ReplicatedProposal::Command(intent) => {
+                        let mut command = intent.command().clone();
+                        command.issued_at = issued_at;
+                        let proposal = match intent.authority() {
+                            DurableProposalAuthority::Unbound => DurableProposal::unbound(command),
+                            DurableProposalAuthority::Bound(binding) => {
+                                DurableProposal::bound(BoundCommand::new(binding.clone(), command))?
+                            }
+                        };
+                        Ok((issued_at, proposal.encode()?))
+                    }
+                    ReplicatedProposal::Transaction(intent) => {
+                        if intent.placement().namespace() != expected_placement.namespace() {
+                            return Err(PrimaryError::WrongNamespace);
+                        }
+                        if intent.placement() != &expected_placement {
+                            return Err(PrimaryError::PlacementMismatch);
+                        }
+                        let stamped = intent.stamp_once(issued_at)?;
+                        Ok((issued_at, stamped.encode()?))
+                    }
+                });
         let (issued_at, encoded) = match encoded {
             Ok(pair) => pair,
             Err(error) => {

@@ -56,6 +56,8 @@ use owner_adapter::{LocalAdapter, OwnerAdapter};
 #[cfg(feature = "capacity-conservation-test-support")]
 pub(crate) mod capacity_test_adapter;
 mod finite_topic;
+mod placement_transaction;
+pub use placement_transaction::PlacementGroupTransactionBroker;
 mod replicated_adapter;
 mod subscription_rules;
 pub use replicated_adapter::DEFAULT_REPLICATED_REQUEST_TIMEOUT;
@@ -278,6 +280,10 @@ impl Watchers {
                 }
             }
             CommandOutcome::ScheduledActivated {
+                deliverable_entities,
+                ..
+            }
+            | CommandOutcome::TransactionCommitted {
                 deliverable_entities,
                 ..
             } => {
@@ -970,6 +976,10 @@ impl BrokerHandle {
     ) -> impl std::future::Future<Output = ()> + Send {
         let notify = self.watchers.watch(namespace, entity);
         async move { notify.notified().await }
+    }
+
+    pub(crate) fn notify_deliverable(&self, namespace: &NamespaceName, entity: &EntityPath) {
+        self.watchers.notify(namespace, entity);
     }
 
     /// Every queue in the store, up to `limit`, in key order.

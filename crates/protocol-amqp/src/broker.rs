@@ -16,7 +16,8 @@ use std::{
 
 use domain::{
     BrokerError, CommandKind, CommandOutcome, EntityBinding, EntityPath, NamespaceName,
-    QueueTransaction, SessionDelivery, SessionHold,
+    PlacementBoundAuthority, PlacementGroupTransaction, QueueTransaction, SessionDelivery,
+    SessionHold, TransactionPlacement, TransactionTargetRole,
 };
 use tokio::{sync::Notify, time::Instant};
 
@@ -293,6 +294,37 @@ pub trait Broker: Clone + Send + Sync + 'static {
         async {
             Err(BrokerRejection::InvalidRequest(
                 "queue transactions are unsupported".into(),
+            ))
+        }
+    }
+
+    /// Immutable placement-group identity when this broker serves the #537
+    /// placement-group transaction profile. Returns `None` for local or
+    /// unsupported owners so there is never an implicit local fallback.
+    fn transaction_placement(&self) -> Option<TransactionPlacement> {
+        None
+    }
+
+    fn validate_transaction_target(
+        &self,
+        _authority: PlacementBoundAuthority,
+        _role: TransactionTargetRole,
+    ) -> impl Future<Output = Result<(), BrokerRejection>> + Send {
+        async {
+            Err(BrokerRejection::InvalidRequest(
+                "placement-group transactions are unsupported".into(),
+            ))
+        }
+    }
+
+    fn submit_placement_group_transaction(
+        &self,
+        _transaction: PlacementGroupTransaction,
+        _deadline: tokio::time::Instant,
+    ) -> impl Future<Output = Result<(), BrokerRejection>> + Send {
+        async {
+            Err(BrokerRejection::InvalidRequest(
+                "placement-group transactions are unsupported".into(),
             ))
         }
     }

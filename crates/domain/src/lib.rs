@@ -41,13 +41,15 @@ pub mod topic_accounting;
 
 pub use codec::CodecError;
 pub use command::{
-    Command, CommandKind, CommandOutcome, MessageContent, MessageInput, RawMessage, SessionDelivery,
+    Command, CommandKind, CommandOutcome, MessageContent, MessageInput, RawMessage,
+    SessionDelivery, TransactionOperationOutcome,
 };
 pub use content::{CONTENT_LIMITS, MessageContentError, PROPERTY_PATCH_HEADROOM_BYTES};
 pub use durable_proposal::{
     DurableProposal, DurableProposalAuthority, DurableProposalError, IndexedRetirementProposal,
     MAX_ACTOR_EVIDENCE_BYTES, MAX_DURABLE_PROPOSAL_BYTES, MAX_NAMESPACE_POLICY_PAYLOAD_BYTES,
-    ManagedProposal, ManagedProposalKind, is_maintenance_command,
+    MAX_TRANSACTION_PROPOSAL_BYTES, ManagedProposal, ManagedProposalKind, ReplicatedProposal,
+    TRANSACTION_PROPOSAL_VERSION, TransactionProposal, is_maintenance_command,
 };
 pub use entity_binding::{BoundCommand, EntityBinding, EntityBindingKind};
 pub use error::BrokerError;
@@ -63,14 +65,23 @@ pub use indexed::{
 };
 pub use machine::{
     AdminCatalogCursor, AdminCatalogEntry, AdminCatalogError, AdminCatalogKind, AdminCatalogPage,
-    AdminQueue, AdminSubscription, AdminTopic, InheritedShadowPlacement,
-    InheritedSubscriptionTarget, MAX_ADMIN_CATALOG_PAGE, MAX_ADMIN_CATALOG_SCAN,
-    MAX_DEFERRED_RECEIVE_BATCH, MAX_PEEK_BATCH, MAX_PEEK_SCAN, MAX_RETIREMENT_KEYS,
-    MAX_TRANSACTION_OPERATIONS, MAX_TRANSACTION_SEND_BYTES, PlacementBoundAuthority,
+    AdminQueue, AdminSubscription, AdminTopic, GroupTransactionBuildError, GroupTransactionError,
+    GroupTransactionLimits, GroupTransactionUsage, IndexedTransactionOperation,
+    InheritedShadowPlacement, InheritedSubscriptionTarget, MAX_ADMIN_CATALOG_PAGE,
+    MAX_ADMIN_CATALOG_SCAN, MAX_DEFERRED_RECEIVE_BATCH, MAX_GROUP_TRANSACTION_AMQP_BYTES,
+    MAX_GROUP_TRANSACTION_FANOUT_COPIES, MAX_GROUP_TRANSACTION_FILTER_WORK,
+    MAX_GROUP_TRANSACTION_KEY_VISITS, MAX_GROUP_TRANSACTION_MUTATION_BYTES,
+    MAX_GROUP_TRANSACTION_MUTATIONS, MAX_GROUP_TRANSACTION_OPERATIONS,
+    MAX_GROUP_TRANSACTION_READ_BYTES, MAX_GROUP_TRANSACTION_REPLY_BYTES,
+    MAX_GROUP_TRANSACTION_RULE_BYTES, MAX_GROUP_TRANSACTION_RULE_ROWS,
+    MAX_GROUP_TRANSACTION_TARGETS, MAX_GROUP_TRANSACTION_TOPIC_MEMBERS, MAX_PEEK_BATCH,
+    MAX_PEEK_SCAN, MAX_RETIREMENT_KEYS, MAX_TRANSACTION_OPERATIONS, MAX_TRANSACTION_SEND_BYTES,
+    PlacementBoundAuthority, PlacementGroupTransaction, PlacementTransactionOperation,
     QueueTransaction, ResolvedQueueTarget, ResolvedSubscriptionTarget, ResolvedTopicTarget,
-    ResolvedTransactionTarget, RetirementCursor, StateMachine, TIMER_SCAN_LIMIT, TransactionError,
-    TransactionOperation, TransactionPlacement, TransactionPlacementError, TransactionTargetRole,
-    parse_canonical_subscription_path,
+    ResolvedTransactionTarget, RetirementCursor, StateMachine, TIMER_SCAN_LIMIT,
+    TransactionBudgetKind, TransactionError, TransactionOperation, TransactionPlacement,
+    TransactionPlacementError, TransactionTargetRole, parse_canonical_subscription_path,
+    validate_transaction_amqp_bytes,
 };
 pub use message::{
     DeadLetterInfo, DeadLetterReason, Delivery, DeliveryGuarantee, DeliveryLock, DeliveryOrigin,

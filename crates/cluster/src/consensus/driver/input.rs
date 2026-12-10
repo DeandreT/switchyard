@@ -258,11 +258,15 @@ impl DriverHandle {
         {
             return Err(AdmissionError::InvalidProposal);
         }
-        let proposal =
-            domain::DurableProposal::decode(&data).map_err(|_| AdmissionError::InvalidProposal)?;
-        if &proposal.command().namespace != self.shared.identity.namespace() {
-            return Err(AdmissionError::InvalidProposal);
-        }
+        let proposal = domain::ReplicatedProposal::decode(&data)
+            .map_err(|_| AdmissionError::InvalidProposal)?;
+        let expected = domain::TransactionPlacement::new(
+            self.shared.identity.namespace().clone(),
+            self.shared.identity.fingerprint(),
+        );
+        proposal
+            .check_placement(&expected)
+            .map_err(|_| AdmissionError::InvalidProposal)?;
         let bytes = data.len() + context.len() + 256;
         self.enqueue(bytes, |reply| Operation::Propose {
             data,

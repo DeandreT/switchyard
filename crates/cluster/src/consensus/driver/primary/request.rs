@@ -6,7 +6,7 @@ use std::sync::{
 use auth::policy_admin::SealedActor;
 use domain::{
     BoundCommand, Command, CommandKind, DurableProposal, EntityBinding, EntityPath, NamespaceName,
-    Timestamp,
+    PlacementGroupTransaction, Timestamp, TransactionProposal,
 };
 use tokio::{
     sync::oneshot,
@@ -22,25 +22,30 @@ use crate::consensus::driver::{
 pub(super) enum Intent {
     Named(EntityPath, CommandKind),
     Bound(EntityBinding, CommandKind),
+    Transaction(PlacementGroupTransaction),
 }
 
 impl Intent {
-    pub(super) fn kind(&self) -> &CommandKind {
+    pub(super) fn kind(&self) -> Option<&CommandKind> {
         match self {
-            Self::Named(_, kind) | Self::Bound(_, kind) => kind,
+            Self::Named(_, kind) | Self::Bound(_, kind) => Some(kind),
+            Self::Transaction(_) => None,
         }
     }
 
     /// A bounded representation for local forwarding only. The placeholder
     /// is not sampled from a clock and never reaches the Raft proposal path.
     pub(super) fn encode(self, namespace: &NamespaceName) -> Result<Arc<[u8]>, PrimaryError> {
-        let proposal = match self {
-            Self::Named(entity, kind) => DurableProposal::unbound(Command::new(
-                namespace.clone(),
-                entity,
-                Timestamp::UNIX_EPOCH,
-                kind,
-            )),
+        match self {
+            Self::Named(entity, kind) => {
+                let proposal = DurableProposal::unbound(Command::new(
+                    namespace.clone(),
+                    entity,
+                    Timestamp::UNIX_EPOCH,
+                    kind,
+                ));
+                Ok(proposal.encode()?.into())
+            }
             Self::Bound(binding, kind) => {
                 let command = Command::new(
                     binding.namespace().clone(),
@@ -48,10 +53,14 @@ impl Intent {
                     Timestamp::UNIX_EPOCH,
                     kind,
                 );
-                DurableProposal::bound(BoundCommand::new(binding, command))?
+                let proposal = DurableProposal::bound(BoundCommand::new(binding, command))?;
+                Ok(proposal.encode()?.into())
             }
-        };
-        Ok(proposal.encode()?.into())
+            Self::Transaction(transaction) => {
+                let proposal = TransactionProposal::new(transaction, Timestamp::UNIX_EPOCH)?;
+                Ok(proposal.encode()?.into())
+            }
+        }
     }
 }
 

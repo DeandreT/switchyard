@@ -9,7 +9,7 @@ use auth::policy_admin::{NamespacePolicyRecord, PolicyAdminError, PolicyMutation
 use domain::index_encoding::{LogFamily, ProtectedIndexFixture};
 use domain::{
     DurableProposal, IndexedApplyOutcome, IndexedWriter, ManagedApplyOutcome, ManagedProposal,
-    keys::TAG_NAMESPACE_POLICY,
+    TransactionPlacement, TransactionProposal, keys::TAG_NAMESPACE_POLICY,
 };
 use std::{
     collections::BTreeMap,
@@ -126,6 +126,21 @@ impl Writer {
             Self::Protected(_) => Err(ApplicationError::Corrupt(
                 "managed policy application is unsupported on protected index fixtures",
             )),
+        }
+    }
+
+    pub fn apply_transaction(
+        &mut self,
+        index: u64,
+        proposal: &TransactionProposal,
+        placement: &TransactionPlacement,
+    ) -> Result<IndexedApplyOutcome, ApplicationError> {
+        match self {
+            Self::Ordinary(writer) => {
+                Ok(writer.apply_transaction(index, proposal, Some(placement))?)
+            }
+            #[cfg(any(test, feature = "protected-peer-fixture"))]
+            Self::Protected(_) => Err(ApplicationError::InvalidProposal),
         }
     }
 

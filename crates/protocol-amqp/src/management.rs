@@ -110,6 +110,14 @@ impl DeliveryRegistration {
         self.key.lock_token
     }
 
+    pub(crate) fn sequence(&self) -> SequenceNumber {
+        self.managed.sequence
+    }
+
+    pub(crate) fn entity(&self) -> &EntityPath {
+        &self.managed.entity
+    }
+
     pub(crate) fn session(&self) -> Option<&SessionHold> {
         self.managed.session.as_ref()
     }
@@ -326,6 +334,10 @@ struct ReplyRoutes {
 #[derive(Debug, Default)]
 pub(crate) struct ConnectionManagement {
     pub(crate) transactions: Option<Arc<crate::transaction::Registry>>,
+    /// Isolated #537 placement-group listener guard: refuses all management
+    /// `com.microsoft:update-disposition` requests before broker dispatch,
+    /// including deliberately unmarked ones, regardless of transaction registration.
+    pub(crate) reject_management_dispositions: bool,
     deliveries: RwLock<HashMap<DeliveryKey, DeliveryRegistration>>,
     request_response_deliveries:
         RwLock<HashMap<RequestResponseDeliveryKey, RequestResponseDelivery>>,
@@ -336,11 +348,13 @@ pub(crate) struct ConnectionManagement {
 }
 
 impl ConnectionManagement {
-    pub(crate) fn with_transactions(
+    pub(crate) fn with_transaction_policy(
         transactions: Option<Arc<crate::transaction::Registry>>,
+        reject_management_dispositions: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             transactions,
+            reject_management_dispositions,
             ..Self::default()
         })
     }
@@ -1077,11 +1091,58 @@ async fn management_request_pump<'a, B: Broker>(
     custody: &mut RequestCustody<'a>,
     mut retirement: Pin<&mut (impl Future<Output = ManagementRetirement> + Send)>,
 ) -> Result<Option<ManagementRetirement>, ManagementError> {
+    if let Some(transaction) = delivery.transaction() {
+        // Transaction-marked management deliveries (such as flowing-scope
+        // ScheduleMessageAsync or update-disposition) are outside the closed
+        // transaction set: reject before dispatch and mark any recognized live
+        // open transaction rollback-only without poisoning unrelated IDs.
+        let refusal = management
+            .transactions
+            .as_deref()
+            .ok_or(crate::transaction::Refusal::Unknown)
+            .and_then(|registry| {
+                registry.mark_rollback_only(&transaction.id, tokio::time::Instant::now())
+            });
+        let wire_error = match refusal {
+            Ok(()) => {
+                crate::listener::refusal_error(&crate::transaction::Refusal::InvalidOperation)
+            }
+            Err(refusal) => crate::listener::refusal_error(&refusal),
+        };
+        custody.native = Some(if delivery.is_settled() {
+            native_operation(receiver.close_with_error(crate::listener::refusal_error(
+                &crate::transaction::Refusal::InvalidOperation,
+            )))
+        } else {
+            native_operation(receiver.settle_transaction(
+                delivery,
+                amqp::transaction::TransactionalState {
+                    id: transaction.id.clone(),
+                    outcome: Some(Outcome::Rejected(amqp::Rejected {
+                        error: Some(wire_error),
+                    })),
+                },
+            ))
+        });
+        if let Some(exit) = observe_or_retire(
+            custody.native.as_mut().unwrap(),
+            retirement.as_mut(),
+            PumpPoint::RequestNative,
+        )
+        .await
+        {
+            return Ok(Some(exit));
+        }
+        custody.capture_native();
+        if let Some(error) = custody.take_native_error() {
+            return Err(error.into());
+        }
+        return Ok(None);
+    }
     let correlation = delivery
         .message()
         .properties
         .as_ref()
-        .filter(|_| delivery.transaction().is_none())
         .and_then(|properties| {
             Some((properties.message_id.clone()?, properties.reply_to.clone()?))
         });
@@ -1433,6 +1494,13 @@ async fn process_encoded_request<B: Broker>(
             .await
         }
         UPDATE_DISPOSITION_OPERATION => {
+            if management.reject_management_dispositions {
+                return ManagementResponse::not_allowed(
+                    message_id,
+                    tracking_id,
+                    "management dispositions are disabled on this transactional listener",
+                );
+            }
             deferred::update_disposition(
                 message,
                 message_id,

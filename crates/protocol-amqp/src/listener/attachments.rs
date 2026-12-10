@@ -242,6 +242,7 @@ impl<'a> AttachmentHandoff<'a> {
 pub(super) struct EntityLink {
     pub(super) receiving_authority: Option<crate::broker::ReceivingAuthority>,
     pub(super) sender_binding: Option<EntityBinding>,
+    pub(super) has_transfer_destination: bool,
     pub(super) endpoint: LinkEndpoint,
     pub(super) entity: EntityPath,
     pub(super) accepted: Option<AcceptedSession>,
@@ -274,9 +275,24 @@ impl EntityHandoffExit {
 struct PreparedLink {
     receiving_authority: Option<crate::broker::ReceivingAuthority>,
     sender_binding: Option<EntityBinding>,
+    has_transfer_destination: bool,
     entity: EntityPath,
     authorization: Option<LinkAuthorization>,
     session: SessionRequest,
+}
+
+fn attach_has_transfer_destination(attach: &Attach) -> bool {
+    attach.role == Role::Sender
+        && attach.properties.as_ref().is_some_and(|properties| {
+            properties.keys().any(|key| {
+                matches!(
+                    key.as_str(),
+                    "com.microsoft:transfer-destination-address"
+                        | "com.microsoft:transfer-destination"
+                        | "x-opt-transfer-destination"
+                )
+            })
+        })
 }
 
 async fn prepare_link(
@@ -314,6 +330,7 @@ async fn prepare_link(
     Ok(PreparedLink {
         receiving_authority: None,
         sender_binding: None,
+        has_transfer_destination: attach_has_transfer_destination(attach),
         entity,
         authorization,
         session,
@@ -776,6 +793,7 @@ async fn entity_attachment_pump<'a, B: Broker>(
     custody.ready = Some(EntityLink {
         receiving_authority: prepared.receiving_authority,
         sender_binding: prepared.sender_binding,
+        has_transfer_destination: prepared.has_transfer_destination,
         endpoint,
         entity: prepared.entity,
         accepted: custody.packet.as_mut().unwrap().accepted.take(),
@@ -830,6 +848,7 @@ async fn prepare_and_adopt_with_retirement<B: Broker>(
                 .sender_binding
                 .clone()
                 .expect("sending attachment captured authority");
+            let has_transfer_destination = ready.has_transfer_destination;
             let broker = broker.clone();
             let authorization = ready.authorization.clone();
             let retirement = retirement.cloned();
@@ -851,6 +870,7 @@ async fn prepare_and_adopt_with_retirement<B: Broker>(
                 super::serve_bound_sending_client_with_retirement(
                     receiver,
                     binding,
+                    has_transfer_destination,
                     broker,
                     authorization,
                     retirement,

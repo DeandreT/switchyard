@@ -8,7 +8,10 @@
 
 use thiserror::Error;
 
-use crate::{BoundCommand, Command, CommandKind, EntityBinding};
+use crate::{
+    BoundCommand, Command, CommandKind, EntityBinding, NamespaceName, Timestamp,
+    TransactionPlacement,
+};
 
 mod v1;
 mod v10;
@@ -17,6 +20,7 @@ mod v13;
 mod v14;
 mod v15;
 mod v16;
+mod v17;
 mod v2;
 mod v3;
 mod v4;
@@ -35,6 +39,76 @@ pub use v16::{
     MAX_ACTOR_EVIDENCE_BYTES, MAX_NAMESPACE_POLICY_PAYLOAD_BYTES, ManagedProposal,
     ManagedProposalKind, is_maintenance_command,
 };
+pub use v17::{MAX_TRANSACTION_PROPOSAL_BYTES, TRANSACTION_PROPOSAL_VERSION, TransactionProposal};
+
+/// Replicated consensus/journal original accepting either an ordinary
+/// single-command [`DurableProposal`] (V1..=10, V13..=15) or an immutable
+/// placement-group [`TransactionProposal`] (V17).
+///
+/// Standalone V11/V12 and V16 (`ManagedProposal`) remain fenced here and use
+/// their dedicated codecs. Older readers and narrow owners that decode only
+/// [`DurableProposal`] continue to fence V17.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[expect(clippy::large_enum_variant)]
+pub enum ReplicatedProposal {
+    Command(DurableProposal),
+    Transaction(TransactionProposal),
+}
+
+impl ReplicatedProposal {
+    pub fn decode(bytes: &[u8]) -> Result<Self, DurableProposalError> {
+        if bytes.len() >= HEADER_BYTES && &bytes[..4] == MAGIC {
+            let version = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            if version == TRANSACTION_PROPOSAL_VERSION {
+                return TransactionProposal::decode(bytes).map(Self::Transaction);
+            }
+        }
+        DurableProposal::decode(bytes).map(Self::Command)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, DurableProposalError> {
+        match self {
+            Self::Command(proposal) => proposal.encode(),
+            Self::Transaction(proposal) => proposal.encode(),
+        }
+    }
+
+    pub fn namespace(&self) -> &NamespaceName {
+        match self {
+            Self::Command(proposal) => &proposal.command().namespace,
+            Self::Transaction(proposal) => proposal.namespace(),
+        }
+    }
+
+    pub fn issued_at(&self) -> Timestamp {
+        match self {
+            Self::Command(proposal) => proposal.command().issued_at,
+            Self::Transaction(proposal) => proposal.issued_at(),
+        }
+    }
+
+    /// Verifies namespace agreement for ordinary commands and exact namespace +
+    /// 32-byte placement fingerprint agreement for V17 transactions.
+    pub fn check_placement(
+        &self,
+        expected: &TransactionPlacement,
+    ) -> Result<(), DurableProposalError> {
+        match self {
+            Self::Command(proposal) => {
+                if &proposal.command().namespace != expected.namespace() {
+                    return Err(DurableProposalError::InvalidAuthority);
+                }
+                Ok(())
+            }
+            Self::Transaction(proposal) => {
+                if proposal.placement() != expected {
+                    return Err(DurableProposalError::InvalidAuthority);
+                }
+                Ok(())
+            }
+        }
+    }
+}
 
 /// One original instruction and its explicitly retained authority mode.
 ///

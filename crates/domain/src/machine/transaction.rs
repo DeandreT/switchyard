@@ -1,9 +1,25 @@
-//! Standalone planning on one retained ordinary queue. Transaction intent
-//! has no CommandKind, durable proposal, or indexed replay representation.
+//! Standalone single-queue transactions (#35) and immutable placement-group
+//! transactions (#537 / V17).
 
+pub(super) mod budget;
+mod group;
 mod placement;
 mod staged;
 
+pub use budget::{
+    GroupTransactionLimits, GroupTransactionUsage, MAX_GROUP_TRANSACTION_AMQP_BYTES,
+    MAX_GROUP_TRANSACTION_FANOUT_COPIES, MAX_GROUP_TRANSACTION_FILTER_WORK,
+    MAX_GROUP_TRANSACTION_KEY_VISITS, MAX_GROUP_TRANSACTION_MUTATION_BYTES,
+    MAX_GROUP_TRANSACTION_MUTATIONS, MAX_GROUP_TRANSACTION_OPERATIONS,
+    MAX_GROUP_TRANSACTION_READ_BYTES, MAX_GROUP_TRANSACTION_REPLY_BYTES,
+    MAX_GROUP_TRANSACTION_RULE_BYTES, MAX_GROUP_TRANSACTION_RULE_ROWS,
+    MAX_GROUP_TRANSACTION_TARGETS, MAX_GROUP_TRANSACTION_TOPIC_MEMBERS, TransactionBudgetKind,
+};
+pub(crate) use group::GroupTransactionFailure;
+pub use group::{
+    GroupTransactionBuildError, GroupTransactionError, IndexedTransactionOperation,
+    PlacementGroupTransaction, PlacementTransactionOperation,
+};
 pub use placement::{
     InheritedShadowPlacement, InheritedSubscriptionTarget, PlacementBoundAuthority,
     ResolvedQueueTarget, ResolvedSubscriptionTarget, ResolvedTopicTarget,
@@ -91,7 +107,14 @@ impl TransactionOperation {
     }
 }
 
-fn require_immediate_amqp(bytes: &[u8], index: usize) -> Result<(), TransactionError> {
+/// Pure check of one immediate format-zero AMQP message for transaction staging.
+/// Rejects malformed AMQP content, session-bearing `group-id`, scheduling,
+/// partitioning, and transfer-destination/via overrides without modifying bytes.
+pub fn validate_transaction_amqp_bytes(bytes: &[u8]) -> Result<(), TransactionError> {
+    require_immediate_amqp(bytes, 0)
+}
+
+pub(super) fn require_immediate_amqp(bytes: &[u8], index: usize) -> Result<(), TransactionError> {
     // Scope inspection does not reconstruct or change the original. The normal
     // bound SendContent planner still parses it for canonical storage and the
     // ordinary message limit. This extra bounded pass cannot mint authority.
@@ -111,8 +134,14 @@ fn require_immediate_amqp(bytes: &[u8], index: usize) -> Result<(), TransactionE
         .any(|(key, _)| {
             matches!(key, AnnotationKey::Symbol(symbol) if matches!(
                 symbol.text.as_str(),
-                "x-opt-scheduled-enqueue-time" | "x-opt-via-partition-key"
-                    | "x-opt-transfer-destination" | "com.microsoft:transfer-destination"
+                "x-opt-scheduled-enqueue-time"
+                    | "x-opt-via-partition-key"
+                    | "x-opt-partition-key"
+                    | "x-opt-partition-id"
+                    | "x-opt-transaction-partition-key"
+                    | "x-opt-transfer-destination"
+                    | "com.microsoft:transfer-destination"
+                    | "com.microsoft:transfer-destination-address"
             ))
         });
     if has_session || has_routing {

@@ -34,8 +34,9 @@ pub use crate::{
         AdminListenerService, AdminRetirement, AdminTlsConfig, classify as classify_admin_error,
     },
     broker::{
-        Broker, BrokerHandle, DEFAULT_REPLICATED_REQUEST_TIMEOUT, RetirementError,
-        RetirementReceipt, RetirementStart, RetirementStatus, SubmitError, with_request_control,
+        Broker, BrokerHandle, DEFAULT_REPLICATED_REQUEST_TIMEOUT, PlacementGroupTransactionBroker,
+        RetirementError, RetirementReceipt, RetirementStart, RetirementStatus, SubmitError,
+        with_request_control,
     },
     clock::{Clock, ManualClock, SystemClock},
     proposer::{DEFAULT_MAX_CLOCK_REGRESSION_MILLIS, LocalProposer, ProposeError},

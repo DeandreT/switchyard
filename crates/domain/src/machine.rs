@@ -54,12 +54,23 @@ pub(crate) use self::incarnations::{decode_catalog_head, decode_catalog_owner};
 pub use self::peek::{MAX_PEEK_BATCH, MAX_PEEK_SCAN};
 pub(crate) use self::retirement::is_retirement_path;
 pub use self::retirement::{MAX_RETIREMENT_KEYS, RetirementCursor};
+pub(crate) use self::transaction::GroupTransactionFailure;
 pub use self::transaction::{
-    InheritedShadowPlacement, InheritedSubscriptionTarget, MAX_TRANSACTION_OPERATIONS,
-    MAX_TRANSACTION_SEND_BYTES, PlacementBoundAuthority, QueueTransaction, ResolvedQueueTarget,
-    ResolvedSubscriptionTarget, ResolvedTopicTarget, ResolvedTransactionTarget, TransactionError,
-    TransactionOperation, TransactionPlacement, TransactionPlacementError, TransactionTargetRole,
-    parse_canonical_subscription_path,
+    GroupTransactionBuildError, GroupTransactionError, GroupTransactionLimits,
+    GroupTransactionUsage, IndexedTransactionOperation, InheritedShadowPlacement,
+    InheritedSubscriptionTarget, MAX_GROUP_TRANSACTION_AMQP_BYTES,
+    MAX_GROUP_TRANSACTION_FANOUT_COPIES, MAX_GROUP_TRANSACTION_FILTER_WORK,
+    MAX_GROUP_TRANSACTION_KEY_VISITS, MAX_GROUP_TRANSACTION_MUTATION_BYTES,
+    MAX_GROUP_TRANSACTION_MUTATIONS, MAX_GROUP_TRANSACTION_OPERATIONS,
+    MAX_GROUP_TRANSACTION_READ_BYTES, MAX_GROUP_TRANSACTION_REPLY_BYTES,
+    MAX_GROUP_TRANSACTION_RULE_BYTES, MAX_GROUP_TRANSACTION_RULE_ROWS,
+    MAX_GROUP_TRANSACTION_TARGETS, MAX_GROUP_TRANSACTION_TOPIC_MEMBERS, MAX_TRANSACTION_OPERATIONS,
+    MAX_TRANSACTION_SEND_BYTES, PlacementBoundAuthority, PlacementGroupTransaction,
+    PlacementTransactionOperation, QueueTransaction, ResolvedQueueTarget,
+    ResolvedSubscriptionTarget, ResolvedTopicTarget, ResolvedTransactionTarget,
+    TransactionBudgetKind, TransactionError, TransactionOperation, TransactionPlacement,
+    TransactionPlacementError, TransactionTargetRole, parse_canonical_subscription_path,
+    validate_transaction_amqp_bytes,
 };
 
 /// Ready entries a single receive may walk past while discarding expired

@@ -26,7 +26,10 @@ use crate::{
     codec, keys,
 };
 
-use super::rules::CheckedRule;
+use super::{
+    rules::CheckedRule,
+    transaction::budget::{GroupTransactionBudget, TransactionBudgetKind},
+};
 
 /// Programs compiled during one command, keyed by exact expression text.
 /// Never stored: a program is a pure function of its text and the current
@@ -177,6 +180,154 @@ impl CompiledRules {
         }
         routes
     }
+
+    /// Evaluates every rule against `message`, charging aggregate deterministic
+    /// filter work units separately from per-rule SQL evaluation ceilings.
+    ///
+    /// Transaction budget exhaustion returns `Err(TransactionBudgetKind)` to
+    /// refuse the entire transaction rather than invoking per-message SQL
+    /// dead-letter or discard error policy.
+    pub(super) fn route_budgeted(
+        &self,
+        message: &RoutingInput<'_>,
+        budget: &mut GroupTransactionBudget,
+    ) -> Result<Vec<BudgetedRoute>, TransactionBudgetKind> {
+        let mut failure = None;
+        let mut saw_actionless_failure = false;
+        let mut matched = false;
+        let mut routes = Vec::new();
+        for (rule, action) in &self.rules {
+            let result = match rule {
+                CompiledRule::True => {
+                    budget.charge_filter_work(1)?;
+                    Ok(true)
+                }
+                CompiledRule::False => {
+                    budget.charge_filter_work(1)?;
+                    Ok(false)
+                }
+                CompiledRule::Correlation(filter) => {
+                    let units = correlation_work_units(filter, message.properties);
+                    budget.charge_filter_work(units)?;
+                    Ok(filter.matches(message.properties))
+                }
+                CompiledRule::Sql { name, program } => {
+                    let remaining = budget.remaining_filter_work();
+                    if remaining == 0 {
+                        return Err(budget.fail_filter_work());
+                    }
+                    let eval_cap = remaining
+                        .saturating_add(1)
+                        .min(crate::MAX_SQL_EVALUATION_WORK);
+                    let mut eval_budget =
+                        SqlEvaluationBudget::with_limits(eval_cap, crate::MAX_SQL_COMPARISON_BYTES);
+                    let evaluated = program.evaluate(message.context(), &mut eval_budget);
+                    let used = eval_budget.used();
+                    if matches!(
+                        evaluated,
+                        Err(SqlEvaluationError::Limit {
+                            kind: SqlEvaluationLimit::WorkUnits,
+                            ..
+                        })
+                    ) && remaining < crate::MAX_SQL_EVALUATION_WORK
+                    {
+                        return Err(budget.fail_filter_work());
+                    }
+                    let units = 1usize
+                        .saturating_add(used.work)
+                        .saturating_add(used.comparison_bytes.div_ceil(64));
+                    budget.charge_filter_work(units)?;
+                    match evaluated {
+                        Ok(SqlTruth::True) => Ok(true),
+                        Ok(SqlTruth::False | SqlTruth::Unknown) => Ok(false),
+                        Err(error) => Err(format!(
+                            "rule {}: {}",
+                            name.display_name(),
+                            evaluation_failure(error)
+                        )),
+                    }
+                }
+            };
+            match (result, action) {
+                (Ok(true), Some(program)) => routes.push(BudgetedRoute::Action {
+                    program: program.clone(),
+                    dead_letter_on_failure: self.dead_letter_on_failure,
+                }),
+                (Ok(true), None) => matched = true,
+                (Err(description), Some(_)) => routes.push(BudgetedRoute::ActionFilterError {
+                    description,
+                    dead_letter_on_failure: self.dead_letter_on_failure,
+                }),
+                (Err(description), None) => {
+                    saw_actionless_failure = true;
+                    if self.dead_letter_on_failure {
+                        failure.get_or_insert(description);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if matched {
+            routes.insert(0, BudgetedRoute::Deliver);
+        } else if let Some(description) = failure {
+            routes.insert(0, BudgetedRoute::DeadLetter(description));
+        } else if saw_actionless_failure {
+            routes.insert(0, BudgetedRoute::DiscardedFilterError);
+        }
+        Ok(routes)
+    }
+}
+
+/// Deterministic work charge for one correlation filter evaluation, accounting
+/// for large system/application operands even on mismatch.
+fn correlation_work_units(filter: &CorrelationFilter, properties: &FilterProperties) -> usize {
+    let mut units = 1usize;
+    for (expected, actual) in [
+        (&filter.correlation_id, &properties.correlation_id),
+        (&filter.message_id, &properties.message_id),
+        (&filter.to, &properties.to),
+        (&filter.reply_to, &properties.reply_to),
+        (&filter.subject, &properties.subject),
+        (&filter.session_id, &properties.session_id),
+        (&filter.reply_to_session_id, &properties.reply_to_session_id),
+        (&filter.content_type, &properties.content_type),
+    ] {
+        if let Some(expected) = expected {
+            units = units
+                .saturating_add(1)
+                .saturating_add(expected.len())
+                .saturating_add(actual.as_deref().map_or(0, str::len));
+        }
+    }
+    for (name, expected) in &filter.application_properties {
+        let actual_len = properties
+            .application_properties
+            .get(name)
+            .map_or(0, |value| value.as_bytes().len());
+        units = units
+            .saturating_add(1)
+            .saturating_add(name.len())
+            .saturating_add(expected.as_bytes().len())
+            .saturating_add(actual_len);
+    }
+    units
+}
+
+/// The routing decision for one message and one subscription under transaction
+/// copy/work budgeting, explicitly surfacing discarded actionless filter errors
+/// so they still charge the candidate fanout-copy budget.
+pub(super) enum BudgetedRoute {
+    Deliver,
+    DeadLetter(String),
+    DiscardedFilterError,
+    Action {
+        program: Arc<crate::SqlActionProgram>,
+        dead_letter_on_failure: bool,
+    },
+    ActionFilterError {
+        description: String,
+        dead_letter_on_failure: bool,
+    },
 }
 
 /// The routing decision for one message and one subscription.

@@ -2,6 +2,10 @@ use crate::{Command, EntityPath, NamespaceName};
 
 /// The owner kind captured by a broker endpoint; a DLQ shares its owner's kind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum EntityBindingKind {
     Queue,
     Topic,

@@ -221,11 +221,14 @@ impl ApplicationHandle {
         {
             return Err(ApplicationError::InvalidProposal);
         }
-        let p = domain::DurableProposal::decode(&data)
+        let p = domain::ReplicatedProposal::decode(&data)
             .map_err(|_| ApplicationError::InvalidProposal)?;
-        if &p.command().namespace != self.driver.shared.identity.namespace() {
-            return Err(ApplicationError::InvalidProposal);
-        }
+        let expected = domain::TransactionPlacement::new(
+            self.driver.shared.identity.namespace().clone(),
+            self.driver.shared.identity.fingerprint(),
+        );
+        p.check_placement(&expected)
+            .map_err(|_| ApplicationError::InvalidProposal)?;
         let credit = self.reserve_original()?;
         let (original, receipt) = Original::new(data, context, expected_term, credit);
         self.driver.application(original).map_err(|e| match e {

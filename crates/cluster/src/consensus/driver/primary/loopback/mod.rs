@@ -715,7 +715,10 @@ async fn incoming(
     else {
         return Ok(());
     };
-    let namespace = placement.identity.namespace();
+    let expected_placement = domain::TransactionPlacement::new(
+        placement.identity.namespace().clone(),
+        placement.identity.fingerprint(),
+    );
     let mut receipt = Span::none();
     #[cfg(all(
         feature = "consensus-driver-testkit",
@@ -723,7 +726,7 @@ async fn incoming(
         debug_assertions
     ))]
     let mut native_create_peer = None;
-    let (result, failed) = match wire::Request::into_work(request, namespace) {
+    let (result, failed) = match wire::Request::into_work(request, &expected_placement) {
         Ok((work, trace)) => {
             #[cfg(all(
                 feature = "consensus-driver-testkit",

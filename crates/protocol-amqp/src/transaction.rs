@@ -1,6 +1,9 @@
-//! Connection-owned state for the ordinary single-queue transaction profile.
+//! Connection-owned state for the standalone single-queue (#35) and immutable
+//! placement-group (#537) transaction profiles.
+//!
 //! This module has no native link or broker capability; its caller owns the
-//! admitted discharge until the serialized broker's original result returns.
+//! admitted discharge until the serialized broker or replicated primary's
+//! original result returns.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -13,8 +16,11 @@ use std::{
 
 use amqp::{Binary, transaction::TransactionId};
 use domain::{
-    EntityBinding, EntityBindingKind, MAX_TRANSACTION_OPERATIONS, MAX_TRANSACTION_SEND_BYTES,
-    NamespaceName, QueueTransaction, TransactionOperation,
+    EntityBinding, EntityBindingKind, EntityPath, GroupTransactionBuildError,
+    MAX_GROUP_TRANSACTION_AMQP_BYTES, MAX_GROUP_TRANSACTION_OPERATIONS,
+    MAX_GROUP_TRANSACTION_TARGETS, MAX_TRANSACTION_OPERATIONS, MAX_TRANSACTION_SEND_BYTES,
+    NamespaceName, PlacementGroupTransaction, PlacementTransactionOperation, QueueTransaction,
+    TransactionOperation, TransactionPlacement, TransactionTargetRole,
 };
 use tokio::time::Instant;
 
@@ -37,7 +43,7 @@ pub(crate) enum Refusal {
     Reused,
     #[error("connection transaction capacity exceeded")]
     Capacity,
-    #[error("transaction requires the same retained ordinary primary")]
+    #[error("transaction target is outside this transaction's immutable scope")]
     Scope,
     #[error("transaction was marked for rollback")]
     Rollback,
@@ -57,10 +63,29 @@ fn id_key(id: &TransactionId) -> Result<Id> {
 }
 
 #[derive(Debug)]
-struct Staged {
+enum Profile {
+    LocalQueue(NamespaceName),
+    PlacementGroup(TransactionPlacement),
+}
+
+#[derive(Debug)]
+struct StagedLocal {
     binding: EntityBinding,
     operations: Vec<TransactionOperation>,
     bytes: usize,
+}
+
+#[derive(Debug)]
+struct StagedGroup {
+    targets: BTreeMap<EntityPath, EntityBinding>,
+    operations: Vec<PlacementTransactionOperation>,
+    bytes: usize,
+}
+
+#[derive(Debug)]
+enum Staged {
+    Local(StagedLocal),
+    Group(StagedGroup),
 }
 
 #[derive(Debug)]
@@ -123,7 +148,7 @@ impl State {
 
 #[derive(Debug)]
 pub(crate) struct Registry {
-    namespace: NamespaceName,
+    profile: Profile,
     state: Mutex<State>,
 }
 
@@ -165,14 +190,24 @@ fn allocate_id() -> Result<u64> {
         .map_err(|_| Refusal::Capacity)
 }
 
+pub(crate) enum DischargePlan {
+    LocalQueue {
+        transaction: QueueTransaction,
+        needs_send: bool,
+        needs_listen: bool,
+    },
+    PlacementGroup {
+        transaction: PlacementGroupTransaction,
+        permissions: Vec<(EntityPath, bool, bool)>,
+    },
+}
+
 pub(crate) enum Discharge<'a> {
     Done,
     Apply {
-        transaction: QueueTransaction,
+        plan: DischargePlan,
         original: Completion<'a>,
         deadline: Instant,
-        needs_send: bool,
-        needs_listen: bool,
     },
 }
 
@@ -206,10 +241,26 @@ impl Drop for Completion<'_> {
 }
 
 impl Registry {
+    /// Creates a connection registry for the #35 standalone single-queue profile.
     pub(crate) fn new(namespace: NamespaceName) -> Self {
         Self {
-            namespace,
+            profile: Profile::LocalQueue(namespace),
             state: Mutex::default(),
+        }
+    }
+
+    /// Creates a connection registry for the #537 immutable placement-group profile.
+    pub(crate) fn new_placement_group(placement: TransactionPlacement) -> Self {
+        Self {
+            profile: Profile::PlacementGroup(placement),
+            state: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn placement(&self) -> Option<&TransactionPlacement> {
+        match &self.profile {
+            Profile::LocalQueue(_) => None,
+            Profile::PlacementGroup(placement) => Some(placement),
         }
     }
 
@@ -241,6 +292,41 @@ impl Registry {
             ),
         );
         TransactionId::new(Binary::from(id.to_vec())).map_err(|_| Refusal::Capacity)
+    }
+
+    /// Marks a recognized live open transaction rollback-only after an
+    /// unsupported transaction-marked operation (such as marked management
+    /// scheduling or disposition).
+    ///
+    /// Missing, invalid, expired, or terminal transaction IDs return a protocol
+    /// refusal without poisoning any other active transaction. An already-
+    /// committing transaction is never modified.
+    pub(crate) fn mark_rollback_only(&self, id: &TransactionId, now: Instant) -> Result<()> {
+        let id = id_key(id)?;
+        let mut state = self.state.lock().expect("transaction registry");
+        state.expire(now);
+        if state.closed {
+            return Err(Refusal::Unknown);
+        }
+        if let Some((_, entry)) = state.active.get_mut(&id) {
+            return match entry {
+                Entry::Open { deadline, .. } => {
+                    let deadline = *deadline;
+                    *entry = Entry::Rollback { deadline };
+                    Ok(())
+                }
+                Entry::Rollback { .. } => Ok(()),
+                Entry::Committing => Err(Refusal::Busy),
+            };
+        }
+        if state
+            .terminal
+            .iter()
+            .any(|terminal| terminal.id == id && matches!(terminal.result, Err(Refusal::Expired)))
+        {
+            return Err(Refusal::Expired);
+        }
+        Err(Refusal::Unknown)
     }
 
     pub(crate) fn stage(
@@ -278,18 +364,38 @@ impl Registry {
         binding: EntityBinding,
         operation: TransactionOperation,
     ) -> Result<()> {
-        if binding.namespace() != &self.namespace
+        match &self.profile {
+            Profile::LocalQueue(namespace) => {
+                Self::stage_local(namespace, staged, binding, operation)
+            }
+            Profile::PlacementGroup(placement) => {
+                Self::stage_group(placement, staged, binding, operation)
+            }
+        }
+    }
+
+    fn stage_local(
+        namespace: &NamespaceName,
+        staged: &mut Option<Staged>,
+        binding: EntityBinding,
+        operation: TransactionOperation,
+    ) -> Result<()> {
+        if binding.namespace() != namespace
             || binding.kind() != EntityBindingKind::Queue
             || binding.target() != binding.owner()
             || matches!(&operation, TransactionOperation::Complete { binding: delivery, .. } if delivery != &binding)
         {
             return Err(Refusal::Scope);
         }
-        let staged = staged.get_or_insert_with(|| Staged {
-            binding: binding.clone(),
-            operations: Vec::new(),
-            bytes: 0,
-        });
+        let Staged::Local(staged) = staged.get_or_insert_with(|| {
+            Staged::Local(StagedLocal {
+                binding: binding.clone(),
+                operations: Vec::new(),
+                bytes: 0,
+            })
+        }) else {
+            return Err(Refusal::Scope);
+        };
         if staged.binding != binding {
             return Err(Refusal::Scope);
         }
@@ -303,6 +409,116 @@ impl Registry {
         }
         staged.bytes = bytes;
         staged.operations.push(operation);
+        Ok(())
+    }
+
+    fn stage_group(
+        placement: &TransactionPlacement,
+        staged: &mut Option<Staged>,
+        binding: EntityBinding,
+        operation: TransactionOperation,
+    ) -> Result<()> {
+        if binding.namespace() != placement.namespace()
+            || binding.target() != binding.owner()
+            || binding.target().is_dead_letter_queue()
+            || binding.generation() == 0
+        {
+            return Err(Refusal::Scope);
+        }
+        let authority = placement
+            .bind_authority(binding.clone())
+            .map_err(|_| Refusal::Scope)?;
+        let (role, group_op) = match operation {
+            TransactionOperation::Send { .. } => return Err(Refusal::InvalidOperation),
+            TransactionOperation::SendAmqp { bytes } => {
+                let role = match binding.kind() {
+                    EntityBindingKind::Queue => TransactionTargetRole::QueueSend,
+                    EntityBindingKind::Topic => TransactionTargetRole::TopicPublish,
+                    EntityBindingKind::Subscription => return Err(Refusal::Scope),
+                };
+                (
+                    role,
+                    PlacementTransactionOperation::SendAmqp { authority, bytes },
+                )
+            }
+            TransactionOperation::Complete {
+                binding: delivery,
+                sequence,
+                lock_token,
+            } => {
+                if delivery != binding {
+                    return Err(Refusal::Scope);
+                }
+                let role = match binding.kind() {
+                    EntityBindingKind::Queue => TransactionTargetRole::QueueSettle,
+                    EntityBindingKind::Subscription => TransactionTargetRole::SubscriptionSettle,
+                    EntityBindingKind::Topic => return Err(Refusal::Scope),
+                };
+                (
+                    role,
+                    PlacementTransactionOperation::Complete {
+                        authority,
+                        sequence,
+                        lock_token,
+                    },
+                )
+            }
+        };
+        role.validate_target_path(binding.target())
+            .map_err(|_| Refusal::Scope)?;
+
+        let Staged::Group(staged) = staged.get_or_insert_with(|| {
+            Staged::Group(StagedGroup {
+                targets: BTreeMap::new(),
+                operations: Vec::new(),
+                bytes: 0,
+            })
+        }) else {
+            return Err(Refusal::Scope);
+        };
+
+        let is_new_target = match staged.targets.get(binding.target()) {
+            Some(existing) if existing == &binding => false,
+            Some(_) => return Err(Refusal::Scope),
+            None => {
+                if staged.targets.len() == MAX_GROUP_TRANSACTION_TARGETS {
+                    return Err(Refusal::Capacity);
+                }
+                true
+            }
+        };
+        if staged.operations.len() == MAX_GROUP_TRANSACTION_OPERATIONS {
+            return Err(Refusal::Capacity);
+        }
+        let bytes = staged
+            .bytes
+            .checked_add(group_op.amqp_bytes())
+            .filter(|bytes| *bytes <= MAX_GROUP_TRANSACTION_AMQP_BYTES)
+            .ok_or(Refusal::Capacity)?;
+
+        // Verify the full encoded V17 proposal fits 512 KiB (worst-case
+        // stamped timestamp) before accepting this staged operation.
+        let mut candidate_ops = staged.operations.clone();
+        candidate_ops.push(group_op.clone());
+        PlacementGroupTransaction::new(placement.clone(), candidate_ops).map_err(|error| {
+            match error {
+                GroupTransactionBuildError::OperationCount
+                | GroupTransactionBuildError::TargetCount
+                | GroupTransactionBuildError::AmqpBytes
+                | GroupTransactionBuildError::EncodedTooLarge => Refusal::Capacity,
+                GroupTransactionBuildError::IneligibleTargetRole { .. } => {
+                    Refusal::InvalidOperation
+                }
+                GroupTransactionBuildError::ConflictingTargetAuthority
+                | GroupTransactionBuildError::Placement { .. } => Refusal::Scope,
+            }
+        })?;
+
+        if is_new_target {
+            staged.targets.insert(binding.target().clone(), binding);
+        }
+        staged.bytes = bytes;
+        staged.operations.push(group_op);
         Ok(())
     }
 
@@ -355,31 +571,61 @@ impl Registry {
             state.completed(id, controller, false, Err(Refusal::Rollback));
             return Err(Refusal::Rollback);
         };
-        let needs_send = staged.operations.iter().any(|operation| {
-            matches!(
-                operation,
-                TransactionOperation::SendAmqp { .. } | TransactionOperation::Send { .. }
-            )
-        });
-        let needs_listen = staged
-            .operations
-            .iter()
-            .any(|operation| matches!(operation, TransactionOperation::Complete { .. }));
-        let transaction = match QueueTransaction::new(staged.binding, staged.operations) {
-            Ok(plan) => plan,
-            Err(error) => {
-                let refusal = Refusal::Broker(BrokerRejection::InvalidRequest(error.to_string()));
-                state.completed(id, controller, false, Err(refusal.clone()));
-                return Err(refusal);
+
+        let plan = match (&self.profile, staged) {
+            (Profile::LocalQueue(_), Staged::Local(staged)) => {
+                let needs_send = staged.operations.iter().any(|operation| {
+                    matches!(
+                        operation,
+                        TransactionOperation::SendAmqp { .. } | TransactionOperation::Send { .. }
+                    )
+                });
+                let needs_listen = staged
+                    .operations
+                    .iter()
+                    .any(|operation| matches!(operation, TransactionOperation::Complete { .. }));
+                match QueueTransaction::new(staged.binding, staged.operations) {
+                    Ok(transaction) => DischargePlan::LocalQueue {
+                        transaction,
+                        needs_send,
+                        needs_listen,
+                    },
+                    Err(error) => {
+                        let refusal =
+                            Refusal::Broker(BrokerRejection::InvalidRequest(error.to_string()));
+                        state.completed(id, controller, false, Err(refusal.clone()));
+                        return Err(refusal);
+                    }
+                }
+            }
+            (Profile::PlacementGroup(placement), Staged::Group(staged)) => {
+                match PlacementGroupTransaction::new(placement.clone(), staged.operations) {
+                    Ok(transaction) => {
+                        let permissions = transaction.explicit_permissions();
+                        DischargePlan::PlacementGroup {
+                            transaction,
+                            permissions,
+                        }
+                    }
+                    Err(error) => {
+                        let refusal =
+                            Refusal::Broker(BrokerRejection::InvalidRequest(error.to_string()));
+                        state.completed(id, controller, false, Err(refusal.clone()));
+                        return Err(refusal);
+                    }
+                }
+            }
+            _ => {
+                state.completed(id, controller, false, Err(Refusal::Scope));
+                return Err(Refusal::Scope);
             }
         };
+
         state.active.insert(id, (controller, Entry::Committing));
         Ok(Discharge::Apply {
-            transaction,
+            plan,
             original: Completion { registry: self, id },
             deadline,
-            needs_send,
-            needs_listen,
         })
     }
 

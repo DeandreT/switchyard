@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use domain::{
     AdminCatalogEntry, AdminCatalogPage, BoundCommand, Command, CommandKind, DurableProposal,
-    DurableProposalAuthority, EntityPath, IndexedApplyOutcome, NamespaceName, SequenceNumber,
-    Timestamp,
+    DurableProposalAuthority, EntityPath, IndexedApplyOutcome, NamespaceName, ReplicatedProposal,
+    SequenceNumber, Timestamp, TransactionPlacement,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -42,55 +42,69 @@ impl Request {
 
     pub(super) fn into_work(
         self,
-        namespace: &NamespaceName,
+        expected_placement: &TransactionPlacement,
     ) -> Result<(Work, ReceiptTrace), PrimaryError> {
+        let namespace = expected_placement.namespace();
         match self {
             Self::Read(ReadQuery::NamespacePolicy) => Err(PrimaryError::InvalidRead),
             Self::Read(query) => {
                 query.validate()?;
                 Ok((Work::Read(query), ReceiptTrace::None))
             }
-            Self::Mutation(bytes) => {
-                let proposal = DurableProposal::decode(&bytes)?;
-                if &proposal.command().namespace != namespace {
-                    return Err(PrimaryError::WrongNamespace);
+            Self::Mutation(bytes) => match ReplicatedProposal::decode(&bytes)? {
+                ReplicatedProposal::Command(proposal) => {
+                    if &proposal.command().namespace != namespace {
+                        return Err(PrimaryError::WrongNamespace);
+                    }
+                    super::check_command(&proposal.command().kind)?;
+                    if proposal.command().issued_at != Timestamp::UNIX_EPOCH
+                        || matches!(
+                            proposal.command().kind,
+                            CommandKind::BeginEntityRetirement
+                                | CommandKind::ContinueEntityRetirement { .. }
+                        )
+                    {
+                        return Err(domain::DurableProposalError::InvalidAuthority.into());
+                    }
+                    // Do not reconstruct authority or send different bytes to the
+                    // actual primary. It stamps the admitted command as usual.
+                    let receive = tracing::enabled!(target: "switchyard_receipt", tracing::Level::DEBUG)
+                        && matches!(proposal.authority(), DurableProposalAuthority::Bound(_))
+                        && matches!(
+                            proposal.command().kind,
+                            CommandKind::Receive {
+                                mode: domain::ReceiveMode::PeekLock,
+                                session: None,
+                                ..
+                            }
+                        )
+                        && std::env::var("SWITCHYARD_TRACE_RECEIVE_ENTITY")
+                            .is_ok_and(|entity| entity == proposal.command().entity.as_str());
+                    let command = proposal.command();
+                    let trace = if receive {
+                        ReceiptTrace::Receive
+                    } else if let Some(trace) =
+                        queue_create_trace(&command.namespace, &command.entity, &command.kind)
+                    {
+                        ReceiptTrace::QueueCreate(trace)
+                    } else {
+                        ReceiptTrace::None
+                    };
+                    Ok((Work::Mutate(Arc::from(bytes)), trace))
                 }
-                super::check_command(&proposal.command().kind)?;
-                if proposal.command().issued_at != Timestamp::UNIX_EPOCH
-                    || matches!(
-                        proposal.command().kind,
-                        CommandKind::BeginEntityRetirement
-                            | CommandKind::ContinueEntityRetirement { .. }
-                    )
-                {
-                    return Err(domain::DurableProposalError::InvalidAuthority.into());
+                ReplicatedProposal::Transaction(transaction) => {
+                    if transaction.placement().namespace() != namespace {
+                        return Err(PrimaryError::WrongNamespace);
+                    }
+                    if transaction.placement() != expected_placement {
+                        return Err(PrimaryError::PlacementMismatch);
+                    }
+                    if transaction.issued_at() != Timestamp::UNIX_EPOCH {
+                        return Err(domain::DurableProposalError::InvalidAuthority.into());
+                    }
+                    Ok((Work::Mutate(Arc::from(bytes)), ReceiptTrace::None))
                 }
-                // Do not reconstruct authority or send different bytes to the
-                // actual primary. It stamps the admitted command as usual.
-                let receive = tracing::enabled!(target: "switchyard_receipt", tracing::Level::DEBUG)
-                    && matches!(proposal.authority(), DurableProposalAuthority::Bound(_))
-                    && matches!(
-                        proposal.command().kind,
-                        CommandKind::Receive {
-                            mode: domain::ReceiveMode::PeekLock,
-                            session: None,
-                            ..
-                        }
-                    )
-                    && std::env::var("SWITCHYARD_TRACE_RECEIVE_ENTITY")
-                        .is_ok_and(|entity| entity == proposal.command().entity.as_str());
-                let command = proposal.command();
-                let trace = if receive {
-                    ReceiptTrace::Receive
-                } else if let Some(trace) =
-                    queue_create_trace(&command.namespace, &command.entity, &command.kind)
-                {
-                    ReceiptTrace::QueueCreate(trace)
-                } else {
-                    ReceiptTrace::None
-                };
-                Ok((Work::Mutate(Arc::from(bytes)), trace))
-            }
+            },
         }
     }
 }
@@ -122,6 +136,7 @@ pub(super) enum Value {
     AdminPage(AdminCatalogPage),
     TimerEntities(Vec<EntityPath>),
     LastAppliedTime(Timestamp),
+    TransactionTargetValid,
 }
 
 impl Response {
@@ -161,6 +176,7 @@ impl Response {
                     ReadValue::TimerEntities(entities) => Value::TimerEntities(entities),
                     ReadValue::LastAppliedTime(time) => Value::LastAppliedTime(time),
                     ReadValue::NamespacePolicy(_) => return Err(PrimaryError::InvalidRead),
+                    ReadValue::TransactionTargetValid => Value::TransactionTargetValid,
                 };
                 Self::Read {
                     term: result.term,
@@ -273,6 +289,10 @@ impl Response {
                     (Value::LastAppliedTime(time), ReadQuery::LastAppliedTime) => {
                         ReadValue::LastAppliedTime(time)
                     }
+                    (
+                        Value::TransactionTargetValid,
+                        ReadQuery::ValidateTransactionTarget { .. },
+                    ) => ReadValue::TransactionTargetValid,
                     _ => return Err(read_failure()),
                 };
                 Ok(Reply::Read(ReadResult {
@@ -349,6 +369,7 @@ mod tests {
     #[test]
     fn forwarding_accepts_only_scoped_unstamped_canonical_proposals() {
         let namespace = NamespaceName::new("tenant").unwrap();
+        let placement = TransactionPlacement::new(namespace.clone(), [0x5a; 32]);
         let entity = EntityPath::new("orders").unwrap();
         let make = |namespace, time| {
             DurableProposal::unbound(Command::new(
@@ -362,7 +383,7 @@ mod tests {
         };
         let valid = make(namespace.clone(), Timestamp::UNIX_EPOCH);
         let (Work::Mutate(bytes), _) = Request::Mutation(valid.clone())
-            .into_work(&namespace)
+            .into_work(&placement)
             .unwrap()
         else {
             panic!("expected original bytes");
@@ -373,21 +394,21 @@ mod tests {
             Timestamp::UNIX_EPOCH,
         );
         assert!(matches!(
-            Request::Mutation(foreign).into_work(&namespace),
+            Request::Mutation(foreign).into_work(&placement),
             Err(PrimaryError::WrongNamespace),
         ));
         let stamped = make(namespace.clone(), Timestamp::from_millis(1));
         assert!(matches!(
-            Request::Mutation(stamped).into_work(&namespace),
+            Request::Mutation(stamped).into_work(&placement),
             Err(PrimaryError::InvalidCommand(
                 domain::DurableProposalError::InvalidAuthority
             )),
         ));
-        for version in [11_u32, 12] {
+        for version in [11_u32, 12, 16] {
             let mut unsupported = valid.clone();
             unsupported[4..8].copy_from_slice(&version.to_be_bytes());
             assert!(matches!(
-                Request::Mutation(unsupported).into_work(&namespace),
+                Request::Mutation(unsupported).into_work(&placement),
                 Err(PrimaryError::InvalidCommand(domain::DurableProposalError::UnsupportedVersion(v)))
                     if v == version,
             ));
@@ -399,6 +420,7 @@ mod tests {
         use domain::ReceiveMode;
 
         let namespace = NamespaceName::new("tenant").unwrap();
+        let placement = TransactionPlacement::new(namespace.clone(), [0x5a; 32]);
         let target = EntityPath::new("orders").unwrap();
         for kind in [
             CommandKind::Receive {
@@ -422,7 +444,7 @@ mod tests {
             .encode()
             .unwrap();
             assert!(matches!(
-                Request::Mutation(bytes).into_work(&namespace),
+                Request::Mutation(bytes).into_work(&placement),
                 Err(PrimaryError::UnstagedReceiveDelete),
             ));
         }

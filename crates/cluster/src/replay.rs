@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use domain::{
     DurableProposal, DurableProposalError, IndexedApplyError, IndexedApplyOutcome, IndexedWriter,
+    ReplicatedProposal, TransactionProposal,
 };
 use storage::{Key, StateStore, StorageError, StoreSnapshot, Value, WriteBatch};
 use thiserror::Error;
@@ -252,7 +253,12 @@ fn decode_proposal(
     mode: &ReplayMode,
 ) -> Result<ReplayOriginal, ReplayError> {
     match mode {
-        ReplayMode::Ordinary => DurableProposal::decode(bytes).map(ReplayOriginal::Ordinary),
+        ReplayMode::Ordinary => ReplicatedProposal::decode(bytes).map(|proposal| match proposal {
+            ReplicatedProposal::Command(command) => ReplayOriginal::Ordinary(command),
+            ReplicatedProposal::Transaction(transaction) => {
+                ReplayOriginal::Transaction(transaction)
+            }
+        }),
         #[cfg(feature = "capacity-conservation-test-support")]
         ReplayMode::Conservation(_) => domain::capacity_conservation::TestOriginal::decode(bytes)
             .map(ReplayOriginal::Conservation),
@@ -267,8 +273,10 @@ enum ReplayMode {
     Conservation(domain::capacity_conservation::TestGenesis),
 }
 
+#[allow(clippy::large_enum_variant)]
 enum ReplayOriginal {
     Ordinary(DurableProposal),
+    Transaction(TransactionProposal),
     #[cfg(feature = "capacity-conservation-test-support")]
     Conservation(domain::capacity_conservation::TestOriginal),
 }
@@ -300,6 +308,9 @@ impl<S: StateStore> ReplayWriter<S> {
             (Self::Ordinary(writer), ReplayOriginal::Ordinary(proposal)) => {
                 writer.verify_latest_applied(proposal)
             }
+            (Self::Ordinary(writer), ReplayOriginal::Transaction(proposal)) => {
+                writer.verify_latest_transaction(proposal)
+            }
             #[cfg(feature = "capacity-conservation-test-support")]
             (Self::Conservation(writer), ReplayOriginal::Conservation(proposal)) => {
                 writer.verify_latest_applied(proposal)
@@ -318,6 +329,9 @@ impl<S: StateStore> ReplayWriter<S> {
         match (self, original) {
             (Self::Ordinary(writer), ReplayOriginal::Ordinary(proposal)) => {
                 writer.apply(index, proposal)
+            }
+            (Self::Ordinary(writer), ReplayOriginal::Transaction(proposal)) => {
+                writer.apply_transaction(index, proposal, None)
             }
             #[cfg(feature = "capacity-conservation-test-support")]
             (Self::Conservation(writer), ReplayOriginal::Conservation(proposal)) => {
