@@ -26,29 +26,21 @@ Production startup remains refused.
 [server guide]: https://github.com/DeandreT/switchyard/tree/main/crates/server#configuration
 [CLI guide]: https://github.com/DeandreT/switchyard/tree/main/crates/switchyardctl
 
-## Attaching assets to a GitHub Release
+## Building and retrieving CI artifacts
 
-For a separately approved preview, select an existing version tag (for
-example `v0.1.0-alpha.1` for workspace version `0.1.0`) and an existing draft
-Release for it. The tagged source must contain `LICENSE` and the package
-instructions and notices under `tools/release/`; earlier commits without
-these files are not supported. On `main`, manually run **Linux release
-package** with the tag and the draft's numeric Release ID from GitHub's
-Releases API. Leaving the ID blank only builds and verifies. The workflow
-resolves the tag to its commit, builds that commit, and verifies the downloaded
-archive on a separate Ubuntu 24.04 x86-64 runner. PR archives use a `-ci`
-version and are not for release.
+**Linux release package** builds and verifies PR archives and, on `main`,
+accepts an existing version tag for manual build-and-verify. The tagged source
+must contain `LICENSE` and the instructions and notices under `tools/release/`.
+The workflow builds the selected commit and checks the archive on a separate
+Ubuntu 24.04 x86-64 runner. Once the verify job passes, download the archive
+and `SHA256SUMS` from the run's **Artifacts**. PR archives use a `-ci` version.
+The workflow does not write to GitHub Releases. A dispatch that supplies the
+retired `release_id` input is rejected.
 
-The attachment job uses the verified archive and `SHA256SUMS` as data. It
-checks that the selected Release is still a draft for the exact tag and that
-the tag still resolves to the commit in the archive. It skips existing
-byte-identical assets and uploads only missing ones; a name collision or
-unverifiable digest stops the job without replacement. After a partial
-upload, rerun only the failed attachment job in the same workflow run to reuse
-the original verified files. A fresh build may produce different bytes.
-Do not retarget or publish the draft while attachment is in progress.
-
-GitHub Release events do not drive this job, so attachment works before
-publication, including for a draft prerelease. Verify both attachments
-before separately authorized publication, especially with immutable
-Releases enabled. The workflow does not create or publish a Release or tag.
+The checksum verifies archive integrity; the verify job also runs smoke checks
+on the extracted executables. These checks provide neither signature nor
+attestation. The next and all future releases require **both GitHub Artifact
+Attestations and Cosign keyless signatures** tied to the exact artifacts being
+released, by digest. Full signed x86-64 and arm64 package, image, SBOM, and deployment
+qualification remains tracked in [#510](https://github.com/DeandreT/switchyard/issues/510)
+and gated on [#53's prerequisites](https://github.com/DeandreT/switchyard/issues/53).
