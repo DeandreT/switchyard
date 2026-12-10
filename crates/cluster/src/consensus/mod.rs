@@ -4,10 +4,16 @@
 
 mod codec;
 pub mod driver;
+mod forwarding;
 mod identity;
 mod placement;
 mod store;
 
+pub use forwarding::{
+    ForwardingClusterError, ForwardingClusterPlacement, QuorumForwardingDestination,
+    QuorumForwardingPlan, QuorumForwardingSource, QuorumObservation,
+    verify_atomic_transaction_scope,
+};
 pub use identity::{ConsensusIdentity, Voter};
 pub use placement::{
     FixedPlacement, PlacementBoundIntent, PlacementResolutionError, QuorumBoundAuthority,

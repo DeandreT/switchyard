@@ -18,6 +18,7 @@ mod catalog;
 mod deferred;
 mod duplicate;
 mod expiry;
+mod forwarding;
 mod incarnations;
 mod patch;
 mod peek;
@@ -49,6 +50,20 @@ use self::send::SendInput;
 pub use self::admin_catalog::{
     AdminCatalogCursor, AdminCatalogEntry, AdminCatalogError, AdminCatalogKind, AdminCatalogPage,
     AdminQueue, AdminSubscription, AdminTopic, MAX_ADMIN_CATALOG_PAGE, MAX_ADMIN_CATALOG_SCAN,
+};
+pub use self::forwarding::{
+    DestinationAcknowledgement, DestinationChargeRule, DestinationCommitEffect,
+    DestinationCommitProof, DestinationDeliveryOutcome, DestinationDeliveryStatus,
+    DestinationQuotaCharge, DestinationQuotaOwnership, DestinationRetryableRefusal,
+    DestinationTerminalRefusal, DuplicateDeliveryQuotaRule, ForwardingAtomicityRequirement,
+    ForwardingCompletionError, ForwardingDeliveryGuarantee, ForwardingDestinationRole,
+    ForwardingOperationId, ForwardingPlacementError, ForwardingPlan, ForwardingQuotaAccount,
+    ForwardingQuotaError, ForwardingQuotaOwner, ForwardingQuotaOwnership, ForwardingRequest,
+    ForwardingSide, ForwardingSourceRole, ForwardingTopology, ResolvedForwardingDestination,
+    ResolvedForwardingSource, SourceCompletionDecision, SourceOutboxChargeRule,
+    SourceOutboxReleaseRule, SourceQuotaOwnership, VerifiedSourceCompletion,
+    plan_cross_placement_forwarding, reject_forwarding_in_atomic_transaction_amqp,
+    require_same_placement_atomic_scope,
 };
 pub(crate) use self::incarnations::{decode_catalog_head, decode_catalog_owner};
 pub use self::peek::{MAX_PEEK_BATCH, MAX_PEEK_SCAN};

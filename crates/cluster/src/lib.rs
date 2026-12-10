@@ -18,6 +18,11 @@ pub mod transport;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use consensus::{
+    ForwardingClusterError, ForwardingClusterPlacement, QuorumForwardingDestination,
+    QuorumForwardingPlan, QuorumForwardingSource, QuorumObservation,
+    verify_atomic_transaction_scope,
+};
 pub use journal::{
     JOURNAL_ANCHORED_CONTAINER_VERSION, JOURNAL_FORMAT_VERSION, JOURNAL_VALIDATION_PAGE_ENTRIES,
     Journal, JournalEntry, JournalError, MAX_JOURNAL_PAYLOAD_BYTES, MAX_JOURNAL_READ_ENTRIES,
