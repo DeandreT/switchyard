@@ -433,7 +433,7 @@ fn public_path<E>(value: String) -> Result<EntityPath, ServiceError<E>> {
     Ok(path)
 }
 
-fn validate_address<E>(address: EntityAddress) -> Result<EntityTarget, ServiceError<E>> {
+pub(crate) fn validate_address<E>(address: EntityAddress) -> Result<EntityTarget, ServiceError<E>> {
     match address {
         EntityAddress::Entity { path } => public_path(path).map(EntityTarget::Entity),
         EntityAddress::Subscription { topic, name } => {
@@ -544,7 +544,7 @@ fn definition(
     }
 }
 
-fn from_entry(namespace: NamespaceName, entry: AdminCatalogEntry) -> EntityDefinition {
+pub(crate) fn from_entry(namespace: NamespaceName, entry: AdminCatalogEntry) -> EntityDefinition {
     match entry {
         AdminCatalogEntry::Queue(queue) => {
             definition(namespace, queue.path, EntityProfile::Queue(queue.config))

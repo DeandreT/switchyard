@@ -13,6 +13,7 @@ mod broker;
 #[cfg(feature = "capacity-conservation-test-support")]
 pub use broker::capacity_test_adapter::CapacityTestProposer;
 mod clock;
+pub mod policy_admin;
 mod proposer;
 mod shutdown;
 #[cfg(test)]
@@ -32,6 +33,9 @@ pub use crate::{
     admin::{AdminError, AdminService},
     admin_listener::{
         AdminListenerService, AdminRetirement, AdminTlsConfig, classify as classify_admin_error,
+        namespace_policy::{
+            ManagedAdminListenerService, ManagedAdminRetirement, ManagedAdminTlsConfig,
+        },
     },
     broker::{
         Broker, BrokerHandle, DEFAULT_REPLICATED_REQUEST_TIMEOUT, PlacementGroupTransactionBroker,
@@ -39,6 +43,7 @@ pub use crate::{
         with_request_control,
     },
     clock::{Clock, ManualClock, SystemClock},
+    policy_admin::{ClusterPolicyBackend, ScopedPolicyAtomHandler, managed_atom_handler},
     proposer::{DEFAULT_MAX_CLOCK_REGRESSION_MILLIS, LocalProposer, ProposeError},
     shutdown::{
         DEFAULT_SHUTDOWN_TIMEOUT, SHUTDOWN_EXPIRED_EXIT_CODE, ShutdownBudget, ShutdownExpired,

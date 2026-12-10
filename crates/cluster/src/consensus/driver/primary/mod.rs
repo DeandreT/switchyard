@@ -380,7 +380,12 @@ impl PrimaryRouter {
         deadline: Instant,
     ) -> Result<ReadResult, PrimaryError> {
         self.check_namespace(namespace)?;
-        if matches!(query, ReadQuery::NamespacePolicy) {
+        if matches!(
+            query,
+            ReadQuery::NamespacePolicy
+                | ReadQuery::NativeAdminEntity(_)
+                | ReadQuery::NativeAdminSubscription { .. }
+        ) {
             return Err(PrimaryError::InvalidRead);
         }
         query.validate()?;

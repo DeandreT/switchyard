@@ -670,3 +670,128 @@ fn issuer_aliases_legacy_envelope_upper_bound_and_counter_overflow_fail_closed()
         Err(PolicyAdminError::CounterOverflow)
     );
 }
+
+#[test]
+fn apply_policy_mutation_enforces_redacted_view_reply_budget() {
+    let short_root = ResourceScope::parse("amqps://a.b").unwrap();
+    let short_issuer = "https://a";
+    let mut bindings_json = vec![json!({
+        "subject": "s",
+        "scope": "amqps://a.b",
+        "permissions": ["manage"]
+    })];
+    for i in 1..64usize {
+        bindings_json.push(json!({
+            "subject": format!("u{i}"),
+            "scope": "amqps://a.b",
+            "permissions": ["send"]
+        }));
+    }
+    let policy = JwtPolicy::from_json(
+        &json!({
+            "version": 1,
+            "issuer": short_issuer,
+            "audience": "aud",
+            "keys": [{
+                "kid": "key-1",
+                "kty": "RSA",
+                "alg": "RS256",
+                "use": "sig",
+                "n": crate::jwt::tests::MODULUS,
+                "e": "AQAB"
+            }],
+            "bindings": bindings_json
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let profile = VerifyProfile::new(
+        VerifyProfileId::new("p").unwrap(),
+        policy,
+        short_root.clone(),
+    )
+    .unwrap();
+    let authority =
+        PolicyAuthority::new("c", "g", "a", short_root.clone(), profile.id().clone()).unwrap();
+    let steward = profile.principal_for_subject("s").unwrap();
+    let (mut record, _) = apply_policy_mutation(
+        &authority,
+        &profile,
+        None,
+        &PolicyMutation::Bootstrap {
+            authority: authority.clone(),
+            stewards: vec![steward],
+        },
+        NOW_MS,
+    )
+    .unwrap();
+
+    let token = {
+        let header = json!({"alg": "RS256", "kid": "key-1", "typ": "switchyard+jwt"});
+        let claims = json!({
+            "iss": short_issuer,
+            "sub": "s",
+            "aud": "aud",
+            "iat": NOW_SEC - 10,
+            "exp": NOW_SEC + 60
+        });
+        let input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header.to_string()),
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        let key = test_rsa_key();
+        let mut sig = vec![0; key.public().modulus_len()];
+        key.sign(
+            &RSA_PKCS1_SHA256,
+            &SystemRandom::new(),
+            input.as_bytes(),
+            &mut sig,
+        )
+        .unwrap();
+        format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig))
+    };
+    let actor = profile.authenticate_jwt(&token, NOW_SEC).unwrap();
+
+    let mut hit_too_large = false;
+    for i in 1..64usize {
+        let grants: Vec<CanonicalGrant> = (0..8usize)
+            .map(|g| {
+                let path = format!("{}-{}-{}", i, g, "x".repeat(240));
+                let scope = ResourceScope::entity("a.b", &path).unwrap();
+                CanonicalGrant::new(&short_root, scope, OperationalRole::Send).unwrap()
+            })
+            .collect();
+        let principal = profile.principal_for_subject(&format!("u{i}")).unwrap();
+        match apply_policy_mutation(
+            &authority,
+            &profile,
+            Some(&record),
+            &PolicyMutation::Steward {
+                actor: actor.clone(),
+                command: StewardCommand::EnrollBinding {
+                    expected_revision: record.revision(),
+                    principal,
+                    grants,
+                },
+            },
+            NOW_MS,
+        ) {
+            Ok((next, _)) => {
+                // Every accepted mutation must remain readable within MAX_REPLY_BYTES.
+                assert!(next.redacted_view().is_ok());
+                record = next;
+            }
+            Err(PolicyAdminError::TooLarge) => {
+                hit_too_large = true;
+                break;
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+    assert!(
+        hit_too_large,
+        "expected byte budget rejection before slot cap"
+    );
+    assert!(record.redacted_view().is_ok());
+}

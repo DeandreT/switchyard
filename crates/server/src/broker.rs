@@ -77,6 +77,12 @@ pub async fn with_request_control<F: std::future::Future>(
     CALL_CONTEXT.scope(control, future).await
 }
 
+pub(crate) fn current_request_control() -> RequestControl {
+    CALL_CONTEXT
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| RequestControl::new())
+}
+
 /// Commands that may be waiting ahead of a caller's own.
 ///
 /// Bounded, so a flood of clients cannot grow the queue without limit. A full

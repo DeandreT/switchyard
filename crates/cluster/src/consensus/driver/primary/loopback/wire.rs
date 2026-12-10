@@ -46,7 +46,11 @@ impl Request {
     ) -> Result<(Work, ReceiptTrace), PrimaryError> {
         let namespace = expected_placement.namespace();
         match self {
-            Self::Read(ReadQuery::NamespacePolicy) => Err(PrimaryError::InvalidRead),
+            Self::Read(
+                ReadQuery::NamespacePolicy
+                | ReadQuery::NativeAdminEntity(_)
+                | ReadQuery::NativeAdminSubscription { .. },
+            ) => Err(PrimaryError::InvalidRead),
             Self::Read(query) => {
                 query.validate()?;
                 Ok((Work::Read(query), ReceiptTrace::None))

@@ -38,6 +38,7 @@ use tower::ServiceExt;
 
 use crate::{AdminService, BrokerHandle, ProposeError, SubmitError};
 
+pub mod namespace_policy;
 mod subscription_rules;
 
 // Match the broker's bounded command channel. This bounds retained RPC originals,

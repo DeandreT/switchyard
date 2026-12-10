@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 pub enum Address {
     Namespace,
     Topics,
+    /// Opt-in Switchyard-owned namespace-root policy profile (`/$switchyard/namespace-policy`).
+    NamespacePolicy,
     Entity(EntityPath),
     Subscriptions(EntityPath),
     Subscription {
@@ -27,7 +29,9 @@ pub enum Address {
 impl Address {
     pub(super) fn scope(&self, root: &ResourceScope) -> Result<ResourceScope, Refusal> {
         let path = match self {
-            Self::Namespace | Self::Topics | Self::Unsupported => return Ok(root.clone()),
+            Self::Namespace | Self::Topics | Self::NamespacePolicy | Self::Unsupported => {
+                return Ok(root.clone());
+            }
             Self::Entity(path) | Self::Subscriptions(path) => path.to_string(),
             Self::Subscription { topic, name }
             | Self::Rule {
@@ -54,6 +58,8 @@ pub enum Profile {
     RuleCreate,
     RuleUpdate,
     RuleDelete,
+    NamespacePolicyGet,
+    NamespacePolicyMutate,
     RuntimeUnavailable,
     Unsupported,
 }
@@ -82,6 +88,9 @@ pub(super) fn address(uri: &Uri) -> Result<Address, Refusal> {
             && parts[1].eq_ignore_ascii_case("topics")
         {
             return Ok(Address::Topics);
+        }
+        if parts.len() == 2 && parts[0] == "$switchyard" && parts[1] == "namespace-policy" {
+            return Ok(Address::NamespacePolicy);
         }
         return Ok(
             if parts.len() == 2
@@ -157,6 +166,16 @@ pub(super) fn profile(uri: &Uri, address: &Address, method: &Method) -> Result<P
         }
     }
     let api_version = values.get("api-version").map(String::as_str);
+    if matches!(address, Address::NamespacePolicy) {
+        if values.len() != 1 || api_version != Some("switchyard-policy-v1") {
+            return Err(Refusal::Invalid);
+        }
+        return match *method {
+            Method::GET => Ok(Profile::NamespacePolicyGet),
+            Method::POST => Ok(Profile::NamespacePolicyMutate),
+            _ => Err(Refusal::Invalid),
+        };
+    }
     if !matches!(api_version, Some("2021-05" | "2024-05")) {
         return Err(Refusal::Invalid);
     }
@@ -310,5 +329,44 @@ mod tests {
             get("/$Resources/topics?api-version=2021-05&%24skip=0&%24top=100"),
             Ok(Profile::RuntimeUnavailable)
         );
+    }
+
+    #[test]
+    fn namespace_policy_route_uses_exact_switchyard_path_and_version() {
+        let uri: Uri = "/$switchyard/namespace-policy?api-version=switchyard-policy-v1"
+            .parse()
+            .unwrap();
+        let addr = address(&uri).unwrap();
+        assert_eq!(addr, Address::NamespacePolicy);
+        assert_eq!(
+            profile(&uri, &addr, &Method::GET),
+            Ok(Profile::NamespacePolicyGet)
+        );
+        assert_eq!(
+            profile(&uri, &addr, &Method::POST),
+            Ok(Profile::NamespacePolicyMutate)
+        );
+        assert_eq!(profile(&uri, &addr, &Method::PUT), Err(Refusal::Invalid));
+        assert_eq!(profile(&uri, &addr, &Method::DELETE), Err(Refusal::Invalid));
+
+        for rejected in [
+            "/$switchyard/namespace-policy?api-version=2024-05",
+            "/$switchyard/namespace-policy?api-version=switchyard-policy-v1&enrich=False",
+            "/$switchyard/namespace-policy?api-version=switchyard-policy-v1&namespace=other",
+        ] {
+            let uri: Uri = rejected.parse().unwrap();
+            let addr = address(&uri).unwrap();
+            assert_eq!(profile(&uri, &addr, &Method::GET), Err(Refusal::Invalid));
+        }
+
+        // Case-folded or nested paths are not the canonical policy endpoint.
+        for alias in [
+            "/$Switchyard/namespace-policy?api-version=switchyard-policy-v1",
+            "/$switchyard/Namespace-Policy?api-version=switchyard-policy-v1",
+            "/$switchyard/namespace-policy/extra?api-version=switchyard-policy-v1",
+        ] {
+            let uri: Uri = alias.parse().unwrap();
+            assert_eq!(address(&uri).unwrap(), Address::Unsupported);
+        }
     }
 }
