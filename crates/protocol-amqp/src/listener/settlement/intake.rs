@@ -9,7 +9,7 @@ use std::{
 use amqp::CreditReservation;
 use domain::CommandOutcome;
 
-use crate::BrokerRejection;
+use crate::{BrokerRejection, RequestControl};
 
 #[cfg(test)]
 #[path = "intake/tests.rs"]
@@ -26,6 +26,7 @@ pub(super) struct ReceivePacket {
 pub(super) struct ReceiveIntake<'a> {
     reservation: Option<CreditReservation>,
     actual: Option<Pin<Box<dyn Future<Output = RawReceiveResult> + Send + 'a>>>,
+    control: Option<RequestControl>,
     started: bool,
     retired: bool,
     panicked: bool,
@@ -33,6 +34,7 @@ pub(super) struct ReceiveIntake<'a> {
 }
 
 impl<'a> ReceiveIntake<'a> {
+    #[cfg(test)]
     pub(super) fn new(
         reservation: CreditReservation,
         actual: impl Future<Output = RawReceiveResult> + Send + 'a,
@@ -40,6 +42,23 @@ impl<'a> ReceiveIntake<'a> {
         Self {
             reservation: Some(reservation),
             actual: Some(Box::pin(actual)),
+            control: None,
+            started: false,
+            retired: false,
+            panicked: false,
+            result: None,
+        }
+    }
+
+    pub(super) fn with_control(
+        reservation: CreditReservation,
+        control: RequestControl,
+        actual: impl Future<Output = RawReceiveResult> + Send + 'a,
+    ) -> Self {
+        Self {
+            reservation: Some(reservation),
+            actual: Some(Box::pin(actual)),
+            control: Some(control),
             started: false,
             retired: false,
             panicked: false,
@@ -92,6 +111,9 @@ impl<'a> ReceiveIntake<'a> {
 
     pub(super) fn retire(&mut self) {
         self.retired = true;
+        if let Some(control) = self.control.as_ref() {
+            control.cancel_before_admission();
+        }
         if !self.started {
             self.actual = None;
         }

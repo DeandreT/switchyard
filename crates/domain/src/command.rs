@@ -485,6 +485,17 @@ pub enum CommandOutcome {
         outcomes: Vec<TransactionOperationOutcome>,
         deliverable_entities: Vec<EntityPath>,
     },
+    /// Some due lock index entries were moved to their live session deadline.
+    /// Count them toward the bounded timer page without reporting redelivery.
+    ///
+    /// Placed before the `serde(skip)` retirement variants for the same binary
+    /// serde (`postcard`) variant-index reason as [`Self::TransactionCommitted`].
+    LocksExpiredWithReschedules {
+        returned_to_ready: u32,
+        dead_lettered: u32,
+        deleted: u32,
+        rescheduled: u32,
+    },
     #[cfg_attr(feature = "local-primary-replies", serde(skip))]
     EntityRetirementStarted {
         generation: u64,
@@ -498,14 +509,6 @@ pub enum CommandOutcome {
     EntityRetirementProgress {
         deleted: u32,
         complete: bool,
-    },
-    /// Some due lock index entries were moved to their live session deadline.
-    /// Count them toward the bounded timer page without reporting redelivery.
-    LocksExpiredWithReschedules {
-        returned_to_ready: u32,
-        dead_lettered: u32,
-        deleted: u32,
-        rescheduled: u32,
     },
 }
 

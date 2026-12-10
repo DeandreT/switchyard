@@ -838,10 +838,19 @@ pub(crate) async fn serve_control_attachment<B: Broker>(
                 // Parsing and per-operation permissions still take priority at
                 // request time; Listen-only management links remain accepted.
                 let sender = if attach.role == Role::Sender {
+                    let bind_control = crate::RequestControl::new();
                     Some(tokio::select! {
                         biased;
-                        () = &mut custody.retirement_observer => { custody.retire(); return Ok(()); },
-                        result = context.broker.bind_entity(context.namespace.clone(), entity.clone()) => result,
+                        () = &mut custody.retirement_observer => {
+                            bind_control.cancel_before_admission();
+                            custody.retire();
+                            return Ok(());
+                        },
+                        result = context.broker.bind_entity_with_control(
+                            context.namespace.clone(),
+                            entity.clone(),
+                            bind_control.clone(),
+                        ) => result,
                     })
                 } else { None };
                 match sender {

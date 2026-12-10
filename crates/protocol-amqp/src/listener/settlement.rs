@@ -296,47 +296,68 @@ pub(super) async fn serve_receiving_entry<B: Broker>(
         }
         let wakeup = broker.deliverable(&namespace, &entity);
         tokio::pin!(wakeup);
-        *intake = Some(ReceiveIntake::new(reservation, async {
-            let submit = settlement_context.authority.submit(
-                &broker,
-                namespace.clone(),
-                entity.clone(),
-                CommandKind::Receive {
-                    mode: staged_mode,
-                    lock_duration_millis: None,
-                    session: session.clone(),
-                },
-            );
-            if !trace_receive {
-                return submit.await;
+        let receive_control = crate::RequestControl::new();
+        let receive_origin = receive_control.originated_at();
+        let submit_control = receive_control.clone();
+        let receive_future = {
+            let authority = &settlement_context.authority;
+            let broker = &broker;
+            let namespace = &namespace;
+            let entity = &entity;
+            let session = &session;
+            let link_name = &link_name;
+            async move {
+                let submit = authority.submit_with_control(
+                    broker,
+                    namespace.clone(),
+                    entity.clone(),
+                    CommandKind::Receive {
+                        mode: staged_mode,
+                        lock_duration_millis: None,
+                        session: session.clone(),
+                    },
+                    submit_control,
+                );
+                if !trace_receive {
+                    return submit.await;
+                }
+                let attempt = RECEIVE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+                async {
+                    debug!(target: "switchyard_receipt", "native Receive submitted");
+                    let result = submit.await;
+                    let outcome = match &result {
+                        Ok(CommandOutcome::Received(Some(_))) => "delivery granted",
+                        Ok(CommandOutcome::Received(None)) => "empty",
+                        Ok(_) => "unexpected outcome",
+                        Err(BrokerRejection::MutationOutcomeUnknown) => "unknown",
+                        Err(BrokerRejection::QuorumUnavailable) => "unavailable",
+                        Err(_) => "refused",
+                    };
+                    debug!(target: "switchyard_receipt", outcome, "native Receive returned");
+                    result
+                }
+                .instrument(tracing::debug_span!(
+                    target: "switchyard_receipt", "native_receive", link = %link_name, attempt
+                ))
+                .await
             }
-            let attempt = RECEIVE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
-            async {
-                debug!(target: "switchyard_receipt", "native Receive submitted");
-                let result = submit.await;
-                let outcome = match &result {
-                    Ok(CommandOutcome::Received(Some(_))) => "delivery granted",
-                    Ok(CommandOutcome::Received(None)) => "empty",
-                    Ok(_) => "unexpected outcome",
-                    Err(BrokerRejection::MutationOutcomeUnknown) => "unknown",
-                    Err(BrokerRejection::QuorumUnavailable) => "unavailable",
-                    Err(_) => "refused",
-                };
-                debug!(target: "switchyard_receipt", outcome, "native Receive returned");
-                result
-            }
-            .instrument(tracing::debug_span!(
-                target: "switchyard_receipt", "native_receive", link = %link_name, attempt
-            ))
-            .await
-        }));
+        };
+        *intake = Some(ReceiveIntake::with_control(
+            reservation,
+            receive_control,
+            receive_future,
+        ));
         {
             let original = intake.as_mut().expect("one reserved Receive attempt");
             loop {
                 tokio::select! {
                     biased;
-                    () = &mut detached => break 'pump PumpExit::Clean,
+                    () = &mut detached => {
+                        original.retire();
+                        break 'pump PumpExit::Clean;
+                    }
                     () = wait_until_link_unauthorized(authorization.as_ref()), if authorization.is_some() => {
+                        original.retire();
                         break 'pump PumpExit::Unauthorized;
                     }
                     completion = in_flight.next(), if !in_flight.is_empty() => {
@@ -427,11 +448,12 @@ pub(super) async fn serve_receiving_entry<B: Broker>(
             Err(error) => break 'pump PumpExit::Engine(error),
         }
         if let Some(lock) = staged_lock {
-            let completed = crate::broker::submit_delivery(
+            let completed = crate::broker::submit_delivery_with_control(
                 &broker,
                 settlement_context.authority.binding(),
                 CommandKind::Complete { sequence: delivery.sequence, lock_token: lock.token },
                 session.as_ref(),
+                crate::RequestControl::from_origin(receive_origin, None),
             )
             .await;
             match completed {
@@ -763,6 +785,7 @@ async fn settle_started_delivery<B: Broker>(
         confirmation,
         work,
     } = remote.map_err(SettlementFailure::Engine)?;
+    let settlement_control = crate::RequestControl::new();
     let authorized = match authorization.as_ref() {
         Some(authorization) => authorization.ensure().await.is_ok(),
         None => true,
@@ -922,13 +945,14 @@ async fn settle_started_delivery<B: Broker>(
     // Service Bus treats the second-mode confirmation as the result of the
     // durable broker operation, not as an echo of the requested disposition.
     // A polled submission may already be queued, so retirement cannot cancel it.
-    match crate::broker::submit_delivery(
+    match crate::broker::submit_delivery_with_control(
         &broker,
         authority.binding(),
         kind,
         registration
             .as_ref()
             .and_then(DeliveryRegistration::session),
+        settlement_control,
     )
     .await
     {

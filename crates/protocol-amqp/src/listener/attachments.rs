@@ -68,6 +68,7 @@ pub(super) struct AttachmentHandoff<'a> {
     session: &'a ServerSession,
     phase: HandoffPhase,
     actual: Option<Pin<Box<dyn Future<Output = HandoffStep> + Send + 'a>>>,
+    grant_control: Option<crate::RequestControl>,
     started: bool,
     retired: bool,
     step_open: bool,
@@ -83,6 +84,7 @@ impl<'a> AttachmentHandoff<'a> {
             session,
             phase: HandoffPhase::Idle,
             actual: None,
+            grant_control: None,
             started: false,
             retired: false,
             step_open: false,
@@ -93,12 +95,30 @@ impl<'a> AttachmentHandoff<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn begin_grant(&mut self, actual: impl Future<Output = RawGrantResult> + Send + 'a) {
         assert_eq!(
             self.phase,
             HandoffPhase::Idle,
             "a grant may start only once"
         );
+        self.grant_control = None;
+        self.begin(HandoffPhase::Grant, async move {
+            HandoffStep::Grant(actual.await)
+        });
+    }
+
+    pub(super) fn begin_grant_with_control(
+        &mut self,
+        control: crate::RequestControl,
+        actual: impl Future<Output = RawGrantResult> + Send + 'a,
+    ) {
+        assert_eq!(
+            self.phase,
+            HandoffPhase::Idle,
+            "a grant may start only once"
+        );
+        self.grant_control = Some(control);
         self.begin(HandoffPhase::Grant, async move {
             HandoffStep::Grant(actual.await)
         });
@@ -199,6 +219,9 @@ impl<'a> AttachmentHandoff<'a> {
 
     pub(super) fn retire(&mut self) {
         self.retired = true;
+        if let Some(control) = self.grant_control.as_ref() {
+            control.cancel_before_admission();
+        }
         if !self.started {
             self.actual = None;
         }
@@ -580,11 +603,13 @@ async fn entity_attachment_pump<'a, B: Broker>(
     mode: ReceiveMode,
     custody: &mut AttachmentCustody<'a>,
 ) -> Result<bool, EngineError> {
+    let bind_control = crate::RequestControl::new();
     let ended = session.on_end_owned();
     tokio::pin!(ended);
     let mut plan = tokio::select! {
         biased;
         () = &mut ended => {
+            bind_control.cancel_before_admission();
             return Ok(false);
         }
         plan = async {
@@ -592,11 +617,13 @@ async fn entity_attachment_pump<'a, B: Broker>(
                 Ok(entity) => {
                     let mut prepared = prepare_link(entity, &attach, authorization).await?;
                     if attach.role == Role::Sender {
-                        prepared.sender_binding = Some(broker.bind_entity(
-                            namespace.clone(), prepared.entity.clone(),
+                        prepared.sender_binding = Some(broker.bind_entity_with_control(
+                            namespace.clone(), prepared.entity.clone(), bind_control.clone(),
                         ).await.map_err(|error| rejection_error(&error))?);
                     } else {
-                        let binding = broker.bind_entity(namespace.clone(), prepared.entity.clone())
+                        let binding = broker.bind_entity_with_control(
+                            namespace.clone(), prepared.entity.clone(), bind_control.clone(),
+                        )
                             .await.map_err(|error| rejection_error(&error))?;
                         prepared.receiving_authority = Some(match prepared.session {
                             SessionRequest::None => crate::broker::ReceivingAuthority::Ordinary(binding),
@@ -634,11 +661,21 @@ async fn entity_attachment_pump<'a, B: Broker>(
                 session_id,
                 lock_duration_millis: None,
             };
-            custody.handoff.begin_grant(async move {
-                authority
-                    .submit(broker, grant_namespace, grant_entity, command)
-                    .await
-            });
+            let grant_control = crate::RequestControl::new();
+            let submit_control = grant_control.clone();
+            custody
+                .handoff
+                .begin_grant_with_control(grant_control, async move {
+                    authority
+                        .submit_with_control(
+                            broker,
+                            grant_namespace,
+                            grant_entity,
+                            command,
+                            submit_control,
+                        )
+                        .await
+                });
             pump_checkpoint(PumpPoint::Prepared).await;
             tokio::select! {
                 biased;

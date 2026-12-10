@@ -936,6 +936,7 @@ async fn send_bound_delivery_pump<'a, B: Broker>(
     custody: &mut SendCustody<'a>,
     mut retirement: std::pin::Pin<&mut (impl std::future::Future<Output = SendRetirement> + Send)>,
 ) -> Result<Option<SendRetirement>, EngineError> {
+    let control = crate::RequestControl::new();
     let (incoming, has_session) = match crate::message::read_incoming_publication(
         delivery.message_format(),
         delivery.message(),
@@ -976,8 +977,11 @@ async fn send_bound_delivery_pump<'a, B: Broker>(
     };
     custody.expected = Some(expected);
     let binding = binding.clone();
-    custody.original = Some(SendIntake::new(async move {
-        broker.submit_bound(binding, command).await
+    let submit_control = control.clone();
+    custody.original = Some(SendIntake::with_control(control, async move {
+        broker
+            .submit_bound_with_control(binding, command, submit_control)
+            .await
     }));
     ingress::custody::pump_checkpoint(SendPumpPoint::Prepared).await;
     let retired = tokio::select! {
@@ -987,6 +991,9 @@ async fn send_bound_delivery_pump<'a, B: Broker>(
         _ = custody.original.as_mut().unwrap().observe() => None,
     };
     if let Some(retirement) = retired {
+        if let Some(original) = custody.original.as_mut() {
+            original.retire();
+        }
         #[cfg(test)]
         let _ = SEND_INTAKE_RETIREMENT.try_with(|witness| witness.notify_one());
         return Ok(Some(retirement));
