@@ -1,4 +1,5 @@
 use admin_api::atom::{https::Refusal, queue_delete::QueueDeleteBackend};
+use cluster::consensus::driver::primary::PrimaryError;
 use domain::{BrokerError, EntityBinding, EntityBindingKind, EntityPath, NamespaceName};
 
 use crate::{BrokerHandle, ProposeError, RetirementError, RetirementStart, SubmitError};
@@ -54,13 +55,57 @@ pub(super) fn refusal(error: RetirementError) -> Refusal {
         | RetirementError::Propose(ProposeError::Broker(BrokerError::CapacityStateUnsupported)) => {
             Refusal::Unsupported
         }
-        RetirementError::ForeignNamespace => Refusal::Forbidden,
+        RetirementError::ForeignNamespace
+        | RetirementError::Propose(ProposeError::Primary(PrimaryError::WrongNamespace)) => {
+            Refusal::Forbidden
+        }
         RetirementError::KindMismatch
         | RetirementError::Propose(ProposeError::Broker(
             BrokerError::EntityNotFound | BrokerError::StaleEntityBinding,
         )) => Refusal::NotFound,
         RetirementError::NotOwner => Refusal::Invalid,
-        RetirementError::BrokerStopped => Refusal::Retiring,
+        RetirementError::BrokerStopped
+        | RetirementError::Propose(ProposeError::Primary(PrimaryError::Unavailable)) => {
+            Refusal::Retiring
+        }
+        RetirementError::Propose(ProposeError::Primary(PrimaryError::Read(error))) => {
+            refusal(RetirementError::Propose(error.into()))
+        }
         _ => Refusal::Internal,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atom_delete_refusal_preserves_primary_boundaries() {
+        assert_eq!(
+            refusal(RetirementError::Propose(PrimaryError::Unavailable.into())),
+            Refusal::Retiring
+        );
+        assert_eq!(
+            refusal(RetirementError::Propose(PrimaryError::Unknown.into())),
+            Refusal::Internal
+        );
+        assert_eq!(
+            refusal(RetirementError::Propose(
+                PrimaryError::WrongNamespace.into()
+            )),
+            Refusal::Forbidden
+        );
+        assert_eq!(
+            refusal(RetirementError::Propose(
+                PrimaryError::Read(BrokerError::EntityNotFound).into()
+            )),
+            Refusal::NotFound
+        );
+        assert_eq!(
+            refusal(RetirementError::Propose(
+                PrimaryError::Read(BrokerError::CapacityStateUnsupported).into()
+            )),
+            Refusal::Unsupported
+        );
     }
 }

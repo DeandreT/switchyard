@@ -583,7 +583,9 @@ pub fn classify(error: &SubmitError) -> BackendErrorKind {
             | PrimaryError::UnstagedReceiveDelete
             | PrimaryError::InvalidRead,
         )) => BackendErrorKind::InvalidArgument,
-        SubmitError::Propose(ProposeError::Broker(error)) => match error {
+        SubmitError::Propose(
+            ProposeError::Broker(error) | ProposeError::Primary(PrimaryError::Read(error)),
+        ) => match error {
             BrokerError::QueueAlreadyExists
             | BrokerError::TopicAlreadyExists
             | BrokerError::SubscriptionAlreadyExists
@@ -595,11 +597,13 @@ pub fn classify(error: &SubmitError) -> BackendErrorKind {
             BrokerError::QueueConfig(_)
             | BrokerError::TopicConfig(_)
             | BrokerError::SubscriptionConfig(_)
-            | BrokerError::RuleConfig(domain::RuleConfigError::Sql(_))
+            | BrokerError::RuleConfig(_)
             | BrokerError::EntityPathReserved
             | BrokerError::DeadLetterQueueIsReserved => BackendErrorKind::InvalidArgument,
             BrokerError::SubscriptionLimitExceeded { .. }
+            | BrokerError::RuleLimitExceeded { .. }
             | BrokerError::SqlRuleLimitExceeded { .. }
+            | BrokerError::RetainedCapacityExceeded { .. }
             | BrokerError::StaleEntityBinding => BackendErrorKind::FailedPrecondition,
             _ => BackendErrorKind::Internal,
         },
