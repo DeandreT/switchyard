@@ -324,6 +324,12 @@ impl<B: ConsensusBackend> Engine<B> {
                         let stamped = intent.stamp_once(issued_at)?;
                         Ok((issued_at, stamped.encode()?))
                     }
+                    ReplicatedProposal::ForwardingOutbox(intent) => {
+                        if intent.placement() != &expected_placement {
+                            return Err(PrimaryError::PlacementMismatch);
+                        }
+                        Ok((issued_at, intent.stamp_once(issued_at)?.encode()?))
+                    }
                 });
         let (issued_at, encoded) = match encoded {
             Ok(pair) => pair,

@@ -260,6 +260,9 @@ impl DriverHandle {
         }
         let proposal = domain::ReplicatedProposal::decode(&data)
             .map_err(|_| AdmissionError::InvalidProposal)?;
+        if matches!(proposal, domain::ReplicatedProposal::ForwardingOutbox(_)) {
+            return Err(AdmissionError::InvalidProposal);
+        }
         let expected = domain::TransactionPlacement::new(
             self.shared.identity.namespace().clone(),
             self.shared.identity.fingerprint(),

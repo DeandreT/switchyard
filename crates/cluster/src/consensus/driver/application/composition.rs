@@ -8,8 +8,9 @@ use auth::policy_admin::{NamespacePolicyRecord, PolicyAdminError, PolicyMutation
 #[cfg(any(test, feature = "protected-peer-fixture"))]
 use domain::index_encoding::{LogFamily, ProtectedIndexFixture};
 use domain::{
-    DurableProposal, IndexedApplyOutcome, IndexedWriter, ManagedApplyOutcome, ManagedProposal,
-    TransactionPlacement, TransactionProposal, keys::TAG_NAMESPACE_POLICY,
+    DurableProposal, ForwardingOutboxProposal, IndexedApplyOutcome, IndexedWriter,
+    ManagedApplyOutcome, ManagedProposal, TransactionPlacement, TransactionProposal,
+    keys::{TAG_FORWARDING_OUTBOX_LEDGER, TAG_FORWARDING_OUTBOX_RECORD, TAG_NAMESPACE_POLICY},
 };
 use std::{
     collections::BTreeMap,
@@ -138,6 +139,21 @@ impl Writer {
         match self {
             Self::Ordinary(writer) => {
                 Ok(writer.apply_transaction(index, proposal, Some(placement))?)
+            }
+            #[cfg(any(test, feature = "protected-peer-fixture"))]
+            Self::Protected(_) => Err(ApplicationError::InvalidProposal),
+        }
+    }
+
+    pub fn apply_forwarding_outbox(
+        &mut self,
+        index: u64,
+        proposal: &ForwardingOutboxProposal,
+        placement: &TransactionPlacement,
+    ) -> Result<IndexedApplyOutcome, ApplicationError> {
+        match self {
+            Self::Ordinary(writer) => {
+                Ok(writer.apply_forwarding_outbox(index, proposal, Some(placement))?)
             }
             #[cfg(any(test, feature = "protected-peer-fixture"))]
             Self::Protected(_) => Err(ApplicationError::InvalidProposal),
@@ -409,6 +425,11 @@ impl Hub {
                 Capability::Indexed => {
                     matches!(k.first(), Some(0x00..=0x11 | 0xf1))
                         || (p.managed_policy && k.first() == Some(&TAG_NAMESPACE_POLICY))
+                        || (!p.managed_policy
+                            && matches!(
+                                k.first(),
+                                Some(&TAG_FORWARDING_OUTBOX_LEDGER | &TAG_FORWARDING_OUTBOX_RECORD)
+                            ))
                 }
                 Capability::ReadOnly => false,
             };

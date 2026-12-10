@@ -80,7 +80,9 @@ pub fn condition_for(error: &BrokerError) -> &'static str {
         | BrokerError::RetainedCapacityExceeded { .. }
         | BrokerError::SequenceNumberExhausted
         | BrokerError::LockTokenExhausted
-        | BrokerError::TransactionBudgetExceeded { .. } => RESOURCE_LIMIT_EXCEEDED,
+        | BrokerError::TransactionBudgetExceeded { .. }
+        | BrokerError::ForwardingOutboxQuotaExceeded { .. }
+        | BrokerError::ForwardingHopLimitExceeded { .. } => RESOURCE_LIMIT_EXCEEDED,
 
         BrokerError::MessageTooLarge { .. } => MESSAGE_SIZE_EXCEEDED,
         BrokerError::MessageIdTooLong { .. }
@@ -90,10 +92,13 @@ pub fn condition_for(error: &BrokerError) -> &'static str {
         | BrokerError::RuleConfig(_)
         | BrokerError::MessageContent(_)
         | BrokerError::TransactionUnsupportedAmqp { .. } => INVALID_FIELD,
-        BrokerError::TransactionUnsupportedProfile => NOT_ALLOWED,
+        BrokerError::TransactionUnsupportedProfile
+        | BrokerError::ForwardingCompletionRejected { .. }
+        | BrokerError::ForwardingObligationNotPending { .. } => NOT_ALLOWED,
         BrokerError::QueueConfig(_)
         | BrokerError::TopicConfig(_)
-        | BrokerError::SubscriptionConfig(_) => PRECONDITION_FAILED,
+        | BrokerError::SubscriptionConfig(_)
+        | BrokerError::ForwardingOutboxLimitConflict { .. } => PRECONDITION_FAILED,
 
         // The node's clock disagrees with what it already applied. A client
         // retry can succeed once it settles, so this is locked rather than
@@ -115,6 +120,7 @@ pub fn condition_for(error: &BrokerError) -> &'static str {
         | BrokerError::MalformedIndexKey
         | BrokerError::ScheduledEnqueueTimeMissing { .. }
         | BrokerError::Codec(_)
+        | BrokerError::ForwardingOutboxCorrupt
         | BrokerError::Identifier(_)
         | BrokerError::Storage(_) => INTERNAL_ERROR,
     }

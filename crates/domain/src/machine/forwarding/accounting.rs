@@ -747,7 +747,35 @@ impl ForwardingQuotaAccount {
         if self.pending_source_obligations.contains_key(&sequence) {
             return Err(ForwardingQuotaError::DuplicateSourceObligation { sequence });
         }
-        let max_message_bytes = plan.quota().source().max_message_bytes();
+        let next_bytes = Self::source_admission_total(
+            plan.quota().source(),
+            self.committed_bytes,
+            self.limit_bytes,
+            message_bytes,
+            outbox_charge_bytes,
+        )?;
+        let mut next_pending = self.pending_source_obligations.clone();
+        next_pending.insert(sequence, outbox_charge_bytes);
+        Ok(Self {
+            owner: self.owner.clone(),
+            committed_bytes: next_bytes,
+            limit_bytes: self.limit_bytes,
+            pending_source_obligations: next_pending,
+            committed_destination_operations: self.committed_destination_operations.clone(),
+        })
+    }
+
+    // The indexed outbox already selects the exact owner ledger and checks
+    // the new key against its high-water mark. It needs the same quota rule
+    // without loading every other pending obligation.
+    pub(super) fn source_admission_total(
+        source: &SourceQuotaOwnership,
+        committed_bytes: u64,
+        limit_bytes: Option<u64>,
+        message_bytes: usize,
+        outbox_charge_bytes: u64,
+    ) -> Result<u64, ForwardingQuotaError> {
+        let max_message_bytes = source.max_message_bytes();
         if message_bytes > max_message_bytes {
             return Err(ForwardingQuotaError::MessageTooLarge {
                 side: ForwardingSide::Source,
@@ -758,29 +786,20 @@ impl ForwardingQuotaAccount {
         if outbox_charge_bytes == 0 {
             return Err(ForwardingQuotaError::ZeroCharge);
         }
-        let next_bytes = self
-            .committed_bytes
+        let next_bytes = committed_bytes
             .checked_add(outbox_charge_bytes)
             .ok_or(ForwardingQuotaError::ArithmeticOverflow)?;
-        if let Some(limit) = self.limit_bytes
+        if let Some(limit) = limit_bytes
             && next_bytes > limit
         {
             return Err(ForwardingQuotaError::QuotaExceeded {
                 side: ForwardingSide::Source,
-                committed: self.committed_bytes,
+                committed: committed_bytes,
                 additional: outbox_charge_bytes,
                 limit,
             });
         }
-        let mut next_pending = self.pending_source_obligations.clone();
-        next_pending.insert(sequence, outbox_charge_bytes);
-        Ok(Self {
-            owner: self.owner.clone(),
-            committed_bytes: next_bytes,
-            limit_bytes: self.limit_bytes,
-            pending_source_obligations: next_pending,
-            committed_destination_operations: self.committed_destination_operations.clone(),
-        })
+        Ok(next_bytes)
     }
 
     /// Releases the exact recorded byte charge of the single pending source
