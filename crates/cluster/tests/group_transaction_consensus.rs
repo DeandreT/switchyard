@@ -108,16 +108,6 @@ fn send_cmd(id: &str) -> CommandKind {
     }
 }
 
-async fn wait_for(label: &str, condition: impl Fn() -> bool) {
-    timeout(WAIT, async {
-        while !condition() {
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out: {label}"));
-}
-
 #[derive(Clone)]
 struct Clock {
     now: Arc<AtomicU64>,
@@ -185,7 +175,8 @@ impl ForwardedGraph {
             }),
         )
         .unwrap();
-        let fwd_addrs: [SocketAddr; 3] = std::array::from_fn(|i| fwd_sockets[i].local_addr().unwrap());
+        let fwd_addrs: [SocketAddr; 3] =
+            std::array::from_fn(|i| fwd_sockets[i].local_addr().unwrap());
         drop(raft_sockets);
         drop(fwd_sockets);
         let forward_placement = ForwardPlacement::new(identity.clone(), fwd_addrs).unwrap();
@@ -276,28 +267,65 @@ impl ForwardedGraph {
     }
 
     async fn elect(&self, slot: usize) {
-        self.replicas[slot]
-            .campaign()
-            .unwrap()
-            .wait()
-            .await
-            .unwrap();
-        wait_for("elected leader applied current-term blank", || {
-            let status = self.replicas[slot].driver_status();
-            status.role == Role::Leader
-                && status.applied != 0
-                && status.applied == status.observed_last
+        timeout(WAIT, async {
+            loop {
+                let status = self.replicas[slot].driver_status();
+                if status.role == Role::Leader
+                    && status.applied != 0
+                    && status.applied == status.observed_last
+                {
+                    break;
+                }
+                if status.role != Role::Leader {
+                    // Advance check_quorum election_elapsed on a non-leader peer so
+                    // check_quorum does not reject the new candidate's RequestVote.
+                    for (i, replica) in self.replicas.iter().enumerate() {
+                        if i != slot && replica.driver_status().role != Role::Leader {
+                            for _ in 0..10 {
+                                replica.tick().unwrap().wait().await.unwrap();
+                            }
+                        }
+                    }
+                    self.replicas[slot]
+                        .campaign()
+                        .unwrap()
+                        .wait()
+                        .await
+                        .unwrap();
+                }
+                for _ in 0..20 {
+                    let s = self.replicas[slot].driver_status();
+                    if s.role == Role::Leader && s.applied != 0 && s.applied == s.observed_last {
+                        return;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            }
         })
-        .await;
+        .await
+        .expect("timed out: elected leader applied current-term blank");
     }
 
     async fn wait_all_applied(&self, min_applied: u64) {
-        wait_for("all three replicas caught up", || {
-            self.replicas
+        timeout(WAIT, async {
+            while !self
+                .replicas
                 .iter()
                 .all(|replica| replica.driver_status().applied >= min_applied)
+            {
+                // With `tick_interval: None`, tick the current leader so it
+                // sends a heartbeat carrying the latest commit index to any
+                // lagging follower.
+                for replica in &self.replicas {
+                    if replica.driver_status().role == Role::Leader {
+                        let _ = replica.tick().unwrap().wait().await;
+                    }
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
         })
-        .await;
+        .await
+        .expect("timed out: all three replicas caught up");
     }
 
     async fn finish_into_owners(&mut self) -> Vec<PrimaryOwner> {
@@ -491,12 +519,16 @@ fn consensus_store_accepts_same_placement_v17_and_refuses_foreign_or_forbidden_v
     )
     .unwrap();
 
+    let hs = cluster::consensus::raft::eraftpb::HardState {
+        term: 1,
+        ..Default::default()
+    };
     let mut valid_entry = Entry::default();
     valid_entry.set_entry_type(EntryType::EntryNormal);
     valid_entry.term = 1;
     valid_entry.index = 1;
-    valid_entry.data = v17_bytes.clone();
-    store.persist(&[valid_entry], None).unwrap();
+    valid_entry.data = v17_bytes.clone().into();
+    store.persist(&[valid_entry], Some(&hs)).unwrap();
     assert_eq!(store.last_index().unwrap(), 1);
 
     // Foreign placement fingerprint V17 is refused without advancing last_index.
@@ -517,7 +549,8 @@ fn consensus_store_accepts_same_placement_v17_and_refuses_foreign_or_forbidden_v
     foreign_entry.data = TransactionProposal::new(foreign_tx, Timestamp::from_millis(51))
         .unwrap()
         .encode()
-        .unwrap();
+        .unwrap()
+        .into();
     assert!(matches!(
         store.persist(&[foreign_entry], None),
         Err(ConsensusError::ForeignIdentity)
@@ -532,7 +565,7 @@ fn consensus_store_accepts_same_placement_v17_and_refuses_foreign_or_forbidden_v
         entry.set_entry_type(EntryType::EntryNormal);
         entry.term = 1;
         entry.index = 2;
-        entry.data = bad;
+        entry.data = bad.into();
         assert!(matches!(
             store.persist(&[entry], None),
             Err(ConsensusError::Proposal(_))
@@ -552,13 +585,15 @@ fn consensus_store_accepts_same_placement_v17_and_refuses_foreign_or_forbidden_v
         CommandKind::ExpireLocks,
     ))
     .encode()
-    .unwrap();
+    .unwrap()
+    .into();
     store.persist(&[ordinary], None).unwrap();
     assert_eq!(store.last_index().unwrap(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn follower_forwarded_v17_transaction_commits_atomically_across_three_fjall_replicas_and_reopens() {
+async fn follower_forwarded_v17_transaction_commits_atomically_across_three_fjall_replicas_and_reopens()
+ {
     let mut graph = ForwardedGraph::new().await;
     let ns = namespace();
     let sub_path = topic().subscription(&sub_name()).unwrap();
@@ -871,16 +906,15 @@ async fn follower_forwarded_v17_transaction_commits_atomically_across_three_fjal
     // plus identical domain state and CommittedReplay verification.
     assert_eq!(pre_last, 0);
     for slot in 0..3 {
-        let store =
-            ConsensusFjallStore::open(graph.directory.path().join(format!("store-{slot}")))
-                .unwrap();
+        let store = ConsensusFjallStore::open(graph.directory.path().join(format!("store-{slot}")))
+            .unwrap();
 
         // Partition raw rows into F2 mirror (ConsensusStore) and F0/F1/domain mirror.
         let mut f2_mirror = ConsensusMemoryStore::default();
         let mirror = MemoryStore::default();
         let mut cursor = Vec::new();
         loop {
-            let page = store.scan_from(b"", &cursor, 256).unwrap();
+            let page = store.scan_from(b"", &cursor, 64).unwrap();
             if page.is_empty() {
                 break;
             }
@@ -914,7 +948,7 @@ async fn follower_forwarded_v17_transaction_commits_atomically_across_three_fjal
         .unwrap();
         let f2_entries = cstore.read_entries(applied.raft_index, 1).unwrap();
         assert_eq!(f2_entries.len(), 1);
-        assert_eq!(f2_entries[0].data.as_slice(), expected_v17_bytes.as_slice());
+        assert_eq!(f2_entries[0].data.as_ref(), expected_v17_bytes.as_slice());
 
         let journal_entries = Journal::open(mirror.clone())
             .unwrap()
@@ -948,10 +982,7 @@ async fn follower_forwarded_v17_transaction_commits_atomically_across_three_fjal
             .message(&ns, &other_queue(), SequenceNumber::new(1))
             .unwrap()
             .unwrap();
-        assert_eq!(
-            stored_q.envelope.unwrap().as_bytes(),
-            q_bytes.as_slice()
-        );
+        assert_eq!(stored_q.envelope.unwrap().as_bytes(), q_bytes.as_slice());
         assert!(
             machine
                 .message(&ns, &other_queue(), SequenceNumber::new(2))
@@ -964,10 +995,7 @@ async fn follower_forwarded_v17_transaction_commits_atomically_across_three_fjal
             .message(&ns, &sub_path, sub_ready[0])
             .unwrap()
             .unwrap();
-        assert_eq!(
-            stored_sub.envelope.unwrap().as_bytes(),
-            t_bytes.as_slice()
-        );
+        assert_eq!(stored_sub.envelope.unwrap().as_bytes(), t_bytes.as_slice());
     }
 }
 
@@ -1063,7 +1091,7 @@ async fn minority_unavailable_and_lost_mutation_reply_never_resubmit_or_rollback
     let mirror = MemoryStore::default();
     let mut cursor = Vec::new();
     loop {
-        let page = store.scan_from(b"", &cursor, 256).unwrap();
+        let page = store.scan_from(b"", &cursor, 64).unwrap();
         if page.is_empty() {
             break;
         }
@@ -1090,5 +1118,8 @@ async fn minority_unavailable_and_lost_mutation_reply_never_resubmit_or_rollback
             count += 1;
         }
     }
-    assert_eq!(count, 1, "lost-reply V17 transaction must apply exactly once");
+    assert_eq!(
+        count, 1,
+        "lost-reply V17 transaction must apply exactly once"
+    );
 }

@@ -232,15 +232,19 @@ impl TransactionProposal {
             if target.generation == 0 {
                 return Err(Error::InvalidAuthority);
             }
-            let path = EntityPath::from_internal(target.path).map_err(|_| Error::InvalidIdentifier)?;
+            let path =
+                EntityPath::from_internal(target.path).map_err(|_| Error::InvalidIdentifier)?;
             if path.is_dead_letter_queue() || path.is_management() {
                 return Err(Error::InvalidAuthority);
             }
             let (kind, role_check) = match target.kind {
-                TargetKindWire::Queue => (EntityBindingKind::Queue, TransactionTargetRole::QueueSend),
-                TargetKindWire::Topic => {
-                    (EntityBindingKind::Topic, TransactionTargetRole::TopicPublish)
+                TargetKindWire::Queue => {
+                    (EntityBindingKind::Queue, TransactionTargetRole::QueueSend)
                 }
+                TargetKindWire::Topic => (
+                    EntityBindingKind::Topic,
+                    TransactionTargetRole::TopicPublish,
+                ),
                 TargetKindWire::Subscription => (
                     EntityBindingKind::Subscription,
                     TransactionTargetRole::SubscriptionSettle,
@@ -321,8 +325,9 @@ impl TransactionProposal {
             return Err(Error::InvalidAuthority);
         }
 
-        let transaction =
-            PlacementGroupTransaction::from_canonical_parts(placement, targets, operations, amqp_bytes);
+        let transaction = PlacementGroupTransaction::from_canonical_parts(
+            placement, targets, operations, amqp_bytes,
+        );
         let proposal = Self {
             transaction,
             issued_at: Timestamp::from_millis(wire.issued_at),

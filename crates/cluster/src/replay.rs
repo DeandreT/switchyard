@@ -273,6 +273,7 @@ enum ReplayMode {
     Conservation(domain::capacity_conservation::TestGenesis),
 }
 
+#[allow(clippy::large_enum_variant)]
 enum ReplayOriginal {
     Ordinary(DurableProposal),
     Transaction(TransactionProposal),

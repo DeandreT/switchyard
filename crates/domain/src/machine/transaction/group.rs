@@ -29,8 +29,8 @@ use crate::{
 
 use super::{
     budget::{
-        GroupTransactionLimits, MAX_GROUP_TRANSACTION_AMQP_BYTES,
-        MAX_GROUP_TRANSACTION_OPERATIONS, MAX_GROUP_TRANSACTION_TARGETS, TransactionBudgetKind,
+        GroupTransactionLimits, MAX_GROUP_TRANSACTION_AMQP_BYTES, MAX_GROUP_TRANSACTION_OPERATIONS,
+        MAX_GROUP_TRANSACTION_TARGETS, TransactionBudgetKind,
     },
     placement::{
         PlacementBoundAuthority, TransactionPlacement, TransactionPlacementError,
@@ -499,7 +499,12 @@ impl<S: StateStore> StateMachine<S> {
         limits: GroupTransactionLimits,
     ) -> Result<CommandOutcome, GroupTransactionError> {
         let (outcome, batch) = self
-            .prepare_group_transaction_with_limits(transaction, issued_at, expected_placement, limits)
+            .prepare_group_transaction_with_limits(
+                transaction,
+                issued_at,
+                expected_placement,
+                limits,
+            )
             .map_err(|failure| match failure {
                 GroupTransactionFailure::Deterministic(error) => {
                     GroupTransactionError::Refused(error)
@@ -556,13 +561,12 @@ impl<S: StateStore> StateMachine<S> {
                     ResolvedTargetPlan::Subscription
                 }
                 EntityBindingKind::Topic => {
-                    let topic = machine
-                        .resolve_budgeted_topic_plan(
-                            placement,
-                            &authority,
-                            &staged,
-                            &mut program_cache,
-                        )?;
+                    let topic = machine.resolve_budgeted_topic_plan(
+                        placement,
+                        &authority,
+                        &staged,
+                        &mut program_cache,
+                    )?;
                     ResolvedTargetPlan::Topic(topic)
                 }
             };
@@ -636,14 +640,13 @@ impl<S: StateStore> StateMachine<S> {
                             }
                         }
                         ResolvedTargetPlan::Topic(topic) => {
-                            let (sequence, populated) = machine
-                                .publish_budgeted_topic(
-                                    &command,
-                                    send_input,
-                                    topic,
-                                    &staged,
-                                    &mut op_batch,
-                                )?;
+                            let (sequence, populated) = machine.publish_budgeted_topic(
+                                &command,
+                                send_input,
+                                topic,
+                                &staged,
+                                &mut op_batch,
+                            )?;
                             outcomes.push(TransactionOperationOutcome::Published { sequence });
                             for path in populated {
                                 if deliverable_set.insert(path.clone()) {
@@ -865,8 +868,9 @@ impl<S: StateStore> StateMachine<BudgetedStaged<S>> {
         let mut has_unsupported_member = false;
 
         for (member_key, member_value) in member_entries {
-            let name = keys::subscription_name_parts(&member_prefix, &member_key)
-                .ok_or(GroupTransactionFailure::Fault(BrokerError::MalformedIndexKey))?;
+            let name = keys::subscription_name_parts(&member_prefix, &member_key).ok_or(
+                GroupTransactionFailure::Fault(BrokerError::MalformedIndexKey),
+            )?;
             let name = SubscriptionName::new(name)
                 .map_err(|_| GroupTransactionFailure::Fault(BrokerError::MalformedIndexKey))?;
             if keys::topic_subscription(namespace, owner, &name) != member_key {
@@ -996,12 +1000,9 @@ impl<S: StateStore> StateMachine<BudgetedStaged<S>> {
                         Some(compiled)
                     }
                     filter => {
-                        if filter
-                            .canonicalized()
-                            .map_err(|_| {
-                                GroupTransactionFailure::Fault(BrokerError::EntityMetadataCorrupt)
-                            })?
-                            != *filter
+                        if filter.canonicalized().map_err(|_| {
+                            GroupTransactionFailure::Fault(BrokerError::EntityMetadataCorrupt)
+                        })? != *filter
                         {
                             return Err(GroupTransactionFailure::Fault(
                                 BrokerError::EntityMetadataCorrupt,
@@ -1085,8 +1086,8 @@ impl<S: StateStore> StateMachine<BudgetedStaged<S>> {
         let mut counters = self
             .load_counters(command)
             .map_err(|error| classify_broker_error(staged, error))?;
-        let sequence =
-            reserve_sequence(&mut counters).map_err(|error| classify_broker_error(staged, error))?;
+        let sequence = reserve_sequence(&mut counters)
+            .map_err(|error| classify_broker_error(staged, error))?;
 
         let mut populated = vec![false; topic.subscriptions.len()];
         let mut dead_lettered = vec![false; topic.subscriptions.len()];
@@ -1109,8 +1110,8 @@ impl<S: StateStore> StateMachine<BudgetedStaged<S>> {
                     &mut counters,
                     &mut budget,
                 )
-                .map_err(|error| classify_broker_error(staged, error))?
-            };
+            }
+            .map_err(|error| classify_broker_error(staged, error))?;
             for mutation in history.into_mutations() {
                 match mutation {
                     storage::Mutation::Put { key, value } => batch.push_put(key, value),
@@ -1131,7 +1132,8 @@ impl<S: StateStore> StateMachine<BudgetedStaged<S>> {
 
         batch.push_put(
             keys::queue_counters(&command.namespace, &command.entity),
-            codec::encode(&counters).map_err(|error| classify_broker_error(staged, error.into()))?,
+            codec::encode(&counters)
+                .map_err(|error| classify_broker_error(staged, error.into()))?,
         );
         let entities = populated_entities(&topic.subscriptions, &populated, &dead_lettered)
             .map_err(|error| classify_broker_error(staged, error))?;

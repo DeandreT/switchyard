@@ -256,10 +256,13 @@ pub(super) fn plan_copies_budgeted(
     let budget_err = |limit| BrokerError::TransactionBudgetExceeded { limit };
     let need_sql = uses_sql(state);
     if need_sql {
-        let prop_bytes = properties.application_properties.iter().fold(0usize, |acc, (k, v)| {
-            acc.saturating_add(k.len())
-                .saturating_add(v.as_bytes().len())
-        });
+        let prop_bytes = properties
+            .application_properties
+            .iter()
+            .fold(0usize, |acc, (k, v)| {
+                acc.saturating_add(k.len())
+                    .saturating_add(v.as_bytes().len())
+            });
         budget
             .charge_filter_work(1usize.saturating_add(prop_bytes.div_ceil(64)))
             .map_err(budget_err)?;
@@ -362,9 +365,9 @@ pub(super) fn plan_copies_budgeted(
                         crate::MAX_SQL_COMPARISON_BYTES,
                     );
                     let mut copy = record.clone();
-                    let eval_result = action_typed.as_ref().map(|typed| {
-                        program.evaluate(typed.input().context(), &mut eval_budget)
-                    });
+                    let eval_result = action_typed
+                        .as_ref()
+                        .map(|typed| program.evaluate(typed.input().context(), &mut eval_budget));
                     if matches!(
                         eval_result,
                         Some(Err(crate::SqlActionError::Evaluation(

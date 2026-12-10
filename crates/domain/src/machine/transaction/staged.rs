@@ -144,13 +144,13 @@ impl<S: StateStore> BudgetedStaged<S> {
     }
 
     pub(super) fn budget_exceeded(&self) -> Option<TransactionBudgetKind> {
-        self.budget
-            .lock()
-            .ok()
-            .and_then(|budget| budget.exceeded())
+        self.budget.lock().ok().and_then(|budget| budget.exceeded())
     }
 
-    pub(super) fn stage(&self, batch: WriteBatch) -> Result<(), Result<TransactionBudgetKind, StorageError>> {
+    pub(super) fn stage(
+        &self,
+        batch: WriteBatch,
+    ) -> Result<(), Result<TransactionBudgetKind, StorageError>> {
         let mut budget = self
             .budget
             .lock()
@@ -162,9 +162,7 @@ impl<S: StateStore> BudgetedStaged<S> {
         for mutation in batch.into_mutations() {
             match mutation {
                 Mutation::Put { key, value } => {
-                    budget
-                        .charge_mutation(key.len(), value.len())
-                        .map_err(Ok)?;
+                    budget.charge_mutation(key.len(), value.len()).map_err(Ok)?;
                     rows.insert(key, Some(value));
                 }
                 Mutation::Delete { key } => {
@@ -270,9 +268,7 @@ impl<S: StateStore> StateStore for BudgetedStaged<S> {
                     .len()
                     .checked_add(value.as_ref().map_or(0, Vec::len))
                     .ok_or_else(budget_sentinel)?;
-                budget
-                    .charge_key_visits(1)
-                    .map_err(|_| budget_sentinel())?;
+                budget.charge_key_visits(1).map_err(|_| budget_sentinel())?;
                 budget
                     .charge_read_bytes(bytes)
                     .map_err(|_| budget_sentinel())?;
@@ -323,9 +319,7 @@ impl<S: StateStore> StateStore for BudgetedStaged<S> {
                 .range::<[u8], _>((Included(prefix), Unbounded))
                 .take_while(|(key, _)| key.starts_with(prefix))
             {
-                budget
-                    .charge_key_visits(1)
-                    .map_err(|_| budget_sentinel())?;
+                budget.charge_key_visits(1).map_err(|_| budget_sentinel())?;
                 budget
                     .charge_read_bytes(key.len())
                     .map_err(|_| budget_sentinel())?;

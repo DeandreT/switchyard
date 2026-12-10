@@ -58,10 +58,9 @@ pub(super) fn complete_refusal_error(refusal: &Refusal) -> Error {
         Refusal::Unauthorized => return unauthorized_error(refusal.to_string()),
         Refusal::Busy => "amqp:illegal-state",
         Refusal::Capacity => "amqp:resource-limit-exceeded",
-        Refusal::Rollback
-        | Refusal::Scope
-        | Refusal::InvalidOperation
-        | Refusal::Broker(_) => "amqp:transaction:rollback",
+        Refusal::Rollback | Refusal::Scope | Refusal::InvalidOperation | Refusal::Broker(_) => {
+            "amqp:transaction:rollback"
+        }
     };
     Error::new(
         ErrorCondition::Custom(Symbol::from(condition)),
@@ -328,13 +327,14 @@ pub(super) async fn stage_send<B: Broker>(
                 .map_err(|_| Refusal::Scope)?;
             Ok((authority, role))
         }) {
-            Ok((authority, role)) => match broker.validate_transaction_target(authority, role).await
-            {
-                Ok(()) => Ok(TransactionOperation::SendAmqp {
-                    bytes: delivery.encoded_message().to_vec(),
-                }),
-                Err(error) => Err(error.into()),
-            },
+            Ok((authority, role)) => {
+                match broker.validate_transaction_target(authority, role).await {
+                    Ok(()) => Ok(TransactionOperation::SendAmqp {
+                        bytes: delivery.encoded_message().to_vec(),
+                    }),
+                    Err(error) => Err(error.into()),
+                }
+            }
             Err(refusal) => Err(refusal),
         }
     } else if registry.is_some() {
@@ -429,8 +429,13 @@ mod tests {
         ];
         for (refusal, expected) in cases {
             let error = complete_refusal_error(&refusal);
-            let condition = error.condition.as_symbol().as_str();
-            assert_ne!(condition, crate::NOT_FOUND, "must never trigger SDK fallback");
+            let symbol = error.condition.as_symbol();
+            let condition = symbol.as_str();
+            assert_ne!(
+                condition,
+                crate::NOT_FOUND,
+                "must never trigger SDK fallback"
+            );
             assert_eq!(condition, expected);
         }
     }

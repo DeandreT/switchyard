@@ -348,12 +348,6 @@ pub(crate) struct ConnectionManagement {
 }
 
 impl ConnectionManagement {
-    pub(crate) fn with_transactions(
-        transactions: Option<Arc<crate::transaction::Registry>>,
-    ) -> Arc<Self> {
-        Self::with_transaction_policy(transactions, false)
-    }
-
     pub(crate) fn with_transaction_policy(
         transactions: Option<Arc<crate::transaction::Registry>>,
         reject_management_dispositions: bool,
@@ -1110,7 +1104,9 @@ async fn management_request_pump<'a, B: Broker>(
                 registry.mark_rollback_only(&transaction.id, tokio::time::Instant::now())
             });
         let wire_error = match refusal {
-            Ok(()) => crate::listener::refusal_error(&crate::transaction::Refusal::InvalidOperation),
+            Ok(()) => {
+                crate::listener::refusal_error(&crate::transaction::Refusal::InvalidOperation)
+            }
             Err(refusal) => crate::listener::refusal_error(&refusal),
         };
         custody.native = Some(if delivery.is_settled() {

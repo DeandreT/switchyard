@@ -177,7 +177,10 @@ fn placement(ns: &str, byte: u8) -> TransactionPlacement {
     TransactionPlacement::new(namespace(ns), [byte; 32])
 }
 
-fn queue_pair_different_generations(ns: &NamespaceName, path: &str) -> (EntityBinding, EntityBinding) {
+fn queue_pair_different_generations(
+    ns: &NamespaceName,
+    path: &str,
+) -> (EntityBinding, EntityBinding) {
     let entity = EntityPath::new(path).unwrap();
     let machine = domain::StateMachine::new(storage::MemoryStore::default());
     machine
@@ -265,7 +268,9 @@ fn placement_group_stages_up_to_sixteen_targets_and_rejects_cap_plus_one() {
     let exact = controller.declare(now).unwrap();
     for i in 0..MAX_GROUP_TRANSACTION_TARGETS {
         let target = binding(&ns, &format!("exact-{i}"));
-        registry.stage(&exact, target.clone(), send(4), now).unwrap();
+        registry
+            .stage(&exact, target.clone(), send(4), now)
+            .unwrap();
         registry
             .stage(
                 &exact,
@@ -294,7 +299,9 @@ fn placement_group_stages_up_to_sixteen_targets_and_rejects_cap_plus_one() {
     let commit = controller.declare(now).unwrap();
     for i in 0..MAX_GROUP_TRANSACTION_TARGETS {
         let target = binding(&ns, &format!("ok-{i}"));
-        registry.stage(&commit, target.clone(), send(4), now).unwrap();
+        registry
+            .stage(&commit, target.clone(), send(4), now)
+            .unwrap();
         registry
             .stage(
                 &commit,
@@ -309,10 +316,11 @@ fn placement_group_stages_up_to_sixteen_targets_and_rejects_cap_plus_one() {
             .unwrap();
     }
     let Discharge::Apply {
-        plan: DischargePlan::PlacementGroup {
-            transaction,
-            permissions,
-        },
+        plan:
+            DischargePlan::PlacementGroup {
+                transaction,
+                permissions,
+            },
         original,
         ..
     } = controller.discharge(&commit, false, now).unwrap()
@@ -320,7 +328,10 @@ fn placement_group_stages_up_to_sixteen_targets_and_rejects_cap_plus_one() {
         panic!("expected placement-group discharge plan");
     };
     assert_eq!(transaction.targets().len(), MAX_GROUP_TRANSACTION_TARGETS);
-    assert_eq!(transaction.operations().len(), MAX_GROUP_TRANSACTION_OPERATIONS);
+    assert_eq!(
+        transaction.operations().len(),
+        MAX_GROUP_TRANSACTION_OPERATIONS
+    );
     assert_eq!(permissions.len(), MAX_GROUP_TRANSACTION_TARGETS);
     assert!(permissions.iter().all(|(_, send, listen)| *send && *listen));
     original.finish(Ok(())).unwrap();
@@ -399,8 +410,12 @@ fn mark_rollback_only_poisons_only_recognized_live_open_transactions() {
     let poisoned = controller.declare(now).unwrap();
     let committing = controller.declare(now).unwrap();
     let target = binding(&ns, "orders");
-    registry.stage(&healthy, target.clone(), send(4), now).unwrap();
-    registry.stage(&poisoned, target.clone(), send(4), now).unwrap();
+    registry
+        .stage(&healthy, target.clone(), send(4), now)
+        .unwrap();
+    registry
+        .stage(&poisoned, target.clone(), send(4), now)
+        .unwrap();
     registry.stage(&committing, target, send(4), now).unwrap();
 
     // Unknown or malformed transaction IDs fail cleanly without poisoning healthy or poisoned.

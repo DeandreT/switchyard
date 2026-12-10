@@ -369,7 +369,8 @@ impl PrimaryRouter {
         if transaction.placement() != &expected {
             return Err(PrimaryError::PlacementMismatch);
         }
-        self.mutate(Intent::Transaction(transaction), deadline).await
+        self.mutate(Intent::Transaction(transaction), deadline)
+            .await
     }
 
     pub async fn read(

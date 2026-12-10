@@ -201,7 +201,9 @@ impl GroupTransactionBudget {
     }
 
     pub(crate) const fn remaining_rule_rows(&self) -> usize {
-        self.limits.max_rule_rows.saturating_sub(self.used.rule_rows)
+        self.limits
+            .max_rule_rows
+            .saturating_sub(self.used.rule_rows)
     }
 
     pub(crate) const fn remaining_filter_work(&self) -> usize {
@@ -242,7 +244,10 @@ impl GroupTransactionBudget {
         }
     }
 
-    pub(crate) fn charge_topic_members(&mut self, count: usize) -> Result<(), TransactionBudgetKind> {
+    pub(crate) fn charge_topic_members(
+        &mut self,
+        count: usize,
+    ) -> Result<(), TransactionBudgetKind> {
         Self::charge_field(
             &mut self.exceeded,
             &mut self.used.topic_members,
@@ -330,9 +335,11 @@ impl GroupTransactionBudget {
             1,
             TransactionBudgetKind::Mutations,
         )?;
-        let total_bytes = key_bytes
-            .checked_add(value_bytes)
-            .ok_or_else(|| *self.exceeded.get_or_insert(TransactionBudgetKind::MutationBytes))?;
+        let total_bytes = key_bytes.checked_add(value_bytes).ok_or_else(|| {
+            *self
+                .exceeded
+                .get_or_insert(TransactionBudgetKind::MutationBytes)
+        })?;
         Self::charge_field(
             &mut self.exceeded,
             &mut self.used.mutation_bytes,

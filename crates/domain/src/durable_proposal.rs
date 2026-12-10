@@ -39,9 +39,7 @@ pub use v16::{
     MAX_ACTOR_EVIDENCE_BYTES, MAX_NAMESPACE_POLICY_PAYLOAD_BYTES, ManagedProposal,
     ManagedProposalKind, is_maintenance_command,
 };
-pub use v17::{
-    MAX_TRANSACTION_PROPOSAL_BYTES, TRANSACTION_PROPOSAL_VERSION, TransactionProposal,
-};
+pub use v17::{MAX_TRANSACTION_PROPOSAL_BYTES, TRANSACTION_PROPOSAL_VERSION, TransactionProposal};
 
 /// Replicated consensus/journal original accepting either an ordinary
 /// single-command [`DurableProposal`] (V1..=10, V13..=15) or an immutable
@@ -51,6 +49,7 @@ pub use v17::{
 /// their dedicated codecs. Older readers and narrow owners that decode only
 /// [`DurableProposal`] continue to fence V17.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[expect(clippy::large_enum_variant)]
 pub enum ReplicatedProposal {
     Command(DurableProposal),
     Transaction(TransactionProposal),

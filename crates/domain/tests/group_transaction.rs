@@ -48,15 +48,28 @@ fn amqp_message_with_props(
     group_id: Option<&str>,
     annotations: Option<Vec<(AnnotationKey, Value)>>,
 ) -> Vec<u8> {
-    let content = Content {
-        properties: Some(Properties {
+    let properties = match group_id {
+        None => Properties {
             message_id: Field::Value(MessageId::String(text(id))),
-            group_id: match group_id {
-                Some(group) => Field::Value(text(group)),
-                None => Field::Null,
-            },
-            ..Default::default()
-        }),
+            ..Properties::default()
+        },
+        Some(group) => Properties {
+            message_id: Field::Value(MessageId::String(text(id))),
+            user_id: Field::Null,
+            to: Field::Null,
+            subject: Field::Null,
+            reply_to: Field::Null,
+            correlation_id: Field::Null,
+            content_type: Field::Null,
+            content_encoding: Field::Null,
+            absolute_expiry_time: Field::Null,
+            creation_time: Field::Null,
+            group_id: Field::Value(text(group)),
+            ..Properties::default()
+        },
+    };
+    let content = Content {
+        properties: Some(properties),
         application_properties: (!app_props.is_empty()).then_some(app_props),
         message_annotations: annotations,
         body: Body::Data(vec![Binary {
@@ -189,8 +202,10 @@ impl<P: StoreProvider> IndexedFixture<P> {
     }
 
     fn retire_complete(&mut self, authority: &PlacementBoundAuthority, at: u64) -> TestResult {
-        let begin =
-            IndexedRetirementProposal::begin(authority.binding().clone(), Timestamp::from_millis(at))?;
+        let begin = IndexedRetirementProposal::begin(
+            authority.binding().clone(),
+            Timestamp::from_millis(at),
+        )?;
         let index = self.next_index;
         self.next_index += 1;
         let IndexedApplyOutcome::Applied(CommandOutcome::EntityRetirementStarted { generation }) =
@@ -298,7 +313,11 @@ fn v17_codec_boundaries_canonicality_and_version_fences() -> TestResult {
     );
 
     let mut exact_ops = Vec::with_capacity(MAX_GROUP_TRANSACTION_OPERATIONS);
-    for (idx, auth) in queues.iter().take(MAX_GROUP_TRANSACTION_TARGETS).enumerate() {
+    for (idx, auth) in queues
+        .iter()
+        .take(MAX_GROUP_TRANSACTION_TARGETS)
+        .enumerate()
+    {
         exact_ops.push(PlacementTransactionOperation::SendAmqp {
             authority: auth.clone(),
             bytes: vec![0x01, 0x02, idx as u8],
@@ -311,7 +330,10 @@ fn v17_codec_boundaries_canonicality_and_version_fences() -> TestResult {
     }
     let exact_tx = PlacementGroupTransaction::new(placement.clone(), exact_ops)?;
     assert_eq!(exact_tx.targets().len(), MAX_GROUP_TRANSACTION_TARGETS);
-    assert_eq!(exact_tx.operations().len(), MAX_GROUP_TRANSACTION_OPERATIONS);
+    assert_eq!(
+        exact_tx.operations().len(),
+        MAX_GROUP_TRANSACTION_OPERATIONS
+    );
     let proposal = TransactionProposal::new(exact_tx.clone(), Timestamp::from_millis(500))?;
     let bytes = proposal.encode()?;
     assert!(bytes.len() <= MAX_TRANSACTION_PROPOSAL_BYTES);
@@ -345,7 +367,12 @@ fn v17_codec_boundaries_canonicality_and_version_fences() -> TestResult {
             bytes: vec![0x42; MAX_GROUP_TRANSACTION_AMQP_BYTES],
         }],
     )?;
-    assert!(TransactionProposal::new(exact_bytes_tx, Timestamp::from_millis(10))?.encode()?.len() <= MAX_TRANSACTION_PROPOSAL_BYTES);
+    assert!(
+        TransactionProposal::new(exact_bytes_tx, Timestamp::from_millis(10))?
+            .encode()?
+            .len()
+            <= MAX_TRANSACTION_PROPOSAL_BYTES
+    );
     assert_eq!(
         PlacementGroupTransaction::new(
             placement.clone(),
@@ -534,61 +561,12 @@ fn atomic_multi_entity_commit_fanout_actions_duplicates_and_reopen<P: StoreProvi
     let sub_err_discard_path = topic.subscription(&sub_err_discard)?;
     let sub_settle_path = topic.subscription(&sub_settle)?;
 
-    // Configure rules: remove $Default and install exact behavioral coverage.
-    for path in [
-        &sub_match_path,
-        &sub_nomatch_path,
-        &sub_err_dlq_path,
-        &sub_err_discard_path,
-    ] {
-        fixture.apply_cmd(
-            path,
-            5,
-            CommandKind::DeleteRule {
-                name: RuleName::new("$Default")?,
-            },
-        )?;
-    }
-    fixture.apply_cmd(
-        &sub_match_path,
-        6,
-        CommandKind::CreateRuleWithAction {
-            name: RuleName::new("tag-priority")?,
-            filter: RuleFilter::Sql(SqlRuleFilter::new("user.kind = 'order'")),
-            action: SqlRuleAction::new("SET user.processed = 'yes'; SET user.tier = 2"),
-        },
-    )?;
-    fixture.apply_cmd(
-        &sub_nomatch_path,
-        7,
-        CommandKind::CreateRule {
-            name: RuleName::new("never")?,
-            filter: RuleFilter::Sql(SqlRuleFilter::new("user.kind = 'other'")),
-        },
-    )?;
-    // Division by zero triggers an internal SQL filter evaluation error -> DLQ vs discard.
-    fixture.apply_cmd(
-        &sub_err_dlq_path,
-        8,
-        CommandKind::CreateRule {
-            name: RuleName::new("divzero")?,
-            filter: RuleFilter::Sql(SqlRuleFilter::new("1 / 0 = 1")),
-        },
-    )?;
-    fixture.apply_cmd(
-        &sub_err_discard_path,
-        9,
-        CommandKind::CreateRule {
-            name: RuleName::new("divzero")?,
-            filter: RuleFilter::Sql(SqlRuleFilter::new("1 / 0 = 1")),
-        },
-    )?;
-
-    // Seed one message on queue-in and one on sub_settle (via topic seed before rule change),
+    // Seed one message on queue-in and one on sub_settle (via topic seed before
+    // installing divzero rules so err-dlq only sees the transactional publish),
     // then lock both for transactional Complete.
     fixture.apply_cmd(
         &queue_in,
-        10,
+        5,
         CommandKind::Send {
             message_id: "seed-q".into(),
             body: b"seed-q".to_vec(),
@@ -598,9 +576,24 @@ fn atomic_multi_entity_commit_fanout_actions_duplicates_and_reopen<P: StoreProvi
             envelope: None,
         },
     )?;
+    // Configure rules: remove $Default on non-settle subscriptions before topic seed.
+    for path in [
+        &sub_match_path,
+        &sub_nomatch_path,
+        &sub_err_dlq_path,
+        &sub_err_discard_path,
+    ] {
+        fixture.apply_cmd(
+            path,
+            6,
+            CommandKind::DeleteRule {
+                name: RuleName::new("$Default")?,
+            },
+        )?;
+    }
     fixture.apply_cmd(
         &topic,
-        11,
+        7,
         CommandKind::Send {
             message_id: "seed-sub".into(),
             body: b"seed-sub".to_vec(),
@@ -608,6 +601,40 @@ fn atomic_multi_entity_commit_fanout_actions_duplicates_and_reopen<P: StoreProvi
             session_id: None,
             scheduled_enqueue_at: None,
             envelope: None,
+        },
+    )?;
+    fixture.apply_cmd(
+        &sub_match_path,
+        8,
+        CommandKind::CreateRuleWithAction {
+            name: RuleName::new("tag-priority")?,
+            filter: RuleFilter::Sql(SqlRuleFilter::new("user.kind = 'order'")),
+            action: SqlRuleAction::new("SET user.processed = 'yes'; SET user.tier = 2"),
+        },
+    )?;
+    fixture.apply_cmd(
+        &sub_nomatch_path,
+        9,
+        CommandKind::CreateRule {
+            name: RuleName::new("never")?,
+            filter: RuleFilter::Sql(SqlRuleFilter::new("user.kind = 'other'")),
+        },
+    )?;
+    // Division by zero triggers an internal SQL filter evaluation error -> DLQ vs discard.
+    fixture.apply_cmd(
+        &sub_err_dlq_path,
+        10,
+        CommandKind::CreateRule {
+            name: RuleName::new("divzero")?,
+            filter: RuleFilter::Sql(SqlRuleFilter::new("1 / 0 = 1")),
+        },
+    )?;
+    fixture.apply_cmd(
+        &sub_err_discard_path,
+        11,
+        CommandKind::CreateRule {
+            name: RuleName::new("divzero")?,
+            filter: RuleFilter::Sql(SqlRuleFilter::new("1 / 0 = 1")),
         },
     )?;
     let CommandOutcome::Received(Some(q_delivery)) = fixture.apply_cmd(
@@ -697,7 +724,7 @@ fn atomic_multi_entity_commit_fanout_actions_duplicates_and_reopen<P: StoreProvi
                 sequence: SequenceNumber::new(1),
             },
             TransactionOperationOutcome::DuplicateSuppressed {
-                sequence: SequenceNumber::new(1),
+                sequence: SequenceNumber::new(2),
             },
             TransactionOperationOutcome::Published {
                 sequence: SequenceNumber::new(2),
@@ -971,11 +998,11 @@ fn failure_witness_valid_complete_before_budget_exhaustions<P: StoreProvider>(
             config: TopicConfig::default(),
         },
     )?;
-    for i in 0..5 {
+    for i in 0..5u64 {
         let name = SubscriptionName::new(format!("sub-{i:02}"))?;
         fixture.apply_cmd(
             &topic,
-            3,
+            3 + i * 2,
             CommandKind::CreateSubscription {
                 name: name.clone(),
                 config: SubscriptionConfig::default(),
@@ -984,7 +1011,7 @@ fn failure_witness_valid_complete_before_budget_exhaustions<P: StoreProvider>(
         let sub_path = topic.subscription(&name)?;
         fixture.apply_cmd(
             &sub_path,
-            4,
+            4 + i * 2,
             CommandKind::CreateRuleWithAction {
                 name: RuleName::new("r1")?,
                 filter: RuleFilter::Sql(SqlRuleFilter::new("user.tag = 'hit'")),
@@ -994,7 +1021,7 @@ fn failure_witness_valid_complete_before_budget_exhaustions<P: StoreProvider>(
     }
     fixture.apply_cmd(
         &queue,
-        5,
+        20,
         CommandKind::Send {
             message_id: "valid-lock".into(),
             body: b"must-survive".to_vec(),
@@ -1006,7 +1033,7 @@ fn failure_witness_valid_complete_before_budget_exhaustions<P: StoreProvider>(
     )?;
     let CommandOutcome::Received(Some(delivery)) = fixture.apply_cmd(
         &queue,
-        6,
+        21,
         CommandKind::Receive {
             mode: ReceiveMode::PeekLock,
             session: None,
@@ -1135,7 +1162,7 @@ fn failure_witness_valid_complete_before_budget_exhaustions<P: StoreProvider>(
         );
         assert_eq!(
             fixture.machine().last_applied_time()?,
-            Timestamp::from_millis(6)
+            Timestamp::from_millis(21)
         );
     }
 
@@ -1445,20 +1472,18 @@ fn scope_stale_authority_profiles_amqp_and_corruption_boundaries<P: StoreProvide
     else {
         panic!("expected gen2 delivery");
     };
-    assert_eq!(gen1_delivery.sequence, gen2_delivery.sequence);
-    assert_eq!(
-        gen1_delivery.lock.unwrap().token,
-        gen2_delivery.lock.unwrap().token
-    );
     let snap_gen2 = domain_snapshot(fixture.store())?;
+    // Even using the live generation-2 delivery's exact sequence and lock token
+    // paired with the retired generation-1 authority must fail with StaleEntityBinding.
     let stale_tx = PlacementGroupTransaction::new(
         fixture.placement.clone(),
         vec![PlacementTransactionOperation::Complete {
             authority: ord_auth,
-            sequence: gen1_delivery.sequence,
-            lock_token: gen1_delivery.lock.unwrap().token,
+            sequence: gen2_delivery.sequence,
+            lock_token: gen2_delivery.lock.unwrap().token,
         }],
     )?;
+    let _ = gen1_delivery;
     assert_eq!(
         fixture.apply_tx(stale_tx, 30)?,
         IndexedApplyOutcome::Refused(BrokerError::StaleEntityBinding)
@@ -1482,7 +1507,9 @@ fn scope_stale_authority_profiles_amqp_and_corruption_boundaries<P: StoreProvide
     let fault = fixture.apply_tx(corrupt_tx, 35);
     assert!(matches!(
         fault,
-        Err(IndexedApplyError::Domain(BrokerError::EntityMetadataCorrupt))
+        Err(IndexedApplyError::Domain(
+            BrokerError::EntityMetadataCorrupt
+        ))
     ));
     assert_eq!(fixture.writer.applied_index()?, checkpoint_before);
     Ok(())

@@ -68,19 +68,18 @@ impl Request {
                     }
                     // Do not reconstruct authority or send different bytes to the
                     // actual primary. It stamps the admitted command as usual.
-                    let receive =
-                        tracing::enabled!(target: "switchyard_receipt", tracing::Level::DEBUG)
-                            && matches!(proposal.authority(), DurableProposalAuthority::Bound(_))
-                            && matches!(
-                                proposal.command().kind,
-                                CommandKind::Receive {
-                                    mode: domain::ReceiveMode::PeekLock,
-                                    session: None,
-                                    ..
-                                }
-                            )
-                            && std::env::var("SWITCHYARD_TRACE_RECEIVE_ENTITY")
-                                .is_ok_and(|entity| entity == proposal.command().entity.as_str());
+                    let receive = tracing::enabled!(target: "switchyard_receipt", tracing::Level::DEBUG)
+                        && matches!(proposal.authority(), DurableProposalAuthority::Bound(_))
+                        && matches!(
+                            proposal.command().kind,
+                            CommandKind::Receive {
+                                mode: domain::ReceiveMode::PeekLock,
+                                session: None,
+                                ..
+                            }
+                        )
+                        && std::env::var("SWITCHYARD_TRACE_RECEIVE_ENTITY")
+                            .is_ok_and(|entity| entity == proposal.command().entity.as_str());
                     let command = proposal.command();
                     let trace = if receive {
                         ReceiptTrace::Receive

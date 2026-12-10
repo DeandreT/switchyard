@@ -169,7 +169,9 @@ impl<B: Broker> Broker for LeaseBroker<B> {
                 "placement-group transactions are unsupported".into(),
             ));
         }
-        self.inner.validate_transaction_target(authority, role).await
+        self.inner
+            .validate_transaction_target(authority, role)
+            .await
     }
 
     async fn submit_placement_group_transaction(

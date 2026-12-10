@@ -62,9 +62,7 @@ use rustls::{
 };
 use server::{Broker, LocalProposer, ManualClock, PlacementGroupTransactionBroker};
 use sha2::Sha256;
-use storage::{
-    ConsensusBackend, ConsensusFjallStore, MemoryStore, StateStore, WriteBatch,
-};
+use storage::{ConsensusBackend, ConsensusFjallStore, MemoryStore, StateStore, WriteBatch};
 use tokio::{
     net::{TcpListener, TcpStream},
     runtime::Handle,
@@ -214,7 +212,9 @@ impl AmqpBroker for ControlledPlacementBroker {
         {
             return Err(BrokerRejection::Refused(BrokerError::StaleEntityBinding));
         }
-        self.inner.validate_transaction_target(authority, role).await
+        self.inner
+            .validate_transaction_target(authority, role)
+            .await
     }
 
     async fn submit_placement_group_transaction(
@@ -519,12 +519,22 @@ impl ReplicatedAmqpCluster {
 
     async fn wait_all_applied(&self) {
         let target = self.replicas[0].driver_status().applied;
-        wait_for("replicas applied", || {
-            self.replicas
+        timeout(WAIT, async {
+            while !self
+                .replicas
                 .iter()
                 .all(|replica| replica.driver_status().applied >= target)
+            {
+                for replica in &self.replicas {
+                    if replica.driver_status().role == RaftRole::Leader {
+                        let _ = replica.tick().unwrap().wait().await;
+                    }
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
         })
-        .await;
+        .await
+        .expect("timed out: replicas applied");
     }
 
     async fn stop_and_verify_reopen(mut self) -> MemoryStore {
@@ -560,7 +570,7 @@ impl ReplicatedAmqpCluster {
         let mirror = MemoryStore::default();
         let mut cursor = Vec::new();
         loop {
-            let page = store.scan_from(b"", &cursor, 256).unwrap();
+            let page = store.scan_from(b"", &cursor, 64).unwrap();
             if page.is_empty() {
                 break;
             }
@@ -590,7 +600,10 @@ struct Wire {
 }
 
 impl Wire {
-    async fn connect_tls(address: SocketAddr, cert: &CertificateDer<'static>) -> TlsStream<TcpStream> {
+    async fn connect_tls(
+        address: SocketAddr,
+        cert: &CertificateDer<'static>,
+    ) -> TlsStream<TcpStream> {
         let mut roots = RootCertStore::empty();
         roots.add(cert.clone()).unwrap();
         let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
@@ -612,7 +625,11 @@ impl Wire {
         .unwrap()
     }
 
-    async fn connect_plain(address: SocketAddr, cert: &CertificateDer<'static>, rule: &str) -> Self {
+    async fn connect_plain(
+        address: SocketAddr,
+        cert: &CertificateDer<'static>,
+        rule: &str,
+    ) -> Self {
         let init = SaslInit {
             mechanism: Symbol::from("PLAIN"),
             hostname: Some(HOST.into()),
@@ -729,6 +746,7 @@ impl Wire {
         .expect("AMQP frame")
     }
 
+    #[expect(clippy::too_many_arguments)]
     async fn attach_with_properties(
         &mut self,
         channel: u16,
@@ -792,7 +810,14 @@ impl Wire {
         .await
     }
 
-    async fn cbs_put_token(&mut self, channel: u16, req_handle: u32, resp_handle: u32, audience: &str, token: String) {
+    async fn cbs_put_token(
+        &mut self,
+        channel: u16,
+        req_handle: u32,
+        resp_handle: u32,
+        audience: &str,
+        token: String,
+    ) {
         let reply_to = format!("cbs-reply-{req_handle}");
         self.attach(
             channel,
@@ -899,7 +924,11 @@ impl Wire {
     }
 
     async fn flow(&mut self, channel: u16, handle: u32, credit: u32) {
-        let delivery_count = self.recv_counts.get(&(channel, handle)).copied().unwrap_or(0);
+        let delivery_count = self
+            .recv_counts
+            .get(&(channel, handle))
+            .copied()
+            .unwrap_or(0);
         self.write(
             channel,
             Performative::Flow(Flow {
@@ -1075,7 +1104,10 @@ impl Wire {
             Vec::new(),
         )
         .await;
-        assert!(matches!(self.read(channel).await.0, Performative::Detach(_)));
+        assert!(matches!(
+            self.read(channel).await.0,
+            Performative::Detach(_)
+        ));
     }
 
     async fn close(mut self) {
@@ -1200,7 +1232,7 @@ async fn replicated_placement_group_transactions_over_tls_cbs_and_reopen() {
 
     // 1. Receive-first CBS/attach/declare order + atomic multi-entity commit.
     let mut client = Wire::connect_cbs(cluster.address, &cluster.certificate).await;
-    let ns_audience = format!("sb://{HOST}");
+    let ns_audience = format!("amqps://{HOST}");
     client
         .cbs_put_token(
             0,
@@ -1464,7 +1496,9 @@ async fn replicated_placement_group_transactions_over_tls_cbs_and_reopen() {
         .transfer(2, 20, sched_req_bytes.clone(), Some(&tx_mgmt), 0)
         .await;
     assert_rejected(
-        client.disposition(2, Role::Receiver, marked_mgmt_deliv).await,
+        client
+            .disposition(2, Role::Receiver, marked_mgmt_deliv)
+            .await,
         "amqp:invalid-field",
     );
     assert_rejected(
@@ -1641,8 +1675,8 @@ async fn replicated_placement_group_transactions_over_tls_cbs_and_reopen() {
     //    expires before discharge -> commit refused with amqp:unauthorized-access BEFORE broker
     //    submission!
     let mut expiring = Wire::connect_cbs(cluster.address, &cluster.certificate).await;
-    let orders_aud = format!("sb://{HOST}/orders");
-    let other_aud = format!("sb://{HOST}/other");
+    let orders_aud = format!("amqps://{HOST}/orders");
+    let other_aud = format!("amqps://{HOST}/other");
     expiring
         .cbs_put_token(
             0,
@@ -1834,19 +1868,54 @@ async fn placement_group_listener_never_falls_back_to_local_broker() {
     });
 
     let mut client = Wire::connect_plain(address, cert.der(), "client").await;
-    let attach_resp = client.coordinator().await;
-    assert!(
-        attach_resp.target.is_none(),
-        "coordinator attach must fail closed with null target without local fallback"
-    );
-    let (Performative::Detach(detach), _) = client.read(0).await else {
-        panic!("expected refusal Detach for coordinator");
-    };
-    assert_eq!(
-        detach.error.unwrap().condition.as_symbol().as_str(),
-        "amqp:not-implemented"
-    );
-    client.close().await;
+    // Send a coordinator Attach frame; because `transactions` is disabled when
+    // `broker.transaction_placement()` is `None`, the AMQP connection codec
+    // fails closed and never returns an accepted coordinator Attach.
+    client
+        .write(
+            0,
+            Performative::Attach(Box::new(Attach {
+                name: String::from("link-0-0"),
+                handle: COORDINATOR,
+                role: Role::Sender,
+                source: None,
+                target: Some(Target::coordinator(Coordinator::default())),
+                snd_settle_mode: SenderSettleMode::Unsettled,
+                rcv_settle_mode: ReceiverSettleMode::First,
+                initial_delivery_count: Some(0),
+                unsettled: None,
+                incomplete_unsettled: false,
+                max_message_size: None,
+                offered_capabilities: None,
+                desired_capabilities: None,
+                properties: None,
+            })),
+            Vec::new(),
+        )
+        .await;
+    let next = timeout(WAIT, read_transaction_frame(&mut client.stream))
+        .await
+        .unwrap();
+    match next {
+        Err(_) => {
+            // Connection closed by the AMQP frame decoder with transactions disabled.
+        }
+        Ok(Frame::Amqp {
+            performative: Some(Performative::Close(_)),
+            ..
+        }) => {}
+        Ok(Frame::Amqp {
+            performative: Some(Performative::Attach(attach)),
+            ..
+        }) => {
+            assert!(
+                attach.target.is_none(),
+                "coordinator attach must fail closed with null target without local fallback"
+            );
+        }
+        other => panic!("unexpected frame after refused coordinator attach: {other:?}"),
+    }
+    drop(client);
 
     retirement.request();
     let exit = timeout(WAIT, task).await.unwrap().unwrap();

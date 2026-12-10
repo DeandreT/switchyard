@@ -473,6 +473,18 @@ pub enum CommandOutcome {
     QueueUpdated,
     TopicUpdated,
     SubscriptionUpdated,
+    /// One immutable placement-group transaction (V17) committed atomically.
+    /// Carries compact per-operation results and bounded deduplicated concrete
+    /// receive paths (queues, subscriptions, and internal filter/action-error
+    /// dead-letter shadows) made deliverable by this commit.
+    ///
+    /// Placed before the `serde(skip)` retirement variants so binary serde
+    /// formats (`postcard`) assign identical variant indices on serialize and
+    /// deserialize.
+    TransactionCommitted {
+        outcomes: Vec<TransactionOperationOutcome>,
+        deliverable_entities: Vec<EntityPath>,
+    },
     #[cfg_attr(feature = "local-primary-replies", serde(skip))]
     EntityRetirementStarted {
         generation: u64,
@@ -494,14 +506,6 @@ pub enum CommandOutcome {
         dead_lettered: u32,
         deleted: u32,
         rescheduled: u32,
-    },
-    /// One immutable placement-group transaction (V17) committed atomically.
-    /// Carries compact per-operation results and bounded deduplicated concrete
-    /// receive paths (queues, subscriptions, and internal filter/action-error
-    /// dead-letter shadows) made deliverable by this commit.
-    TransactionCommitted {
-        outcomes: Vec<TransactionOperationOutcome>,
-        deliverable_entities: Vec<EntityPath>,
     },
 }
 

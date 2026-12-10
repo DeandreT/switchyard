@@ -299,31 +299,32 @@ impl<B: ConsensusBackend> Engine<B> {
             .clock
             .as_ref()
             .ok_or(DriverError::Bound("missing primary clock"))?;
-        let encoded = clock.stamp(floor).and_then(|issued_at| {
-            match ReplicatedProposal::decode(bytes)? {
-                ReplicatedProposal::Command(intent) => {
-                    let mut command = intent.command().clone();
-                    command.issued_at = issued_at;
-                    let proposal = match intent.authority() {
-                        DurableProposalAuthority::Unbound => DurableProposal::unbound(command),
-                        DurableProposalAuthority::Bound(binding) => {
-                            DurableProposal::bound(BoundCommand::new(binding.clone(), command))?
+        let encoded =
+            clock
+                .stamp(floor)
+                .and_then(|issued_at| match ReplicatedProposal::decode(bytes)? {
+                    ReplicatedProposal::Command(intent) => {
+                        let mut command = intent.command().clone();
+                        command.issued_at = issued_at;
+                        let proposal = match intent.authority() {
+                            DurableProposalAuthority::Unbound => DurableProposal::unbound(command),
+                            DurableProposalAuthority::Bound(binding) => {
+                                DurableProposal::bound(BoundCommand::new(binding.clone(), command))?
+                            }
+                        };
+                        Ok((issued_at, proposal.encode()?))
+                    }
+                    ReplicatedProposal::Transaction(intent) => {
+                        if intent.placement().namespace() != expected_placement.namespace() {
+                            return Err(PrimaryError::WrongNamespace);
                         }
-                    };
-                    Ok((issued_at, proposal.encode()?))
-                }
-                ReplicatedProposal::Transaction(intent) => {
-                    if intent.placement().namespace() != expected_placement.namespace() {
-                        return Err(PrimaryError::WrongNamespace);
+                        if intent.placement() != &expected_placement {
+                            return Err(PrimaryError::PlacementMismatch);
+                        }
+                        let stamped = intent.stamp_once(issued_at)?;
+                        Ok((issued_at, stamped.encode()?))
                     }
-                    if intent.placement() != &expected_placement {
-                        return Err(PrimaryError::PlacementMismatch);
-                    }
-                    let stamped = intent.stamp_once(issued_at)?;
-                    Ok((issued_at, stamped.encode()?))
-                }
-            }
-        });
+                });
         let (issued_at, encoded) = match encoded {
             Ok(pair) => pair,
             Err(error) => {

@@ -136,7 +136,9 @@ impl Writer {
         placement: &TransactionPlacement,
     ) -> Result<IndexedApplyOutcome, ApplicationError> {
         match self {
-            Self::Ordinary(writer) => Ok(writer.apply_transaction(index, proposal, Some(placement))?),
+            Self::Ordinary(writer) => {
+                Ok(writer.apply_transaction(index, proposal, Some(placement))?)
+            }
             #[cfg(any(test, feature = "protected-peer-fixture"))]
             Self::Protected(_) => Err(ApplicationError::InvalidProposal),
         }
