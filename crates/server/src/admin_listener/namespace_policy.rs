@@ -339,7 +339,7 @@ async fn serve_managed_h2<Io, P>(
         retirement: retirement.clone(),
         inner: NamespacePolicyServiceServer::from_arc(policy_rpc)
             .max_decoding_message_size(MAX_REQUEST_BYTES)
-            .max_encoding_message_size(MAX_REPLY_BYTES),
+            .max_encoding_message_size(admin_api::rpc::MAX_NATIVE_POLICY_REPLY_BYTES),
     };
     let entity_service = EntityGateService {
         rpc: Arc::clone(&entity_rpc),

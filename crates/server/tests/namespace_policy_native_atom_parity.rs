@@ -930,6 +930,25 @@ async fn namespace_policy_native_atom_parity() -> TestResult {
         412
     );
 
+    // Unauthenticated oversize (> 64 KiB) on Native MUST fail with `Unauthenticated`
+    // before body frame decode/size rejection.
+    let unauth_oversize_native = policy_client
+        .enroll_binding(Request::new(wire::EnrollBindingRequest {
+            namespace: "tenant".into(),
+            expected_revision: rev,
+            principal: Some(wire::PolicyPrincipal {
+                issuer: ISSUER.into(),
+                subject: "x".repeat(MAX_REQUEST_BYTES + 1024),
+            }),
+            grants: vec![wire::PolicyGrant {
+                scope: ORDERS.into(),
+                role: wire::PolicyOperationalRole::Send.into(),
+            }],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(unauth_oversize_native.code(), Code::Unauthenticated);
+
     // Oversize (> 64 KiB) on BOTH Native (`ResourceExhausted`) and Atom (`413`).
     let oversize_native_err = policy_client
         .enroll_binding(bearer_req(
@@ -961,6 +980,35 @@ async fn namespace_policy_native_atom_parity() -> TestResult {
     )
     .await?;
     assert_eq!(oversize_atom.status, 413);
+
+    // Missing BindingId on BOTH Native (`NotFound`) and Atom (`404` with binding-specific body).
+    let missing_binding_native = policy_client
+        .revoke_binding(bearer_req(
+            wire::RevokeBindingRequest {
+                namespace: "tenant".into(),
+                expected_revision: rev,
+                binding_id: 999,
+            },
+            &steward_a_jwt,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(missing_binding_native.code(), Code::NotFound);
+    let missing_binding_atom = atom_http(
+        endpoints.atom_addr,
+        &config.ca_cert_der,
+        "POST",
+        ATOM_POLICY_TARGET,
+        Some(&steward_a_jwt),
+        &[],
+        &atom_xml::encode_revoke_request("tenant", rev, 999)?,
+    )
+    .await?;
+    assert_eq!(missing_binding_atom.status, 404);
+    assert_eq!(
+        missing_binding_atom.body.as_slice(),
+        b"namespace policy binding not found"
+    );
 
     // Post-admission `Unknown` (lost reply on mTLS SWMFWD1) on BOTH Native and Atom:
     // ZERO automatic retry + authoritative `GetPolicy` confirms commit!

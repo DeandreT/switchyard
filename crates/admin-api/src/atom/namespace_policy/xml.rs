@@ -32,6 +32,17 @@ use crate::{
 /// Azure Service Bus `connect`).
 pub const POLICY_XML_NS: &str = "urn:switchyard:admin:policy:v1";
 
+/// Bounded Atom XML reply budget for `GET /$switchyard/namespace-policy`.
+///
+/// A valid committed [`RedactedPolicyView`] is capped at 64 KiB in canonical
+/// postcard encoding (`MAX_REPLY_BYTES`), while Atom XML framing adds up to
+/// ~46 KiB of fixed tags and hex digests at 64 bindings × 8 grants (~105 KiB
+/// worst case). Keeping this at 128 KiB guarantees every valid committed
+/// policy remains readable over Atom while staying within half of the default
+/// 256 KiB Atom HTTPS reply ceiling and keeping incoming request decoding
+/// capped at `MAX_REQUEST_BYTES` (64 KiB).
+pub const MAX_ATOM_POLICY_REPLY_BYTES: usize = 128 * 1024;
+
 const MAX_REQUEST_XML_NODES: u32 = 256;
 const MAX_REPLY_XML_NODES: u32 = 4096;
 
@@ -63,7 +74,8 @@ pub(super) fn decode_mutation_request(
     }
 }
 
-/// Encodes a redacted policy read view into bounded Atom XML (`<= 64 KiB`).
+/// Encodes a redacted policy read view into bounded Atom XML
+/// (`<= MAX_ATOM_POLICY_REPLY_BYTES`, canonical view `<= MAX_REPLY_BYTES`).
 pub fn encode_policy_view(view: &RedactedPolicyView) -> Result<Vec<u8>, PolicyBackendError> {
     if view
         .encoded_len()
@@ -72,7 +84,7 @@ pub fn encode_policy_view(view: &RedactedPolicyView) -> Result<Vec<u8>, PolicyBa
     {
         return Err(PolicyBackendError::TooLarge);
     }
-    let mut w = writer_bounded(MAX_REPLY_BYTES);
+    let mut w = writer_bounded(MAX_ATOM_POLICY_REPLY_BYTES);
     let result: io::Result<()> = (|| {
         open_atom_payload(&mut w, "NamespacePolicy")?;
         text_element(&mut w, "Cluster", &view.cluster, MAX_IDENTIFIER_BYTES)?;
@@ -134,7 +146,7 @@ pub fn encode_policy_view(view: &RedactedPolicyView) -> Result<Vec<u8>, PolicyBa
 
 /// Decodes an Atom XML `NamespacePolicy` response back into [`RedactedPolicyView`].
 pub fn decode_policy_view(bytes: &[u8]) -> Result<RedactedPolicyView, PolicyBackendError> {
-    if bytes.len() > MAX_REPLY_BYTES {
+    if bytes.len() > MAX_ATOM_POLICY_REPLY_BYTES {
         return Err(PolicyBackendError::TooLarge);
     }
     let doc = parse_xml(bytes, MAX_REPLY_XML_NODES)?;
@@ -186,7 +198,7 @@ pub fn decode_policy_view(bytes: &[u8]) -> Result<RedactedPolicyView, PolicyBack
         }
     }
 
-    Ok(RedactedPolicyView {
+    let view = RedactedPolicyView {
         cluster: cluster.ok_or(PolicyBackendError::Invalid)?.to_owned(),
         group: group.ok_or(PolicyBackendError::Invalid)?.to_owned(),
         namespace: namespace.ok_or(PolicyBackendError::Invalid)?.to_owned(),
@@ -199,7 +211,15 @@ pub fn decode_policy_view(bytes: &[u8]) -> Result<RedactedPolicyView, PolicyBack
         revision: revision.ok_or(PolicyBackendError::Invalid)?,
         steward_ids: steward_ids.ok_or(PolicyBackendError::Invalid)?,
         bindings: bindings.ok_or(PolicyBackendError::Invalid)?,
-    })
+    };
+    if view
+        .encoded_len()
+        .map_err(PolicyBackendError::from_policy_admin_error)?
+        > MAX_REPLY_BYTES
+    {
+        return Err(PolicyBackendError::TooLarge);
+    }
+    Ok(view)
 }
 
 /// Encodes a [`PolicyMutationReceipt`] into bounded Atom XML (`<= 64 KiB`).

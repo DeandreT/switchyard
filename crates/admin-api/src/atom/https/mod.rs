@@ -40,6 +40,7 @@ pub enum Refusal {
     Forbidden,
     Invalid,
     NotFound,
+    BindingNotFound,
     AlreadyExists,
     PreconditionFailed,
     Conflict,
@@ -62,7 +63,7 @@ impl Refusal {
             Self::Unauthenticated => StatusCode::UNAUTHORIZED,
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::Invalid | Self::RuntimeUnavailable => StatusCode::BAD_REQUEST,
-            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::NotFound | Self::BindingNotFound => StatusCode::NOT_FOUND,
             Self::AlreadyExists | Self::Conflict => StatusCode::CONFLICT,
             Self::PreconditionFailed => StatusCode::PRECONDITION_FAILED,
             Self::Unsupported => StatusCode::NOT_IMPLEMENTED,
@@ -81,6 +82,7 @@ impl Refusal {
             Self::Forbidden => b"management permission required",
             Self::Invalid => b"unsupported Atom input",
             Self::NotFound => b"entity definition not found",
+            Self::BindingNotFound => b"namespace policy binding not found",
             Self::AlreadyExists => b"entity definition already exists",
             Self::PreconditionFailed => b"expected namespace policy revision does not match",
             Self::Conflict => b"namespace policy state conflict",
@@ -97,6 +99,10 @@ impl Refusal {
             Self::OutcomeUnknown => crate::rpc::MUTATION_OUTCOME_UNKNOWN.as_bytes(),
             Self::Internal => b"Atom operation failed",
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn message_text(self) -> &'static [u8] {
+        self.message()
     }
 }
 
@@ -341,6 +347,29 @@ impl AuthorizedRequest {
     pub fn body(&self) -> &[u8] {
         &self.body
     }
+    #[cfg(test)]
+    pub(crate) fn test_namespace_policy_get(
+        namespace: NamespaceName,
+        root: ResourceScope,
+        actor: SealedActor,
+    ) -> Self {
+        Self {
+            head: AuthorizedHead {
+                #[cfg(feature = "workload-tls")]
+                connection: None,
+                actor: Some(actor),
+                namespace,
+                address: Address::NamespacePolicy,
+                scope: root,
+                method: Method::GET,
+                profile: Profile::NamespacePolicyGet,
+                queue_replace: false,
+                reply_bytes: Limits::default().reply_bytes,
+                deadline: Instant::now() + Duration::from_secs(10),
+            },
+            body: Vec::new(),
+        }
+    }
 }
 #[derive(Clone, Copy)]
 pub enum BodyMode {
@@ -381,6 +410,14 @@ impl Reply {
             bytes,
             media: ReplyMedia::Xml,
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn status(&self) -> StatusCode {
+        self.status
+    }
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
 }
 
@@ -695,13 +732,12 @@ impl Boundary {
         } else {
             limits.body_bytes
         };
-        let reply_limit = if matches!(
-            head.profile,
-            Profile::NamespacePolicyGet | Profile::NamespacePolicyMutate
-        ) {
-            limits.reply_bytes.min(MAX_REPLY_BYTES)
-        } else {
-            limits.reply_bytes
+        let reply_limit = match head.profile {
+            Profile::NamespacePolicyGet => limits
+                .reply_bytes
+                .min(crate::atom::namespace_policy::MAX_ATOM_POLICY_REPLY_BYTES),
+            Profile::NamespacePolicyMutate => limits.reply_bytes.min(MAX_REPLY_BYTES),
+            _ => limits.reply_bytes,
         };
         let content_length = match parts.headers.get(header::CONTENT_LENGTH) {
             Some(value) => Some(

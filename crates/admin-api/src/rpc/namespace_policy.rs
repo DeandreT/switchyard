@@ -29,6 +29,14 @@ use crate::{
     wire,
 };
 
+/// Bounded protobuf reply budget for native `NamespacePolicyService::GetPolicy`.
+///
+/// Mirrors the canonical 64 KiB `RedactedPolicyView` ceiling (`MAX_REPLY_BYTES`)
+/// plus a 4 KiB protobuf field-tag and length-prefix framing margin so every
+/// valid committed policy stays readable over native gRPC while incoming request
+/// decoding remains capped at `MAX_REQUEST_BYTES` (64 KiB).
+pub const MAX_NATIVE_POLICY_REPLY_BYTES: usize = MAX_REPLY_BYTES + 4 * 1024;
+
 /// Opt-in native `NamespacePolicyService` bound to one immutable namespace and
 /// offline JWT verification profile.
 #[derive(Clone)]
@@ -68,13 +76,14 @@ impl<P: PolicyBackend> NamespacePolicyRpc<P> {
         &self.verify_profile
     }
 
-    /// Returns the bounded `NamespacePolicyServiceServer` (64 KiB request/reply cap).
+    /// Returns the bounded `NamespacePolicyServiceServer` (64 KiB request cap,
+    /// `MAX_NATIVE_POLICY_REPLY_BYTES` reply cap).
     pub fn into_service(
         self,
     ) -> wire::namespace_policy_service_server::NamespacePolicyServiceServer<Self> {
         wire::namespace_policy_service_server::NamespacePolicyServiceServer::new(self)
             .max_decoding_message_size(MAX_REQUEST_BYTES)
-            .max_encoding_message_size(MAX_REPLY_BYTES)
+            .max_encoding_message_size(MAX_NATIVE_POLICY_REPLY_BYTES)
     }
 
     /// Constructs the companion owner-gated `EntityService` handler sharing this
@@ -189,7 +198,7 @@ impl<P: PolicyBackend> wire::namespace_policy_service_server::NamespacePolicySer
             .await
             .map_err(policy_status)?;
         let reply = view_to_wire(view)?;
-        if reply.encoded_len() > MAX_REPLY_BYTES {
+        if reply.encoded_len() > MAX_NATIVE_POLICY_REPLY_BYTES {
             return Err(Status::internal(
                 "namespace policy reply exceeds byte budget",
             ));
@@ -507,7 +516,7 @@ fn receipt_to_wire(receipt: PolicyMutationReceipt) -> wire::PolicyMutationReceip
 fn view_to_wire(view: RedactedPolicyView) -> Result<wire::NamespacePolicy, Status> {
     if view
         .encoded_len()
-        .map_err(|error| policy_status(PolicyBackendError::from_policy_admin_error(error)))?
+        .map_err(|_| Status::internal("namespace policy reply exceeds byte budget"))?
         > MAX_REPLY_BYTES
     {
         return Err(Status::internal(
@@ -1062,5 +1071,83 @@ mod tests {
             .unwrap_err();
         assert_eq!(unknown.code(), Code::Internal);
         assert_eq!(unknown.message(), MUTATION_OUTCOME_UNKNOWN);
+    }
+
+    #[test]
+    fn native_policy_view_to_wire_allows_protobuf_margin_and_rejects_over_budget_as_internal() {
+        use auth::policy_admin::{
+            MAX_BINDING_SLOTS, MAX_GRANTS_PER_BINDING, RedactedBindingView, RedactedGrantView,
+        };
+
+        // Construct a valid policy in the ~64.7 KiB canonical view band whose
+        // protobuf encoding exceeds 64 KiB due to 10-byte varints and 2-byte
+        // protobuf length prefixes on >=128-byte scopes.
+        let near_budget_bindings: Vec<RedactedBindingView> = (0..49u64)
+            .map(|id| RedactedBindingView {
+                binding_id: u64::MAX - id,
+                principal_digest: [id as u8; 32],
+                is_steward: true,
+                epoch: u64::MAX,
+                active: true,
+                grants: (0..MAX_GRANTS_PER_BINDING)
+                    .map(|g| RedactedGrantView {
+                        scope: format!("{ROOT}/{}-{g:02}", "s".repeat(112)),
+                        role: OperationalRole::EntityManage,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let near_budget_view = RedactedPolicyView {
+            cluster: "cluster-1".into(),
+            group: "group-1".into(),
+            namespace: "tenant".into(),
+            namespace_root: ROOT.into(),
+            verify_profile_id: "profile-1".into(),
+            revision: u64::MAX,
+            steward_ids: vec![u64::MAX],
+            bindings: near_budget_bindings,
+        };
+        let canonical_len = near_budget_view.encoded_len().unwrap();
+        assert!(
+            canonical_len <= MAX_REPLY_BYTES && canonical_len > MAX_REPLY_BYTES - 2048,
+            "expected near-64 KiB canonical view, got {canonical_len}"
+        );
+        let wire_view = view_to_wire(near_budget_view).expect("near-budget view must encode");
+        assert!(
+            wire_view.encoded_len() > MAX_REPLY_BYTES,
+            "expected protobuf framing to exceed 64 KiB, got {}",
+            wire_view.encoded_len()
+        );
+        assert!(wire_view.encoded_len() <= MAX_NATIVE_POLICY_REPLY_BYTES);
+
+        // Over-budget canonical view (> 64 KiB postcard) MUST fail as Internal, never ResourceExhausted.
+        let oversized_bindings: Vec<RedactedBindingView> = (1..=MAX_BINDING_SLOTS as u64)
+            .map(|id| RedactedBindingView {
+                binding_id: id,
+                principal_digest: [id as u8; 32],
+                is_steward: false,
+                epoch: 1,
+                active: true,
+                grants: (0..MAX_GRANTS_PER_BINDING)
+                    .map(|g| RedactedGrantView {
+                        scope: format!("{ROOT}/{}-{g:02}", "x".repeat(160)),
+                        role: OperationalRole::Send,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let oversized_view = RedactedPolicyView {
+            cluster: "cluster-1".into(),
+            group: "group-1".into(),
+            namespace: "tenant".into(),
+            namespace_root: ROOT.into(),
+            verify_profile_id: "profile-1".into(),
+            revision: 65,
+            steward_ids: vec![1],
+            bindings: oversized_bindings,
+        };
+        assert!(oversized_view.encoded_len().unwrap() > MAX_REPLY_BYTES);
+        let err = view_to_wire(oversized_view).unwrap_err();
+        assert_eq!(err.code(), Code::Internal);
     }
 }

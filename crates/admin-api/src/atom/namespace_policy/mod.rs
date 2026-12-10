@@ -8,6 +8,8 @@
 
 pub mod xml;
 
+pub use xml::MAX_ATOM_POLICY_REPLY_BYTES;
+
 use auth::policy_admin::{MAX_REPLY_BYTES, MAX_REQUEST_BYTES, VerifyProfile};
 use domain::{AdminCatalogEntry, NamespaceName};
 use hyper::{Method, StatusCode};
@@ -107,8 +109,8 @@ impl<P: PolicyBackend> Handler for NamespacePolicyAtomHandler<P> {
                         .get_policy(self.namespace.clone(), actor)
                         .await
                         .map_err(policy_refusal)?;
-                    let bytes = xml::encode_policy_view(&view).map_err(policy_refusal)?;
-                    if bytes.len() > MAX_REPLY_BYTES {
+                    let bytes = xml::encode_policy_view(&view).map_err(|_| Refusal::Internal)?;
+                    if bytes.len() > MAX_ATOM_POLICY_REPLY_BYTES {
                         return Err(Refusal::Internal);
                     }
                     Ok(Reply::definition(StatusCode::OK, bytes))
@@ -128,7 +130,7 @@ impl<P: PolicyBackend> Handler for NamespacePolicyAtomHandler<P> {
                         .mutate_policy(parsed.namespace, actor, parsed.command)
                         .await
                         .map_err(policy_refusal)?;
-                    let bytes = xml::encode_receipt(receipt).map_err(policy_refusal)?;
+                    let bytes = xml::encode_receipt(receipt).map_err(|_| Refusal::Internal)?;
                     if bytes.len() > MAX_REPLY_BYTES {
                         return Err(Refusal::Internal);
                     }
@@ -216,7 +218,9 @@ fn policy_refusal(error: PolicyBackendError) -> Refusal {
         PolicyBackendError::Conflict(PolicyConflictKind::StaleRevision) => {
             Refusal::PreconditionFailed
         }
-        PolicyBackendError::Conflict(PolicyConflictKind::BindingNotFound) => Refusal::NotFound,
+        PolicyBackendError::Conflict(PolicyConflictKind::BindingNotFound) => {
+            Refusal::BindingNotFound
+        }
         PolicyBackendError::Conflict(_) => Refusal::Conflict,
         PolicyBackendError::NotFound => Refusal::NotFound,
         PolicyBackendError::Unavailable => Refusal::Unavailable,
@@ -352,5 +356,224 @@ mod tests {
             xml::decode_mutation_request(&huge, &bound, &vp),
             Err(PolicyBackendError::TooLarge)
         );
+
+        // Missing policy binding maps to dedicated 404 BindingNotFound message.
+        let missing = policy_refusal(PolicyBackendError::Conflict(
+            PolicyConflictKind::BindingNotFound,
+        ));
+        assert_eq!(missing, Refusal::BindingNotFound);
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            missing.message_text(),
+            b"namespace policy binding not found"
+        );
+    }
+
+    #[derive(Clone)]
+    struct StaticViewBackend {
+        view: RedactedPolicyView,
+    }
+
+    impl PolicyBackend for StaticViewBackend {
+        async fn get_policy(
+            &self,
+            _namespace: NamespaceName,
+            _actor: auth::policy_admin::SealedActor,
+        ) -> Result<RedactedPolicyView, PolicyBackendError> {
+            Ok(self.view.clone())
+        }
+
+        async fn mutate_policy(
+            &self,
+            _namespace: NamespaceName,
+            _actor: auth::policy_admin::SealedActor,
+            _command: auth::policy_admin::StewardCommand,
+        ) -> Result<PolicyMutationReceipt, PolicyBackendError> {
+            Err(PolicyBackendError::Unavailable)
+        }
+
+        async fn get_entity_authorized(
+            &self,
+            _namespace: NamespaceName,
+            _target: EntityTarget,
+            _scope: EntityReadScope,
+            _actor: auth::policy_admin::SealedActor,
+        ) -> Result<Option<AdminCatalogEntry>, PolicyBackendError> {
+            Err(PolicyBackendError::Unavailable)
+        }
+    }
+
+    #[tokio::test]
+    async fn atom_policy_handles_dense_committed_view_and_maps_reply_overflow_to_internal() {
+        use auth::policy_admin::{MAX_BINDING_SLOTS, MAX_GRANTS_PER_BINDING};
+        use base64::{
+            Engine as _,
+            engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+        };
+        use ring::{
+            rand::SystemRandom,
+            signature::{RSA_PKCS1_SHA256, RsaKeyPair},
+        };
+
+        const PRIVATE_DER: &str = concat!(
+            "MIIEpAIBAAKCAQEAyRE6rHuNR0QbHO3H3Kt2pOKGVhQqGZXInOduQNxXzuKlvQTL",
+            "UTv4l4sggh5/CYYi/cvI+SXVT9kPWSKXxJXBXd/4LkvcPuUakBoAkfh+eiFVMh2V",
+            "rUyWyj3MFl0HTVF9KwRXLAcwkREiS3npThHRyIxuy0ZMeZfxVL5arMhw1SRELB8H",
+            "oGfG/AtH89BIE9jDBHZ9dLelK9a184zAf8LwoPLxvJb3Il5nncqPcSfKDDodMFBI",
+            "Mc4lQzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi+yUod+j8MtvIj812dkS4QMiRVN/",
+            "by2h3ZY8LYVGrqZXZTcgn2ujn8uKjXLZVD5TdQIDAQABAoIBAHREk0I0O9DvECKd",
+            "WUpAmF3mY7oY9PNQiu44Yaf+AoSuyRpRUGTMIgc3u3eivOE8ALX0BmYUO5JtuRNZ",
+            "Dpvt4SAwqCnVUinIf6C+eH/wSurCpapSM0BAHp4aOA7igptyOMgMPYBHNA1e9A7j",
+            "E0dCxKWMl3DSWNyjQTk4zeRGEAEfbNjHrq6YCtjHSZSLmWiG80hnfnYos9hOr5Jn",
+            "LnyS7ZmFE/5P3XVrxLc/tQ5zum0R4cbrgzHiQP5RgfxGJaEi7XcgherCCOgurJSS",
+            "bYH29Gz8u5fFbS+Yg8s+OiCss3cs1rSgJ9/eHZuzGEdUZVARH6hVMjSuwvqVTFaE",
+            "8AgtleECgYEA+uLMn4kNqHlJS2A5uAnCkj90ZxEtNm3E8hAxUrhssktY5XSOAPBl",
+            "xyf5RuRGIImGtUVIr4HuJSa5TX48n3Vdt9MYCprO/iYl6moNRSPt5qowIIOJmIjY",
+            "2mqPDfDt/zw+fcDD3lmCJrFlzcnh0uea1CohxEbQnL3cypeLt+WbU6kCgYEAzSp1",
+            "9m1ajieFkqgoB0YTpt/OroDx38vvI5unInJlEeOjQ+oIAQdN2wpxBvTrRorMU6P0",
+            "7mFUbt1j+Co6CbNiw+X8HcCaqYLR5clbJOOWNR36PuzOpQLkfK8woupBxzW9B8gZ",
+            "mY8rB1mbJ+/WTPrEJy6YGmIEBkWylQ2VpW8O4O0CgYEApdbvvfFBlwD9YxbrcGz7",
+            "MeNCFbMz+MucqQntIKoKJ91ImPxvtc0y6e/Rhnv0oyNlaUOwJVu0yNgNG117w0g4",
+            "t/+Q38mvVC5xV7/cn7x9UMFk6MkqVir3dYGEqIl/OP1grY2Tq9HtB5iyG9L8NIam",
+            "QOLMyUqqMUILxdthHyFmiGkCgYEAn9+PjpjGMPHxL0gj8Q8VbzsFtou6b1deIRRA",
+            "2CHmSltltR1gYVTMwXxQeUhPMmgkMqUXzs4/WijgpthY44hK1TaZEKIuoxrS70nJ",
+            "4WQLf5a9k1065fDsFZD6yGjdGxvwEmlGMZgTwqV7t1I4X0Ilqhav5hcs5apYL7gn",
+            "PYPeRz0CgYALHCj/Ji8XSsDoF/MhVhnGdIs2P99NNdmo3R2Pv0CuZbDKMU559LJH",
+            "UvrKS8WkuWRDuKrz1W/EQKApFjDGpdqToZqriUFQzwy7mR3ayIiogzNtHcvbDHx8",
+            "oFnGY0OFksX/ye0/XGpy2SFxYRwGU98HPYeBvAQQrVjdkzfy7BmXQQ==",
+        );
+
+        let bound = NamespaceName::new("tenant").unwrap();
+        let vp = profile();
+        let header = json!({"alg": "RS256", "kid": "key-1", "typ": "switchyard+jwt"});
+        let claims = json!({
+            "iss": ISSUER,
+            "sub": "steward",
+            "aud": AUDIENCE,
+            "iat": 1_700_000_000u64,
+            "exp": 1_700_000_600u64
+        });
+        let input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header.to_string()),
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        let key = RsaKeyPair::from_der(&STANDARD.decode(PRIVATE_DER).unwrap()).unwrap();
+        let mut sig = vec![0; key.public().modulus_len()];
+        key.sign(
+            &RSA_PKCS1_SHA256,
+            &SystemRandom::new(),
+            input.as_bytes(),
+            &mut sig,
+        )
+        .unwrap();
+        let jwt = format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig));
+        let actor = vp.authenticate_jwt(&jwt, 1_700_000_100).unwrap();
+
+        // Dense valid policy: 64 bindings × 8 grants with ordinary 47-byte scopes
+        // (~28 KiB canonical postcard <= MAX_REPLY_BYTES, > 64 KiB Atom XML).
+        let dense_bindings: Vec<RedactedBindingView> = (1..=MAX_BINDING_SLOTS as u64)
+            .map(|id| RedactedBindingView {
+                binding_id: id,
+                principal_digest: [id as u8; 32],
+                is_steward: id == 1,
+                epoch: 1,
+                active: true,
+                grants: if id == 1 {
+                    Vec::new()
+                } else {
+                    (0..MAX_GRANTS_PER_BINDING)
+                        .map(|g| RedactedGrantView {
+                            scope: format!("{ROOT}/orders-{g:02}"),
+                            role: OperationalRole::EntityManage,
+                        })
+                        .collect()
+                },
+            })
+            .collect();
+        let dense_view = RedactedPolicyView {
+            cluster: "cluster-1".into(),
+            group: "group-1".into(),
+            namespace: "tenant".into(),
+            namespace_root: ROOT.into(),
+            verify_profile_id: "profile-1".into(),
+            revision: 64,
+            steward_ids: vec![1],
+            bindings: dense_bindings,
+        };
+        assert!(dense_view.encoded_len().unwrap() <= MAX_REPLY_BYTES);
+
+        let handler = NamespacePolicyAtomHandler::new(
+            bound.clone(),
+            vp.clone(),
+            StaticViewBackend {
+                view: dense_view.clone(),
+            },
+        )
+        .unwrap();
+        let reply = handler
+            .handle(AuthorizedRequest::test_namespace_policy_get(
+                bound.clone(),
+                vp.namespace_root().clone(),
+                actor.clone(),
+            ))
+            .await
+            .expect("dense valid policy must succeed over Atom GET");
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert!(
+            reply.bytes().len() > MAX_REPLY_BYTES,
+            "dense policy XML should exceed 64 KiB binary postcard limit"
+        );
+        assert!(reply.bytes().len() <= MAX_ATOM_POLICY_REPLY_BYTES);
+        assert_eq!(xml::decode_policy_view(reply.bytes()).unwrap(), dense_view);
+
+        // Server-side reply overflow (> 64 KiB canonical view) MUST return HTTP 500
+        // (Refusal::Internal), NEVER HTTP 413 (Refusal::TooLarge).
+        let long_scope = format!("{ROOT}/{}", "a".repeat(200));
+        let oversized_bindings: Vec<RedactedBindingView> = (1..=MAX_BINDING_SLOTS as u64)
+            .map(|id| RedactedBindingView {
+                binding_id: id,
+                principal_digest: [id as u8; 32],
+                is_steward: false,
+                epoch: 1,
+                active: true,
+                grants: (0..MAX_GRANTS_PER_BINDING)
+                    .map(|g| RedactedGrantView {
+                        scope: format!("{long_scope}-{g:02}"),
+                        role: OperationalRole::Send,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let oversized_view = RedactedPolicyView {
+            cluster: "cluster-1".into(),
+            group: "group-1".into(),
+            namespace: "tenant".into(),
+            namespace_root: ROOT.into(),
+            verify_profile_id: "profile-1".into(),
+            revision: 65,
+            steward_ids: vec![1],
+            bindings: oversized_bindings,
+        };
+        assert!(oversized_view.encoded_len().unwrap() > MAX_REPLY_BYTES);
+        let overflow_handler = NamespacePolicyAtomHandler::new(
+            bound.clone(),
+            vp.clone(),
+            StaticViewBackend {
+                view: oversized_view,
+            },
+        )
+        .unwrap();
+        let err = overflow_handler
+            .handle(AuthorizedRequest::test_namespace_policy_get(
+                bound,
+                vp.namespace_root().clone(),
+                actor,
+            ))
+            .await
+            .err()
+            .expect("oversized server reply must fail closed");
+        assert_eq!(err, Refusal::Internal);
+        assert_eq!(err.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

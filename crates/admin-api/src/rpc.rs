@@ -4,7 +4,7 @@ mod conversion;
 mod namespace_policy;
 mod native_rules;
 
-pub use namespace_policy::{ManagedEntityRpc, NamespacePolicyRpc};
+pub use namespace_policy::{MAX_NATIVE_POLICY_REPLY_BYTES, ManagedEntityRpc, NamespacePolicyRpc};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
