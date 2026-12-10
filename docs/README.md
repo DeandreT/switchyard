@@ -27,7 +27,8 @@
   and [isolated topic accounting records and local owner](topic-accounting-format.md)
 - Consensus: [persistence](consensus-persistence.md), [peer transport](consensus-transport.md),
   [persisted driver](consensus-driver.md), [committed application](consensus-application.md),
-  and [fixed placement and primary routing](consensus-primary.md)
+  [fixed placement and primary routing](consensus-primary.md), and
+  [command, timer, and consistent-read routing coverage](routing-coverage.md)
 - [Threat model](threat-model.md) and [namespace encryption contract](namespace-encryption.md)
 
 ## Contribute and qualify changes
