@@ -1,7 +1,10 @@
 //! Library-only authenticated native entity handlers. No listener is started here.
 
 mod conversion;
+mod namespace_policy;
 mod native_rules;
+
+pub use namespace_policy::{ManagedEntityRpc, NamespacePolicyRpc};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

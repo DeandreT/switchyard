@@ -386,3 +386,91 @@ message ListRulesResponse {
   optional bytes continuation = 2;
   uint64 generation = 3;
 }
+
+// Opt-in authenticated namespace-root RBAC policy administration.
+// Installed only when explicitly configured on a managed namespace policy owner.
+service NamespacePolicyService {
+  rpc GetPolicy(GetNamespacePolicyRequest) returns (NamespacePolicy);
+  rpc EnrollBinding(EnrollBindingRequest) returns (PolicyMutationReceipt);
+  rpc ReplaceGrants(ReplaceGrantsRequest) returns (PolicyMutationReceipt);
+  rpc RevokeBinding(RevokeBindingRequest) returns (PolicyMutationReceipt);
+  rpc RegrantBinding(RegrantBindingRequest) returns (PolicyMutationReceipt);
+}
+
+enum PolicyOperationalRole {
+  POLICY_OPERATIONAL_ROLE_UNSPECIFIED = 0;
+  POLICY_OPERATIONAL_ROLE_SEND = 1;
+  POLICY_OPERATIONAL_ROLE_LISTEN = 2;
+  POLICY_OPERATIONAL_ROLE_ENTITY_MANAGE = 3;
+}
+
+message PolicyGrant {
+  // Canonical AMQPS scope URI within the bound namespace root.
+  string scope = 1;
+  PolicyOperationalRole role = 2;
+}
+
+message PolicyPrincipal {
+  // Exact verified issuer URL pinned by the namespace's verification profile.
+  string issuer = 1;
+  // Exact verified subject string within the configured verification profile.
+  string subject = 2;
+}
+
+message GetNamespacePolicyRequest {
+  string namespace = 1;
+}
+
+message EnrollBindingRequest {
+  string namespace = 1;
+  uint64 expected_revision = 2;
+  PolicyPrincipal principal = 3;
+  repeated PolicyGrant grants = 4;
+}
+
+message ReplaceGrantsRequest {
+  string namespace = 1;
+  uint64 expected_revision = 2;
+  uint64 binding_id = 3;
+  repeated PolicyGrant grants = 4;
+}
+
+message RevokeBindingRequest {
+  string namespace = 1;
+  uint64 expected_revision = 2;
+  uint64 binding_id = 3;
+}
+
+message RegrantBindingRequest {
+  string namespace = 1;
+  uint64 expected_revision = 2;
+  uint64 binding_id = 3;
+  repeated PolicyGrant grants = 4;
+}
+
+message PolicyMutationReceipt {
+  uint64 revision = 1;
+  optional uint64 binding_id = 2;
+  optional uint64 binding_epoch = 3;
+}
+
+message RedactedPolicyBinding {
+  uint64 binding_id = 1;
+  // Opaque 32-byte SHA-256 principal digest; raw principal strings are never returned.
+  bytes principal_digest = 2;
+  bool is_steward = 3;
+  uint64 epoch = 4;
+  bool active = 5;
+  repeated PolicyGrant grants = 6;
+}
+
+message NamespacePolicy {
+  string cluster = 1;
+  string group = 2;
+  string namespace = 3;
+  string namespace_root = 4;
+  string verify_profile_id = 5;
+  uint64 revision = 6;
+  repeated uint64 steward_ids = 7;
+  repeated RedactedPolicyBinding bindings = 8;
+}

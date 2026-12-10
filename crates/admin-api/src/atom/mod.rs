@@ -1,5 +1,6 @@
 //! Closed Atom transport boundary; XML/domain adapters are separate increments.
 pub mod https;
+pub mod namespace_policy;
 pub mod queue;
 pub mod queue_delete;
 pub mod rules;

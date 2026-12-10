@@ -52,6 +52,15 @@ pub enum ReadQuery {
         binding: Vec<u8>,
         role: TransactionTargetRole,
     },
+    /// Managed native entity definition read requiring namespace-root
+    /// `EntityManage` at the owner (rejected on unauthenticated `SWLOCAL1`).
+    NativeAdminEntity(EntityPath),
+    /// Managed native subscription definition read requiring namespace-root
+    /// `EntityManage` at the owner (rejected on unauthenticated `SWLOCAL1`).
+    NativeAdminSubscription {
+        topic: EntityPath,
+        name: SubscriptionName,
+    },
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -88,8 +97,12 @@ impl ReadQuery {
         match self {
             Self::BindEntity(entity)
             | Self::AdminEntity(entity)
+            | Self::NativeAdminEntity(entity)
             | Self::ReadySequences { entity, .. } => entity.as_str().len(),
-            Self::AdminSubscription { topic, name } => topic.as_str().len() + name.as_str().len(),
+            Self::AdminSubscription { topic, name }
+            | Self::NativeAdminSubscription { topic, name } => {
+                topic.as_str().len() + name.as_str().len()
+            }
             Self::AdminCatalog { after, .. } => {
                 after.as_ref().map_or(0, |cursor| cursor.as_bytes().len())
             }
@@ -131,7 +144,7 @@ impl ReadQuery {
             Self::ReadySequences { entity, limit } => Ok(ReadValue::ReadySequences(
                 machine.ready_sequences(namespace, &entity, limit)?,
             )),
-            Self::AdminEntity(entity) => {
+            Self::AdminEntity(entity) | Self::NativeAdminEntity(entity) => {
                 // Exactly one owner turn for both probes, as in the standalone
                 // broker; the namespace and entity cannot change between them.
                 let entry = match machine.admin_queue(namespace, &entity)? {
@@ -142,7 +155,8 @@ impl ReadQuery {
                 };
                 Ok(ReadValue::AdminEntry(entry))
             }
-            Self::AdminSubscription { topic, name } => Ok(ReadValue::AdminEntry(
+            Self::AdminSubscription { topic, name }
+            | Self::NativeAdminSubscription { topic, name } => Ok(ReadValue::AdminEntry(
                 machine
                     .admin_subscription(namespace, &topic, &name)?
                     .map(AdminCatalogEntry::Subscription),

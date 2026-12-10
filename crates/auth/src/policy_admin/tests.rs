@@ -789,6 +789,9 @@ fn apply_policy_mutation_enforces_redacted_view_reply_budget() {
             Err(other) => panic!("unexpected error: {other:?}"),
         }
     }
-    assert!(hit_too_large, "expected byte budget rejection before slot cap");
+    assert!(
+        hit_too_large,
+        "expected byte budget rejection before slot cap"
+    );
     assert!(record.redacted_view().is_ok());
 }

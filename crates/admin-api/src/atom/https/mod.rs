@@ -6,7 +6,12 @@ pub use listener::{HttpsListener, Retirement};
 pub use route::{Address, Profile};
 
 use crate::transport::TaskFamily;
-use auth::{JwtError, JwtPolicy, Permission, ResourceScope};
+use auth::{
+    JwtError, JwtPolicy, Permission, ResourceScope,
+    policy_admin::{
+        MAX_REPLY_BYTES, MAX_REQUEST_BYTES, PolicyAdminError, SealedActor, VerifyProfile,
+    },
+};
 use bytes::Bytes;
 use domain::NamespaceName;
 use http_body::Body;
@@ -36,6 +41,8 @@ pub enum Refusal {
     Invalid,
     NotFound,
     AlreadyExists,
+    PreconditionFailed,
+    Conflict,
     Unsupported,
     RuntimeUnavailable,
     Encoding,
@@ -45,6 +52,8 @@ pub enum Refusal {
     Deadline,
     Busy,
     Retiring,
+    Unavailable,
+    OutcomeUnknown,
     Internal,
 }
 impl Refusal {
@@ -54,14 +63,15 @@ impl Refusal {
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::Invalid | Self::RuntimeUnavailable => StatusCode::BAD_REQUEST,
             Self::NotFound => StatusCode::NOT_FOUND,
-            Self::AlreadyExists => StatusCode::CONFLICT,
+            Self::AlreadyExists | Self::Conflict => StatusCode::CONFLICT,
+            Self::PreconditionFailed => StatusCode::PRECONDITION_FAILED,
             Self::Unsupported => StatusCode::NOT_IMPLEMENTED,
             Self::Encoding => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Headers => StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
             Self::BodyTimeout => StatusCode::REQUEST_TIMEOUT,
-            Self::Deadline => StatusCode::GATEWAY_TIMEOUT,
-            Self::Busy | Self::Retiring => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Deadline | Self::OutcomeUnknown => StatusCode::GATEWAY_TIMEOUT,
+            Self::Busy | Self::Retiring | Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -72,6 +82,8 @@ impl Refusal {
             Self::Invalid => b"unsupported Atom input",
             Self::NotFound => b"entity definition not found",
             Self::AlreadyExists => b"entity definition already exists",
+            Self::PreconditionFailed => b"expected namespace policy revision does not match",
+            Self::Conflict => b"namespace policy state conflict",
             Self::Unsupported => b"Atom adapters unavailable",
             Self::RuntimeUnavailable => b"runtime profile unavailable",
             Self::Encoding => b"unsupported body encoding",
@@ -81,6 +93,8 @@ impl Refusal {
             Self::Deadline => b"request deadline expired; outcome unknown",
             Self::Busy => b"Atom request capacity reached",
             Self::Retiring => b"Atom listener retiring",
+            Self::Unavailable => b"namespace policy backend unavailable",
+            Self::OutcomeUnknown => crate::rpc::MUTATION_OUTCOME_UNKNOWN.as_bytes(),
             Self::Internal => b"Atom operation failed",
         }
     }
@@ -156,6 +170,7 @@ impl std::error::Error for ConfigurationError {}
 pub struct Configuration {
     tls: Option<Arc<ServerConfig>>,
     policy: Option<JwtPolicy>,
+    verify_profile: Option<VerifyProfile>,
     #[cfg(feature = "workload-tls")]
     workload: Option<auth::workload::PreparedWorkloadTls>,
     namespace: NamespaceName,
@@ -213,6 +228,7 @@ impl Configuration {
         Ok(Self {
             tls: Some(Arc::new(tls)),
             policy: Some(policy),
+            verify_profile: None,
             #[cfg(feature = "workload-tls")]
             workload: None,
             namespace,
@@ -220,6 +236,26 @@ impl Configuration {
             limits: Limits::default(),
         })
     }
+
+    /// Opt-in managed namespace-policy HTTPS configuration pinned to an immutable
+    /// offline `VerifyProfile` over TLS (no workload-certificate bypass).
+    pub fn managed_policy(
+        certificate: &[u8],
+        key: &[u8],
+        verify_profile: VerifyProfile,
+        namespace: NamespaceName,
+    ) -> Result<Self, ConfigurationError> {
+        let mut config = Self::new(
+            certificate,
+            key,
+            verify_profile.jwt_policy().clone(),
+            namespace,
+            verify_profile.namespace_root().clone(),
+        )?;
+        config.verify_profile = Some(verify_profile);
+        Ok(config)
+    }
+
     #[cfg(feature = "workload-tls")]
     pub fn workload(
         endpoint: auth::workload::PreparedWorkloadTls,
@@ -237,6 +273,7 @@ impl Configuration {
         Ok(Self {
             tls: None,
             policy,
+            verify_profile: None,
             workload: Some(endpoint),
             namespace,
             root,
@@ -254,6 +291,7 @@ impl Configuration {
 pub struct AuthorizedHead {
     #[cfg(feature = "workload-tls")]
     pub(super) connection: Option<crate::workload::Connection>,
+    actor: Option<SealedActor>,
     namespace: NamespaceName,
     address: Address,
     scope: ResourceScope,
@@ -264,6 +302,9 @@ pub struct AuthorizedHead {
     deadline: Instant,
 }
 impl AuthorizedHead {
+    pub fn sealed_actor(&self) -> Option<&SealedActor> {
+        self.actor.as_ref()
+    }
     pub fn namespace(&self) -> &NamespaceName {
         &self.namespace
     }
@@ -459,55 +500,79 @@ impl Boundary {
         let scope = address.scope(&self.config.root)?;
         self.ensure_live()?;
         let mut auth = parts.headers.get_all(header::AUTHORIZATION).iter();
-        if let Some(value) = auth.next() {
-            let value = value.to_str().map_err(|_| Refusal::Unauthenticated)?;
-            if auth.next().is_some() {
-                return Err(Refusal::Unauthenticated);
-            }
-            let (scheme, token) = value.split_once(' ').ok_or(Refusal::Unauthenticated)?;
-            if !scheme.eq_ignore_ascii_case("bearer")
-                || token.is_empty()
-                || token.bytes().any(|byte| byte.is_ascii_whitespace())
-            {
-                return Err(Refusal::Unauthenticated);
-            }
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| Refusal::Internal)?
-                .as_secs();
-            let grant = self
-                .config
-                .policy
-                .as_ref()
-                .ok_or(Refusal::Unauthenticated)?
-                .validate(token, &scope, now)
-                .map_err(|error| {
-                    if error == JwtError::ScopeMismatch {
-                        Refusal::Forbidden
-                    } else {
-                        Refusal::Unauthenticated
-                    }
-                })?;
-            if !grant.allows(&scope, Permission::Manage, now) {
-                return Err(Refusal::Forbidden);
-            }
-        } else {
-            #[cfg(feature = "workload-tls")]
-            {
-                self.connection
+        let actor =
+            if let Some(value) = auth.next() {
+                let value = value.to_str().map_err(|_| Refusal::Unauthenticated)?;
+                if auth.next().is_some() {
+                    return Err(Refusal::Unauthenticated);
+                }
+                let (scheme, token) = value.split_once(' ').ok_or(Refusal::Unauthenticated)?;
+                if !scheme.eq_ignore_ascii_case("bearer")
+                    || token.is_empty()
+                    || token.bytes().any(|byte| byte.is_ascii_whitespace())
+                {
+                    return Err(Refusal::Unauthenticated);
+                }
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_| Refusal::Internal)?
+                    .as_secs();
+                let grant = self
+                    .config
+                    .policy
                     .as_ref()
                     .ok_or(Refusal::Unauthenticated)?
-                    .authorize(&scope)
+                    .validate(token, &scope, now)
                     .map_err(|error| {
-                        if error == auth::workload::WorkloadError::IdentityDenied {
-                            Refusal::Unauthenticated
-                        } else {
+                        if error == JwtError::ScopeMismatch {
                             Refusal::Forbidden
+                        } else {
+                            Refusal::Unauthenticated
                         }
                     })?;
-            }
-            #[cfg(not(feature = "workload-tls"))]
-            return Err(Refusal::Unauthenticated);
+                if !grant.allows(&scope, Permission::Manage, now) {
+                    return Err(Refusal::Forbidden);
+                }
+                if let Some(verify_profile) = self.config.verify_profile.as_ref() {
+                    Some(verify_profile.seal_verified_grant(&grant).map_err(
+                        |error| match error {
+                            PolicyAdminError::Unauthenticated
+                            | PolicyAdminError::CredentialExpired => Refusal::Unauthenticated,
+                            _ => Refusal::Forbidden,
+                        },
+                    )?)
+                } else {
+                    None
+                }
+            } else {
+                if self.config.verify_profile.is_some() {
+                    return Err(Refusal::Unauthenticated);
+                }
+                #[cfg(feature = "workload-tls")]
+                {
+                    self.connection
+                        .as_ref()
+                        .ok_or(Refusal::Unauthenticated)?
+                        .authorize(&scope)
+                        .map_err(|error| {
+                            if error == auth::workload::WorkloadError::IdentityDenied {
+                                Refusal::Unauthenticated
+                            } else {
+                                Refusal::Forbidden
+                            }
+                        })?;
+                }
+                #[cfg(not(feature = "workload-tls"))]
+                return Err(Refusal::Unauthenticated);
+                #[cfg(feature = "workload-tls")]
+                None
+            };
+        if self.config.verify_profile.is_some()
+            && crate::policy_admin::SUPPLEMENTARY_AUTH_HEADERS
+                .iter()
+                .any(|name| parts.headers.contains_key(*name))
+        {
+            return Err(Refusal::Invalid);
         }
         // Profile decisions (and every trusted handler callback) follow auth.
         let mut profile = route::profile(&parts.uri, &address, &parts.method)?;
@@ -524,6 +589,8 @@ impl Boundary {
                 | Profile::RuleCreate
                 | Profile::RuleUpdate
                 | Profile::RuleDelete
+                | Profile::NamespacePolicyGet
+                | Profile::NamespacePolicyMutate
         ) && [
             "if-match",
             "if-none-match",
@@ -567,6 +634,7 @@ impl Boundary {
         Ok(AuthorizedHead {
             #[cfg(feature = "workload-tls")]
             connection: self.connection.clone(),
+            actor,
             namespace: self.config.namespace.clone(),
             address,
             scope,
@@ -622,6 +690,19 @@ impl Boundary {
             return Err(Refusal::Deadline);
         }
         let mode = self.handler.select(&head)?;
+        let body_limit = if head.profile == Profile::NamespacePolicyMutate {
+            limits.body_bytes.min(MAX_REQUEST_BYTES)
+        } else {
+            limits.body_bytes
+        };
+        let reply_limit = if matches!(
+            head.profile,
+            Profile::NamespacePolicyGet | Profile::NamespacePolicyMutate
+        ) {
+            limits.reply_bytes.min(MAX_REPLY_BYTES)
+        } else {
+            limits.reply_bytes
+        };
         let content_length = match parts.headers.get(header::CONTENT_LENGTH) {
             Some(value) => Some(
                 value
@@ -632,7 +713,7 @@ impl Boundary {
             ),
             None => None,
         };
-        if content_length.is_some_and(|length| length > limits.body_bytes as u64) {
+        if content_length.is_some_and(|length| length > body_limit as u64) {
             return Err(Refusal::TooLarge);
         }
         let transfer = parts.headers.get(header::TRANSFER_ENCODING);
@@ -667,7 +748,7 @@ impl Boundary {
                     }
                     let frame = frame.map_err(|_| Refusal::Invalid)?;
                     let data = frame.into_data().map_err(|_| Refusal::Encoding)?;
-                    if data.len() > limits.body_bytes.saturating_sub(bytes.len()) {
+                    if data.len() > body_limit.saturating_sub(bytes.len()) {
                         return Err(Refusal::TooLarge);
                     }
                     bytes.extend_from_slice(&data);
@@ -688,7 +769,7 @@ impl Boundary {
             .handler
             .handle(AuthorizedRequest { head, body: bytes })
             .await?;
-        if reply.bytes.len() > limits.reply_bytes {
+        if reply.bytes.len() > reply_limit {
             return Err(Refusal::Internal);
         }
         Ok(reply)

@@ -390,7 +390,10 @@ impl WireResponse {
                     ) if values.len() <= *limit => ReadValue::ReadySequences(values),
                     (
                         WireReadValue::AdminEntry(entry),
-                        ReadQuery::AdminEntity(_) | ReadQuery::AdminSubscription { .. },
+                        ReadQuery::AdminEntity(_)
+                        | ReadQuery::AdminSubscription { .. }
+                        | ReadQuery::NativeAdminEntity(_)
+                        | ReadQuery::NativeAdminSubscription { .. },
                     ) => ReadValue::AdminEntry(entry),
                     (WireReadValue::AdminPage(page), ReadQuery::AdminCatalog { limit, .. })
                         if page.entries.len() <= *limit =>

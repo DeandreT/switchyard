@@ -135,7 +135,11 @@ impl<B: TopicBackend + 'static, C: BackendErrorClassifier<B::Error> + Clone + 's
     }
 }
 
-fn reply(status: StatusCode, config: TopicConfig, path: &EntityPath) -> Result<Reply, Refusal> {
+pub(super) fn reply(
+    status: StatusCode,
+    config: TopicConfig,
+    path: &EntityPath,
+) -> Result<Reply, Refusal> {
     if !sdk_topic_name(path) {
         return Err(Refusal::Unsupported);
     }

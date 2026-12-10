@@ -275,6 +275,12 @@ pub(crate) fn derive_read_requirement(
                 role: OperationalRole::EntityManage,
             })
         }
+        ReadQuery::NativeAdminEntity(_) | ReadQuery::NativeAdminSubscription { .. } => {
+            Ok(ReadRequirement::Operational {
+                scope: namespace_root.clone(),
+                role: OperationalRole::EntityManage,
+            })
+        }
         ReadQuery::AdminCatalog { .. } => Ok(ReadRequirement::Operational {
             scope: namespace_root.clone(),
             role: OperationalRole::EntityManage,
