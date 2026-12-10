@@ -51,7 +51,6 @@ pub use v18::{FORWARDING_OUTBOX_PROPOSAL_VERSION, ForwardingOutboxProposal};
 /// their dedicated codecs. Older readers and narrow owners that decode only
 /// [`DurableProposal`] continue to fence V17 and V18.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[expect(clippy::large_enum_variant)]
 pub enum ReplicatedProposal {
     Command(DurableProposal),
     Transaction(TransactionProposal),
