@@ -44,9 +44,10 @@ use cluster::consensus::{
 };
 use domain::{
     BrokerError, CommandKind, CommandOutcome, EntityBinding, EntityPath, NamespaceName,
-    PlacementBoundAuthority, PlacementGroupTransaction, QueueConfig, RuleFilter, RuleName,
-    SequenceNumber, SqlRuleAction, SqlRuleFilter, StateMachine, SubscriptionConfig,
-    SubscriptionName, Timestamp, TopicConfig, TransactionPlacement, TransactionTargetRole,
+    PlacementBoundAuthority, PlacementGroupTransaction, PlacementTransactionOperation, QueueConfig,
+    RuleFilter, RuleName, SequenceNumber, SqlRuleAction, SqlRuleFilter, StateMachine,
+    SubscriptionConfig, SubscriptionName, Timestamp, TopicConfig, TransactionPlacement,
+    TransactionTargetRole,
 };
 use hmac::{Hmac, Mac};
 use protocol_amqp::{
@@ -60,7 +61,10 @@ use rustls::{
     pki_types::{CertificateDer, ServerName},
     version::{TLS12, TLS13},
 };
-use server::{Broker, LocalProposer, ManualClock, PlacementGroupTransactionBroker};
+use server::{
+    Broker, DEFAULT_REPLICATED_REQUEST_TIMEOUT, LocalProposer, ManualClock,
+    PlacementGroupTransactionBroker, with_request_control,
+};
 use sha2::Sha256;
 use storage::{ConsensusBackend, ConsensusFjallStore, MemoryStore, StateStore, WriteBatch};
 use tokio::{
@@ -314,6 +318,7 @@ struct ReplicatedAmqpCluster {
     forward_stops: Vec<Arc<Notify>>,
     forward_tasks: Vec<JoinHandle<()>>,
     broker: Option<Broker>,
+    follower_router: PrimaryRouter,
     force_stale_complete: Arc<AtomicBool>,
     address: SocketAddr,
     certificate: CertificateDer<'static>,
@@ -424,7 +429,7 @@ impl ReplicatedAmqpCluster {
         let broker = Broker::spawn_replicated(follower_router.clone(), Handle::current());
         let force_stale_complete = Arc::new(AtomicBool::new(false));
         let tx_broker = ControlledPlacementBroker {
-            inner: PlacementGroupTransactionBroker::new(broker.handle(), follower_router),
+            inner: PlacementGroupTransactionBroker::new(broker.handle(), follower_router.clone()),
             force_stale_complete: Arc::clone(&force_stale_complete),
         };
 
@@ -499,6 +504,7 @@ impl ReplicatedAmqpCluster {
             forward_stops,
             forward_tasks,
             broker: Some(broker),
+            follower_router,
             force_stale_complete,
             address,
             certificate: cert.der().clone(),
@@ -1920,4 +1926,139 @@ async fn placement_group_listener_never_falls_back_to_local_broker() {
     retirement.request();
     let exit = timeout(WAIT, task).await.unwrap().unwrap();
     assert!(matches!(exit, AmqpListenerExit::Complete(Ok(()))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn placement_group_broker_honors_request_control_and_shortens_lease_deadline() {
+    let cluster = ReplicatedAmqpCluster::start().await;
+    cluster
+        .apply(
+            "orders",
+            CommandKind::CreateQueue {
+                config: QueueConfig::default(),
+            },
+        )
+        .await;
+
+    let broker = PlacementGroupTransactionBroker::new(
+        cluster.broker.as_ref().unwrap().handle(),
+        cluster.follower_router.clone(),
+    );
+    let binding = broker
+        .bind_entity(namespace(), entity("orders"))
+        .await
+        .unwrap();
+    let placement = broker.transaction_placement().unwrap();
+    let authority = placement.bind_authority(binding).unwrap();
+    let tx = PlacementGroupTransaction::new(
+        placement,
+        vec![PlacementTransactionOperation::SendAmqp {
+            authority: authority.clone(),
+            bytes: plain_message("never-admitted", b"no"),
+        }],
+    )
+    .unwrap();
+    let loose_lease = Instant::now() + Duration::from_secs(60);
+    let last_before = cluster.replicas[0].driver_status().observed_last;
+
+    // 1. Direct pre-admission cancellation returns RequestRetired with zero admitted originals.
+    let cancelled = RequestControl::new();
+    assert!(cancelled.cancel_before_admission());
+    assert_eq!(
+        broker
+            .validate_transaction_target_with_control(
+                authority.clone(),
+                TransactionTargetRole::QueueSend,
+                cancelled.clone(),
+            )
+            .await,
+        Err(BrokerRejection::RequestRetired)
+    );
+    assert_eq!(
+        broker
+            .submit_placement_group_transaction_with_control(
+                tx.clone(),
+                loose_lease,
+                cancelled.clone(),
+            )
+            .await,
+        Err(BrokerRejection::RequestRetired)
+    );
+
+    // 2. Task-local `with_request_control` propagates cancellation and expired deadlines
+    //    through `protocol_amqp::Broker::{validate_transaction_target, submit_placement_group_transaction}`.
+    assert_eq!(
+        with_request_control(
+            cancelled.clone(),
+            broker.validate_transaction_target(authority.clone(), TransactionTargetRole::QueueSend),
+        )
+        .await,
+        Err(BrokerRejection::RequestRetired)
+    );
+    assert_eq!(
+        with_request_control(
+            cancelled,
+            broker.submit_placement_group_transaction(tx.clone(), loose_lease),
+        )
+        .await,
+        Err(BrokerRejection::RequestRetired)
+    );
+
+    // 3. Even with a 60s controller lease and no explicit RequestControl deadline,
+    //    `DEFAULT_REPLICATED_REQUEST_TIMEOUT` shortens the ingress-anchored ceiling so
+    //    a control whose origin is older than the fixed-group ceiling fails pre-admission
+    //    with `QuorumUnavailable` and zero admitted originals.
+    let past_origin = Instant::now()
+        .checked_sub(DEFAULT_REPLICATED_REQUEST_TIMEOUT + Duration::from_millis(50))
+        .expect("monotonic clock past 3s");
+    let ceiling_expired = RequestControl::from_origin(past_origin, None);
+    assert_eq!(
+        with_request_control(
+            ceiling_expired.clone(),
+            broker.validate_transaction_target(authority.clone(), TransactionTargetRole::QueueSend),
+        )
+        .await,
+        Err(BrokerRejection::QuorumUnavailable)
+    );
+    assert_eq!(
+        with_request_control(
+            ceiling_expired,
+            broker.submit_placement_group_transaction(tx.clone(), loose_lease),
+        )
+        .await,
+        Err(BrokerRejection::QuorumUnavailable)
+    );
+    assert_eq!(
+        cluster.replicas[0].driver_status().observed_last,
+        last_before,
+        "pre-admission RequestControl refusals must admit zero Raft originals"
+    );
+
+    // 4. Positive control: live RequestControl with loose 60s lease succeeds cleanly.
+    let live_control = RequestControl::new();
+    with_request_control(
+        live_control.clone(),
+        broker.validate_transaction_target(authority, TransactionTargetRole::QueueSend),
+    )
+    .await
+    .unwrap();
+    with_request_control(
+        live_control.clone(),
+        broker.submit_placement_group_transaction(tx, loose_lease),
+    )
+    .await
+    .unwrap();
+    assert!(
+        live_control.is_admitted(),
+        "live RequestControl must transition to admitted on submission"
+    );
+
+    let mirror = cluster.stop_and_verify_reopen().await;
+    let machine = StateMachine::new(mirror);
+    assert_eq!(
+        machine
+            .ready_sequences(&namespace(), &entity("orders"), 8)
+            .unwrap(),
+        vec![SequenceNumber::new(1)]
+    );
 }

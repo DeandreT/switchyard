@@ -55,10 +55,25 @@ pub(super) fn complete_refusal_error(refusal: &Refusal) -> Error {
     let condition = match refusal {
         Refusal::Unknown | Refusal::Reused => "amqp:transaction:unknown-id",
         Refusal::Expired => "amqp:transaction:timeout",
-        Refusal::Unauthorized => return unauthorized_error(refusal.to_string()),
+        Refusal::Unauthorized | Refusal::Broker(BrokerRejection::PolicyDenied) => {
+            return unauthorized_error(refusal.to_string());
+        }
+        #[cfg(feature = "workload-tls")]
+        Refusal::Broker(BrokerRejection::AuthorizationExpired) => {
+            return unauthorized_error(refusal.to_string());
+        }
+        Refusal::Broker(
+            rejection @ (BrokerRejection::QuorumUnavailable
+            | BrokerRejection::RequestRetired
+            | BrokerRejection::Unavailable(_)
+            | BrokerRejection::MutationOutcomeUnknown),
+        ) => return rejection_error(rejection),
         Refusal::Busy => "amqp:illegal-state",
         Refusal::Capacity => "amqp:resource-limit-exceeded",
-        Refusal::Rollback | Refusal::Scope | Refusal::InvalidOperation | Refusal::Broker(_) => {
+        Refusal::Rollback
+        | Refusal::Scope
+        | Refusal::InvalidOperation
+        | Refusal::Broker(BrokerRejection::Refused(_) | BrokerRejection::InvalidRequest(_)) => {
             "amqp:transaction:rollback"
         }
     };
@@ -426,6 +441,26 @@ mod tests {
             (Refusal::Busy, "amqp:illegal-state"),
             (Refusal::Capacity, "amqp:resource-limit-exceeded"),
             (Refusal::Unauthorized, "amqp:unauthorized-access"),
+            (
+                Refusal::Broker(BrokerRejection::PolicyDenied),
+                "amqp:unauthorized-access",
+            ),
+            (
+                Refusal::Broker(BrokerRejection::QuorumUnavailable),
+                crate::RESOURCE_LOCKED,
+            ),
+            (
+                Refusal::Broker(BrokerRejection::RequestRetired),
+                crate::RESOURCE_LOCKED,
+            ),
+            (
+                Refusal::Broker(BrokerRejection::Unavailable("transient".into())),
+                crate::RESOURCE_LOCKED,
+            ),
+            (
+                Refusal::Broker(BrokerRejection::MutationOutcomeUnknown),
+                crate::INTERNAL_ERROR,
+            ),
         ];
         for (refusal, expected) in cases {
             let error = complete_refusal_error(&refusal);

@@ -21,7 +21,7 @@ use domain::{
 use protocol_amqp::{BrokerRejection, ManagedConnectionActor, RequestControl};
 use tokio::time::Instant;
 
-use super::{BrokerHandle, CALL_CONTEXT, DEFAULT_REPLICATED_REQUEST_TIMEOUT};
+use super::{BrokerHandle, DEFAULT_REPLICATED_REQUEST_TIMEOUT};
 
 /// Replicated protocol-edge adapter enabling `#537` immutable placement-group
 /// transactions without local standalone fallback.
@@ -78,8 +78,10 @@ impl PlacementGroupTransactionBroker {
 
     /// Submits one placement-group transaction under caller-originated
     /// [`RequestControl`]. Pre-admission cancellation or deadline expiry fails
-    /// closed before admission; once admitted, the original runs to its result
-    /// without retracting or masking [`BrokerRejection::MutationOutcomeUnknown`].
+    /// closed before admission, shortening the transaction lease deadline by
+    /// [`DEFAULT_REPLICATED_REQUEST_TIMEOUT`]; once admitted, the original runs
+    /// to its result without retracting or masking
+    /// [`BrokerRejection::MutationOutcomeUnknown`].
     pub async fn submit_placement_group_transaction_with_control(
         &self,
         transaction: PlacementGroupTransaction,
@@ -87,9 +89,7 @@ impl PlacementGroupTransactionBroker {
         control: RequestControl,
     ) -> Result<(), BrokerRejection> {
         control.check_pre_admission()?;
-        let effective_deadline = control
-            .deadline()
-            .map_or(deadline, |control_deadline| deadline.min(control_deadline));
+        let effective_deadline = effective_transaction_deadline(deadline, &control);
         if Instant::now() >= effective_deadline {
             return Err(BrokerRejection::QuorumUnavailable);
         }
@@ -184,12 +184,8 @@ impl protocol_amqp::Broker for PlacementGroupTransactionBroker {
         transaction: PlacementGroupTransaction,
         deadline: Instant,
     ) -> Result<(), BrokerRejection> {
-        if let Ok(control) = CALL_CONTEXT.try_with(Clone::clone) {
-            return self
-                .submit_placement_group_transaction_with_control(transaction, deadline, control)
-                .await;
-        }
-        self.submit_placement_group_transaction_admitted(transaction, deadline)
+        let control = self.inner.current_control(None);
+        self.submit_placement_group_transaction_with_control(transaction, deadline, control)
             .await
     }
 
@@ -274,6 +270,10 @@ impl protocol_amqp::Broker for PlacementGroupTransactionBroker {
     }
 }
 
+fn effective_transaction_deadline(lease_deadline: Instant, control: &RequestControl) -> Instant {
+    lease_deadline.min(control.bounded_deadline(DEFAULT_REPLICATED_REQUEST_TIMEOUT))
+}
+
 fn map_placement_error(error: PlacementResolutionError) -> BrokerRejection {
     match error {
         PlacementResolutionError::Authority(error) => {
@@ -303,5 +303,60 @@ fn map_placement_error(error: PlacementResolutionError) -> BrokerRejection {
             | PrimaryError::UnstagedReceiveDelete,
         )) => BrokerRejection::InvalidRequest(error.to_string()),
         other => BrokerRejection::Unavailable(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use auth::policy_admin::PolicyAdminError;
+
+    use super::*;
+
+    #[test]
+    fn transaction_deadline_clamps_loose_lease_to_fixed_group_ceiling_and_preserves_tighter_bounds()
+    {
+        let origin = Instant::now();
+        let loose_lease = origin + Duration::from_secs(60);
+        let control = RequestControl::from_origin(origin, None);
+        assert_eq!(
+            effective_transaction_deadline(loose_lease, &control),
+            origin + DEFAULT_REPLICATED_REQUEST_TIMEOUT,
+            "60s controller lease must be shortened by the fixed-group call ceiling"
+        );
+
+        let tight_lease = origin + Duration::from_millis(250);
+        assert_eq!(
+            effective_transaction_deadline(tight_lease, &control),
+            tight_lease,
+            "tighter controller lease deadline must be preserved"
+        );
+
+        let tight_control =
+            RequestControl::from_origin(origin, Some(origin + Duration::from_millis(100)));
+        assert_eq!(
+            effective_transaction_deadline(tight_lease, &tight_control),
+            origin + Duration::from_millis(100),
+            "tighter RequestControl deadline must win over lease deadline"
+        );
+    }
+
+    #[test]
+    fn placement_errors_preserve_policy_unknown_and_unavailability_boundaries() {
+        assert_eq!(
+            map_placement_error(PlacementResolutionError::Primary(PrimaryError::Policy(
+                PolicyAdminError::Unauthenticated,
+            ))),
+            BrokerRejection::PolicyDenied
+        );
+        assert_eq!(
+            map_placement_error(PlacementResolutionError::Primary(PrimaryError::Unknown)),
+            BrokerRejection::MutationOutcomeUnknown
+        );
+        assert_eq!(
+            map_placement_error(PlacementResolutionError::Primary(PrimaryError::Unavailable)),
+            BrokerRejection::QuorumUnavailable
+        );
     }
 }
