@@ -430,14 +430,36 @@ pub(crate) async fn submit_delivery<B: Broker>(
     kind: CommandKind,
     session: Option<&SessionHold>,
 ) -> Result<CommandOutcome, BrokerRejection> {
-    let kind = match session {
-        Some(hold) => CommandKind::SessionDelivery(
+    let kind = wrap_delivery_command(kind, session)?;
+    broker.submit_bound(binding.clone(), kind).await
+}
+
+/// Applies a delivery operation under a caller-originated [`RequestControl`],
+/// preserving the original entity binding and any acquiring session hold.
+pub(crate) async fn submit_delivery_with_control<B: Broker>(
+    broker: &B,
+    binding: &EntityBinding,
+    kind: CommandKind,
+    session: Option<&SessionHold>,
+    control: RequestControl,
+) -> Result<CommandOutcome, BrokerRejection> {
+    let kind = wrap_delivery_command(kind, session)?;
+    broker
+        .submit_bound_with_control(binding.clone(), kind, control)
+        .await
+}
+
+fn wrap_delivery_command(
+    kind: CommandKind,
+    session: Option<&SessionHold>,
+) -> Result<CommandKind, BrokerRejection> {
+    match session {
+        Some(hold) => Ok(CommandKind::SessionDelivery(
             SessionDelivery::new(hold.clone(), kind)
                 .ok_or_else(|| BrokerRejection::Unavailable("invalid delivery operation".into()))?,
-        ),
-        None => kind,
-    };
-    broker.submit_bound(binding.clone(), kind).await
+        )),
+        None => Ok(kind),
+    }
 }
 
 /// Authority carried by a receiving link and its retained delivery capabilities.
@@ -464,6 +486,22 @@ impl ReceivingAuthority {
         match self {
             Self::Ordinary(binding) | Self::Session(binding) => {
                 broker.submit_bound(binding.clone(), kind).await
+            }
+        }
+    }
+    pub(crate) async fn submit_with_control<B: Broker>(
+        &self,
+        broker: &B,
+        _namespace: NamespaceName,
+        _entity: EntityPath,
+        kind: CommandKind,
+        control: RequestControl,
+    ) -> Result<CommandOutcome, BrokerRejection> {
+        match self {
+            Self::Ordinary(binding) | Self::Session(binding) => {
+                broker
+                    .submit_bound_with_control(binding.clone(), kind, control)
+                    .await
             }
         }
     }
@@ -682,5 +720,149 @@ mod tests {
                 .await,
             Err(BrokerRejection::QuorumUnavailable)
         );
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingBoundBroker {
+        submitted: Arc<std::sync::Mutex<Vec<(EntityBinding, CommandKind)>>>,
+    }
+
+    impl Broker for RecordingBoundBroker {
+        async fn submit(
+            &self,
+            _: NamespaceName,
+            _: EntityPath,
+            _: CommandKind,
+        ) -> Result<CommandOutcome, BrokerRejection> {
+            panic!("bound delivery helpers must never fall back to name-based submit");
+        }
+
+        async fn submit_bound(
+            &self,
+            binding: EntityBinding,
+            kind: CommandKind,
+        ) -> Result<CommandOutcome, BrokerRejection> {
+            self.submitted.lock().unwrap().push((binding, kind));
+            Ok(CommandOutcome::Completed)
+        }
+
+        async fn deliverable(&self, _: &NamespaceName, _: &EntityPath) {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delivery_and_receiving_authority_helpers_enforce_pre_admission_control() {
+        let namespace = NamespaceName::new("tenant").unwrap();
+        let entity = EntityPath::new("orders").unwrap();
+        let binding = test_binding(namespace.clone(), entity.clone());
+        let session = SessionHold::new(
+            domain::SessionId::new("cart").unwrap(),
+            domain::LockToken::new(7),
+        );
+        let broker = RecordingBoundBroker::default();
+        let complete = CommandKind::Complete {
+            sequence: domain::SequenceNumber::new(3),
+            lock_token: domain::LockToken::new(9),
+        };
+
+        let cancelled = RequestControl::new();
+        assert!(cancelled.cancel_before_admission());
+        assert_eq!(
+            submit_delivery_with_control(
+                &broker,
+                &binding,
+                complete.clone(),
+                Some(&session),
+                cancelled.clone(),
+            )
+            .await,
+            Err(BrokerRejection::RequestRetired)
+        );
+        let expired = RequestControl::with_deadline(Instant::now());
+        assert_eq!(
+            submit_delivery_with_control(
+                &broker,
+                &binding,
+                complete.clone(),
+                Some(&session),
+                expired.clone(),
+            )
+            .await,
+            Err(BrokerRejection::QuorumUnavailable)
+        );
+        assert!(matches!(
+            submit_delivery_with_control(
+                &broker,
+                &binding,
+                CommandKind::ActivateScheduled,
+                Some(&session),
+                RequestControl::new(),
+            )
+            .await,
+            Err(BrokerRejection::Unavailable(_))
+        ));
+        assert!(broker.submitted.lock().unwrap().is_empty());
+
+        assert_eq!(
+            submit_delivery_with_control(
+                &broker,
+                &binding,
+                complete.clone(),
+                Some(&session),
+                RequestControl::new(),
+            )
+            .await,
+            Ok(CommandOutcome::Completed)
+        );
+        let recorded = broker.submitted.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, binding);
+        assert_eq!(
+            recorded[0].1,
+            CommandKind::SessionDelivery(SessionDelivery::new(session, complete).unwrap())
+        );
+
+        let ordinary = ReceivingAuthority::Ordinary(binding.clone());
+        let held = ReceivingAuthority::Session(binding);
+        for authority in [&ordinary, &held] {
+            assert_eq!(
+                authority
+                    .submit_with_control(
+                        &broker,
+                        namespace.clone(),
+                        entity.clone(),
+                        CommandKind::ActivateScheduled,
+                        cancelled.clone(),
+                    )
+                    .await,
+                Err(BrokerRejection::RequestRetired)
+            );
+            assert_eq!(
+                authority
+                    .submit_with_control(
+                        &broker,
+                        namespace.clone(),
+                        entity.clone(),
+                        CommandKind::ActivateScheduled,
+                        expired.clone(),
+                    )
+                    .await,
+                Err(BrokerRejection::QuorumUnavailable)
+            );
+            assert_eq!(
+                authority
+                    .submit_with_control(
+                        &broker,
+                        namespace.clone(),
+                        entity.clone(),
+                        CommandKind::ActivateScheduled,
+                        RequestControl::new(),
+                    )
+                    .await,
+                Ok(CommandOutcome::Completed)
+            );
+        }
+        assert_eq!(broker.submitted.lock().unwrap().len(), 3);
     }
 }

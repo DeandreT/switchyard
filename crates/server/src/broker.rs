@@ -927,7 +927,9 @@ impl BrokerHandle {
         let control = self.current_control(Some(control));
         let (reply, outcome) = flume::bounded(1);
         let receipt_trace = match kind {
-            CommandKind::Receive { .. } => tracing::Span::current(),
+            CommandKind::Receive { .. } | CommandKind::ReceiveUnderSessionLock { .. } => {
+                tracing::Span::current()
+            }
             _ => tracing::Span::none(),
         };
         self.enqueue_with_control(
@@ -2590,5 +2592,104 @@ mod tests {
             Some(origin + Duration::from_millis(250)),
             "tighter caller deadline must be preserved"
         );
+    }
+
+    #[test]
+    fn normalize_bound_command_rewrites_only_session_peek_lock_without_override() {
+        let session = domain::SessionHold::new(
+            domain::SessionId::new("cart").unwrap(),
+            domain::LockToken::new(11),
+        );
+        assert_eq!(
+            normalize_bound_command(CommandKind::Receive {
+                mode: domain::ReceiveMode::PeekLock,
+                lock_duration_millis: None,
+                session: Some(session.clone()),
+            }),
+            CommandKind::ReceiveUnderSessionLock {
+                session: session.clone(),
+                deferred_sequences: None,
+            }
+        );
+        let sequences = vec![SequenceNumber::new(4), SequenceNumber::new(9)];
+        assert_eq!(
+            normalize_bound_command(CommandKind::ReceiveDeferred {
+                sequences: sequences.clone(),
+                mode: domain::ReceiveMode::PeekLock,
+                lock_duration_millis: None,
+                session: Some(session.clone()),
+            }),
+            CommandKind::ReceiveUnderSessionLock {
+                session: session.clone(),
+                deferred_sequences: Some(sequences.clone()),
+            }
+        );
+
+        let direct_receive = CommandKind::Receive {
+            mode: domain::ReceiveMode::ReceiveAndDelete,
+            lock_duration_millis: None,
+            session: Some(session.clone()),
+        };
+        assert_eq!(
+            normalize_bound_command(direct_receive.clone()),
+            direct_receive
+        );
+
+        let direct_deferred = CommandKind::ReceiveDeferred {
+            sequences,
+            mode: domain::ReceiveMode::ReceiveAndDelete,
+            lock_duration_millis: None,
+            session: Some(session.clone()),
+        };
+        assert_eq!(
+            normalize_bound_command(direct_deferred.clone()),
+            direct_deferred
+        );
+
+        let overridden = CommandKind::Receive {
+            mode: domain::ReceiveMode::PeekLock,
+            lock_duration_millis: Some(5_000),
+            session: Some(session),
+        };
+        assert_eq!(normalize_bound_command(overridden.clone()), overridden);
+    }
+
+    #[test]
+    fn protocol_rejection_with_control_distinguishes_cancelled_expired_unknown_and_unstaged() {
+        let cancelled = RequestControl::new();
+        assert!(cancelled.cancel_before_admission());
+        let active = RequestControl::new();
+
+        assert_eq!(
+            protocol_rejection_with_control(
+                ProposeError::from(PrimaryError::Unavailable).into(),
+                &cancelled,
+            ),
+            protocol_amqp::BrokerRejection::RequestRetired
+        );
+        assert_eq!(
+            protocol_rejection_with_control(
+                ProposeError::from(PrimaryError::Unavailable).into(),
+                &active,
+            ),
+            protocol_amqp::BrokerRejection::QuorumUnavailable
+        );
+        assert_eq!(
+            protocol_rejection_with_control(
+                ProposeError::from(PrimaryError::Unknown).into(),
+                &cancelled,
+            ),
+            protocol_amqp::BrokerRejection::MutationOutcomeUnknown,
+            "an unknown committed outcome must never be reclassified as pre-admission retirement"
+        );
+        let unstaged = protocol_rejection_with_control(
+            ProposeError::from(PrimaryError::UnstagedReceiveDelete).into(),
+            &active,
+        );
+        assert!(matches!(
+            unstaged,
+            protocol_amqp::BrokerRejection::InvalidRequest(_)
+        ));
+        assert_eq!(unstaged.condition(), protocol_amqp::INVALID_FIELD);
     }
 }

@@ -9,7 +9,7 @@ use std::{
 
 use domain::CommandOutcome;
 
-use crate::BrokerRejection;
+use crate::{BrokerRejection, RequestControl};
 
 pub(super) mod custody;
 
@@ -24,6 +24,7 @@ pub(super) struct SendPacket {
 
 pub(super) struct SendIntake<'a> {
     actual: Option<Pin<Box<dyn Future<Output = RawSendResult> + Send + 'a>>>,
+    control: Option<RequestControl>,
     started: bool,
     retired: bool,
     result: Option<RawSendResult>,
@@ -32,9 +33,26 @@ pub(super) struct SendIntake<'a> {
 }
 
 impl<'a> SendIntake<'a> {
+    #[cfg(test)]
     pub(super) fn new(actual: impl Future<Output = RawSendResult> + Send + 'a) -> Self {
         Self {
             actual: Some(Box::pin(actual)),
+            control: None,
+            started: false,
+            retired: false,
+            result: None,
+            consumed: false,
+            panicked: false,
+        }
+    }
+
+    pub(super) fn with_control(
+        control: RequestControl,
+        actual: impl Future<Output = RawSendResult> + Send + 'a,
+    ) -> Self {
+        Self {
+            actual: Some(Box::pin(actual)),
+            control: Some(control),
             started: false,
             retired: false,
             result: None,
@@ -87,6 +105,9 @@ impl<'a> SendIntake<'a> {
 
     pub(super) fn retire(&mut self) {
         self.retired = true;
+        if let Some(control) = self.control.as_ref() {
+            control.cancel_before_admission();
+        }
         if !self.started {
             self.actual = None;
         }
