@@ -14,13 +14,15 @@ use super::{
     incarnations::Kind,
     send::{SendInput, effective_time_to_live, message_record},
     topic_routing::{
-        CompiledRules, ProgramCache, Route, TypedProperties, stage_filter_dead_letter,
+        BudgetedRoute, CompiledRules, ProgramCache, Route, TypedProperties,
+        stage_filter_dead_letter,
     },
+    transaction::budget::GroupTransactionBudget,
 };
 
 const MISSING_SESSION_REASON: &str = "Session ID is null";
 
-type SubscriptionFanoutState = (QueueConfig, CompiledRules);
+pub(super) type SubscriptionFanoutState = (QueueConfig, CompiledRules);
 type TopicFanoutState = (Vec<EntityPath>, Vec<SubscriptionFanoutState>);
 
 /// Action work retained by one ordinary/batch/activation command. Discarded
@@ -236,6 +238,217 @@ pub(super) fn plan_copies(
     Ok(plan)
 }
 
+/// Placement-group transaction copy planning with deterministic aggregate work
+/// and candidate-copy charging across the whole transaction.
+///
+/// Every candidate fanout copy (deliver, dead-letter, action attempt, and
+/// discard) charges the candidate-copy ceiling before envelope cloning or
+/// sequence reservation. Aggregate budget exhaustion refuses the entire
+/// transaction rather than invoking per-message SQL error policy.
+pub(super) fn plan_copies_budgeted(
+    record: &crate::MessageRecord,
+    properties: &FilterProperties,
+    state: &[SubscriptionFanoutState],
+    topic_lifetime: Option<u64>,
+    counters: &mut crate::QueueCounters,
+    budget: &mut GroupTransactionBudget,
+) -> Result<Vec<PlannedCopy>, BrokerError> {
+    let budget_err = |limit| BrokerError::TransactionBudgetExceeded { limit };
+    let need_sql = uses_sql(state);
+    if need_sql {
+        let prop_bytes = properties.application_properties.iter().fold(0usize, |acc, (k, v)| {
+            acc.saturating_add(k.len())
+                .saturating_add(v.as_bytes().len())
+        });
+        budget
+            .charge_filter_work(1usize.saturating_add(prop_bytes.div_ceil(64)))
+            .map_err(budget_err)?;
+    }
+    let typed = TypedProperties::new(properties, need_sql)?;
+    let routing = typed.input();
+    let action_properties = if state.iter().any(|(_, rules)| rules.maximum_copies() > 1) {
+        record
+            .envelope
+            .as_ref()
+            .map(|envelope| {
+                crate::content::effective_projection_with_removals(
+                    envelope.as_bytes(),
+                    envelope.overlay(),
+                    envelope.removals(),
+                    record.format.uses_text_ids(),
+                )
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    if let Some(action_props) = action_properties.as_ref() {
+        let prop_bytes = action_props
+            .application_properties
+            .iter()
+            .fold(0usize, |acc, (k, v)| {
+                acc.saturating_add(k.len())
+                    .saturating_add(v.as_bytes().len())
+            });
+        budget
+            .charge_filter_work(1usize.saturating_add(prop_bytes.div_ceil(64)))
+            .map_err(budget_err)?;
+    }
+    let action_typed = action_properties
+        .as_ref()
+        .map(|p| TypedProperties::new(p, true))
+        .transpose()?;
+    let base_output_bytes = record
+        .envelope
+        .as_ref()
+        .map_or(record.body.len(), MessageEnvelope::len);
+
+    let mut plan = Vec::new();
+    for (index, (config, rules)) in state.iter().enumerate() {
+        let routes = rules.route_budgeted(&routing, budget).map_err(budget_err)?;
+        for route in routes {
+            // Every candidate copy — including error and discard cases — counts
+            // before action evaluation, cloning, or sequence reservation.
+            budget.charge_fanout_copy().map_err(budget_err)?;
+            if matches!(
+                route,
+                BudgetedRoute::DiscardedFilterError
+                    | BudgetedRoute::ActionFilterError {
+                        dead_letter_on_failure: false,
+                        ..
+                    }
+            ) {
+                budget.charge_filter_work(1).map_err(budget_err)?;
+                continue;
+            }
+            let action = matches!(
+                route,
+                BudgetedRoute::Action { .. } | BudgetedRoute::ActionFilterError { .. }
+            );
+            let mut envelope = if action {
+                record.envelope.as_ref().map(|e| {
+                    e.clone().with_filter_properties(
+                        action_properties
+                            .as_ref()
+                            .expect("AMQP action input was derived")
+                            .clone(),
+                    )
+                })
+            } else {
+                None
+            };
+            let mut extra_output_bytes = 0usize;
+            let failure = match route {
+                BudgetedRoute::Deliver => None,
+                BudgetedRoute::DeadLetter(description)
+                | BudgetedRoute::ActionFilterError { description, .. } => {
+                    extra_output_bytes = description.len();
+                    Some((description, crate::FILTER_EVALUATION_DEAD_LETTER_REASON))
+                }
+                BudgetedRoute::DiscardedFilterError => unreachable!("handled above"),
+                BudgetedRoute::Action {
+                    program,
+                    dead_letter_on_failure,
+                } => {
+                    let remaining = budget.remaining_filter_work();
+                    if remaining == 0 {
+                        return Err(budget_err(budget.fail_filter_work()));
+                    }
+                    let eval_cap = remaining
+                        .saturating_add(1)
+                        .min(crate::MAX_SQL_EVALUATION_WORK);
+                    let mut eval_budget = crate::SqlEvaluationBudget::with_limits(
+                        eval_cap,
+                        crate::MAX_SQL_COMPARISON_BYTES,
+                    );
+                    let mut copy = record.clone();
+                    let eval_result = action_typed.as_ref().map(|typed| {
+                        program.evaluate(typed.input().context(), &mut eval_budget)
+                    });
+                    if matches!(
+                        eval_result,
+                        Some(Err(crate::SqlActionError::Evaluation(
+                            crate::SqlEvaluationError::Limit {
+                                kind: crate::SqlEvaluationLimit::WorkUnits,
+                                ..
+                            }
+                        )))
+                    ) && remaining < crate::MAX_SQL_EVALUATION_WORK
+                    {
+                        return Err(budget_err(budget.fail_filter_work()));
+                    }
+                    let used = eval_budget.used();
+                    let eval_units = 1usize
+                        .saturating_add(used.work)
+                        .saturating_add(used.comparison_bytes.div_ceil(64));
+                    budget.charge_filter_work(eval_units).map_err(budget_err)?;
+                    let applied = match eval_result {
+                        Some(Ok(patch)) => {
+                            extra_output_bytes = patch.charged_bytes();
+                            super::patch::apply_action(config, &mut copy, patch).map_err(|_| ())
+                        }
+                        _ => Err(()),
+                    };
+                    match applied {
+                        Ok(()) => {
+                            envelope = copy.envelope;
+                            None
+                        }
+                        Err(()) if !dead_letter_on_failure => {
+                            budget.charge_filter_work(1).map_err(budget_err)?;
+                            continue;
+                        }
+                        Err(()) => Some((
+                            "SQL action failed; no changes were applied".to_owned(),
+                            "ActionException",
+                        )),
+                    }
+                }
+            };
+            let copy_work = 1usize.saturating_add(
+                base_output_bytes
+                    .saturating_add(extra_output_bytes)
+                    .div_ceil(64),
+            );
+            budget.charge_filter_work(copy_work).map_err(budget_err)?;
+            if action
+                && record.envelope.is_none()
+                && record.body.len() > crate::CONTENT_LIMITS.max_bytes
+            {
+                return Err(BrokerError::MessageTooLarge {
+                    body_bytes: record.body.len(),
+                    maximum_bytes: crate::CONTENT_LIMITS.max_bytes,
+                });
+            }
+            let sequence = if action {
+                reserve_sequence(counters)?
+            } else {
+                record.sequence
+            };
+            plan.push(PlannedCopy {
+                index,
+                sequence,
+                lifetime: effective_time_to_live(
+                    topic_lifetime,
+                    config.default_time_to_live_millis,
+                ),
+                envelope,
+                action,
+                requires_session: config.requires_session,
+                failure: failure.or_else(|| {
+                    (config.requires_session && record.session_id.is_none()).then(|| {
+                        (
+                            "the publication has no SessionId".to_owned(),
+                            MISSING_SESSION_REASON,
+                        )
+                    })
+                }),
+            });
+        }
+    }
+    Ok(plan)
+}
+
 pub(super) fn stage_copies(
     command: &Command,
     record: &crate::MessageRecord,
@@ -410,7 +623,7 @@ impl<S: StateStore> StateMachine<S> {
         Ok(subscriptions)
     }
 
-    fn validate_subscription_topology(
+    pub(super) fn validate_subscription_topology(
         &self,
         namespace: &crate::NamespaceName,
         entity: &EntityPath,
@@ -854,7 +1067,7 @@ pub(super) fn populated_entities(
     Ok(entities)
 }
 
-fn validate_topic_input(
+pub(super) fn validate_topic_input(
     config: &TopicConfig,
     input: &SendInput<'_>,
     session_publication: bool,

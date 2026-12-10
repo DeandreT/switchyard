@@ -8,11 +8,12 @@ use sha2::{Digest, Sha256};
 use storage::{StateStore, StorageError, WriteBatch};
 use thiserror::Error;
 
-use crate::machine::PreparationFailure;
+use crate::machine::{GroupTransactionFailure, PreparationFailure};
 use crate::{
     BrokerError, Command, CommandKind, CommandOutcome, DurableProposal, DurableProposalAuthority,
-    DurableProposalError, IndexedRetirementProposal, MAX_NAMESPACE_POLICY_PAYLOAD_BYTES,
-    ManagedProposal, ManagedProposalKind, NamespaceName, StateMachine, Timestamp, codec, keys,
+    DurableProposalError, GroupTransactionLimits, IndexedRetirementProposal,
+    MAX_NAMESPACE_POLICY_PAYLOAD_BYTES, ManagedProposal, ManagedProposalKind, NamespaceName,
+    StateMachine, Timestamp, TransactionPlacement, TransactionProposal, codec, keys,
 };
 
 const PREFIX: &[u8] = b"\xF1switchyard/replay\0";
@@ -230,6 +231,13 @@ impl<S: StateStore> IndexedWriter<S> {
         Ok(checksum(PROPOSAL_HASH_SCOPE, &proposal.encode()?))
     }
 
+    /// V17 placement-group transaction identity in the same indexed checkpoint space.
+    pub fn transaction_digest(
+        proposal: &TransactionProposal,
+    ) -> Result<[u8; 32], IndexedApplyError> {
+        Ok(checksum(PROPOSAL_HASH_SCOPE, &proposal.encode()?))
+    }
+
     /// Inspect only the exact indexed owner record, without adopting domain state.
     /// Used to check the journal-container/owner fence pair on the same image.
     /// Full checkpoint/namespace validation remains the indexed opener's job.
@@ -305,6 +313,15 @@ impl<S: StateStore> IndexedWriter<S> {
     ) -> Result<(), IndexedApplyError> {
         self.require_usable()?;
         self.verify_digest(Self::managed_digest(proposal)?)
+    }
+
+    /// Checks a V17 placement-group transaction checkpoint without reading domain state.
+    pub fn verify_latest_transaction(
+        &self,
+        proposal: &TransactionProposal,
+    ) -> Result<(), IndexedApplyError> {
+        self.require_usable()?;
+        self.verify_digest(Self::transaction_digest(proposal)?)
     }
 
     fn verify_digest(&self, digest: [u8; 32]) -> Result<(), IndexedApplyError> {
@@ -536,17 +553,63 @@ impl<S: StateStore> IndexedWriter<S> {
         Ok(result)
     }
 
-    // Private shared commit/duplicate/refusal core, not a caller-injected writer.
-    fn apply_core(
+    /// Applies one V17 placement-group transaction atomically with its `0xF1`
+    /// checkpoint under the frozen V17 ceilings.
+    ///
+    /// Deterministic refusals advance only `0xF1` with zero domain writes or
+    /// `Clock` changes; verified metadata corruption and storage faults return
+    /// an error without advancing `0xF1`.
+    pub fn apply_transaction(
         &mut self,
         index: u64,
-        proposal_hash: [u8; 32],
-        command: &crate::Command,
-        prepare: impl FnOnce(
-            &StateMachine<S>,
-        ) -> Result<(CommandOutcome, WriteBatch), PreparationFailure>,
+        proposal: &TransactionProposal,
+        expected_placement: Option<&TransactionPlacement>,
+    ) -> Result<IndexedApplyOutcome, IndexedApplyError> {
+        self.apply_transaction_with_limits(
+            index,
+            proposal,
+            expected_placement,
+            GroupTransactionLimits::DEFAULT,
+        )
+    }
+
+    /// Planning control variant allowing tightened (never raised) ceilings for
+    /// deterministic budget-exhaustion tests over indexed storage.
+    pub fn apply_transaction_with_limits(
+        &mut self,
+        index: u64,
+        proposal: &TransactionProposal,
+        expected_placement: Option<&TransactionPlacement>,
+        limits: GroupTransactionLimits,
     ) -> Result<IndexedApplyOutcome, IndexedApplyError> {
         self.require_usable()?;
+        let proposal_hash = Self::transaction_digest(proposal)?;
+        if let Some(outcome) = self.check_next_index(index, proposal_hash)? {
+            return Ok(outcome);
+        }
+        let prepared = self.machine.prepare_group_transaction_with_limits(
+            proposal.transaction(),
+            proposal.issued_at(),
+            expected_placement,
+            limits,
+        );
+        let (result, batch) = match prepared {
+            Ok((outcome, batch)) => (IndexedApplyOutcome::Applied(outcome), batch),
+            Err(GroupTransactionFailure::Deterministic(error)) => {
+                (IndexedApplyOutcome::Refused(error), WriteBatch::default())
+            }
+            Err(GroupTransactionFailure::Fault(error)) => {
+                return Err(IndexedApplyError::Domain(error));
+            }
+        };
+        self.commit_indexed_batch(index, proposal_hash, batch, result)
+    }
+
+    fn check_next_index(
+        &self,
+        index: u64,
+        proposal_hash: [u8; 32],
+    ) -> Result<Option<IndexedApplyOutcome>, IndexedApplyError> {
         if index == 0 {
             return Err(IndexedApplyError::ZeroIndex);
         }
@@ -554,7 +617,7 @@ impl<S: StateStore> IndexedWriter<S> {
             && index == latest.index
         {
             return if proposal_hash == latest.proposal_hash {
-                Ok(IndexedApplyOutcome::AlreadyApplied)
+                Ok(Some(IndexedApplyOutcome::AlreadyApplied))
             } else {
                 Err(IndexedApplyError::ConflictingProposal { index })
             };
@@ -569,16 +632,16 @@ impl<S: StateStore> IndexedWriter<S> {
                 expected,
             });
         }
+        Ok(None)
+    }
 
-        let prepared = prepare(&self.machine);
-        let (result, mut batch) = match prepared {
-            Ok((outcome, batch)) => (IndexedApplyOutcome::Applied(outcome), batch),
-            Err(error) if deterministic_refusal(&command.kind, &error) => (
-                IndexedApplyOutcome::Refused(error.into_broker()),
-                WriteBatch::default(),
-            ),
-            Err(error) => return Err(IndexedApplyError::Domain(error.into_broker())),
-        };
+    fn commit_indexed_batch(
+        &mut self,
+        index: u64,
+        proposal_hash: [u8; 32],
+        mut batch: WriteBatch,
+        result: IndexedApplyOutcome,
+    ) -> Result<IndexedApplyOutcome, IndexedApplyError> {
         let checkpoint = Checkpoint {
             index,
             proposal_hash,
@@ -594,6 +657,33 @@ impl<S: StateStore> IndexedWriter<S> {
         self.checkpoint = Some(checkpoint);
         self.usable = true;
         Ok(result)
+    }
+
+    // Private shared commit/duplicate/refusal core, not a caller-injected writer.
+    fn apply_core(
+        &mut self,
+        index: u64,
+        proposal_hash: [u8; 32],
+        command: &crate::Command,
+        prepare: impl FnOnce(
+            &StateMachine<S>,
+        ) -> Result<(CommandOutcome, WriteBatch), PreparationFailure>,
+    ) -> Result<IndexedApplyOutcome, IndexedApplyError> {
+        self.require_usable()?;
+        if let Some(outcome) = self.check_next_index(index, proposal_hash)? {
+            return Ok(outcome);
+        }
+
+        let prepared = prepare(&self.machine);
+        let (result, batch) = match prepared {
+            Ok((outcome, batch)) => (IndexedApplyOutcome::Applied(outcome), batch),
+            Err(error) if deterministic_refusal(&command.kind, &error) => (
+                IndexedApplyOutcome::Refused(error.into_broker()),
+                WriteBatch::default(),
+            ),
+            Err(error) => return Err(IndexedApplyError::Domain(error.into_broker())),
+        };
+        self.commit_indexed_batch(index, proposal_hash, batch, result)
     }
 
     fn require_usable(&self) -> Result<(), IndexedApplyError> {

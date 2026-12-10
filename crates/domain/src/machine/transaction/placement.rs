@@ -212,6 +212,10 @@ impl PlacementBoundAuthority {
 
 /// Explicit operation role validated for a placement-bound transaction target.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub enum TransactionTargetRole {
     /// Immediate format-zero send to an ordinary non-session, non-finite queue.
     QueueSend,
@@ -519,6 +523,23 @@ impl TransactionPlacementError {
     pub const fn is_clean_refusal(&self) -> bool {
         !self.is_infrastructure_fault()
     }
+
+    /// Maps a clean refusal or infrastructure fault onto its canonical
+    /// [`BrokerError`] representation without conflating corruption with
+    /// ordinary staleness or profile refusal.
+    pub fn into_broker_error(self) -> BrokerError {
+        match self {
+            Self::WrongNamespace
+            | Self::PlacementMismatch
+            | Self::InvalidTargetPath
+            | Self::TargetPathMismatch
+            | Self::WrongEntityKind { .. } => BrokerError::InvalidEntityBinding,
+            Self::ShadowAlias => BrokerError::DeadLetterQueueIsReserved,
+            Self::StaleAuthority => BrokerError::StaleEntityBinding,
+            Self::UnsupportedProfile => BrokerError::TransactionUnsupportedProfile,
+            Self::Fault(error) => error,
+        }
+    }
 }
 
 /// Parses a canonical `<topic>/subscriptions/<name>` path without accepting
@@ -536,7 +557,7 @@ fn canonical_subscription_parts(path: &EntityPath) -> Option<(EntityPath, Subscr
     (topic.subscription(&name).ok()?.as_str() == path.as_str()).then_some((topic, name))
 }
 
-fn map_capacity_fence(error: BrokerError) -> TransactionPlacementError {
+pub(super) fn map_capacity_fence(error: BrokerError) -> TransactionPlacementError {
     match error {
         BrokerError::CapacityStateUnsupported => TransactionPlacementError::UnsupportedProfile,
         other => TransactionPlacementError::Fault(other),
@@ -917,7 +938,7 @@ impl<S: StateStore> StateMachine<S> {
         })
     }
 
-    fn check_explicit_authority_shape(
+    pub(super) fn check_explicit_authority_shape(
         &self,
         authority: &PlacementBoundAuthority,
         role: TransactionTargetRole,
@@ -935,7 +956,7 @@ impl<S: StateStore> StateMachine<S> {
         role.validate_target_path(authority.target())
     }
 
-    fn verify_live_authority_head(
+    pub(super) fn verify_live_authority_head(
         &self,
         authority: &PlacementBoundAuthority,
         expected_kind: Kind,

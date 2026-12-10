@@ -4,7 +4,7 @@ use thiserror::Error;
 use crate::{
     CodecError, EntityPath, IdentifierError, MessageContentError, QueueConfigError,
     RuleConfigError, RuleName, SequenceNumber, SessionId, SubscriptionConfigError, Timestamp,
-    TopicConfigError,
+    TopicConfigError, TransactionBudgetKind,
 };
 
 /// Every rejection the state machine can produce.
@@ -159,6 +159,14 @@ pub enum BrokerError {
         session_id: SessionId,
         locked_until: Timestamp,
     },
+    #[error("transaction target profile is outside the supported ordinary placement-group scope")]
+    TransactionUnsupportedProfile,
+    #[error(
+        "transaction operation {index} requires immediate non-session AMQP content without forwarding"
+    )]
+    TransactionUnsupportedAmqp { index: usize },
+    #[error("transaction exceeded deterministic {limit} ceiling")]
+    TransactionBudgetExceeded { limit: TransactionBudgetKind },
     #[error("index entry references missing message {sequence}")]
     DanglingIndexEntry { sequence: SequenceNumber },
     #[error("index key is malformed")]

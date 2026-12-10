@@ -495,4 +495,26 @@ pub enum CommandOutcome {
         deleted: u32,
         rescheduled: u32,
     },
+    /// One immutable placement-group transaction (V17) committed atomically.
+    /// Carries compact per-operation results and bounded deduplicated concrete
+    /// receive paths (queues, subscriptions, and internal filter/action-error
+    /// dead-letter shadows) made deliverable by this commit.
+    TransactionCommitted {
+        outcomes: Vec<TransactionOperationOutcome>,
+        deliverable_entities: Vec<EntityPath>,
+    },
+}
+
+/// Compact per-operation outcome returned inside
+/// [`CommandOutcome::TransactionCommitted`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "local-primary-replies",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub enum TransactionOperationOutcome {
+    Sent { sequence: SequenceNumber },
+    DuplicateSuppressed { sequence: SequenceNumber },
+    Published { sequence: SequenceNumber },
+    Completed,
 }
