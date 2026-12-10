@@ -14,6 +14,14 @@ pub(super) trait OwnerAdapter: Send + 'static {
     ) -> Result<native_rules::Reply, native_rules::Error> {
         Err(native_rules::Error::Unsupported)
     }
+    fn native_subscription_rules_with_context(
+        &mut self,
+        scope: native_rules::Scope,
+        operation: native_rules::Operation,
+        _control: &RequestControl,
+    ) -> Result<native_rules::Reply, native_rules::Error> {
+        self.native_subscription_rules(scope, operation)
+    }
 
     fn write_finite_topic(
         &mut self,
@@ -22,6 +30,15 @@ pub(super) trait OwnerAdapter: Send + 'static {
         _: FiniteTopicWrite,
     ) -> Result<TopicConfig, AdminError> {
         Err(ServiceError::Unsupported(UnsupportedFeature::Capacity))
+    }
+    fn write_finite_topic_with_context(
+        &mut self,
+        namespace: &NamespaceName,
+        path: &EntityPath,
+        write: FiniteTopicWrite,
+        _control: &RequestControl,
+    ) -> Result<TopicConfig, AdminError> {
+        self.write_finite_topic(namespace, path, write)
     }
 
     fn allows_native_admin_create(&self) -> bool {
@@ -38,6 +55,15 @@ pub(super) trait OwnerAdapter: Send + 'static {
             UnsupportedFeature::DefinitionProfile,
         ))
     }
+    fn atom_queue_write_with_context(
+        &mut self,
+        namespace: &NamespaceName,
+        path: &EntityPath,
+        write: QueueWrite,
+        _control: &RequestControl,
+    ) -> Result<QueueConfig, AdminError> {
+        self.atom_queue_write(namespace, path, write)
+    }
 
     fn atom_topic_write(
         &mut self,
@@ -48,6 +74,15 @@ pub(super) trait OwnerAdapter: Send + 'static {
         Err(ServiceError::Unsupported(
             UnsupportedFeature::DefinitionProfile,
         ))
+    }
+    fn atom_topic_write_with_context(
+        &mut self,
+        namespace: &NamespaceName,
+        path: &EntityPath,
+        write: TopicWrite,
+        _control: &RequestControl,
+    ) -> Result<TopicConfig, AdminError> {
+        self.atom_topic_write(namespace, path, write)
     }
 
     fn atom_subscription_write(
@@ -61,6 +96,16 @@ pub(super) trait OwnerAdapter: Send + 'static {
             UnsupportedFeature::DefinitionProfile,
         ))
     }
+    fn atom_subscription_write_with_context(
+        &mut self,
+        namespace: &NamespaceName,
+        topic: &EntityPath,
+        name: SubscriptionName,
+        write: SubscriptionWrite,
+        _control: &RequestControl,
+    ) -> Result<SubscriptionConfig, AdminError> {
+        self.atom_subscription_write(namespace, topic, name, write)
+    }
 
     fn atom_rule_read(
         &self,
@@ -71,6 +116,16 @@ pub(super) trait OwnerAdapter: Send + 'static {
     ) -> Result<Vec<RuleDefinition>, Refusal> {
         Err(Refusal::Unsupported)
     }
+    fn atom_rule_read_with_context(
+        &self,
+        namespace: &NamespaceName,
+        topic: &EntityPath,
+        subscription: &SubscriptionName,
+        query: RuleQuery,
+        _control: &RequestControl,
+    ) -> Result<Vec<RuleDefinition>, Refusal> {
+        self.atom_rule_read(namespace, topic, subscription, query)
+    }
 
     fn atom_rule_write(
         &mut self,
@@ -80,6 +135,16 @@ pub(super) trait OwnerAdapter: Send + 'static {
         _: RuleMutation,
     ) -> Result<Vec<u8>, Refusal> {
         Err(Refusal::Unsupported)
+    }
+    fn atom_rule_write_with_context(
+        &mut self,
+        namespace: &NamespaceName,
+        topic: &EntityPath,
+        subscription: &SubscriptionName,
+        mutation: RuleMutation,
+        _control: &RequestControl,
+    ) -> Result<Vec<u8>, Refusal> {
+        self.atom_rule_write(namespace, topic, subscription, mutation)
     }
 
     fn supports_queue_transactions(&self) -> bool {
@@ -233,11 +298,25 @@ pub(super) trait OwnerAdapter: Send + 'static {
     ) -> Result<RetirementStart, RetirementError> {
         Err(RetirementError::Unsupported)
     }
+    fn admin_retire_with_context(
+        &mut self,
+        binding: EntityBinding,
+        _control: &RequestControl,
+    ) -> Result<RetirementStart, RetirementError> {
+        self.admin_retire(binding)
+    }
     fn admin_retirement_status(
         &self,
         _receipt: RetirementReceipt,
     ) -> Result<RetirementStatus, RetirementError> {
         Err(RetirementError::Unsupported)
+    }
+    fn admin_retirement_status_with_context(
+        &self,
+        receipt: RetirementReceipt,
+        _control: &RequestControl,
+    ) -> Result<RetirementStatus, RetirementError> {
+        self.admin_retirement_status(receipt)
     }
     fn cleanup_retirement_page(
         &mut self,
@@ -300,7 +379,7 @@ impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
         let actual = self
             .0
             .propose(namespace, path, kind)
-            .map_err(|error| ServiceError::Backend(error.into()))?;
+            .map_err(|error| crate::admin::lifecycle_error(error.into()))?;
         if actual != expected {
             return Err(ServiceError::UnexpectedOutcome {
                 expected: Box::new(expected),
@@ -366,7 +445,7 @@ impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
         let actual = self
             .0
             .propose(namespace, path, kind)
-            .map_err(|error| ServiceError::Backend(error.into()))?;
+            .map_err(|error| crate::admin::lifecycle_error(error.into()))?;
         if actual != expected {
             return Err(ServiceError::UnexpectedOutcome {
                 expected: Box::new(expected),
@@ -436,7 +515,7 @@ impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
                 .create_subscription_with_sql(namespace, topic, &name, config, filter),
             (kind, _) => self.0.propose(namespace, topic, kind),
         }
-        .map_err(|error| ServiceError::Backend(error.into()))?;
+        .map_err(|error| crate::admin::lifecycle_error(error.into()))?;
         if actual != expected {
             return Err(ServiceError::UnexpectedOutcome {
                 expected: Box::new(expected),
@@ -547,7 +626,10 @@ impl<S: StateStore, C: Clock> OwnerAdapter for LocalAdapter<S, C> {
                 if rule.action.is_some() || !matches!(rule.filter, RuleFilter::Sql(_)) {
                     return Err(Refusal::Unsupported);
                 }
-                let issued_at = self.0.stamp_bound(&binding).map_err(rule_write_refusal)?;
+                let issued_at = self
+                    .0
+                    .stamp_bound_sql(&binding, &filter)
+                    .map_err(rule_write_refusal)?;
                 rule.filter = RuleFilter::Sql(filter);
                 let reply = rule_entry(&rule, reply_bytes)?;
                 machine
@@ -699,6 +781,14 @@ fn rule_write_refusal(error: ProposeError) -> Refusal {
             | BrokerError::SqlRuleLimitExceeded { .. },
         ) => Refusal::Invalid,
         ProposeError::Broker(BrokerError::CapacityStateUnsupported) => Refusal::Unsupported,
+        ProposeError::Primary(PrimaryError::Unavailable) => Refusal::Retiring,
+        ProposeError::Primary(PrimaryError::WrongNamespace) => Refusal::Forbidden,
+        ProposeError::Primary(
+            PrimaryError::InvalidCommand(_)
+            | PrimaryError::InvalidRead
+            | PrimaryError::UnstagedReceiveDelete,
+        ) => Refusal::Invalid,
+        ProposeError::Primary(PrimaryError::Read(error)) => rule_write_refusal(error.into()),
         _ => Refusal::Internal,
     }
 }
@@ -709,5 +799,34 @@ pub(super) fn require_ordinary_command(kind: &CommandKind) -> Result<(), Propose
             Err(BrokerError::InvalidEntityBinding.into())
         }
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rule_write_refusal_keeps_primary_boundaries_distinct() {
+        assert_eq!(
+            rule_write_refusal(PrimaryError::Unavailable.into()),
+            Refusal::Retiring
+        );
+        assert_eq!(
+            rule_write_refusal(PrimaryError::Unknown.into()),
+            Refusal::Internal
+        );
+        assert_eq!(
+            rule_write_refusal(PrimaryError::WrongNamespace.into()),
+            Refusal::Forbidden
+        );
+        assert_eq!(
+            rule_write_refusal(PrimaryError::Read(BrokerError::StaleEntityBinding).into()),
+            Refusal::NotFound
+        );
+        assert_eq!(
+            rule_write_refusal(PrimaryError::Read(BrokerError::CapacityStateUnsupported).into()),
+            Refusal::Unsupported
+        );
     }
 }

@@ -12,6 +12,7 @@ use admin_api::{
     atom::subscription::{SubscriptionBackend, SubscriptionWrite},
     atom::topic::{TopicBackend, TopicWrite},
 };
+use cluster::consensus::driver::primary::PrimaryError;
 use domain::{
     AdminCatalogCursor, AdminCatalogEntry, AdminCatalogKind, AdminCatalogPage, BrokerError,
     CommandKind, CommandOutcome, EntityBinding, EntityPath, NamespaceName, QueueConfig,
@@ -39,7 +40,7 @@ impl EntityBackend for BrokerHandle {
         }
         self.submit(namespace, entity, command)
             .await
-            .map_err(ServiceError::Backend)
+            .map_err(lifecycle_error)
     }
 
     async fn get(
@@ -87,20 +88,32 @@ impl EntityBackend for BrokerHandle {
 
     async fn retire(&self, binding: EntityBinding) -> Result<EntityRetirementOutcome, AdminError> {
         require_lifecycle_scope(self, binding.namespace())?;
-        match self.admin_retire(binding.kind(), binding).await {
-            Ok(RetirementStart::Hidden(_)) => Ok(EntityRetirementOutcome::Hidden),
-            Ok(RetirementStart::WaitingForSubscription { .. }) => {
-                Ok(EntityRetirementOutcome::WaitingForSubscription)
-            }
-            Err(RetirementError::BrokerStopped) => Ok(EntityRetirementOutcome::Unknown),
-            Err(RetirementError::Propose(error)) => Err(lifecycle_error(error.into())),
-            Err(RetirementError::KindMismatch | RetirementError::NotOwner) => {
-                Err(ServiceError::InvalidEntityPath)
-            }
-            Err(RetirementError::Unsupported | RetirementError::ForeignNamespace) => Err(
-                ServiceError::Unsupported(UnsupportedFeature::DefinitionProfile),
-            ),
+        map_retire_result(self.admin_retire(binding.kind(), binding).await)
+    }
+}
+
+fn map_retire_result(
+    result: Result<RetirementStart, RetirementError>,
+) -> Result<EntityRetirementOutcome, AdminError> {
+    match result {
+        Ok(RetirementStart::Hidden(_)) => Ok(EntityRetirementOutcome::Hidden),
+        Ok(RetirementStart::WaitingForSubscription { .. }) => {
+            Ok(EntityRetirementOutcome::WaitingForSubscription)
         }
+        Err(
+            RetirementError::BrokerStopped
+            | RetirementError::Propose(ProposeError::Primary(PrimaryError::Unknown)),
+        ) => Ok(EntityRetirementOutcome::Unknown),
+        Err(RetirementError::Propose(ProposeError::Broker(BrokerError::StaleEntityBinding))) => {
+            Ok(EntityRetirementOutcome::StaleGeneration)
+        }
+        Err(RetirementError::Propose(error)) => Err(lifecycle_error(error.into())),
+        Err(RetirementError::KindMismatch | RetirementError::NotOwner) => {
+            Err(ServiceError::InvalidEntityPath)
+        }
+        Err(RetirementError::Unsupported | RetirementError::ForeignNamespace) => Err(
+            ServiceError::Unsupported(UnsupportedFeature::DefinitionProfile),
+        ),
     }
 }
 
@@ -161,5 +174,42 @@ impl SubscriptionBackend for BrokerHandle {
     ) -> Result<SubscriptionConfig, AdminError> {
         self.atom_subscription_write(namespace, topic, name, write)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retire_mapping_separates_unknown_stale_and_pre_admission_unavailable() {
+        assert_eq!(
+            map_retire_result(Err(RetirementError::Propose(PrimaryError::Unknown.into()))),
+            Ok(EntityRetirementOutcome::Unknown)
+        );
+        assert_eq!(
+            map_retire_result(Err(RetirementError::BrokerStopped)),
+            Ok(EntityRetirementOutcome::Unknown)
+        );
+        assert_eq!(
+            map_retire_result(Err(RetirementError::Propose(
+                BrokerError::StaleEntityBinding.into()
+            ))),
+            Ok(EntityRetirementOutcome::StaleGeneration)
+        );
+        assert_eq!(
+            map_retire_result(Err(RetirementError::Propose(
+                PrimaryError::Unavailable.into()
+            ))),
+            Err(ServiceError::Backend(SubmitError::Propose(
+                ProposeError::Primary(PrimaryError::Unavailable)
+            )))
+        );
+        assert_eq!(
+            lifecycle_error(SubmitError::Propose(
+                BrokerError::CapacityStateUnsupported.into()
+            )),
+            ServiceError::Unsupported(UnsupportedFeature::Capacity)
+        );
     }
 }

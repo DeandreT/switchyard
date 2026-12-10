@@ -6,7 +6,7 @@ use cluster::consensus::driver::{
     application::ApplicationResult,
     primary::{PrimaryError, PrimaryRouter, ReadQuery, ReadValue, TimerEntityKind},
 };
-use domain::IndexedApplyOutcome;
+use domain::{BrokerError, IndexedApplyOutcome};
 use tokio::{runtime::Handle, time::Instant};
 
 use super::*;
@@ -84,6 +84,132 @@ impl ReplicatedAdapter {
 impl OwnerAdapter for ReplicatedAdapter {
     fn default_request_timeout(&self) -> Option<Duration> {
         Some(DEFAULT_REPLICATED_REQUEST_TIMEOUT)
+    }
+
+    fn native_subscription_rules_with_context(
+        &mut self,
+        _: native_rules::Scope,
+        _: native_rules::Operation,
+        control: &RequestControl,
+    ) -> Result<native_rules::Reply, native_rules::Error> {
+        if control.is_cancelled() || control.is_expired() {
+            return Err(native_rules::Error::Unavailable);
+        }
+        Err(native_rules::Error::Unsupported)
+    }
+
+    fn write_finite_topic_with_context(
+        &mut self,
+        _: &NamespaceName,
+        _: &EntityPath,
+        _: FiniteTopicWrite,
+        control: &RequestControl,
+    ) -> Result<TopicConfig, AdminError> {
+        if control.is_cancelled() || control.is_expired() {
+            return Err(admin_error(PrimaryError::Unavailable));
+        }
+        Err(ServiceError::Unsupported(UnsupportedFeature::Capacity))
+    }
+
+    fn atom_queue_write_with_context(
+        &mut self,
+        _: &NamespaceName,
+        _: &EntityPath,
+        _: QueueWrite,
+        control: &RequestControl,
+    ) -> Result<QueueConfig, AdminError> {
+        if control.is_cancelled() || control.is_expired() {
+            return Err(admin_error(PrimaryError::Unavailable));
+        }
+        Err(ServiceError::Unsupported(
+            UnsupportedFeature::DefinitionProfile,
+        ))
+    }
+
+    fn atom_topic_write_with_context(
+        &mut self,
+        _: &NamespaceName,
+        _: &EntityPath,
+        _: TopicWrite,
+        control: &RequestControl,
+    ) -> Result<TopicConfig, AdminError> {
+        if control.is_cancelled() || control.is_expired() {
+            return Err(admin_error(PrimaryError::Unavailable));
+        }
+        Err(ServiceError::Unsupported(
+            UnsupportedFeature::DefinitionProfile,
+        ))
+    }
+
+    fn atom_subscription_write_with_context(
+        &mut self,
+        _: &NamespaceName,
+        _: &EntityPath,
+        _: SubscriptionName,
+        _: SubscriptionWrite,
+        control: &RequestControl,
+    ) -> Result<SubscriptionConfig, AdminError> {
+        if control.is_cancelled() || control.is_expired() {
+            return Err(admin_error(PrimaryError::Unavailable));
+        }
+        // Refuse before submission for both match-all and initial-SQL `$Default`
+        // subscription writes: never downgrade initial SQL to match-all, split
+        // create-then-update, or fall back to a local writer.
+        Err(ServiceError::Unsupported(
+            UnsupportedFeature::DefinitionProfile,
+        ))
+    }
+
+    fn atom_rule_read_with_context(
+        &self,
+        _: &NamespaceName,
+        _: &EntityPath,
+        _: &SubscriptionName,
+        _: RuleQuery,
+        control: &RequestControl,
+    ) -> Result<Vec<RuleDefinition>, Refusal> {
+        if control.is_cancelled() || control.is_expired() {
+            return Err(pre_admission_atom_refusal(control));
+        }
+        Err(Refusal::Unsupported)
+    }
+
+    fn atom_rule_write_with_context(
+        &mut self,
+        _: &NamespaceName,
+        _: &EntityPath,
+        _: &SubscriptionName,
+        _: RuleMutation,
+        control: &RequestControl,
+    ) -> Result<Vec<u8>, Refusal> {
+        if control.is_cancelled() || control.is_expired() {
+            return Err(pre_admission_atom_refusal(control));
+        }
+        // Refuse before submission for Create, Delete, and `UpdateDefaultSql`:
+        // never upsert, delete-then-create, or fall back to a local writer.
+        Err(Refusal::Unsupported)
+    }
+
+    fn admin_retire_with_context(
+        &mut self,
+        _: EntityBinding,
+        control: &RequestControl,
+    ) -> Result<RetirementStart, RetirementError> {
+        if control.is_cancelled() || control.is_expired() {
+            return Err(RetirementError::Propose(PrimaryError::Unavailable.into()));
+        }
+        Err(RetirementError::Unsupported)
+    }
+
+    fn admin_retirement_status_with_context(
+        &self,
+        _: RetirementReceipt,
+        control: &RequestControl,
+    ) -> Result<RetirementStatus, RetirementError> {
+        if control.is_cancelled() || control.is_expired() {
+            return Err(RetirementError::Propose(PrimaryError::Unavailable.into()));
+        }
+        Err(RetirementError::Unsupported)
     }
 
     fn admin_get(
@@ -217,6 +343,7 @@ impl OwnerAdapter for ReplicatedAdapter {
         if Instant::now() >= deadline {
             return Err(PrimaryError::Unavailable.into());
         }
+        reject_unrepresentable_replicated_command(&kind)?;
         applied_outcome(
             self.runtime.block_on(self.router.propose(
                 namespace,
@@ -248,6 +375,7 @@ impl OwnerAdapter for ReplicatedAdapter {
         if Instant::now() >= deadline {
             return Err(PrimaryError::Unavailable.into());
         }
+        reject_unrepresentable_replicated_command(&kind)?;
         applied_outcome(self.runtime.block_on(self.router.propose_bound(
             binding.clone(),
             kind,
@@ -304,6 +432,21 @@ impl OwnerAdapter for ReplicatedAdapter {
     }
 }
 
+/// Ordinary replicated routes never select `finite_topic` or
+/// `capacity_test_adapter` fallbacks; finite queue capacity commands have no
+/// replicated retained-byte ledger and fail before proposal submission.
+fn reject_unrepresentable_replicated_command(kind: &CommandKind) -> Result<(), ProposeError> {
+    match kind {
+        CommandKind::CreateQueue { config } if config.capacity.is_finite() => {
+            Err(BrokerError::CapacityStateUnsupported.into())
+        }
+        CommandKind::UpdateQueue { update } if update.capacity.is_some() => {
+            Err(BrokerError::CapacityStateUnsupported.into())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn applied_outcome(result: ApplicationResult) -> Result<CommandOutcome, ProposeError> {
     match result.outcome {
         IndexedApplyOutcome::Applied(outcome) => {
@@ -346,9 +489,67 @@ fn unexpected(value: ReadValue) -> ProposeError {
 
 #[cfg(test)]
 mod tests {
-    use domain::{AdminCatalogError, BrokerError};
+    use domain::{
+        AdminCatalogError, QUEUE_CAPACITY_GRANULARITY_BYTES, QueueCapacity, QueueConfigUpdate,
+        RuleFilter, RuleName,
+    };
 
     use super::*;
+
+    #[test]
+    fn finite_queue_capacity_commands_refuse_before_submission() {
+        let finite_create = CommandKind::CreateQueue {
+            config: QueueConfig {
+                capacity: QueueCapacity::Finite {
+                    max_size_bytes: QUEUE_CAPACITY_GRANULARITY_BYTES,
+                },
+                ..QueueConfig::default()
+            },
+        };
+        assert_eq!(
+            reject_unrepresentable_replicated_command(&finite_create),
+            Err(ProposeError::Broker(BrokerError::CapacityStateUnsupported))
+        );
+
+        for capacity in [
+            QueueCapacity::Finite {
+                max_size_bytes: QUEUE_CAPACITY_GRANULARITY_BYTES,
+            },
+            QueueCapacity::NonFinite,
+        ] {
+            let update = CommandKind::UpdateQueue {
+                update: QueueConfigUpdate {
+                    capacity: Some(capacity),
+                    ..QueueConfigUpdate::default()
+                },
+            };
+            assert_eq!(
+                reject_unrepresentable_replicated_command(&update),
+                Err(ProposeError::Broker(BrokerError::CapacityStateUnsupported))
+            );
+        }
+
+        for ordinary in [
+            CommandKind::CreateQueue {
+                config: QueueConfig::default(),
+            },
+            CommandKind::CreateTopic {
+                config: TopicConfig::default(),
+            },
+            CommandKind::UpdateQueue {
+                update: QueueConfigUpdate {
+                    max_delivery_count: Some(5),
+                    ..QueueConfigUpdate::default()
+                },
+            },
+            CommandKind::CreateRule {
+                name: RuleName::new("custom").unwrap(),
+                filter: RuleFilter::True,
+            },
+        ] {
+            assert_eq!(reject_unrepresentable_replicated_command(&ordinary), Ok(()));
+        }
+    }
 
     #[test]
     fn already_applied_never_reports_success() {

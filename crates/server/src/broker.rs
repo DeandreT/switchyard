@@ -1132,7 +1132,9 @@ impl Broker {
                             let result = if !control.try_admit() {
                                 Err(pre_admission_admin_error())
                             } else {
-                                proposer.write_finite_topic(&namespace, &path, write)
+                                proposer.write_finite_topic_with_context(
+                                    &namespace, &path, write, &control,
+                                )
                             };
                             let _ = reply.send(result);
                         }
@@ -1145,7 +1147,9 @@ impl Broker {
                             let result = if !control.try_admit() {
                                 Err(pre_admission_admin_error())
                             } else {
-                                proposer.atom_queue_write(&namespace, &path, write)
+                                proposer.atom_queue_write_with_context(
+                                    &namespace, &path, write, &control,
+                                )
                             };
                             let _ = reply.send(result);
                         }
@@ -1158,7 +1162,9 @@ impl Broker {
                             let result = if !control.try_admit() {
                                 Err(pre_admission_admin_error())
                             } else {
-                                proposer.atom_topic_write(&namespace, &path, write)
+                                proposer.atom_topic_write_with_context(
+                                    &namespace, &path, write, &control,
+                                )
                             };
                             let _ = reply.send(result);
                         }
@@ -1172,7 +1178,9 @@ impl Broker {
                             let result = if !control.try_admit() {
                                 Err(pre_admission_admin_error())
                             } else {
-                                proposer.atom_subscription_write(&namespace, &topic, name, write)
+                                proposer.atom_subscription_write_with_context(
+                                    &namespace, &topic, name, write, &control,
+                                )
                             };
                             let _ = reply.send(result);
                         }
@@ -1186,7 +1194,13 @@ impl Broker {
                             let result = if control.is_cancelled() || control.is_expired() {
                                 Err(pre_admission_atom_refusal(&control))
                             } else {
-                                proposer.atom_rule_read(&namespace, &topic, &subscription, query)
+                                proposer.atom_rule_read_with_context(
+                                    &namespace,
+                                    &topic,
+                                    &subscription,
+                                    query,
+                                    &control,
+                                )
                             };
                             let _ = reply.send(result);
                         }
@@ -1200,11 +1214,12 @@ impl Broker {
                             let result = if !control.try_admit() {
                                 Err(pre_admission_atom_refusal(&control))
                             } else {
-                                proposer.atom_rule_write(
+                                proposer.atom_rule_write_with_context(
                                     &namespace,
                                     &topic,
                                     &subscription,
                                     mutation,
+                                    &control,
                                 )
                             };
                             let _ = reply.send(result);
@@ -1227,7 +1242,9 @@ impl Broker {
                             let result = if !admitted {
                                 Err(native_rules::Error::Unavailable)
                             } else {
-                                proposer.native_subscription_rules(scope, operation)
+                                proposer.native_subscription_rules_with_context(
+                                    scope, operation, &control,
+                                )
                             };
                             let _ = reply.send(result);
                         }
@@ -1274,7 +1291,13 @@ impl Broker {
                             let result = if !control.try_admit() {
                                 Err(pre_admission_admin_error())
                             } else {
-                                admin_retirement::update(&mut proposer, &namespace, path, *command)
+                                admin_retirement::update(
+                                    &mut proposer,
+                                    &namespace,
+                                    path,
+                                    *command,
+                                    &control,
+                                )
                             };
                             let _ = reply.send(result);
                         }
@@ -1287,7 +1310,9 @@ impl Broker {
                                 Err(RetirementError::Propose(PrimaryError::Unavailable.into()))
                             } else {
                                 Cleanup::authorize(cleanup.as_ref(), expected_kind, &binding)
-                                    .and_then(|()| proposer.admin_retire(binding))
+                                    .and_then(|()| {
+                                        proposer.admin_retire_with_context(binding, &control)
+                                    })
                             };
                             let _ = reply.send(result);
                         }
@@ -1300,7 +1325,9 @@ impl Broker {
                                     receipt.binding().kind(),
                                     receipt.binding(),
                                 )
-                                .and_then(|()| proposer.admin_retirement_status(receipt))
+                                .and_then(|()| {
+                                    proposer.admin_retirement_status_with_context(receipt, &control)
+                                })
                             };
                             let _ = reply.send(result);
                         }

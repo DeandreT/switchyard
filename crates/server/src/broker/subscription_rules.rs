@@ -1,4 +1,5 @@
 use admin_api::native_rules::{Backend, Error, Operation, Reply, Scope};
+use cluster::consensus::driver::primary::PrimaryError;
 use domain::{
     BrokerError, CommandKind, CommandOutcome, EntityBinding, EntityBindingKind, MAX_RULE_PAGE,
 };
@@ -10,6 +11,7 @@ use super::Request;
 
 impl Backend for BrokerHandle {
     async fn subscription_rules(&self, scope: Scope, operation: Operation) -> Result<Reply, Error> {
+        let is_read = matches!(operation, Operation::Get(_) | Operation::List { .. });
         let (reply, result) = flume::bounded(1);
         self.enqueue(Request::NativeSubscriptionRules {
             scope,
@@ -18,7 +20,13 @@ impl Backend for BrokerHandle {
         })
         .await
         .map_err(|_| Error::Unavailable)?;
-        result.recv_async().await.map_err(|_| Error::Unavailable)?
+        result.recv_async().await.map_err(|_| {
+            if is_read {
+                Error::Unavailable
+            } else {
+                Error::Unknown
+            }
+        })?
     }
 }
 
@@ -118,9 +126,21 @@ fn apply<S: StateStore, C: Clock>(
 
 fn propose_error(error: ProposeError) -> Error {
     match error {
-        ProposeError::ClockWentBackward { .. } => Error::Precondition,
-        ProposeError::Broker(BrokerError::Storage(_)) => Error::Unknown,
-        ProposeError::Broker(error) => domain_error(error),
+        ProposeError::ClockWentBackward { .. }
+        | ProposeError::Primary(PrimaryError::ClockRegression { .. }) => Error::Precondition,
+        ProposeError::Primary(PrimaryError::Unavailable) => Error::Unavailable,
+        ProposeError::Primary(PrimaryError::Unknown)
+        | ProposeError::LocalTopicOutcomeUnknown
+        | ProposeError::Broker(BrokerError::Storage(_)) => Error::Unknown,
+        ProposeError::Primary(
+            PrimaryError::WrongNamespace
+            | PrimaryError::InvalidCommand(_)
+            | PrimaryError::UnstagedReceiveDelete
+            | PrimaryError::InvalidRead,
+        ) => Error::Invalid,
+        ProposeError::Primary(PrimaryError::Read(error)) | ProposeError::Broker(error) => {
+            domain_error(error)
+        }
         _ => Error::Internal,
     }
 }
@@ -138,5 +158,44 @@ fn domain_error(error: BrokerError) -> Error {
         }
         BrokerError::CapacityStateUnsupported => Error::Unsupported,
         _ => Error::Internal,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use domain::Timestamp;
+
+    use super::*;
+
+    #[test]
+    fn propose_error_preserves_primary_and_domain_boundaries() {
+        assert_eq!(
+            propose_error(PrimaryError::Unavailable.into()),
+            Error::Unavailable
+        );
+        assert_eq!(propose_error(PrimaryError::Unknown.into()), Error::Unknown);
+        assert_eq!(
+            propose_error(
+                PrimaryError::ClockRegression {
+                    now: Timestamp::from_millis(100),
+                    floor: Timestamp::from_millis(1_000),
+                    allowed_millis: 500,
+                }
+                .into()
+            ),
+            Error::Precondition
+        );
+        assert_eq!(
+            propose_error(PrimaryError::WrongNamespace.into()),
+            Error::Invalid
+        );
+        assert_eq!(
+            propose_error(PrimaryError::Read(BrokerError::StaleEntityBinding).into()),
+            Error::Stale
+        );
+        assert_eq!(
+            propose_error(BrokerError::CapacityStateUnsupported.into()),
+            Error::Unsupported
+        );
     }
 }

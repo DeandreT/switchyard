@@ -141,9 +141,10 @@ pub(super) fn update(
     namespace: &NamespaceName,
     path: EntityPath,
     command: CommandKind,
+    control: &RequestControl,
 ) -> Result<CommandOutcome, AdminError> {
     let updating_queue = matches!(command, CommandKind::UpdateQueue { .. });
-    let result = owner.propose(namespace, &path, command);
+    let result = owner.propose_with_context(namespace, &path, command, control);
     if updating_queue
         && matches!(
             result,
@@ -153,7 +154,10 @@ pub(super) fn update(
         // Check healthy absence in the same turn: a hidden queue retains its
         // owner head, and a replacement must not alter the error classification.
         let target = EntityTarget::Entity(path);
-        if matches!(owner.admin_get(namespace, target.clone()), Ok(None)) {
+        if matches!(
+            owner.admin_get_with_context(namespace, target.clone(), control),
+            Ok(None)
+        ) {
             return Err(ServiceError::NotFound { target });
         }
     }

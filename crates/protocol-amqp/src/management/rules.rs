@@ -1572,4 +1572,76 @@ mod tests {
             "never return a successful partial page"
         );
     }
+
+    #[tokio::test]
+    async fn enumerate_and_mutations_preserve_command_path_ambiguity_distinct_from_unavailable() {
+        let (namespace, entity) = names();
+        let list_message = Message {
+            body: Body::Value(map([(SKIP, Value::Int(0)), (TOP, Value::Int(10))])),
+            ..Message::default()
+        };
+        let add_msg = add_message(
+            "ambiguous",
+            SQL_FILTER,
+            map([(EXPRESSION, Value::String("1=1".into()))]),
+        );
+        let remove_msg = Message {
+            body: Body::Value(map([(RULE_NAME, Value::String("ambiguous".into()))])),
+            ..Message::default()
+        };
+
+        for (rejection, expected_status, expected_condition) in [
+            (
+                BrokerRejection::MutationOutcomeUnknown,
+                500,
+                crate::INTERNAL_ERROR,
+            ),
+            (
+                BrokerRejection::QuorumUnavailable,
+                503,
+                crate::RESOURCE_LOCKED,
+            ),
+        ] {
+            let broker = RecordingBroker::returning(Err(rejection));
+            let listed = enumerate_bounded(
+                &list_message,
+                MessageId::Ulong(1),
+                None,
+                &namespace,
+                &entity,
+                &broker,
+                None,
+            )
+            .await;
+            assert_eq!(listed.status_code, expected_status);
+            assert_eq!(listed.error_condition, Some(expected_condition));
+            assert_eq!(listed.body, Value::Null);
+
+            let added = add(
+                &add_msg,
+                MessageId::Ulong(2),
+                None,
+                &namespace,
+                &entity,
+                &broker,
+            )
+            .await;
+            assert_eq!(added.status_code, expected_status);
+            assert_eq!(added.error_condition, Some(expected_condition));
+
+            let removed = remove(
+                &remove_msg,
+                MessageId::Ulong(3),
+                None,
+                &namespace,
+                &entity,
+                &broker,
+            )
+            .await;
+            assert_eq!(removed.status_code, expected_status);
+            assert_eq!(removed.error_condition, Some(expected_condition));
+
+            assert_eq!(broker.commands().len(), 3);
+        }
+    }
 }

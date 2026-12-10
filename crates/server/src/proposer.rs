@@ -70,6 +70,7 @@ impl<S: StateStore, C: Clock> LocalProposer<S, C> {
         filter: SqlRuleFilter,
     ) -> Result<CommandOutcome, ProposeError> {
         domain::capacity_fence::check_command(self.machine.store(), namespace, topic)?;
+        filter.compile().map_err(BrokerError::from)?;
         let issued_at = self.stamp()?;
         Ok(self.machine.create_local_subscription_with_sql(
             namespace, topic, name, config, filter, issued_at,
@@ -112,6 +113,16 @@ impl<S: StateStore, C: Clock> LocalProposer<S, C> {
 
     pub(crate) fn stamp_bound(&self, binding: &EntityBinding) -> Result<Timestamp, ProposeError> {
         self.check_binding(binding)?;
+        self.stamp()
+    }
+
+    pub(crate) fn stamp_bound_sql(
+        &self,
+        binding: &EntityBinding,
+        filter: &SqlRuleFilter,
+    ) -> Result<Timestamp, ProposeError> {
+        self.check_binding(binding)?;
+        filter.compile().map_err(BrokerError::from)?;
         self.stamp()
     }
 
@@ -333,6 +344,86 @@ mod tests {
 
         clock.set(10_001);
         assert!(send(&proposer).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_sql_default_refuses_before_observing_host_clock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Clone)]
+        struct CountingClock {
+            now: Timestamp,
+            reads: Arc<AtomicUsize>,
+        }
+        impl Clock for CountingClock {
+            fn now(&self) -> Timestamp {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                self.now
+            }
+        }
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let proposer = LocalProposer::new(
+            StateMachine::new(MemoryStore::default()),
+            CountingClock {
+                now: Timestamp::from_millis(5_000),
+                reads: Arc::clone(&reads),
+            },
+        );
+        let (namespace, topic) = names();
+        proposer.propose(
+            &namespace,
+            &topic,
+            CommandKind::CreateTopic {
+                config: domain::TopicConfig::default(),
+            },
+        )?;
+        let before_create = reads.load(Ordering::SeqCst);
+        let sub_name = SubscriptionName::new("filtered")?;
+        assert!(matches!(
+            proposer.create_subscription_with_sql(
+                &namespace,
+                &topic,
+                &sub_name,
+                SubscriptionConfig::default(),
+                SqlRuleFilter::new("user.region ="),
+            ),
+            Err(ProposeError::Broker(BrokerError::RuleConfig(
+                domain::RuleConfigError::Sql(_)
+            )))
+        ));
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            before_create,
+            "invalid initial SQL must refuse before stamping host time"
+        );
+
+        proposer.create_subscription_with_sql(
+            &namespace,
+            &topic,
+            &sub_name,
+            SubscriptionConfig::default(),
+            SqlRuleFilter::new("user.region = 'west'"),
+        )?;
+        let sub_path = topic.subscription(&sub_name)?;
+        let binding = proposer.bind_entity(&namespace, &sub_path)?;
+        let before_replace = reads.load(Ordering::SeqCst);
+        assert!(matches!(
+            proposer.stamp_bound_sql(&binding, &SqlRuleFilter::new("user.region =")),
+            Err(ProposeError::Broker(BrokerError::RuleConfig(
+                domain::RuleConfigError::Sql(_)
+            )))
+        ));
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            before_replace,
+            "invalid replacement SQL must refuse before stamping host time"
+        );
         Ok(())
     }
 }
