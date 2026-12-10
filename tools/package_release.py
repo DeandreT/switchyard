@@ -139,9 +139,11 @@ def package(args):
     if args.tag:
         match = re.fullmatch(TAG, args.tag)
         require(match and match[1] == base_version, "Tag must match the workspace version (suffix allowed)")
-    documents = ("LICENSE", "tools/release/README.md", "tools/release/NOTICES.txt")
+    # The guide describes this workflow, even when building an older tag.
+    operator_guide = Path(__file__).resolve().with_name("release") / "README.md"
+    documents = (Path("LICENSE"), Path("tools/release/NOTICES.txt"), operator_guide)
     for document in documents:
-        require(Path(document).is_file(), f"Selected source must include {document}")
+        require(document.is_file(), f"Missing package document: {document}")
     version = args.tag or f"v{base_version}-ci.g{source[:12]}"
     name = f"switchyard-{version}-{TARGET}"
     args.output.mkdir()
@@ -152,7 +154,7 @@ def package(args):
         for binary, path in binaries.items():
             shutil.copyfile(path, root / binary)
             (root / binary).chmod(0o755)
-        for document in map(Path, documents):
+        for document in documents:
             shutil.copyfile(document, root / document.name)
         licenses(root)
         info = [f"Version: {version}", f"Commit: {source}", f"Target: {TARGET}",

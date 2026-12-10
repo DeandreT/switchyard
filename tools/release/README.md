@@ -29,11 +29,12 @@ Production startup remains refused.
 ## Building and retrieving CI artifacts
 
 **Linux release package** builds and verifies PR archives and, on `main`,
-accepts an existing version tag for manual build-and-verify. The tagged source
-must contain `LICENSE` and the instructions and notices under `tools/release/`.
-The workflow builds the selected commit and checks the archive on a separate
-Ubuntu 24.04 x86-64 runner. Once the verify job passes, download the archive
-and `SHA256SUMS` from the run's **Artifacts**. PR archives use a `-ci` version.
+accepts an existing version tag for manual build-and-verify. The archive
+includes `LICENSE` and `tools/release/NOTICES.txt` from the selected source
+commit and this guide from the workflow's packaging tools checkout. A
+separate Ubuntu 24.04 x86-64 runner verifies the archive. Once the verify job
+passes, download the archive and `SHA256SUMS` from the run's **Artifacts**.
+PR archives use a `-ci` version.
 The workflow does not write to GitHub Releases. A dispatch that supplies the
 retired `release_id` input is rejected.
 
@@ -41,6 +42,7 @@ The checksum verifies archive integrity; the verify job also runs smoke checks
 on the extracted executables. These checks provide neither signature nor
 attestation. The next and all future releases require **both GitHub Artifact
 Attestations and Cosign keyless signatures** tied to the exact artifacts being
-released, by digest. Full signed x86-64 and arm64 package, image, SBOM, and deployment
-qualification remains tracked in [#510](https://github.com/DeandreT/switchyard/issues/510)
-and gated on [#53's prerequisites](https://github.com/DeandreT/switchyard/issues/53).
+released, by digest. Full signed x86-64 and arm64 package, image, SBOM, and
+deployment qualification remains tracked in
+[#510](https://github.com/DeandreT/switchyard/issues/510) and gated on
+[#53's prerequisites](https://github.com/DeandreT/switchyard/issues/53).
