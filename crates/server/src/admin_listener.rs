@@ -348,30 +348,24 @@ fn parse_grpc_timeout(metadata: &tonic::metadata::MetadataMap) -> Result<Option<
     Ok(Some(duration))
 }
 
-fn request_control_from_metadata(
+/// Upper bound on any client-supplied `grpc-timeout` deadline accepted at
+/// native administration ingress so untrusted headers cannot create multi-year
+/// deadlines or stall broker/shutdown custody.
+const MAX_CLIENT_GRPC_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub(super) fn request_control_from_metadata(
     metadata: &tonic::metadata::MetadataMap,
 ) -> Result<crate::RequestControl, Status> {
     let now = tokio::time::Instant::now();
     let deadline = match parse_grpc_timeout(metadata)? {
         Some(Duration::ZERO) => return Err(Status::deadline_exceeded("request deadline expired")),
-        Some(timeout) => Some(
-            now.checked_add(timeout)
-                .unwrap_or_else(|| now + Duration::from_secs(60 * 60 * 24 * 365)),
-        ),
+        Some(timeout) => Some(now + timeout.min(MAX_CLIENT_GRPC_TIMEOUT)),
         None => None,
     };
     Ok(crate::RequestControl::from_origin(now, deadline))
 }
 
 impl OwnedRpc {
-    async fn call<T: Send + 'static>(
-        &self,
-        work: impl Future<Output = Result<T, Status>> + Send + 'static,
-    ) -> Result<T, Status> {
-        self.call_with_control(crate::RequestControl::new(), work)
-            .await
-    }
-
     async fn call_with_control<T: Send + 'static>(
         &self,
         control: crate::RequestControl,
@@ -907,5 +901,11 @@ mod deadline_tests {
         let unbounded = request_control_from_metadata(&MetadataMap::new()).unwrap();
         assert_eq!(unbounded.originated_at(), now);
         assert_eq!(unbounded.deadline(), None);
+
+        let mut huge = MetadataMap::new();
+        huge.insert("grpc-timeout", "99999999H".parse().unwrap());
+        let clamped = request_control_from_metadata(&huge).unwrap();
+        assert_eq!(clamped.originated_at(), now);
+        assert_eq!(clamped.deadline(), Some(now + MAX_CLIENT_GRPC_TIMEOUT));
     }
 }

@@ -364,7 +364,7 @@ impl BrokerHandle {
             .or_else(|| CALL_CONTEXT.try_with(Clone::clone).ok())
             .unwrap_or_default();
         match self.default_request_timeout {
-            Some(timeout) => base.with_default_timeout(timeout),
+            Some(timeout) => base.with_bounded_timeout(timeout),
             None => base,
         }
     }
@@ -2491,6 +2491,94 @@ mod tests {
                 .admin_queue(&names().0, &EntityPath::new("expired-admin").unwrap())
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_admin_retire_and_status_stay_pre_admission_unavailable_not_unknown() {
+        use admin_api::EntityBackend;
+
+        let store = MemoryStore::default();
+        let broker = Broker::spawn_with_admin_retirement(
+            LocalProposer::new(StateMachine::new(store.clone()), ManualClock::at(1_000)),
+            names().0,
+        );
+        let handle = broker.handle();
+        let (namespace, entity) = names();
+        handle
+            .submit(
+                namespace.clone(),
+                entity.clone(),
+                CommandKind::CreateQueue {
+                    config: QueueConfig::default(),
+                },
+            )
+            .await
+            .unwrap();
+        let binding = handle
+            .bind_entity(namespace.clone(), entity.clone())
+            .await
+            .unwrap();
+
+        let expired = RequestControl::with_deadline(tokio::time::Instant::now());
+        assert_eq!(
+            with_request_control(
+                expired.clone(),
+                handle.admin_retire(EntityBindingKind::Queue, binding.clone()),
+            )
+            .await,
+            Err(RetirementError::Propose(ProposeError::Primary(
+                PrimaryError::Unavailable
+            ))),
+        );
+        // EntityBackend::retire must report pre-admission Unavailable, never Unknown.
+        assert_eq!(
+            with_request_control(
+                expired.clone(),
+                EntityBackend::retire(&handle, binding.clone())
+            )
+            .await,
+            Err(ServiceError::Backend(SubmitError::Propose(
+                ProposeError::Primary(PrimaryError::Unavailable)
+            ))),
+        );
+        // Queue was never retired; retiring live now succeeds and status with expired
+        // control also reports Unavailable instead of BrokerStopped.
+        let RetirementStart::Hidden(receipt) = handle
+            .admin_retire(EntityBindingKind::Queue, binding)
+            .await
+            .unwrap()
+        else {
+            panic!("expected queue retirement to hide immediately");
+        };
+        assert_eq!(
+            with_request_control(expired, handle.admin_retirement_status(receipt)).await,
+            Err(RetirementError::Propose(ProposeError::Primary(
+                PrimaryError::Unavailable
+            ))),
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replicated_handle_clamps_loose_caller_deadlines_to_ingress_ceiling() {
+        let broker = broker();
+        let mut handle = broker.handle();
+        handle.default_request_timeout = Some(DEFAULT_REPLICATED_REQUEST_TIMEOUT);
+
+        let origin = tokio::time::Instant::now();
+        let loose = RequestControl::from_origin(origin, Some(origin + Duration::from_secs(3_600)));
+        let tight = RequestControl::from_origin(origin, Some(origin + Duration::from_millis(250)));
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            handle.current_control(Some(loose)).deadline(),
+            Some(origin + DEFAULT_REPLICATED_REQUEST_TIMEOUT),
+            "loose caller deadline must clamp to originated_at + default ceiling"
+        );
+        assert_eq!(
+            handle.current_control(Some(tight)).deadline(),
+            Some(origin + Duration::from_millis(250)),
+            "tighter caller deadline must be preserved"
         );
     }
 }

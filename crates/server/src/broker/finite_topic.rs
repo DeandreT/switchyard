@@ -292,7 +292,7 @@ impl FiniteTopicBackend for BrokerHandle {
             reply,
         })
         .await
-        .map_err(|_| ServiceError::Backend(SubmitError::BrokerStopped))?;
+        .map_err(ServiceError::Backend)?;
         result
             .recv_async()
             .await

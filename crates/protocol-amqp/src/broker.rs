@@ -75,22 +75,28 @@ impl RequestControl {
         self.deadline
     }
 
-    /// Resolves the caller's monotonic deadline, deriving it from `originated_at`
-    /// rather than `Instant::now()` when no explicit deadline was set.
-    pub fn deadline_or(&self, default_timeout: Duration) -> Instant {
-        self.deadline.unwrap_or_else(|| {
-            self.originated_at
-                .checked_add(default_timeout)
-                .unwrap_or_else(|| self.originated_at + Duration::from_secs(60 * 60 * 24 * 365))
-        })
+    /// Resolves the caller's monotonic deadline bounded by `originated_at + max_timeout`.
+    ///
+    /// Tighter caller deadlines are preserved; looser or omitted deadlines clamp
+    /// at `originated_at + max_timeout` so queued or forwarded work never restarts
+    /// or exceeds the server's ingress-anchored ceiling.
+    pub fn bounded_deadline(&self, max_timeout: Duration) -> Instant {
+        let ceiling = self
+            .originated_at
+            .checked_add(max_timeout)
+            .unwrap_or_else(|| self.originated_at + Duration::from_secs(60 * 60 * 24 * 365));
+        match self.deadline {
+            Some(deadline) => deadline.min(ceiling),
+            None => ceiling,
+        }
     }
 
-    /// Materializes a default timeout relative to `originated_at` while sharing
-    /// the same cancellation gate and never extending an existing deadline.
-    pub fn with_default_timeout(&self, default_timeout: Duration) -> Self {
+    /// Materializes and clamps the deadline to `originated_at + max_timeout`
+    /// while sharing the same cancellation gate.
+    pub fn with_bounded_timeout(&self, max_timeout: Duration) -> Self {
         Self {
             originated_at: self.originated_at,
-            deadline: Some(self.deadline_or(default_timeout)),
+            deadline: Some(self.bounded_deadline(max_timeout)),
             state: Arc::clone(&self.state),
             notify: Arc::clone(&self.notify),
         }
@@ -530,14 +536,33 @@ mod tests {
         assert_eq!(control.deadline(), None);
 
         tokio::time::advance(Duration::from_secs(2)).await;
-        // Materializing a 3-second default timeout after 2 seconds leaves 1 second,
+        // Materializing a 3-second bounded timeout after 2 seconds leaves 1 second,
         // never restarting a fresh 3-second window from the current instant.
-        let materialized = control.with_default_timeout(Duration::from_secs(3));
+        let materialized = control.with_bounded_timeout(Duration::from_secs(3));
         assert_eq!(
             materialized.deadline(),
             Some(origin + Duration::from_secs(3))
         );
         assert!(!materialized.is_expired());
+
+        // Looser explicit caller deadlines clamp down to originated_at + max_timeout,
+        // while tighter caller deadlines stay untouched.
+        let loose = RequestControl::from_origin(origin, Some(origin + Duration::from_secs(3_600)));
+        assert_eq!(
+            loose.bounded_deadline(Duration::from_secs(3)),
+            origin + Duration::from_secs(3)
+        );
+        assert_eq!(
+            loose
+                .with_bounded_timeout(Duration::from_secs(3))
+                .deadline(),
+            Some(origin + Duration::from_secs(3))
+        );
+        let tight = RequestControl::from_origin(origin, Some(origin + Duration::from_millis(500)));
+        assert_eq!(
+            tight.bounded_deadline(Duration::from_secs(3)),
+            origin + Duration::from_millis(500)
+        );
 
         // Narrowing never extends an existing tighter deadline.
         let narrowed = materialized.narrow(Instant::now(), Some(origin + Duration::from_secs(10)));

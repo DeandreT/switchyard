@@ -35,7 +35,7 @@ impl ReplicatedAdapter {
         if control.is_cancelled() || control.is_expired() {
             return Err(PrimaryError::Unavailable);
         }
-        let deadline = control.deadline_or(DEFAULT_REPLICATED_REQUEST_TIMEOUT);
+        let deadline = control.bounded_deadline(DEFAULT_REPLICATED_REQUEST_TIMEOUT);
         if Instant::now() >= deadline {
             return Err(PrimaryError::Unavailable);
         }
@@ -213,7 +213,7 @@ impl OwnerAdapter for ReplicatedAdapter {
         if control.is_cancelled() || control.is_expired() {
             return Err(PrimaryError::Unavailable.into());
         }
-        let deadline = control.deadline_or(DEFAULT_REPLICATED_REQUEST_TIMEOUT);
+        let deadline = control.bounded_deadline(DEFAULT_REPLICATED_REQUEST_TIMEOUT);
         if Instant::now() >= deadline {
             return Err(PrimaryError::Unavailable.into());
         }
@@ -244,7 +244,7 @@ impl OwnerAdapter for ReplicatedAdapter {
         if control.is_cancelled() || control.is_expired() {
             return Err(PrimaryError::Unavailable.into());
         }
-        let deadline = control.deadline_or(DEFAULT_REPLICATED_REQUEST_TIMEOUT);
+        let deadline = control.bounded_deadline(DEFAULT_REPLICATED_REQUEST_TIMEOUT);
         if Instant::now() >= deadline {
             return Err(PrimaryError::Unavailable.into());
         }
