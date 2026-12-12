@@ -75,7 +75,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::oneshot,
     task::JoinHandle,
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 use tokio_rustls::TlsConnector;
 use tonic::{
@@ -416,7 +416,9 @@ impl RunningVoter {
         let identity = config.identity();
         let profile = ManagedPolicyProfile::new(&identity, verify_profile.clone())?;
         let options = DriverOptions {
-            tick_interval: Some(Duration::from_millis(25)),
+            // Drive elections and catch-up explicitly. A wall-clock election can
+            // make the endpoint voter the leader instead of exercising forwarding.
+            tick_interval: None,
             election_ticks: 20,
             ..Default::default()
         };
@@ -479,6 +481,31 @@ impl RunningVoter {
         timeout(Duration::from_secs(10), self.owner_task).await??;
         Ok(())
     }
+
+    // After 1 stops, campaigning 3 first clears its leader hint while 2
+    // still ignores pre-votes under the old lease. Then 2 can win instead.
+    // Order the real pre-votes the other way around: let 2 clear its hint
+    // and observe its request at 3 while 3 still remembers 1.
+    pub(super) async fn fail_over_to(&self, successor: &Self, term: u64) -> TestResult<u64> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        timeout_at(deadline, self.replica.campaign()?.wait()).await??;
+        loop {
+            let peer = successor.replica.driver_status();
+            if self.replica.driver_status().role == Role::PreCandidate
+                && peer.last_peer_from == self.id
+                && peer.last_peer_term == term + 1
+                && peer.term == term
+                && peer.leader_id == 1
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("pre-vote did not reach successor: {peer:?}").into());
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        elect(&[self, successor], successor.id, term + 1, deadline).await
+    }
 }
 
 pub(super) async fn wait_for_leader(
@@ -486,8 +513,22 @@ pub(super) async fn wait_for_leader(
     expected_id: u64,
     min_term: u64,
 ) -> TestResult<u64> {
+    elect(
+        voters,
+        expected_id,
+        min_term,
+        Instant::now() + Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn elect(
+    voters: &[&RunningVoter],
+    expected_id: u64,
+    min_term: u64,
+    deadline: Instant,
+) -> TestResult<u64> {
     let target = voters.iter().find(|v| v.id == expected_id).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
     let mut next_campaign = Instant::now();
     loop {
         let status = target.replica.driver_status();
@@ -505,8 +546,10 @@ pub(super) async fn wait_for_leader(
             )
             .into());
         }
-        if Instant::now() >= next_campaign {
-            let _ = target.replica.campaign();
+        if status.role == Role::Leader {
+            timeout_at(deadline, target.replica.tick()?.wait()).await??;
+        } else if Instant::now() >= next_campaign {
+            timeout_at(deadline, target.replica.campaign()?.wait()).await??;
             next_campaign = Instant::now() + Duration::from_millis(250);
         }
         sleep(Duration::from_millis(25)).await;
@@ -893,6 +936,11 @@ pub(super) async fn wait_for_applied(voters: &[&RunningVoter], min_applied: u64)
             return Err(
                 format!("timed out waiting for all voters to apply >= {min_applied}").into(),
             );
+        }
+        for voter in voters {
+            if voter.replica.driver_status().role == Role::Leader {
+                timeout_at(deadline, voter.replica.tick()?.wait()).await??;
+            }
         }
         sleep(Duration::from_millis(25)).await;
     }

@@ -1271,8 +1271,9 @@ async fn namespace_policy_native_atom_parity() -> TestResult {
     );
 
     // Stop Leader 1 and elect Voter 3 in a strictly higher term.
+    wait_for_applied(&[&v1, &v2, &v3], v1.replica.driver_status().observed_last).await?;
     v1.stop().await?;
-    let term2 = wait_for_leader(&[&v2, &v3], 3, term1 + 1).await?;
+    let term2 = v2.fail_over_to(&v3, term1).await?;
     assert!(term2 > term1);
 
     // Across failover: both Native and Atom policy reads and unaffected operational reads
@@ -1376,7 +1377,7 @@ async fn namespace_policy_native_atom_parity() -> TestResult {
     let rv3 = RunningVoter::start(&config, &verify_profile, 3, false).await?;
     // Voter 3 holds the latest `term2` log from failover (Voter 1 stopped before `term2`),
     // so elect Voter 3 after reopen and verify Voter 1 catches up to exact disk parity.
-    let _term3 = wait_for_leader(&[&rv1, &rv2, &rv3], 3, term2).await?;
+    let _term3 = wait_for_leader(&[&rv1, &rv2, &rv3], 3, term2 + 1).await?;
 
     let reopened_endpoints =
         RunningEndpoints::start(&config, verify_profile.clone(), rv2.router.clone()).await?;
