@@ -234,6 +234,7 @@ impl<B: ConsensusBackend> Engine<B> {
                             committed,
                         })));
                     }
+                    Ok(())
                 }
                 RequestWork::Read(query) => {
                     let namespace = e.core.store().identity().namespace().clone();
