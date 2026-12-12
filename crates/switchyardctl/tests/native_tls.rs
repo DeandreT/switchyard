@@ -292,15 +292,24 @@ async fn spawned_lifecycle_updates_and_hides_the_exact_kind_over_tls() -> Result
     let recreated = cli.ok(&["queue", "create", "orders"]).await?;
     let new_binding = handle.bind_entity(namespace, path).await?;
     assert_eq!(new_binding.generation(), binding.generation() + 1);
+    let before = real.store.snapshot()?;
     cli.fail(&delete, "server precondition refused").await?;
-    assert!(matches!(
-        admin_api::EntityBackend::retire(&handle, binding).await,
-        Err(admin_api::ServiceError::Backend(
-            server::SubmitError::Propose(server::ProposeError::Broker(
-                domain::BrokerError::StaleEntityBinding
-            ))
+    assert_eq!(real.store.snapshot()?, before);
+
+    // Exercise the retained binding even though the CLI's generation check
+    // can reject the request before it reaches the retirement owner.
+    assert_eq!(
+        handle.admin_retire(binding.kind(), binding.clone()).await,
+        Err(server::RetirementError::Propose(
+            server::ProposeError::Broker(domain::BrokerError::StaleEntityBinding)
         ))
-    ));
+    );
+    assert_eq!(real.store.snapshot()?, before);
+    assert_eq!(
+        admin_api::EntityBackend::retire(&handle, binding).await,
+        Ok(admin_api::EntityRetirementOutcome::StaleGeneration)
+    );
+    assert_eq!(real.store.snapshot()?, before);
     assert_eq!(cli.ok(&["queue", "get", "orders"]).await?, recreated);
     real.finish().await?;
 
