@@ -1,5 +1,6 @@
 use super::*;
 use cluster::consensus::driver::primary::NamespaceLeases;
+use domain::admission::NamespaceRate;
 use domain::{
     BrokerError, CommandOutcome, IndexedApplyOutcome as Outcome, ReceiveMode, admission::Lease,
 };
@@ -120,13 +121,93 @@ async fn namespace_leases_reservation_survives_unavailable_install() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn namespace_rate_survives_reopen_epoch_changes_and_window_edges() {
+    let mut a = Graph::new("rate-a", tenant(), true).await;
+    let mut b = Graph::new("rate-b", tenant(), true).await;
+    a.elect(0).await;
+    b.elect(0).await;
+    let rate = NamespaceRate {
+        originals: 2,
+        window_millis: 3000,
+    };
+    let ra = a.router(2);
+    let rb = b.router(2);
+    let escrow = NamespaceLeases::provision_rated(&[ra.clone(), rb.clone()], 8, rate, deadline())
+        .await
+        .unwrap();
+    let first = lease(1, 4, 2500);
+    let limited = Outcome::Refused(BrokerError::NamespaceRateExceeded {
+        limit: 1,
+        window_millis: 3000,
+    });
+    for r in [&ra, &rb] {
+        create(r).await;
+        committed(escrow.acquire(r, first, deadline()).await.unwrap().outcome);
+        sent(send(r, "first").await, 1);
+        assert_eq!(send(r, "second").await, limited);
+    }
+    a = a.cold_reopen().await;
+    b = b.cold_reopen().await;
+    a.elect(1).await;
+    b.elect(1).await;
+    let ra = a.router(3);
+    let rb = b.router(3);
+    let members = [rb.clone(), ra.clone()];
+    assert!(matches!(
+        NamespaceLeases::provision(&members, 8, deadline()).await,
+        Err(PrimaryError::Read(BrokerError::NamespaceLeaseConflict))
+    ));
+    let escrow = NamespaceLeases::provision_rated(&members, 8, rate, deadline())
+        .await
+        .unwrap();
+    for r in [&ra, &rb] {
+        committed(escrow.acquire(r, first, deadline()).await.unwrap().outcome);
+        assert_eq!(send(r, "second").await, limited);
+    }
+    a.clocks[1].now.store(2500, Ordering::SeqCst);
+    exhausted(send(&ra, "second").await);
+    committed(
+        escrow
+            .reclaim(&ra, first, deadline())
+            .await
+            .unwrap()
+            .outcome,
+    );
+    committed(
+        escrow
+            .acquire(&ra, lease(2, 4, 6000), deadline())
+            .await
+            .unwrap()
+            .outcome,
+    );
+    a.clocks[1].now.store(2999, Ordering::SeqCst);
+    assert_eq!(send(&ra, "second").await, limited);
+    a.clocks[1].now.store(3000, Ordering::SeqCst);
+    sent(send(&ra, "second").await, 2);
+    a.clocks[1].now.store(2999, Ordering::SeqCst);
+    assert_eq!(send(&ra, "third").await, limited);
+    b.clocks[1].now.store(3000, Ordering::SeqCst);
+    exhausted(send(&rb, "still-expired").await);
+    a.finish().await;
+    b.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn namespace_leases_due_publications_make_atomic_progress() {
     let mut graph = Graph::new("scheduled", tenant(), true).await;
     graph.elect(0).await;
     let r = graph.router(1);
-    let escrow = NamespaceLeases::provision(std::slice::from_ref(&r), 3, deadline())
-        .await
-        .unwrap();
+    let escrow = NamespaceLeases::provision_rated(
+        std::slice::from_ref(&r),
+        3,
+        NamespaceRate {
+            originals: 2,
+            window_millis: 3000,
+        },
+        deadline(),
+    )
+    .await
+    .unwrap();
     committed(
         escrow
             .acquire(&r, lease(1, 3, 5000), deadline())
@@ -177,6 +258,14 @@ async fn namespace_leases_due_publications_make_atomic_progress() {
     graph = graph.cold_reopen().await;
     graph.elect(1).await;
     let r = graph.router(1);
+    assert_eq!(
+        submit(&r, CommandKind::ActivateScheduled).await,
+        Outcome::Refused(BrokerError::NamespaceRateExceeded {
+            limit: 2,
+            window_millis: 3000
+        })
+    );
+    graph.clocks[1].now.store(3000, Ordering::SeqCst);
     for id in ["one", "two"] {
         assert!(matches!(
             submit(&r, CommandKind::ActivateScheduled).await,

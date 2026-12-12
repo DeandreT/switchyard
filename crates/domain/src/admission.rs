@@ -25,6 +25,35 @@ pub struct Lease {
     pub expires: Timestamp,
 }
 
+/// One unit per committed original creating one or more retained rows.
+/// Windows are aligned to the primary's Unix millisecond timestamps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamespaceRate {
+    pub originals: u64,
+    pub window_millis: u64,
+}
+
+impl NamespaceRate {
+    pub fn valid(self, members: usize) -> bool {
+        self.window_millis != 0 && members != 0 && self.originals >= members as u64
+    }
+
+    // No cross-group clock or release protocol: each owner can spend only
+    // its immutable slice. Remainder slots go to the lowest fingerprints.
+    fn share(self, members: &[Member], member: Member) -> Result<u64, IndexedApplyError> {
+        let index = members.binary_search(&member).map_err(|_| corrupt())? as u64;
+        let count = members.len() as u64;
+        Ok(self.originals / count + u64::from(index < self.originals % count))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RateWindow {
+    policy: NamespaceRate,
+    number: u64,
+    spent: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LeaseAction {
     Provision(NamespaceBudget),
@@ -33,6 +62,18 @@ pub enum LeaseAction {
     Install(Lease),
     Close(Lease),
     Return(Member, Lease, u64),
+    // Append only: existing V20 escrow action discriminants are frozen.
+    ProvisionRated(NamespaceBudget, NamespaceRate),
+}
+
+impl LeaseAction {
+    pub fn genesis(&self) -> Option<(&NamespaceBudget, Option<NamespaceRate>)> {
+        match self {
+            Self::Provision(budget) => Some((budget, None)),
+            Self::ProvisionRated(budget, rate) => Some((budget, Some(*rate))),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +96,8 @@ struct Ledger {
     reservations: BTreeMap<Member, Reservation>,
     local: Reservation,
     live: u64,
+    #[serde(skip)]
+    rate: Option<RateWindow>,
 }
 
 const KEY: &[u8] = &[keys::TAG_NAMESPACE_LEASE];
@@ -71,7 +114,8 @@ impl NamespaceBudget {
 impl Ledger {
     fn transition(&mut self, action: &LeaseAction, now: Timestamp) -> Result<(), BrokerError> {
         match *action {
-            LeaseAction::Provision(ref budget) if budget == &self.budget => {}
+            LeaseAction::Provision(_) | LeaseAction::ProvisionRated(_, _)
+                if action.genesis() == Some((&self.budget, self.rate.map(|r| r.policy))) => {}
             LeaseAction::Verify(member, lease)
                 if self
                     .reservations
@@ -146,10 +190,20 @@ impl Ledger {
         Ok(())
     }
 
-    fn write(&self, batch: &mut WriteBatch) -> Result<(), IndexedApplyError> {
-        let mut bytes = postcard::to_allocvec(self).map_err(|_| corrupt())?;
+    fn encode(&self) -> Result<Vec<u8>, IndexedApplyError> {
+        // A legacy ledger begins with a nonempty member vector. Zero
+        // distinguishes the rated form without changing any legacy bytes.
+        let mut bytes = match self.rate {
+            None => postcard::to_allocvec(self),
+            Some(rate) => postcard::to_allocvec(&(0_u8, rate, self)),
+        }
+        .map_err(|_| corrupt())?;
         bytes.extend_from_slice(&Sha256::digest(&bytes));
-        batch.push_put(KEY, bytes);
+        Ok(bytes)
+    }
+
+    fn write(&self, batch: &mut WriteBatch) -> Result<(), IndexedApplyError> {
+        batch.push_put(KEY, self.encode()?);
         Ok(())
     }
 }
@@ -168,7 +222,23 @@ fn load(store: &impl StateStore) -> Result<Option<Ledger>, IndexedApplyError> {
     if &Sha256::digest(raw)[..] != hash {
         return Err(corrupt());
     }
-    postcard::from_bytes(raw).map(Some).map_err(|_| corrupt())
+    let state: Ledger = if let Some(encoded) = raw.strip_prefix(&[0]) {
+        let (rate, mut ledger): (RateWindow, Ledger) =
+            postcard::from_bytes(encoded).map_err(|_| corrupt())?;
+        if !rate.policy.valid(ledger.budget.members.len())
+            || rate.spent > rate.policy.share(&ledger.budget.members, ledger.member)?
+        {
+            return Err(corrupt());
+        }
+        ledger.rate = Some(rate);
+        ledger
+    } else {
+        postcard::from_bytes(raw).map_err(|_| corrupt())?
+    };
+    if state.encode()? != bytes {
+        return Err(corrupt());
+    }
+    Ok(Some(state))
 }
 
 const CHARGED: [u8; 2] = [keys::TAG_MESSAGE, keys::TAG_FORWARDING_OUTBOX_RECORD];
@@ -182,11 +252,12 @@ pub(crate) fn control(
     let mut state = match load(store)? {
         Some(s) if s.member == member && s.budget.members[0] == proposal.root() => s,
         None if genesis => {
-            let LeaseAction::Provision(budget) = proposal.action() else {
+            let Some((budget, rate)) = proposal.action().genesis() else {
                 return Ok(Err(INVALID));
             };
             if !budget.valid()
                 || !budget.members.contains(&member)
+                || rate.is_some_and(|r| !r.valid(budget.members.len()))
                 || budget.members[0] != proposal.root()
             {
                 return Ok(Err(INVALID));
@@ -197,6 +268,11 @@ pub(crate) fn control(
                 reservations: BTreeMap::new(),
                 local: Reservation::default(),
                 live: 0,
+                rate: rate.map(|policy| RateWindow {
+                    policy,
+                    number: 0,
+                    spent: 0,
+                }),
             }
         }
         _ => return Ok(Err(INVALID)),
@@ -257,9 +333,38 @@ pub(crate) fn charge(
             },
         }));
     }
+    if added > 0
+        && let Some(rate) = &mut state.rate
+    {
+        let number = now.as_millis() / rate.policy.window_millis;
+        let limit = rate.policy.share(&state.budget.members, state.member)?;
+        if number > rate.number {
+            rate.number = number;
+            rate.spent = 0;
+        }
+        if number < rate.number || rate.spent >= limit {
+            return Ok(Some(BrokerError::NamespaceRateExceeded {
+                limit,
+                window_millis: rate.policy.window_millis,
+            }));
+        }
+        rate.spent += 1;
+    }
     state.live = live;
     state.write(batch)?;
     Ok(None)
+}
+
+/// A valid but unrelated ledger must not silently remove a genesis rate.
+pub fn validate_genesis(
+    store: &impl StateStore,
+    action: &LeaseAction,
+) -> Result<(), IndexedApplyError> {
+    let state = load(store)?.ok_or_else(corrupt)?;
+    if action.genesis() != Some((&state.budget, state.rate.map(|r| r.policy))) {
+        return Err(corrupt());
+    }
+    Ok(())
 }
 
 pub fn validate(store: &impl StateStore, member: Option<Member>) -> Result<(), IndexedApplyError> {

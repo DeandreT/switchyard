@@ -239,8 +239,10 @@ fn open_core(
                     && a >= 1
                     && let ReplicatedProposal::Lease(p) = &proposal
                 {
-                    provisioned =
-                        matches!(p.action(), domain::admission::LeaseAction::Provision(_));
+                    provisioned = p.action().genesis().is_some();
+                    if provisioned {
+                        domain::admission::validate_genesis(&readonly, p.action())?;
+                    }
                 }
                 proposal
                     .check_placement(&expected_placement)

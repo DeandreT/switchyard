@@ -55,7 +55,10 @@ mod owner_adapter;
 use owner_adapter::{LocalAdapter, OwnerAdapter};
 #[cfg(feature = "capacity-conservation-test-support")]
 pub(crate) mod capacity_test_adapter;
+mod fair;
 mod finite_topic;
+pub use fair::{FairBroker, FairConfigError};
+use fair::{Lane, Schedule};
 mod placement_transaction;
 pub use placement_transaction::PlacementGroupTransactionBroker;
 mod replicated_adapter;
@@ -332,6 +335,7 @@ fn makes_deliverable(outcome: &CommandOutcome) -> bool {
 #[derive(Clone, Debug)]
 pub struct BrokerHandle {
     requests: Arc<RequestSlot>,
+    fair_wake: Option<flume::Sender<()>>,
     watchers: Arc<Watchers>,
     retirement_namespace: Option<NamespaceName>,
     supports_queue_transactions: bool,
@@ -403,6 +407,9 @@ impl BrokerHandle {
         let deadline = (!is_stop).then(|| control.deadline()).flatten();
         let watcher = control.clone();
         let queued = QueuedRequest { request, control };
+        if let Some(wake) = &self.fair_wake {
+            return fair::enqueue(&requests, queued, wake);
+        }
         if is_stop {
             return requests
                 .send_async(queued)
@@ -457,6 +464,9 @@ impl BrokerHandle {
         }
         let requests = self.requests.sender().ok_or(SubmitError::BrokerStopped)?;
         let queued = QueuedRequest { request, control };
+        if let Some(wake) = &self.fair_wake {
+            return fair::enqueue(&requests, queued, wake);
+        }
         if is_stop {
             return requests
                 .send(queued)
@@ -1102,32 +1112,47 @@ impl Broker {
         Self::spawn_core(proposer, None)
     }
 
-    fn spawn_core(mut proposer: impl OwnerAdapter, mut cleanup: Option<Cleanup>) -> Self {
-        let supports_queue_transactions = proposer.supports_queue_transactions();
-        let allows_native_admin_create = proposer.allows_native_admin_create();
-        let default_request_timeout = proposer.default_request_timeout();
-        let (requests, incoming) = flume::bounded::<QueuedRequest>(COMMAND_QUEUE_DEPTH);
-        let watchers = Arc::new(Watchers::default());
-        let watching = Arc::clone(&watchers);
-        let retirement_namespace = cleanup.as_ref().map(|cleanup| cleanup.namespace().clone());
-        let owner = thread::Builder::new()
+    fn spawn_core(proposer: impl OwnerAdapter, cleanup: Option<Cleanup>) -> Self {
+        let (mut handle, lane) = Lane::new(proposer, COMMAND_QUEUE_DEPTH, None);
+        handle.retirement_namespace = cleanup.as_ref().map(|cleanup| cleanup.namespace().clone());
+        let owner = Self::start_owner(vec![lane], cleanup, None);
+        Self {
+            handle,
+            owner: Some(owner),
+        }
+    }
+
+    fn start_owner<P: OwnerAdapter>(
+        mut lanes: Vec<Lane<P>>,
+        mut cleanup: Option<Cleanup>,
+        mut schedule: Option<Schedule>,
+    ) -> JoinHandle<()> {
+        thread::Builder::new()
             .name(String::from("switchyard-broker"))
             .spawn(move || {
                 loop {
-                    let QueuedRequest { request, control } = match cleanup.as_mut() {
-                        Some(cleanup) => match cleanup.receive(&incoming) {
-                            Ok(Some(queued)) => queued,
+                    let (index, queued) = match (&mut schedule, &mut cleanup) {
+                        (Some(fair), _) => match fair.next(&lanes) {
+                            Some(turn) => turn,
+                            None => break,
+                        },
+                        (None, Some(cleanup)) => match cleanup.receive(&lanes[0].incoming) {
+                            Ok(Some(queued)) => (0, queued),
                             Ok(None) => {
-                                cleanup.run_due(&mut proposer);
+                                cleanup.run_due(&mut lanes[0].proposer);
                                 continue;
                             }
                             Err(_) => break,
                         },
-                        None => match incoming.recv() {
-                            Ok(queued) => queued,
+                        (None, None) => match lanes[0].incoming.recv() {
+                            Ok(queued) => (0, queued),
                             Err(_) => break,
                         },
                     };
+                    let QueuedRequest { request, control } = queued;
+                    let Lane {
+                        proposer, watching, ..
+                    } = &mut lanes[index];
                     match request {
                         Request::FiniteTopicWrite {
                             namespace,
@@ -1298,11 +1323,7 @@ impl Broker {
                                 Err(pre_admission_admin_error())
                             } else {
                                 admin_retirement::update(
-                                    &mut proposer,
-                                    &namespace,
-                                    path,
-                                    *command,
-                                    &control,
+                                    proposer, &namespace, path, *command, &control,
                                 )
                             };
                             let _ = reply.send(result);
@@ -1462,24 +1483,12 @@ impl Broker {
                         Request::Stop => break,
                     }
                     if let Some(cleanup) = cleanup.as_mut() {
-                        cleanup.run_due(&mut proposer);
+                        cleanup.run_due(proposer);
                     }
                 }
                 debug!("broker owner thread stopped");
             })
-            .expect("the broker owner thread can be spawned");
-
-        Self {
-            handle: BrokerHandle {
-                requests: Arc::new(RequestSlot(RwLock::new(Some(requests)))),
-                watchers,
-                retirement_namespace,
-                supports_queue_transactions,
-                allows_native_admin_create,
-                default_request_timeout,
-            },
-            owner: Some(owner),
-        }
+            .expect("the broker owner thread can be spawned")
     }
 
     pub fn handle(&self) -> BrokerHandle {

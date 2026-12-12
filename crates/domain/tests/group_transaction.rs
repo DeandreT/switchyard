@@ -33,22 +33,43 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 #[test]
 fn namespace_lease_transaction_counts_only_committed_copies_and_fences_missing_ledger() -> TestResult
 {
+    lease_transaction(false)
+}
+
+#[test]
+fn namespace_rate_transaction_counts_one_original_and_rolls_back_overload() -> TestResult {
+    lease_transaction(true)
+}
+
+fn lease_transaction(rated: bool) -> TestResult {
     use domain::{
         LeaseProposal,
-        admission::{Lease, LeaseAction, NamespaceBudget},
+        admission::{Lease, LeaseAction, NamespaceBudget, NamespaceRate},
     };
     let mut f = IndexedFixture::new(MemoryProvider::new())?;
     let member = *f.placement.fingerprint();
     let lease = Lease {
         epoch: 1,
-        slots: 1,
+        slots: if rated { 3 } else { 1 },
         expires: Timestamp::from_millis(10),
     };
+    let budget = NamespaceBudget {
+        members: vec![member],
+        slots: lease.slots,
+    };
+    let genesis = if rated {
+        LeaseAction::ProvisionRated(
+            budget,
+            NamespaceRate {
+                originals: 1,
+                window_millis: 5,
+            },
+        )
+    } else {
+        LeaseAction::Provision(budget)
+    };
     for action in [
-        LeaseAction::Provision(NamespaceBudget {
-            members: vec![member],
-            slots: 1,
-        }),
+        genesis,
         LeaseAction::Reserve(member, lease),
         LeaseAction::Install(lease),
     ] {
@@ -93,6 +114,30 @@ fn namespace_lease_transaction_counts_only_committed_copies_and_fences_missing_l
                 .collect(),
         )
     };
+    if rated {
+        assert!(matches!(
+            f.apply_tx(tx(&["a", "b"])?, 2)?,
+            IndexedApplyOutcome::Applied(_)
+        ));
+        assert!(matches!(
+            f.apply_tx(tx(&["a", "b"])?, 3)?,
+            IndexedApplyOutcome::Applied(_)
+        ));
+        let before = domain_snapshot(f.store())?;
+        assert_eq!(
+            f.apply_tx(tx(&["c"])?, 4)?,
+            IndexedApplyOutcome::Refused(BrokerError::NamespaceRateExceeded {
+                limit: 1,
+                window_millis: 5
+            })
+        );
+        assert_eq!(before, domain_snapshot(f.store())?);
+        assert!(matches!(
+            f.apply_tx(tx(&["c"])?, 5)?,
+            IndexedApplyOutcome::Applied(_)
+        ));
+        return Ok(());
+    }
     let before = domain_snapshot(f.store())?;
     assert_eq!(
         f.apply_tx(tx(&["a", "b"])?, 2)?,

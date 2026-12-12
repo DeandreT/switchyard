@@ -39,9 +39,9 @@ pub use crate::{
         },
     },
     broker::{
-        Broker, BrokerHandle, DEFAULT_REPLICATED_REQUEST_TIMEOUT, PlacementGroupTransactionBroker,
-        RetirementError, RetirementReceipt, RetirementStart, RetirementStatus, SubmitError,
-        with_request_control,
+        Broker, BrokerHandle, DEFAULT_REPLICATED_REQUEST_TIMEOUT, FairBroker, FairConfigError,
+        PlacementGroupTransactionBroker, RetirementError, RetirementReceipt, RetirementStart,
+        RetirementStatus, SubmitError, with_request_control,
     },
     clock::{Clock, ManualClock, SystemClock},
     policy_admin::{ClusterPolicyBackend, ScopedPolicyAtomHandler, managed_atom_handler},

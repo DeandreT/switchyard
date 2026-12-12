@@ -52,8 +52,9 @@ impl LeaseProposal {
         self.root
     }
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        if let LeaseAction::Provision(budget) = &self.action
+        if let Some((budget, rate)) = self.action.genesis()
             && (!budget.valid()
+                || rate.is_some_and(|r| !r.valid(budget.members.len()))
                 || budget.members[0] != self.root
                 || !budget.members.contains(self.placement.fingerprint()))
         {
