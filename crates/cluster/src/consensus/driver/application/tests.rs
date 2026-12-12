@@ -475,6 +475,15 @@ fn concrete_minima_cover_full_records_and_reply_larger_than_proposal() {
     assert!(pool.reserve(1).is_ok());
     driver.max_events = l.max_originals + 3;
     assert!(l.validate(&driver).is_err());
+    driver.max_events += 1;
+    assert!(l.validate(&driver).is_ok());
+    assert!(!l.fits_observation(&driver));
+    driver.max_events += 1;
+    driver.max_event_bytes = l.event_min(&driver).unwrap() + 255;
+    assert!(l.validate(&driver).is_ok());
+    assert!(!l.fits_observation(&driver));
+    driver.max_event_bytes += 1;
+    assert!(l.fits_observation(&driver));
     driver.max_events = 16;
     driver.max_event_bytes = 4 * driver.transport.max_frame_bytes;
     assert!(

@@ -543,7 +543,9 @@ impl ProcessFaults {
             }
             MessageType::MsgHeartbeatResponse => {
                 let Some(read) = ReadResponse::from(message) else {
-                    return false;
+                    // Hold observation acknowledgments too, but never capture
+                    // them as a caller's 16-byte ReadIndex witness.
+                    return self.block_read_responses && message.context.len() == 17;
                 };
                 if self
                     .hold_read_after

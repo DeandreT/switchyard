@@ -1242,7 +1242,7 @@ async fn qualify() -> Result {
                 .env("SWITCHYARD_TRACE_SESSION_QUEUE_CREATE", "1")
                 .env(
                     "RUST_LOG",
-                    "info,server::timer=debug,server::admin_listener=debug,switchyard::local_replication=debug,switchyard_receipt=debug",
+                    "info,server::observability=debug,server::timer=debug,server::admin_listener=debug,switchyard::local_replication=debug,switchyard_receipt=debug",
                 );
         })
     };
@@ -1256,6 +1256,13 @@ async fn qualify() -> Result {
         .await
         .unwrap_err();
     assert_eq!(before.code(), Code::Unavailable);
+    let isolated = first
+        .wait_log(|line| {
+            line.contains("replicated readiness changed") && line.contains("authority=Unready")
+        })
+        .await?;
+    assert!(isolated.contains("aggregate=Unready"));
+    println!("no quorum: {isolated}");
     let mut second = start(2)?;
     let initial = first
         .wait_log(|line| line.contains("local replica observed primary"))
@@ -1269,6 +1276,16 @@ async fn qualify() -> Result {
         .await?;
     assert_eq!(log_field(&observed, "leader"), Some(leader as u64));
     assert_eq!(log_field(&observed, "term"), Some(term));
+    let sampled = ingress
+        .wait_log(|line| {
+            line.contains("replicated readiness changed")
+                && line.contains("authority=Ready")
+                && line.contains("applied=Ready")
+                && line.contains("caught_up=Ready")
+        })
+        .await?;
+    assert!(sampled.contains("aggregate=Unknown"));
+    println!("follower with quorum: {sampled}");
     let mut admin = admin_tls::client(ingress.admin, &cert, "localhost").await?;
     let mut catalog = Vec::new();
     for queue in ["orders", TTL_QUEUE] {

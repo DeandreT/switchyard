@@ -85,6 +85,12 @@ impl<B: ConsensusBackend> Engine<B> {
         self.status.observed_vote = hs.vote;
         self.status.observed_commit = hs.commit;
         self.status.observed_last = self.core.store().last_index()?;
+        if self.status.term != self.core.raft.term
+            || self.status.role != super::Role::from(self.core.raft.state)
+            || self.status.leader_id != self.core.raft.leader_id
+        {
+            self.status.route_generation = self.status.route_generation.saturating_add(1);
+        }
         self.status.term = self.core.raft.term;
         self.status.role = self.core.raft.state.into();
         self.status.leader_id = self.core.raft.leader_id;
@@ -355,7 +361,11 @@ impl<B: ConsensusBackend> Engine<B> {
             self.stage(messages)?;
             self.light = None;
             #[cfg(feature = "consensus-driver-testkit")]
-            let confirmed = read_states.len() as u64;
+            // Process fixtures count caller barriers, not periodic observations.
+            let confirmed = read_states
+                .iter()
+                .filter(|s| s.request_ctx.len() == 16)
+                .count() as u64;
             self.primary
                 .observe(read_states, self.core.store().hard_state()?.commit)?;
             #[cfg(feature = "consensus-driver-testkit")]

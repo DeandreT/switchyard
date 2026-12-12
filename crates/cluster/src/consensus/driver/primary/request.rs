@@ -86,12 +86,14 @@ impl Intent {
 
 #[derive(Clone)]
 pub(super) enum Work {
+    Observe,
     Read(ReadQuery),
     Mutate(Arc<[u8]>),
 }
 
 #[derive(Clone)]
 pub(super) enum RequestWork {
+    Observe,
     Read(ReadQuery),
     Mutate(Arc<[u8]>),
     ManagedMutate(Arc<[u8]>),
@@ -100,6 +102,7 @@ pub(super) enum RequestWork {
 impl From<Work> for RequestWork {
     fn from(work: Work) -> Self {
         match work {
+            Work::Observe => Self::Observe,
             Work::Read(query) => Self::Read(query),
             Work::Mutate(bytes) => Self::Mutate(bytes),
         }
@@ -107,6 +110,7 @@ impl From<Work> for RequestWork {
 }
 
 pub(super) enum Answer {
+    Observation(super::Barrier),
     Read(ReadResult),
     Admitted(ApplicationReceipt),
     ManagedAdmitted(ManagedReceipt),
@@ -158,6 +162,7 @@ pub(in crate::consensus::driver) struct Request {
 impl Request {
     pub(in crate::consensus::driver) fn charge(&self) -> usize {
         256 + match &self.work {
+            RequestWork::Observe => 0,
             RequestWork::Read(query) => query.variable_bytes(),
             RequestWork::Mutate(bytes) | RequestWork::ManagedMutate(bytes) => bytes.len(),
         }
@@ -220,10 +225,13 @@ async fn attempt_core(
     deadline: Instant,
 ) -> Result<Answer, AttemptError> {
     let trace = crate::consensus::driver::receipt_span();
-    let credit = handle
-        .reserve_original()
+    let credit = if matches!(work, RequestWork::Observe) {
+        handle.reserve_observation()
+    } else {
+        handle.reserve_original()
+    }
         .map_err(|_| {
-            if !trace.is_disabled() {
+            if !trace.is_disabled() && !matches!(work, RequestWork::Observe) {
                 tracing::debug!(target: "switchyard_receipt", requested_term = term, "owner ingress could not reserve an original slot");
             }
             AttemptError::Terminal(PrimaryError::Unavailable)

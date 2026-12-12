@@ -22,7 +22,7 @@ use crate::consensus::driver::{
 };
 
 struct Waiting {
-    context: [u8; 16],
+    context: Vec<u8>,
     index: Option<u64>,
     request: Request,
 }
@@ -96,6 +96,11 @@ impl Pending {
     }
 
     fn can_serve(waiting: &Waiting, applied: u64, committed: u64) -> bool {
+        // An observation reports a gap; it cannot return domain data or
+        // release a read or mutation waiting on the same applied prefix.
+        if matches!(waiting.request.work, RequestWork::Observe) {
+            return waiting.index.is_some();
+        }
         waiting.index.is_some_and(|index| index <= applied)
             && (matches!(waiting.request.work, RequestWork::Read(_)) || applied >= committed)
     }
@@ -150,7 +155,11 @@ impl<B: ConsensusBackend> Engine<B> {
         // raft-rs ignores reads before the leader's first current-term commit.
         // Also bound the core queue even when a borrower drops its request.
         let current_term_committed = self.core.raft.commit_to_current_term();
+        // A timed-out borrower can leave its context in Raft. Never pile
+        // periodic observations behind it or an outstanding caller barrier.
+        let observing = matches!(request.work, RequestWork::Observe);
         if !current_term_committed
+            || (observing && self.core.raft.pending_read_count() != 0)
             || self.core.raft.pending_read_count() >= self.primary_read_limit()
         {
             let reason = if current_term_committed {
@@ -167,9 +176,13 @@ impl<B: ConsensusBackend> Engine<B> {
             .sequence
             .checked_add(1)
             .ok_or(DriverError::Bound("ReadIndex context exhausted"))?;
-        let mut context = [0; 16];
-        context[..8].copy_from_slice(&term.to_be_bytes());
-        context[8..].copy_from_slice(&self.primary.sequence.to_be_bytes());
+        let mut context = Vec::with_capacity(17);
+        context.extend_from_slice(&term.to_be_bytes());
+        context.extend_from_slice(&self.primary.sequence.to_be_bytes());
+        // Preserve the 16-byte caller context and its fault-fixture identity.
+        if observing {
+            context.push(1);
+        }
         #[cfg(feature = "consensus-publication-observation")]
         if super::super::publication_observation::is_create_trace(&request.receipt_trace) {
             request.receipt_trace.in_scope(|| {
@@ -179,11 +192,11 @@ impl<B: ConsensusBackend> Engine<B> {
             });
         }
         self.primary.waiting.push(Waiting {
-            context,
+            context: context.clone(),
             index: None,
             request,
         });
-        self.core.read_index(context.to_vec());
+        self.core.read_index(context);
         self.persist_ready()
     }
 
@@ -209,6 +222,20 @@ impl<B: ConsensusBackend> Engine<B> {
             }
             let managed = e.application.managed_profile().is_some();
             match request.work {
+                RequestWork::Observe => {
+                    if managed {
+                        request.reject(AttemptError::Terminal(PrimaryError::Unavailable));
+                    } else {
+                        let _ = request.reply.send(Ok(Answer::Observation(super::Barrier {
+                            owner: e.core.raft.id,
+                            term,
+                            read_index,
+                            applied,
+                            committed,
+                        })));
+                    }
+                    Ok(())
+                }
                 RequestWork::Read(query) => {
                     let namespace = e.core.store().identity().namespace().clone();
                     let result = if managed {

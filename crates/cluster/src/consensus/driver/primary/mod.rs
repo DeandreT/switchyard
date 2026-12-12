@@ -14,7 +14,9 @@ pub use super::application::{
     AuthorizedMutationOutcome, AuthorizedMutationResult, ManagedApplicationReceipt,
     ManagedPolicyProfile, ManagedSubmissionOutcome, PolicyMutationOutcome, PolicyMutationResult,
 };
-pub use loopback::{ForwardError, ForwardListener, ForwardOwner, ForwardPlacement, ForwardReport};
+pub use loopback::{
+    ForwardError, ForwardListener, ForwardOwner, ForwardPlacement, ForwardReport, Ingress,
+};
 pub use managed_forward::{
     MANAGED_FORWARD_ALPN, ManagedForwardError, ManagedForwardHandle, ManagedForwardListener,
     ManagedForwardOwner, ManagedForwardPlacement, ManagedForwardReport, ManagedForwardTls,
@@ -279,7 +281,19 @@ enum Target {
     ManagedForward(Box<managed_forward::ManagedForwardRouter>),
 }
 
+/// One matched Safe ReadIndex and the owner's Raft positions in that turn.
+/// A lagging observation is diagnostic only, never permission to serve.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Barrier {
+    pub owner: u64,
+    pub term: u64,
+    pub read_index: u64,
+    pub applied: u64,
+    pub committed: u64,
+}
+
 enum Reply {
+    Observation(Barrier),
     Read(ReadResult),
     Mutation(ApplicationResult),
 }
@@ -492,7 +506,7 @@ impl PrimaryRouter {
         query.validate()?;
         match self.route(Work::Read(query), deadline).await? {
             Reply::Read(result) => Ok(result),
-            Reply::Mutation(_) => Err(PrimaryError::InvalidRead),
+            Reply::Mutation(_) | Reply::Observation(_) => Err(PrimaryError::InvalidRead),
         }
     }
 
@@ -748,7 +762,7 @@ impl PrimaryRouter {
         let work = Work::Mutate(intent.encode(self.placement.namespace())?);
         match self.route(work, deadline).await? {
             Reply::Mutation(result) => Ok(result),
-            Reply::Read(_) => Err(PrimaryError::Unknown),
+            Reply::Read(_) | Reply::Observation(_) => Err(PrimaryError::Unknown),
         }
     }
 
@@ -838,6 +852,7 @@ async fn attempt_local(
         return Err(AttemptError::Reroute);
     }
     match request::attempt(&replica.0, work, status.term, deadline).await? {
+        Answer::Observation(sample) => Ok(Reply::Observation(sample)),
         Answer::Read(result) => Ok(Reply::Read(result)),
         Answer::Admitted(mut receipt) => match timeout_at(deadline, receipt.wait()).await {
             Ok(Ok(result)) => Ok(Reply::Mutation(result)),
@@ -867,6 +882,7 @@ async fn attempt_managed_local(
     match request::attempt_managed(&replica.0, work, actor, maintenance, status.term, deadline)
         .await?
     {
+        Answer::Observation(_) => Err(AttemptError::Terminal(PrimaryError::Unavailable)),
         Answer::Read(result) => Ok(ManagedReply::Read(result)),
         Answer::Admitted(mut receipt) => match timeout_at(deadline, receipt.wait()).await {
             Ok(Ok(result)) => Ok(ManagedReply::Command(result)),

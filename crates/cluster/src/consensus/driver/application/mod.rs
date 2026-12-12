@@ -131,6 +131,22 @@ impl ApplicationLimits {
         self.reply_reservation()?
             .checked_add(MAX_CONSENSUS_PROPOSAL_BYTES + MAX_CONSENSUS_CONTEXT_BYTES + 512)
     }
+    fn event_min(self, driver: &DriverOptions) -> Option<usize> {
+        self.max_originals
+            .checked_mul(MAX_CONSENSUS_PROPOSAL_BYTES + MAX_CONSENSUS_CONTEXT_BYTES + 256)?
+            .checked_add(driver.transport.max_frame_bytes.checked_mul(4)?)
+    }
+
+    // Existing minimum configurations remain usable by callers. Only offer
+    // an observation slot if it fits outside both reserved allowances.
+    fn fits_observation(self, driver: &DriverOptions) -> bool {
+        driver.max_events > self.max_originals + 4
+            && self
+                .event_min(driver)
+                .and_then(|n| n.checked_add(256))
+                .is_some_and(|n| n <= driver.max_event_bytes)
+    }
+
     fn validate(self, driver: &DriverOptions) -> Result<(), ApplicationError> {
         // Complete F2 value + 40-byte record frame, full F0 proposal + 48-byte
         // envelope, ordinary owner/checkpoint and immutable-root/headroom.
@@ -150,17 +166,7 @@ impl ApplicationLimits {
         let charge = self.original_charge().ok_or(ApplicationError::Limits)?;
         // At most max_originals queued application events. Keep four complete
         // peer/control slots AND frame charges outside that business allowance.
-        let event_min = self
-            .max_originals
-            .checked_mul(MAX_CONSENSUS_PROPOSAL_BYTES + MAX_CONSENSUS_CONTEXT_BYTES + 256)
-            .and_then(|n| {
-                driver
-                    .transport
-                    .max_frame_bytes
-                    .checked_mul(4)
-                    .and_then(|reserve| n.checked_add(reserve))
-            })
-            .ok_or(ApplicationError::Limits)?;
+        let event_min = self.event_min(driver).ok_or(ApplicationError::Limits)?;
         if self.max_image_bytes < minimum
             || self.max_image_bytes > 2 * 1024 * 1024 * 1024
             || !(16..=1_048_576).contains(&self.max_rows)
@@ -193,6 +199,9 @@ impl ApplicationHandle {
     }
     pub(super) fn local(&self) -> u64 {
         self.driver.shared.local
+    }
+    pub(super) fn reserve_observation(&self) -> Result<Credit, ApplicationError> {
+        self.shared.observation.reserve(256)
     }
     pub(super) fn reserve_original(&self) -> Result<Credit, ApplicationError> {
         self.shared.pool.reserve(
@@ -485,10 +494,13 @@ impl ApplicationOwner {
         managed: Option<ManagedPolicyProfile>,
     ) -> Result<(Self, ApplicationHandle), DriverError> {
         limits.validate(&options)?;
-        let shared =
-            original::Shared::new(pool.unwrap_or_else(|| {
-                original::Pool::new(limits.max_originals, limits.original_bytes)
-            }));
+        let pool = pool
+            .unwrap_or_else(|| original::Pool::new(limits.max_originals, limits.original_bytes));
+        let shared = if managed.is_none() && limits.fits_observation(&options) {
+            original::Shared::with_observation(pool, 1)
+        } else {
+            original::Shared::new(pool)
+        };
         let mut retained = None;
         let expected = identity.clone();
         let shared_factory = shared.clone();

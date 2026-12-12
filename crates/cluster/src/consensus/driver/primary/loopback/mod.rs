@@ -3,7 +3,16 @@
 
 mod wire;
 
-use std::{collections::BTreeSet, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    io,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use domain::{CommandKind, ReceiveMode};
 use sha2::{Digest, Sha256};
@@ -265,9 +274,11 @@ impl ForwardListener {
         let router = PrimaryRouter {
             placement: placement.identity.clone(),
             target: Target::Loopback(ForwardRouter {
-                placement: placement.clone(),
+                placement: Arc::new(placement.clone()),
                 replica: replica.clone(),
                 slots: outbound.clone(),
+                losses: Arc::default(),
+                refused: Arc::default(),
                 #[cfg(feature = "consensus-driver-testkit")]
                 mutation_forwards: mutation_forwards.clone(),
                 #[cfg(feature = "consensus-driver-testkit")]
@@ -374,22 +385,94 @@ impl ForwardOwner {
 
 #[derive(Clone)]
 pub(super) struct ForwardRouter {
-    placement: ForwardPlacement,
+    placement: Arc<ForwardPlacement>,
     replica: PrimaryReplica,
     slots: Arc<Semaphore>,
+    losses: Arc<AtomicU64>,
+    refused: Arc<AtomicU64>,
     #[cfg(feature = "consensus-driver-testkit")]
     mutation_forwards: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(feature = "consensus-driver-testkit")]
     partition: Option<NetworkControl>,
 }
 
+/// Cached ingress facts can veto a barrier but cannot establish one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ingress {
+    pub generation: u64,
+    pub local: u64,
+    pub term: u64,
+    pub leader: u64,
+    pub role: Role,
+    pub retired: bool,
+    pub losses: u64,
+    /// Only caller submissions refused at try_acquire, before any handoff.
+    pub pre_admission_full: u64,
+    pub free_slots: usize,
+}
+
+impl PrimaryRouter {
+    pub fn ingress(&self) -> Option<Ingress> {
+        let Target::Loopback(router) = &self.target else {
+            return None;
+        };
+        let status = router.replica.driver_status();
+        Some(Ingress {
+            generation: status.route_generation,
+            local: router.replica.0.local(),
+            term: status.term,
+            leader: status.leader_id,
+            role: status.role,
+            retired: status.retired
+                || status.finished
+                || status.storage_uncertain
+                || status.failure.is_some()
+                || router.slots.is_closed(),
+            losses: router.losses.load(Ordering::Acquire),
+            pre_admission_full: router.refused.load(Ordering::Relaxed),
+            free_slots: router.slots.available_permits(),
+        })
+    }
+
+    /// Only the ordinary fixed-group route supports metadata probes.
+    pub async fn observe_barrier(&self, deadline: Instant) -> Result<super::Barrier, PrimaryError> {
+        let Target::Loopback(router) = &self.target else {
+            return Err(PrimaryError::Unavailable);
+        };
+        match router.route(Work::Observe, deadline).await? {
+            Reply::Observation(sample) => Ok(sample),
+            _ => Err(PrimaryError::Unavailable),
+        }
+    }
+}
+
 impl ForwardRouter {
     pub(super) async fn route(&self, work: Work, deadline: Instant) -> Result<Reply, PrimaryError> {
+        let result = self.dispatch(work, deadline).await;
+        if matches!(
+            result,
+            Err(PrimaryError::Unavailable | PrimaryError::Unknown)
+        ) {
+            // A failed route invalidates cached evidence, not the outcome of
+            // any caller. Also fence probes already in flight on sibling clones.
+            self.losses.fetch_add(1, Ordering::AcqRel);
+        }
+        result
+    }
+
+    async fn dispatch(&self, work: Work, deadline: Instant) -> Result<Reply, PrimaryError> {
         let trace = !crate::consensus::driver::receipt_span().is_disabled();
         let _slot = self
             .slots
             .try_acquire()
-            .map_err(|_| {
+            .map_err(|error| {
+                if matches!(error, tokio::sync::TryAcquireError::NoPermits)
+                    && !matches!(work, Work::Observe)
+                {
+                    // This exact branch permits caller backoff. Never derive
+                    // retry advice from a generic Unavailable or Unknown.
+                    self.refused.fetch_add(1, Ordering::Relaxed);
+                }
                 if trace {
                     debug!(target: "switchyard_receipt", voter = self.replica.0.local(), "no ingress forwarding slot");
                 }
@@ -440,8 +523,14 @@ impl ForwardRouter {
                 self.forward(&work, &bytes, slot, deadline).await
             };
             match outcome {
+                Ok(Reply::Observation(sample)) if sample.owner != id => {
+                    return Err(PrimaryError::Unavailable);
+                }
                 Ok(reply) => return Ok(reply),
                 Err(AttemptError::Reroute) => {
+                    if id == status.leader_id {
+                        self.losses.fetch_add(1, Ordering::AcqRel);
+                    }
                     if trace {
                         debug!(target: "switchyard_receipt", target = id, "ingress candidate rerouted");
                     }
@@ -529,7 +618,7 @@ impl ForwardRouter {
         // an intact explicit pre-admission reply can allow another attempt.
         let ambiguous = || {
             AttemptError::Terminal(match work {
-                Work::Read(_) => PrimaryError::Unavailable,
+                Work::Read(_) | Work::Observe => PrimaryError::Unavailable,
                 Work::Mutate(_) => PrimaryError::Unknown,
             })
         };
@@ -754,7 +843,7 @@ async fn incoming(
                 }
             };
             let failed = match work {
-                Work::Read(_) => PrimaryError::Unavailable,
+                Work::Read(_) | Work::Observe => PrimaryError::Unavailable,
                 Work::Mutate(_) => PrimaryError::Unknown,
             };
             let result = if Instant::now() >= deadline {

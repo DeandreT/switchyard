@@ -31,7 +31,10 @@ use cluster::consensus::{
     driver::{
         DriverOptions,
         application::ApplicationLimits,
-        primary::{ForwardOwner, ForwardPlacement, PrimaryClock, PrimaryOwner, PrimaryReplica},
+        primary::{
+            ForwardOwner, ForwardPlacement, PrimaryClock, PrimaryOwner, PrimaryReplica,
+            PrimaryRouter,
+        },
     },
 };
 use domain::NamespaceName;
@@ -139,7 +142,7 @@ impl Configuration {
     pub(super) async fn start(
         self,
         shutdown_timeout: Duration,
-    ) -> Result<(Broker, Running), StartupError> {
+    ) -> Result<(Broker, Running, PrimaryRouter), StartupError> {
         let Self {
             local,
             identity,
@@ -274,7 +277,11 @@ impl Configuration {
             }
         };
         running.forwarding = Some(OwnerTask::spawn(|stop| run_forwarding(forwarding, stop)));
-        Ok((Broker::spawn_replicated(router, Handle::current()), running))
+        Ok((
+            Broker::spawn_replicated(router.clone(), Handle::current()),
+            running,
+            router,
+        ))
     }
 }
 

@@ -164,6 +164,8 @@ pub enum Failure {
 /// persistence only; after an ambiguous error the actual store may be ahead.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DriverStatus {
+    /// Changes even if a pre-election returns to the same term and leader.
+    pub route_generation: u64,
     pub role: Role,
     pub term: u64,
     pub leader_id: u64,
