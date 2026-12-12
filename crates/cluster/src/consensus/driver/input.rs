@@ -264,6 +264,7 @@ impl DriverHandle {
             proposal,
             domain::ReplicatedProposal::ForwardingOutbox(_)
                 | domain::ReplicatedProposal::ForwardingDelivery(_)
+                | domain::ReplicatedProposal::Lease(_)
         ) {
             return Err(AdmissionError::InvalidProposal);
         }

@@ -238,4 +238,7 @@ pub enum BrokerError {
     #[error("destination term {term} is older than the outbox obligation requires ({minimum})")]
     #[cfg_attr(feature = "local-primary-replies", serde(skip))]
     ForwardingDestinationTerm { term: u64, minimum: u64 },
+    #[error("namespace lease identity, expiry or authority conflict")]
+    #[cfg_attr(feature = "local-primary-replies", serde(skip))]
+    NamespaceLeaseConflict,
 }

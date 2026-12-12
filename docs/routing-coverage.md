@@ -29,7 +29,7 @@ selected as fallbacks on ordinary or replicated routes.
 | **Protected Raft fixture (non-serving test-only)** | `bind_group` → `ProtectedRaftPeer` + `ApplicationHandle` (`protected-peer-fixture` feature; [protected.rs](../crates/cluster/src/consensus/driver/application/protected.rs)) | Loopback Raft peers; no `PrimaryRouter`, broker loop, or client listeners | N/A | Single-queue allowlist: eligible non-finite `CreateQueue`, raw immediate `Send`, bound named `AcceptSession`/`ReleaseSession`, and the `OrdinaryQueueOriginal` subset at generation 1. |
 | **Protected application fixture (non-serving test-only)** | `ProtectedApplication` ([protected_application.rs](../crates/cluster/src/protected_application.rs)) | Direct application fixture with no Raft owner or client listener | N/A | Eligible non-finite `CreateQueue` and raw immediate `Send` originals only. |
 
-## Command and Control Coverage Matrix (`C01`–`C19`)
+## Command and Control Coverage Matrix (`C01`–`C20`)
 
 | Row | Surface & concrete dispatch | Admission / read / commit path | Owner profile support & explicit refusals | Durable source & test anchors |
 | --- | --- | --- | --- | --- |
@@ -52,6 +52,18 @@ selected as fallbacks on ordinary or replicated routes.
 | **C17** | **Forwarding source commit:** `PrimaryRouter::commit_forwarding_source` → `ForwardingOutboxOperation::commit_source` (`OperationKind::Commit`). `ForwardingSourceMutation::SendAmqp` reserves the source queue or transfer-topic sequence and applies duplicate detection; `CompleteLocked` removes a held queue/subscription delivery, including an inherited dead-letter shadow. | In-process router checks namespace and placement and uses the earlier of caller and original plan deadlines. After ReadIndex and apply catch-up the owner validates placement, stamps the `V18` original, and appends through the primary admission gate. Indexed apply revalidates the live source and any same-placement destination; a cross-placement destination is retained from the plan. Source effect, pending row, owner-incarnation charge, applied clock, and indexed checkpoint commit atomically. | **Ordinary in-process replicated owner only:** `ForwardingSourceCommitted` or `ForwardingSourceDuplicateSuppressed` (no obligation or charge for a duplicate). Invalid or expired pre-admission requests do not append; committed refusals (e.g. stale authority, bad lock, hop or quota limits) write only the refusal checkpoint. Shares the primary's post-admission ambiguity semantics. See the common `V18` ingress exclusions below. | **Source:** [primary router](../crates/cluster/src/consensus/driver/primary/mod.rs), [primary owner](../crates/cluster/src/consensus/driver/primary/owner.rs), [outbox apply](../crates/domain/src/machine/forwarding/outbox.rs), [durable source custody](consensus-primary.md#durable-forwarding-source-custody). **Exercised:** [source outbox tests](../crates/cluster/tests/forwarding_placement/source_outbox.rs) cover expired-plan non-admission, quota refusal and retry, and replay of held queue and dead-letter deliveries with retained payload and quota. |
 | **C18** | **Forwarding obligation completion:** `PrimaryRouter::complete_forwarding_obligation` → `ForwardingOutboxOperation::complete_obligation`, using the retained source authority, obligation sequence and destination outcome. | `V18` apply checks the pending row's exact route, operation identity, destination authority/effect, and minimum destination term. A matching acknowledgement releases only the recorded charge and removes that obligation once. | **Ordinary in-process replicated owner only.** Missing, ambiguous, stale, mismatched, or refused outcomes retain custody. `C19` obtains its acknowledgement from the matching destination owner's committed apply result; this is not a transferable network proof. | **Source:** [outbox apply](../crates/domain/src/machine/forwarding/outbox.rs). **Exercised:** [source outbox tests](../crates/cluster/tests/forwarding_placement/source_outbox.rs), [delivery worker tests](../crates/cluster/tests/forwarding_placement/delivery_worker.rs). |
 | **C19** | **Destination forwarding policy and delivery:** `PrimaryRouter::configure_forwarding_destination` admits a source-placement allowlist and byte limit for a retained destination. `ForwardingDeliveryWorker::run_page` gets pending obligations via `R07` and presents each stored operation to its destination owner. | `V19` primary stamps the destination Raft position. Indexed apply checks owner authorization and quota, then commits a queue effect or bounded topic publish, the charge, and its exact-operation receipt. Matching retries return the stored effect with zero additional charge. The worker observes the committed receipt before submitting `C18`. | **Ordinary fixed in-process owners only.** One persisted hop; no hop count on destination copies. No raw proposal, client, loopback, managed, protected, or broker/timer worker ingress. Oversized proposals retain source custody. The process-death fixture kills the live owner process after destination apply and before source acknowledgement admission. It does not qualify power loss, network acknowledgement transport, or reopening an unapplied V19 original. | **Source:** [worker](../crates/cluster/src/consensus/forwarding_worker.rs), [destination apply](../crates/domain/src/machine/forwarding/delivery.rs), [V19](../crates/domain/src/durable_proposal/v19.rs). **Exercised:** [lost-reply and cold-reopen tests](../crates/cluster/tests/forwarding_placement/delivery_worker.rs), [process death and retry](../crates/cluster/tests/forwarding_placement/process_crash.rs). |
+
+**C20 — [Namespace message leases](consensus-primary.md#namespace-message-leases).**
+Trusted library provisioning, acquisition and reclamation use [NamespaceLeases](../crates/cluster/src/consensus/driver/primary/leases.rs).
+On provisioned ordinary fixed groups the [indexed commit](../crates/domain/src/indexed.rs)
+checks [namespace slots](../crates/domain/src/admission.rs) after entity preparation
+on named, bound, timer, V17 and V18/V19 writes. Loopback routes ordinary
+commands, not grants. Leased stores refuse raw caller-stamped writes.
+The managed, standalone, protected and finite-capacity fixtures have no
+lease control route. Exercised by [independent groups](../crates/cluster/tests/forwarding_placement/namespace_leases.rs),
+[worker](../crates/cluster/tests/forwarding_placement/delivery_worker.rs),
+[transactions](../crates/domain/tests/group_transaction.rs) and
+[replicated broker](../crates/server/tests/routing_admin_capacity.rs).
 
 `V18` uses `ReplicatedProposal::ForwardingOutbox`. It is outside ordinary
 `CommandKind`, the `DurableProposal` command codec and broker `Request`.
@@ -95,7 +107,7 @@ mutation has been submitted at this point.
 
 ## Durable Proposal and `OwnerAdapter` Crosswalk
 
-### Proposal Versions (`V1`–`V19`)
+### Proposal Versions (`V1`–`V20`)
 
 | Version(s) | Carrier & scope | Matrix rows | Replicated consensus status |
 | --- | --- | --- | --- |
@@ -112,6 +124,9 @@ mutation has been submitted at this point.
 | `V17` | `TransactionProposal` (`ReplicatedProposal::Transaction`) — atomic immutable placement-group transactions (up to 16 targets) | `C12` | Opt-in `PlacementGroupTransactionBroker` over `PrimaryRouter`; refused on `ManagedForward` |
 | `V18` | `ForwardingOutboxProposal` (`ReplicatedProposal::ForwardingOutbox`) — source custody commit and acknowledged obligation completion | `C17`, `C18` | Trusted ordinary in-process primary ingress with indexed apply and committed replay; no client, raw application-handle, private loopback, or managed ingress |
 | `V19` | `ForwardingDeliveryProposal` (`ReplicatedProposal::ForwardingDelivery`) — destination policy and idempotent delivery | `C19` | Trusted ordinary in-process primary ingress; Raft validates exact position, indexed apply and committed replay preserve destination evidence; no client, raw application-handle, private loopback, or managed ingress |
+
+`V20` — `LeaseProposal` (`ReplicatedProposal::Lease`), C20. In-process
+ordinary primary only; projected and replayed from committed originals.
 
 ### `OwnerAdapter` and `protocol_amqp::Broker` Method Mapping
 

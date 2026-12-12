@@ -227,6 +227,7 @@ impl ApplicationHandle {
             p,
             domain::ReplicatedProposal::ForwardingOutbox(_)
                 | domain::ReplicatedProposal::ForwardingDelivery(_)
+                | domain::ReplicatedProposal::Lease(_)
         ) {
             return Err(ApplicationError::InvalidProposal);
         }

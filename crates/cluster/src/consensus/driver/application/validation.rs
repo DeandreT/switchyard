@@ -97,6 +97,7 @@ fn open_core(
             | TAG_FORWARDING_OUTBOX_RECORD
             | TAG_FORWARDING_DESTINATION_LEDGER
             | TAG_FORWARDING_DESTINATION_RECEIPT
+            | domain::keys::TAG_NAMESPACE_LEASE
                 if managed.is_none() => {}
             0xf0 => crate::journal::validate_snapshot_namespace(k)?,
             _ => {
@@ -154,8 +155,9 @@ fn open_core(
     // Read-only open routines validate every exact F0/F1 record; no replay is
     // performed and no writable domain capability is supplied to these owners.
     let journal = Journal::open(readonly.clone())?;
+    let version = IndexedWriter::persisted_owner_version(&readonly)?;
     if journal.snapshot_anchor()?.is_some()
-        || IndexedWriter::persisted_owner_version(&readonly)?.is_some_and(|v| v != 1)
+        || version.is_some_and(|v| v != 1 && (managed.is_some() || v != 3))
     {
         return Err(ApplicationError::Corrupt(
             "anchored application ownership is unsupported",
@@ -220,6 +222,7 @@ fn open_core(
     let mut actual = 0;
     let mut max_applied_time = domain::Timestamp::UNIX_EPOCH;
     let mut blocked = false;
+    let mut provisioned = false;
     for r in 1..=store.hard_state()?.commit {
         let entry = store
             .read_entries(r, 1)?
@@ -232,6 +235,13 @@ fn open_core(
                 proposal.issued_at()
             } else {
                 let proposal = ReplicatedProposal::decode(&entry.data)?;
+                if ordinal == 1
+                    && a >= 1
+                    && let ReplicatedProposal::Lease(p) = &proposal
+                {
+                    provisioned =
+                        matches!(p.action(), domain::admission::LeaseAction::Provision(_));
+                }
                 proposal
                     .check_placement(&expected_placement)
                     .map_err(|_| ApplicationError::Corrupt("foreign transaction placement"))?;
@@ -257,6 +267,19 @@ fn open_core(
         if !blocked {
             actual = r;
         }
+    }
+    if provisioned != (version == Some(3))
+        || provisioned
+            != rows
+                .iter()
+                .any(|(k, _)| k[0] == domain::keys::TAG_NAMESPACE_LEASE)
+    {
+        return Err(ApplicationError::Corrupt(
+            "namespace lease genesis/owner mismatch",
+        ));
+    }
+    if provisioned {
+        domain::admission::validate(&readonly, Some(*expected_placement.fingerprint()))?;
     }
     if a > j || j > l || l > ordinal {
         return Err(ApplicationError::Corrupt(

@@ -270,6 +270,7 @@ fn decode_proposal(
     match mode {
         ReplayMode::Ordinary => ReplicatedProposal::decode(bytes).and_then(|proposal| {
             Ok(match proposal {
+                ReplicatedProposal::Lease(proposal) => ReplayOriginal::Lease(proposal),
                 ReplicatedProposal::Command(command) => ReplayOriginal::Ordinary(command),
                 ReplicatedProposal::Transaction(transaction) => {
                     ReplayOriginal::Transaction(transaction)
@@ -305,6 +306,7 @@ enum ReplayOriginal {
     Transaction(TransactionProposal),
     ForwardingOutbox(ForwardingOutboxProposal),
     ForwardingDelivery(ForwardingDeliveryProposal),
+    Lease(domain::LeaseProposal),
     #[cfg(feature = "capacity-conservation-test-support")]
     Conservation(domain::capacity_conservation::TestOriginal),
 }
@@ -345,6 +347,9 @@ impl<S: StateStore> ReplayWriter<S> {
             (Self::Ordinary(writer), ReplayOriginal::ForwardingDelivery(proposal)) => {
                 writer.verify_latest_forwarding_delivery(proposal)
             }
+            (Self::Ordinary(writer), ReplayOriginal::Lease(proposal)) => {
+                writer.verify_latest_lease(proposal)
+            }
             #[cfg(feature = "capacity-conservation-test-support")]
             (Self::Conservation(writer), ReplayOriginal::Conservation(proposal)) => {
                 writer.verify_latest_applied(proposal)
@@ -372,6 +377,9 @@ impl<S: StateStore> ReplayWriter<S> {
             }
             (Self::Ordinary(writer), ReplayOriginal::ForwardingDelivery(proposal)) => {
                 writer.apply_forwarding_delivery(index, proposal, None)
+            }
+            (Self::Ordinary(writer), ReplayOriginal::Lease(proposal)) => {
+                writer.apply_lease(index, proposal)
             }
             #[cfg(feature = "capacity-conservation-test-support")]
             (Self::Conservation(writer), ReplayOriginal::Conservation(proposal)) => {

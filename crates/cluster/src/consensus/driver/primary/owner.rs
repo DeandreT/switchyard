@@ -331,6 +331,12 @@ impl<B: ConsensusBackend> Engine<B> {
                         }
                         Ok((issued_at, intent.stamp_once(issued_at)?.encode()?))
                     }
+                    ReplicatedProposal::Lease(intent) => {
+                        if intent.placement() != &expected_placement {
+                            return Err(PrimaryError::PlacementMismatch);
+                        }
+                        Ok((issued_at, intent.stamp(issued_at).encode()?))
+                    }
                     ReplicatedProposal::ForwardingDelivery(intent) => {
                         if intent.placement() != &expected_placement {
                             return Err(PrimaryError::PlacementMismatch);

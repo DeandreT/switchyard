@@ -548,6 +548,10 @@ pub enum CommandOutcome {
         status: crate::DestinationDeliveryStatus,
         quota_charge: crate::DestinationQuotaCharge,
     },
+    #[cfg_attr(feature = "local-primary-replies", serde(skip))]
+    NamespaceLeaseCommitted {
+        live: u64,
+    },
 }
 
 /// Compact per-operation outcome returned inside

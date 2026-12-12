@@ -30,6 +30,102 @@ use testkit::{MemoryProvider, StoreProvider};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
+#[test]
+fn namespace_lease_transaction_counts_only_committed_copies_and_fences_missing_ledger() -> TestResult
+{
+    use domain::{
+        LeaseProposal,
+        admission::{Lease, LeaseAction, NamespaceBudget},
+    };
+    let mut f = IndexedFixture::new(MemoryProvider::new())?;
+    let member = *f.placement.fingerprint();
+    let lease = Lease {
+        epoch: 1,
+        slots: 1,
+        expires: Timestamp::from_millis(10),
+    };
+    for action in [
+        LeaseAction::Provision(NamespaceBudget {
+            members: vec![member],
+            slots: 1,
+        }),
+        LeaseAction::Reserve(member, lease),
+        LeaseAction::Install(lease),
+    ] {
+        let proposal = LeaseProposal::new(f.placement.clone(), member, action);
+        let encoded = proposal.encode()?;
+        assert_eq!(&encoded[..8], b"SWDP\0\0\0\x14");
+        assert_eq!(
+            ReplicatedProposal::decode(&encoded)?,
+            ReplicatedProposal::Lease(proposal.clone())
+        );
+        assert!(DurableProposal::decode(&encoded).is_err());
+        assert!(matches!(
+            f.writer.apply_lease(f.next_index, &proposal)?,
+            IndexedApplyOutcome::Applied(_)
+        ));
+        assert_eq!(
+            f.writer.apply_lease(f.next_index, &proposal)?,
+            IndexedApplyOutcome::AlreadyApplied
+        );
+        f.next_index += 1;
+    }
+    let q = EntityPath::new("transactions")?;
+    f.apply_cmd(
+        &q,
+        1,
+        CommandKind::CreateQueue {
+            config: QueueConfig {
+                requires_duplicate_detection: true,
+                ..Default::default()
+            },
+        },
+    )?;
+    let authority = f.bind(&q)?;
+    let tx = |ids: &[&str]| {
+        PlacementGroupTransaction::new(
+            authority.placement().clone(),
+            ids.iter()
+                .map(|id| PlacementTransactionOperation::SendAmqp {
+                    authority: authority.clone(),
+                    bytes: amqp_message(id, b"payload"),
+                })
+                .collect(),
+        )
+    };
+    let before = domain_snapshot(f.store())?;
+    assert_eq!(
+        f.apply_tx(tx(&["a", "b"])?, 2)?,
+        IndexedApplyOutcome::Refused(BrokerError::RetainedCapacityExceeded {
+            committed: 2,
+            limit: 1
+        })
+    );
+    assert_eq!(before, domain_snapshot(f.store())?);
+    assert!(matches!(
+        f.apply_tx(tx(&["a", "a"])?, 3)?,
+        IndexedApplyOutcome::Applied(_)
+    ));
+    assert!(matches!(
+        f.apply_tx(tx(&["a"])?, 10)?,
+        IndexedApplyOutcome::Applied(_)
+    ));
+    let before = domain_snapshot(f.store())?;
+    assert!(matches!(
+        f.apply_tx(tx(&["b"])?, 11)?,
+        IndexedApplyOutcome::Refused(BrokerError::RetainedCapacityExceeded { .. })
+    ));
+    assert_eq!(before, domain_snapshot(f.store())?);
+    let store = f.store.clone();
+    drop(f);
+    store.apply(WriteBatch::default().delete(vec![keys::TAG_NAMESPACE_LEASE]))?;
+    assert!(matches!(
+        IndexedWriter::open(store),
+        Err(IndexedApplyError::Domain(BrokerError::CapacityStateCorrupt))
+    ));
+    Ok(())
+}
+
 fn text(value: &str) -> Text {
     Text {
         text: value.into(),

@@ -23,6 +23,8 @@ mod v16;
 mod v17;
 mod v18;
 mod v19;
+mod v20;
+pub use v20::LeaseProposal;
 mod v2;
 mod v3;
 mod v4;
@@ -60,12 +62,16 @@ pub enum ReplicatedProposal {
     Transaction(TransactionProposal),
     ForwardingOutbox(ForwardingOutboxProposal),
     ForwardingDelivery(ForwardingDeliveryProposal),
+    Lease(LeaseProposal),
 }
 
 impl ReplicatedProposal {
     pub fn decode(bytes: &[u8]) -> Result<Self, DurableProposalError> {
         if bytes.len() >= HEADER_BYTES && &bytes[..4] == MAGIC {
             let version = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+            if version == 20 {
+                return LeaseProposal::decode(bytes).map(Self::Lease);
+            }
             if version == TRANSACTION_PROPOSAL_VERSION {
                 return TransactionProposal::decode(bytes).map(Self::Transaction);
             }
@@ -85,6 +91,7 @@ impl ReplicatedProposal {
             Self::Transaction(proposal) => proposal.encode(),
             Self::ForwardingOutbox(proposal) => proposal.encode(),
             Self::ForwardingDelivery(proposal) => proposal.encode(),
+            Self::Lease(proposal) => proposal.encode(),
         }
     }
 
@@ -94,6 +101,7 @@ impl ReplicatedProposal {
             Self::Transaction(proposal) => proposal.namespace(),
             Self::ForwardingOutbox(proposal) => proposal.namespace(),
             Self::ForwardingDelivery(proposal) => proposal.namespace(),
+            Self::Lease(proposal) => proposal.namespace(),
         }
     }
 
@@ -103,6 +111,7 @@ impl ReplicatedProposal {
             Self::Transaction(proposal) => proposal.issued_at(),
             Self::ForwardingOutbox(proposal) => proposal.issued_at(),
             Self::ForwardingDelivery(proposal) => proposal.issued_at(),
+            Self::Lease(proposal) => proposal.issued_at(),
         }
     }
 
@@ -122,6 +131,7 @@ impl ReplicatedProposal {
             Self::Transaction(proposal) if proposal.placement() == expected => Ok(()),
             Self::ForwardingOutbox(proposal) if proposal.placement() == expected => Ok(()),
             Self::ForwardingDelivery(proposal) if proposal.placement() == expected => Ok(()),
+            Self::Lease(proposal) if proposal.placement() == expected => Ok(()),
             _ => Err(DurableProposalError::InvalidAuthority),
         }
     }

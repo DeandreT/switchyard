@@ -2,7 +2,9 @@
 //! library constructor takes process-local handles; a separate explicit
 //! owner provides private loopback forwarding. Raft transport is independent.
 
+mod leases;
 mod loopback;
+pub use leases::NamespaceLeases;
 mod managed_forward;
 mod owner;
 mod read;

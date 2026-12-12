@@ -173,6 +173,74 @@ async fn clock(router: &PrimaryRouter) -> Timestamp {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn namespace_leases_cover_source_custody_and_destination_effect() {
+    use cluster::consensus::driver::primary::NamespaceLeases;
+    use domain::admission::Lease;
+    let mut source = Graph::new("source-escrow", tenant(), true).await;
+    let mut destination = Graph::new("destination-escrow", tenant(), true).await;
+    source.elect(0).await;
+    destination.elect(0).await;
+    let src = source.router(2);
+    let dst = destination.router(3);
+    let escrow = NamespaceLeases::provision(&[src.clone(), dst.clone()], 2, deadline())
+        .await
+        .unwrap();
+    let lease = Lease {
+        epoch: 1,
+        slots: 1,
+        expires: Timestamp::from_millis(10_000),
+    };
+    let from = path("from");
+    let to = path("to");
+    create_queue(&src, &from, false).await;
+    create_queue(&dst, &to, false).await;
+    let route = route(&src, &from, &dst, &to, ForwardingDestinationRole::Queue).await;
+    let owner = route.plan().source().authority().clone();
+    let target = route.plan().destination().authority().clone();
+    configure(&dst, &target, std::slice::from_ref(owner.placement()), 4096).await;
+    let send = || ForwardingSourceMutation::SendAmqp {
+        bytes: clean_amqp_message("id", b"work"),
+    };
+    assert!(matches!(
+        src.commit_forwarding_source(&route, send(), 0, None, deadline())
+            .await
+            .unwrap()
+            .outcome,
+        IndexedApplyOutcome::Refused(BrokerError::RetainedCapacityExceeded { .. })
+    ));
+    escrow.acquire(&src, lease, deadline()).await.unwrap();
+    let (_, bytes) = source_commit(&src, &route, send()).await;
+    assert!(matches!(
+        src.commit_forwarding_source(&route, send(), 0, None, deadline())
+            .await
+            .unwrap()
+            .outcome,
+        IndexedApplyOutcome::Refused(BrokerError::RetainedCapacityExceeded { .. })
+    ));
+    let mut worker =
+        ForwardingDeliveryWorker::new(src.clone(), owner.clone(), vec![dst.clone()]).unwrap();
+    assert!(matches!(
+        worker.run_page(deadline()).await.unwrap()[0].outcome,
+        Attempt::DestinationRefused(BrokerError::RetainedCapacityExceeded { .. })
+    ));
+    assert_eq!(source_ledger(&src, &owner).await.committed_bytes, bytes);
+    assert_eq!(destination_quota(&dst, &target).await.committed_bytes, 0);
+    escrow.acquire(&dst, lease, deadline()).await.unwrap();
+    assert!(matches!(
+        worker.run_page(deadline()).await.unwrap()[0].outcome,
+        Attempt::Completed { .. }
+    ));
+    assert_eq!(source_ledger(&src, &owner).await.committed_bytes, 0);
+    assert_eq!(
+        destination_quota(&dst, &target).await.committed_bytes,
+        bytes
+    );
+    source_commit(&src, &route, send()).await;
+    source.finish().await;
+    destination.finish().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn worker_enforces_destination_grant_and_quota_without_partial_effects() {
     let mut source = Graph::new("worker-source-quota", tenant(), true).await;
     let mut destination = Graph::new("worker-destination-quota", tenant(), true).await;
