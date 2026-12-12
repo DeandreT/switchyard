@@ -605,6 +605,8 @@ pub fn classify(error: &SubmitError) -> BackendErrorKind {
             | BrokerError::RuleLimitExceeded { .. }
             | BrokerError::SqlRuleLimitExceeded { .. }
             | BrokerError::RetainedCapacityExceeded { .. }
+            | BrokerError::NamespaceRateExceeded { .. }
+            | BrokerError::NamespaceBacklogFull { .. }
             | BrokerError::StaleEntityBinding => BackendErrorKind::FailedPrecondition,
             _ => BackendErrorKind::Internal,
         },

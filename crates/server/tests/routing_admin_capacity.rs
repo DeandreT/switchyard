@@ -214,10 +214,13 @@ impl CountingClock {
         }
     }
 
-    fn primary(&self) -> PrimaryClock {
+    fn primary(&self, observe: Arc<dyn Fn() + Send + Sync>) -> PrimaryClock {
         let clock = self.clone();
         PrimaryClock::new(
-            move || Timestamp::from_millis(clock.now.load(Ordering::SeqCst)),
+            move || {
+                observe();
+                Timestamp::from_millis(clock.now.load(Ordering::SeqCst))
+            },
             500,
         )
     }
@@ -263,6 +266,14 @@ struct ReplicatedCluster {
 
 impl ReplicatedCluster {
     async fn start(initial_time: u64) -> Self {
+        Self::observed(initial_time, ns(), Arc::new(|| {})).await
+    }
+
+    async fn observed(
+        initial_time: u64,
+        namespace: NamespaceName,
+        observe: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
         let directory = TempDir::new().unwrap();
         let raft_sockets: [_; 3] =
             std::array::from_fn(|_| StdTcpListener::bind("127.0.0.1:0").unwrap());
@@ -271,7 +282,7 @@ impl ReplicatedCluster {
         let placement = ConsensusIdentity::new(
             "routing-admin-capacity-fixture".into(),
             "fixed-group".into(),
-            ns(),
+            namespace,
             std::array::from_fn(|i| Voter {
                 id: i as u64 + 1,
                 endpoint: raft_sockets[i].local_addr().unwrap(),
@@ -308,7 +319,7 @@ impl ReplicatedCluster {
                 voter.id,
                 options.clone(),
                 limits,
-                clocks[slot].primary(),
+                clocks[slot].primary(observe.clone()),
                 true,
                 || ConsensusFjallStore::open(store),
             )
@@ -952,6 +963,220 @@ fn peek_ids(handle: &BrokerHandle, path: &EntityPath) -> TestResult<Vec<String>>
         panic!("expected a peek page");
     };
     Ok(rows.into_iter().map(|row| row.message_id).collect())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn namespace_rate_drop_drains_pending_request_on_only_runtime_thread() -> TestResult {
+    use cluster::consensus::driver::primary::NamespaceLeases;
+    use domain::admission::NamespaceRate;
+    use std::{future::Future, task::Context};
+
+    let cluster = ReplicatedCluster::start(1000).await;
+    cluster.wait_for_leader(0).await;
+    let router = PrimaryRouter::new(
+        cluster.forward_router(1).placement().clone(),
+        cluster.replicas.clone(),
+        2,
+    )?;
+    let escrow = NamespaceLeases::provision_rated(
+        std::slice::from_ref(&router),
+        1,
+        NamespaceRate {
+            originals: 1,
+            window_millis: 1000,
+        },
+        Instant::now() + WAIT,
+    )
+    .await?;
+    let broker =
+        server::FairBroker::spawn(vec![(&escrow, 1)], 1, tokio::runtime::Handle::current())?;
+    let handle = broker.handle(&router).unwrap();
+    let create = || CommandKind::CreateQueue {
+        config: QueueConfig::default(),
+    };
+    let mut call = Box::pin(handle.submit(ns(), entity_path("pending"), create()));
+    assert!(
+        call.as_mut()
+            .poll(&mut Context::from_waker(std::task::Waker::noop()))
+            .is_pending()
+    );
+    // The primary cannot complete before this thread yields. Joining
+    // synchronously here would prevent both apply and its deadline.
+    drop(broker);
+    assert_eq!(
+        handle.submit(ns(), entity_path("late"), create()).await,
+        Err(SubmitError::BrokerStopped)
+    );
+    assert_eq!(timeout(WAIT, call).await??, CommandOutcome::QueueCreated);
+    cluster.finish().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn namespace_rate_weighted_broker_bounds_waiters_and_serves_quiet_tenant() -> TestResult {
+    use cluster::consensus::driver::primary::NamespaceLeases;
+    use domain::admission::{Lease, NamespaceRate};
+    use server::FairBroker;
+    use std::{future::Future, task::Context};
+
+    let (events, order) = flume::unbounded();
+    let (resume, gate) = flume::bounded(1);
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut clusters = Vec::new();
+    let mut routes = Vec::new();
+    let mut leases = Vec::new();
+    let queue = entity_path("inbox");
+    let deadline = || Instant::now() + WAIT;
+    for label in ["noisy", "quiet"] {
+        let namespace = NamespaceName::new(label)?;
+        let events = events.clone();
+        let gate = gate.clone();
+        let armed = armed.clone();
+        let cluster = ReplicatedCluster::observed(
+            1000,
+            namespace.clone(),
+            Arc::new(move || {
+                events.send(label).unwrap();
+                if armed.swap(false, Ordering::SeqCst) {
+                    gate.recv_timeout(WAIT).unwrap();
+                }
+            }),
+        )
+        .await;
+        cluster.wait_for_leader(0).await;
+        let router = PrimaryRouter::new(
+            cluster.forward_router(1).placement().clone(),
+            cluster.replicas.clone(),
+            2,
+        )?;
+        let escrow = NamespaceLeases::provision_rated(
+            std::slice::from_ref(&router),
+            8,
+            NamespaceRate {
+                originals: 4,
+                window_millis: 1000,
+            },
+            deadline(),
+        )
+        .await?;
+        escrow
+            .acquire(
+                &router,
+                Lease {
+                    epoch: 1,
+                    slots: 8,
+                    expires: Timestamp::from_millis(5000),
+                },
+                deadline(),
+            )
+            .await?;
+        router
+            .propose(
+                &namespace,
+                queue.clone(),
+                CommandKind::CreateQueue {
+                    config: QueueConfig::default(),
+                },
+                deadline(),
+            )
+            .await?;
+        clusters.push(cluster);
+        routes.push(router);
+        leases.push(escrow);
+    }
+    let spawn = || {
+        FairBroker::spawn(
+            vec![(&leases[0], 2), (&leases[1], 1)],
+            4,
+            tokio::runtime::Handle::current(),
+        )
+    };
+    let broker = spawn()?;
+    let noisy = broker.handle(&routes[0]).unwrap();
+    let quiet = broker.handle(&routes[1]).unwrap();
+    let send = |id: usize| CommandKind::SendContent {
+        content: MessageContent::Raw(domain::RawMessage {
+            message_id: format!("work-{id}"),
+            body: vec![17],
+            ..Default::default()
+        }),
+    };
+    // Pause the first real primary stamp. Poll each caller once to put its
+    // request in the broker inbox before allowing the owner to choose again.
+    drop(order.drain());
+    armed.store(true, Ordering::SeqCst);
+    let mut pending = Vec::new();
+    for i in 0..7 {
+        let (handle, route) = if i < 5 {
+            (&noisy, &routes[0])
+        } else {
+            (&quiet, &routes[1])
+        };
+        let mut call = Box::pin(handle.submit(route.namespace().clone(), queue.clone(), send(i)));
+        assert!(
+            call.as_mut()
+                .poll(&mut Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+        pending.push(call);
+        if i == 0 {
+            assert_eq!(timeout(WAIT, order.recv_async()).await??, "noisy");
+        }
+    }
+    assert_eq!(
+        noisy
+            .submit(routes[0].namespace().clone(), queue.clone(), send(7))
+            .await,
+        Err(SubmitError::Propose(ProposeError::Broker(
+            BrokerError::NamespaceBacklogFull { limit: 4 }
+        )))
+    );
+    assert_eq!(
+        noisy.submit_blocking(routes[0].namespace().clone(), queue.clone(), send(8)),
+        Err(SubmitError::Propose(ProposeError::Broker(
+            BrokerError::NamespaceBacklogFull { limit: 4 }
+        )))
+    );
+    resume.send(())?;
+    let limited = Err(SubmitError::Propose(ProposeError::Broker(
+        BrokerError::NamespaceRateExceeded {
+            limit: 4,
+            window_millis: 1000,
+        },
+    )));
+    for (i, call) in pending.into_iter().enumerate() {
+        let result = call.await;
+        if i == 4 {
+            assert_eq!(result, limited);
+        } else {
+            let sequence = if i < 4 { i + 1 } else { i - 4 };
+            assert_eq!(
+                result?,
+                CommandOutcome::Sent {
+                    sequence: SequenceNumber::new(sequence as u64)
+                }
+            );
+        }
+    }
+    assert_eq!(
+        order.drain().collect::<Vec<_>>(),
+        ["noisy", "quiet", "noisy", "noisy", "quiet", "noisy"]
+    );
+    broker.shutdown().await.unwrap();
+    let restarted = spawn()?;
+    assert_eq!(
+        restarted
+            .handle(&routes[0])
+            .unwrap()
+            .submit(routes[0].namespace().clone(), queue, send(4))
+            .await,
+        limited
+    );
+    restarted.shutdown().await.unwrap();
+    for cluster in clusters {
+        cluster.finish().await;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -33,22 +33,42 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 #[test]
 fn namespace_lease_transaction_counts_only_committed_copies_and_fences_missing_ledger() -> TestResult
 {
+    lease_transaction(false)
+}
+
+#[test]
+fn namespace_rate_transaction_counts_one_original_and_rolls_back_overload() -> TestResult {
+    lease_transaction(true)
+}
+
+fn provision<P: StoreProvider>(f: &mut IndexedFixture<P>, rated: bool, slots: u64) -> TestResult {
     use domain::{
         LeaseProposal,
-        admission::{Lease, LeaseAction, NamespaceBudget},
+        admission::{Lease, LeaseAction, NamespaceBudget, NamespaceRate},
     };
-    let mut f = IndexedFixture::new(MemoryProvider::new())?;
     let member = *f.placement.fingerprint();
     let lease = Lease {
         epoch: 1,
-        slots: 1,
+        slots,
         expires: Timestamp::from_millis(10),
     };
+    let budget = NamespaceBudget {
+        members: vec![member],
+        slots: lease.slots,
+    };
+    let genesis = if rated {
+        LeaseAction::ProvisionRated(
+            budget,
+            NamespaceRate {
+                originals: 1,
+                window_millis: 5,
+            },
+        )
+    } else {
+        LeaseAction::Provision(budget)
+    };
     for action in [
-        LeaseAction::Provision(NamespaceBudget {
-            members: vec![member],
-            slots: 1,
-        }),
+        genesis,
         LeaseAction::Reserve(member, lease),
         LeaseAction::Install(lease),
     ] {
@@ -70,6 +90,105 @@ fn namespace_lease_transaction_counts_only_committed_copies_and_fences_missing_l
         );
         f.next_index += 1;
     }
+    Ok(())
+}
+
+#[test]
+fn namespace_v21_grouped_send_replay_and_duplicate_do_not_spend_twice() -> TestResult {
+    use domain::{
+        IndexedApplyOutcome::{AlreadyApplied, Applied, Refused},
+        MessageContent,
+    };
+    for rated in [false, true] {
+        let mut f = IndexedFixture::new(testkit::DurableProvider::temporary()?)?;
+        provision(&mut f, rated, 2)?;
+        let queue = EntityPath::new("grouped")?;
+        f.apply_cmd(
+            &queue,
+            1,
+            CommandKind::CreateQueue {
+                config: QueueConfig {
+                    requires_duplicate_detection: true,
+                    ..Default::default()
+                },
+            },
+        )?;
+        let namespace = f.namespace.clone();
+        let original = |id, group, at| -> TestResult<DurableProposal> {
+            let bytes = amqp_message_with_props(id, b"body", vec![], Some(group), None);
+            let encoded = DurableProposal::unbound(Command::new(
+                namespace.clone(),
+                queue.clone(),
+                Timestamp::from_millis(at),
+                CommandKind::SendContent {
+                    content: MessageContent::AmqpQueueGroupId(bytes),
+                },
+            ))
+            .encode()?;
+            assert_eq!(&encoded[..8], b"SWDP\0\0\0\x15");
+            Ok(DurableProposal::decode(&encoded)?)
+        };
+        let first = original("first", "north", 2)?;
+        let index = f.next_index;
+        assert_eq!(
+            f.writer.apply(index, &first)?,
+            Applied(CommandOutcome::Sent {
+                sequence: SequenceNumber::new(1)
+            })
+        );
+        f.next_index += 1;
+        let before = domain_snapshot(f.store())?;
+        let mut f = f.reopen()?;
+        assert_eq!(f.writer.apply(index, &first)?, AlreadyApplied);
+        assert_eq!(domain_snapshot(f.store())?, before);
+        // A new suppressed original advances the queue sequence, but
+        // creates no retained copy. Replaying an index advances neither.
+        assert_eq!(
+            f.writer.apply(index + 1, &original("first", "south", 3)?)?,
+            Applied(CommandOutcome::DuplicateSuppressed {
+                sequence: SequenceNumber::new(2)
+            })
+        );
+        let second = original("second", "south", 4)?;
+        let mut next = index + 2;
+        if rated {
+            let before = domain_snapshot(f.store())?;
+            assert_eq!(
+                f.writer.apply(next, &second)?,
+                Refused(BrokerError::NamespaceRateExceeded {
+                    limit: 1,
+                    window_millis: 5
+                })
+            );
+            assert_eq!(f.writer.apply(next, &second)?, AlreadyApplied);
+            assert_eq!(domain_snapshot(f.store())?, before);
+            next += 1;
+        }
+        let retry = if rated {
+            original("second", "south", 5)?
+        } else {
+            second
+        };
+        assert_eq!(
+            f.writer.apply(next, &retry)?,
+            Applied(CommandOutcome::Sent {
+                sequence: SequenceNumber::new(3)
+            })
+        );
+        assert_eq!(
+            f.writer.apply(next + 1, &original("third", "west", 6)?)?,
+            Refused(BrokerError::RetainedCapacityExceeded {
+                committed: 3,
+                limit: 2
+            })
+        );
+    }
+    Ok(())
+}
+
+fn lease_transaction(rated: bool) -> TestResult {
+    let mut f = IndexedFixture::new(MemoryProvider::new())?;
+    provision(&mut f, rated, if rated { 3 } else { 1 })?;
     let q = EntityPath::new("transactions")?;
     f.apply_cmd(
         &q,
@@ -93,6 +212,30 @@ fn namespace_lease_transaction_counts_only_committed_copies_and_fences_missing_l
                 .collect(),
         )
     };
+    if rated {
+        assert!(matches!(
+            f.apply_tx(tx(&["a", "b"])?, 2)?,
+            IndexedApplyOutcome::Applied(_)
+        ));
+        assert!(matches!(
+            f.apply_tx(tx(&["a", "b"])?, 3)?,
+            IndexedApplyOutcome::Applied(_)
+        ));
+        let before = domain_snapshot(f.store())?;
+        assert_eq!(
+            f.apply_tx(tx(&["c"])?, 4)?,
+            IndexedApplyOutcome::Refused(BrokerError::NamespaceRateExceeded {
+                limit: 1,
+                window_millis: 5
+            })
+        );
+        assert_eq!(before, domain_snapshot(f.store())?);
+        assert!(matches!(
+            f.apply_tx(tx(&["c"])?, 5)?,
+            IndexedApplyOutcome::Applied(_)
+        ));
+        return Ok(());
+    }
     let before = domain_snapshot(f.store())?;
     assert_eq!(
         f.apply_tx(tx(&["a", "b"])?, 2)?,

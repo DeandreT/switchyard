@@ -65,6 +65,13 @@ lease control route. Exercised by [independent groups](../crates/cluster/tests/f
 [transactions](../crates/domain/tests/group_transaction.rs) and
 [replicated broker](../crates/server/tests/routing_admin_capacity.rs).
 
+**C21 — [Rated leases and weighted service](consensus-primary.md#rate-and-weighted-service).**
+The opt-in [FairBroker](../crates/server/src/broker/fair.rs) schedules ordinary
+replicated handles across rated in-process manifests. Inbox overflow is
+pre-admission. The C20 indexed path enforces the committed placement share
+even outside the scheduler. See the C20 fixtures for broker turn order,
+reopen, window boundaries, fanout, transaction and worker retry behavior.
+
 `V18` uses `ReplicatedProposal::ForwardingOutbox`. It is outside ordinary
 `CommandKind`, the `DurableProposal` command codec and broker `Request`.
 `SWLOCAL1` and `ManagedForward` do not admit it, and raw

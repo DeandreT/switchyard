@@ -57,6 +57,41 @@ reopen the application checks genesis against the owner marker and ledger,
 placement, reservation bounds and the count of retained rows. Older V1/V2
 indexed owner identities and V18/V19 proposal encodings are unchanged.
 
+### Rate and weighted service
+
+`NamespaceLeases::provision_rated` binds a fixed-window policy at fresh
+genesis. The namespace limit is `originals` per `window_millis`, with
+windows numbered by integer division of primary-stamped Unix milliseconds.
+Each placement receives the quotient of the limit by the member count;
+the lowest fingerprints take one each from the remainder. Every member
+must get at least one. Unused shares cannot move. The bound is per stamped
+window, not a rolling wall-clock guarantee across independent clocks.
+
+One committed original adding any charged key costs one unit, including a
+transaction, scheduled fanout, source obligation or destination effect.
+All retained copies still need slots. A settlement, duplicate with no new
+copy, or refusal spends nothing. The rated form of the same ledger stores
+the policy, window and spend atomically with effects and checkpoint. Neither
+a broker restart, lease renewal nor leader change refills it. Exhaustion
+returns `NamespaceRateExceeded`; a later window cannot revive an expired
+lease. Reconnect using the same manifest and policy.
+
+`FairBroker::spawn` accepts rated manifests with namespace weights 1–16,
+up to 64 total placements. Use `handle(&router)` for the normal broker API.
+One owner serves at most the weight in consecutive request turns, skips
+empty namespaces without banking credit and rotates placements within each
+namespace. A continuously queued namespace waits at most the sum of other
+weights between turns. This is a dispatch bound, not a latency guarantee:
+an in-flight request consumes its original deadline. Reads and refusals
+also take turns. Each placement has a separate FIFO of 1–1024 waiting
+requests, plus one in flight across the broker. Full inboxes immediately
+return `NamespaceBacklogFull`. Direct primary paths share the committed
+rate check but do not traverse the broker scheduler.
+
+Keep the primary runtime running while draining. `broker.shutdown().await`
+closes the inboxes and joins the owner without blocking the executor.
+Dropping the broker signals the same drain but does not wait for it.
+
 ## Mutation and read authority
 
 The destination owner checks its actual elected role and term, requires a

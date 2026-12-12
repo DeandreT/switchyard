@@ -182,9 +182,17 @@ async fn namespace_leases_cover_source_custody_and_destination_effect() {
     destination.elect(0).await;
     let src = source.router(2);
     let dst = destination.router(3);
-    let escrow = NamespaceLeases::provision(&[src.clone(), dst.clone()], 2, deadline())
-        .await
-        .unwrap();
+    let escrow = NamespaceLeases::provision_rated(
+        &[src.clone(), dst.clone()],
+        3,
+        domain::admission::NamespaceRate {
+            originals: 2,
+            window_millis: 2000,
+        },
+        deadline(),
+    )
+    .await
+    .unwrap();
     let lease = Lease {
         epoch: 1,
         slots: 1,
@@ -225,7 +233,10 @@ async fn namespace_leases_cover_source_custody_and_destination_effect() {
     ));
     assert_eq!(source_ledger(&src, &owner).await.committed_bytes, bytes);
     assert_eq!(destination_quota(&dst, &target).await.committed_bytes, 0);
-    escrow.acquire(&dst, lease, deadline()).await.unwrap();
+    escrow
+        .acquire(&dst, Lease { slots: 2, ..lease }, deadline())
+        .await
+        .unwrap();
     assert!(matches!(
         worker.run_page(deadline()).await.unwrap()[0].outcome,
         Attempt::Completed { .. }
@@ -235,7 +246,40 @@ async fn namespace_leases_cover_source_custody_and_destination_effect() {
         destination_quota(&dst, &target).await.committed_bytes,
         bytes
     );
-    source_commit(&src, &route, send()).await;
+    assert_eq!(
+        src.commit_forwarding_source(&route, send(), 0, None, deadline())
+            .await
+            .unwrap()
+            .outcome,
+        IndexedApplyOutcome::Refused(BrokerError::NamespaceRateExceeded {
+            limit: 1,
+            window_millis: 2000
+        })
+    );
+    source.clocks[0].now.store(2000, Ordering::SeqCst);
+    let (_, second) = source_commit(&src, &route, send()).await;
+    assert!(matches!(
+        worker.run_page(deadline()).await.unwrap()[0].outcome,
+        Attempt::DestinationRefused(BrokerError::NamespaceRateExceeded {
+            limit: 1,
+            window_millis: 2000
+        })
+    ));
+    assert_eq!(source_ledger(&src, &owner).await.committed_bytes, second);
+    assert_eq!(
+        destination_quota(&dst, &target).await.committed_bytes,
+        bytes
+    );
+    destination.clocks[0].now.store(2000, Ordering::SeqCst);
+    assert!(matches!(
+        worker.run_page(deadline()).await.unwrap()[0].outcome,
+        Attempt::Completed { .. }
+    ));
+    assert_eq!(source_ledger(&src, &owner).await.committed_bytes, 0);
+    assert_eq!(
+        destination_quota(&dst, &target).await.committed_bytes,
+        bytes + second
+    );
     source.finish().await;
     destination.finish().await;
 }

@@ -241,4 +241,8 @@ pub enum BrokerError {
     #[error("namespace lease identity, expiry or authority conflict")]
     #[cfg_attr(feature = "local-primary-replies", serde(skip))]
     NamespaceLeaseConflict,
+    #[error("namespace placement rate exhausted ({limit} originals per {window_millis}ms)")]
+    NamespaceRateExceeded { limit: u64, window_millis: u64 },
+    #[error("namespace broker backlog is full ({limit} waiting requests)")]
+    NamespaceBacklogFull { limit: u32 },
 }

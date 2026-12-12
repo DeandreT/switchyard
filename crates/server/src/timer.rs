@@ -77,7 +77,7 @@ pub struct SweepReport {
     pub queues_swept: usize,
     pub topics_swept: usize,
     pub scheduled_activated: u32,
-    /// Topic activations refused by the exact retained-byte limit. Retry on
+    /// Topic activations refused by capacity, rate or inbox limits. Retry on
     /// the next normal sweep rather than treating the same due row as work.
     pub topic_activations_deferred_for_capacity: u32,
     pub duplicate_history_removed: u32,
@@ -262,7 +262,9 @@ impl<'a> TimerWorker<'a> {
             match self.activate_scheduled_topic(&namespace, &entity, shutdown, report) {
                 Ok(()) => {}
                 Err(SubmitError::Propose(ProposeError::Broker(
-                    domain::BrokerError::RetainedCapacityExceeded { .. },
+                    domain::BrokerError::RetainedCapacityExceeded { .. }
+                    | domain::BrokerError::NamespaceRateExceeded { .. }
+                    | domain::BrokerError::NamespaceBacklogFull { .. },
                 ))) => {
                     report.topic_activations_deferred_for_capacity = report
                         .topic_activations_deferred_for_capacity

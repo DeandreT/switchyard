@@ -1,6 +1,6 @@
 use domain::{
     CommandOutcome, IndexedApplyOutcome, LeaseProposal,
-    admission::{Lease, LeaseAction, Member, NamespaceBudget},
+    admission::{Lease, LeaseAction, Member, NamespaceBudget, NamespaceRate},
 };
 
 use super::{
@@ -13,6 +13,7 @@ use super::{
 pub struct NamespaceLeases {
     root: PrimaryRouter,
     members: Vec<Member>,
+    rated: Option<Vec<PrimaryRouter>>,
 }
 
 impl NamespaceLeases {
@@ -21,6 +22,32 @@ impl NamespaceLeases {
     pub async fn provision(
         routers: &[PrimaryRouter],
         slots: u64,
+        deadline: Instant,
+    ) -> Result<Self, PrimaryError> {
+        Self::provision_inner(routers, slots, None, deadline).await
+    }
+
+    /// Bind the fixed-window policy to the same immutable genesis on every
+    /// member. Reconnecting verifies the policy; it cannot refill the window.
+    pub async fn provision_rated(
+        routers: &[PrimaryRouter],
+        slots: u64,
+        rate: NamespaceRate,
+        deadline: Instant,
+    ) -> Result<Self, PrimaryError> {
+        Self::provision_inner(routers, slots, Some(rate), deadline).await
+    }
+
+    /// Composition check only. Every admitted mutation still needs the
+    /// committed borrower lease and rate decision at indexed apply.
+    pub fn rated_routes(&self) -> Option<&[PrimaryRouter]> {
+        self.rated.as_deref()
+    }
+
+    async fn provision_inner(
+        routers: &[PrimaryRouter],
+        slots: u64,
+        rate: Option<NamespaceRate>,
         deadline: Instant,
     ) -> Result<Self, PrimaryError> {
         let mut ordered: Vec<_> = routers.iter().collect();
@@ -34,16 +61,24 @@ impl NamespaceLeases {
             members: members.clone(),
             slots,
         };
-        if !budget.valid() || ordered.iter().any(|r| r.namespace() != root.namespace()) {
+        if !budget.valid()
+            || rate.is_some_and(|r| !r.valid(members.len()))
+            || ordered.iter().any(|r| r.namespace() != root.namespace())
+        {
             return Err(PrimaryError::PlacementMismatch);
         }
         let routes = Self {
             root: (*root).clone(),
             members,
+            rated: rate.map(|_| routers.to_vec()),
+        };
+        let action = match rate {
+            Some(policy) => LeaseAction::ProvisionRated(budget, policy),
+            None => LeaseAction::Provision(budget),
         };
         for (index, router) in ordered.into_iter().enumerate() {
             let result = routes
-                .commit(router, LeaseAction::Provision(budget.clone()), deadline)
+                .commit(router, action.clone(), deadline)
                 .await
                 .map_err(|e| if index == 0 { e } else { PrimaryError::Unknown })?;
             Self::receipt(&result)?;

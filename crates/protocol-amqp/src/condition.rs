@@ -78,6 +78,8 @@ pub fn condition_for(error: &BrokerError) -> &'static str {
         | BrokerError::RuleLimitExceeded { .. }
         | BrokerError::SqlRuleLimitExceeded { .. }
         | BrokerError::RetainedCapacityExceeded { .. }
+        | BrokerError::NamespaceRateExceeded { .. }
+        | BrokerError::NamespaceBacklogFull { .. }
         | BrokerError::SequenceNumberExhausted
         | BrokerError::LockTokenExhausted
         | BrokerError::TransactionBudgetExceeded { .. }
