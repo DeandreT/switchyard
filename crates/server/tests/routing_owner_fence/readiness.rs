@@ -1,4 +1,6 @@
 use super::*;
+#[path = "../operator/mod.rs"]
+mod operator;
 use cluster::consensus::driver::primary::ReadQuery;
 use server::{
     DEFAULT_SWEEP_INTERVAL,
@@ -31,6 +33,135 @@ async fn applied(view: &View) {
         view.snapshot().applied == Check::Ready
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn operator_scrapes_cannot_refresh_or_mask_loss() -> TestResult {
+    use server::observability::operator::Operator;
+    let root = TempDir::new()?;
+    let path = root.path();
+    let tls = operator::setup(path);
+    let auth = operator::bearer("operator");
+    let load = |address| {
+        Operator::load(
+            address,
+            "tenant",
+            &path.join("ops.pem"),
+            &path.join("ops-key.pem"),
+            &path.join("ops.json"),
+        )
+    };
+    assert!(load("0.0.0.0:0".parse()?).is_err());
+    let group = ReplicatedCluster::start(1_000, 300).await;
+    group.wait_for_leader(0).await;
+    let router = group.forward_router(2);
+    let broker = Broker::spawn_replicated(router.clone(), Handle::current());
+    let mut tcp = AmqpListener::new(broker.handle(), NamespaceName::new("tenant")?)
+        .into_tcp_service(TcpListener::bind("127.0.0.1:0").await?);
+    let retire = tcp.retirement_handle();
+    let observer = Observer::local(
+        router.clone(),
+        ShutdownTrigger::default(),
+        DEFAULT_SWEEP_INTERVAL,
+    )
+    .with_listeners(&tcp, None);
+    let view = observer.view();
+    let listener = load("127.0.0.1:0".parse()?)?.bind(view.clone()).await?;
+    let address = listener.address()?;
+    let export = tokio::spawn(listener.serve());
+    let tcp_task = tokio::spawn(async move {
+        tcp.serve().await;
+        tcp.finish().await;
+    });
+    let get = |path| operator::get(&tls, address, path, &auth);
+    assert_eq!(get("/ready").await.0, 503);
+    let handle = observer.timer_handle(broker.handle());
+    let refresh = tokio::spawn(observer.run());
+    applied(&view).await;
+    assert_eq!(get("/live").await.0, 200);
+    assert_eq!(get("/ready").await.0, 503);
+    let timer = TimerThread::spawn(handle, DEFAULT_SWEEP_INTERVAL)?;
+    wait_for("timer confirmation", || {
+        view.snapshot().ready == Check::Ready
+    })
+    .await;
+    assert_eq!(get("/ready").await.0, 200);
+    group.controls[2].enable_process_fixture();
+    group.controls[2].block([1, 2, 0]);
+    assert!(matches!(
+        router
+            .read(
+                router.namespace(),
+                ReadQuery::LastAppliedTime,
+                Instant::now() + Duration::from_secs(1)
+            )
+            .await,
+        Err(PrimaryError::Unavailable)
+    ));
+    assert_eq!(get("/ready").await.0, 503);
+    assert_eq!(get("/live").await.0, 200);
+    group.controls[2].block([0; 3]);
+    wait_for("fresh authority and timers", || {
+        view.snapshot().ready == Check::Ready
+    })
+    .await;
+    timer.stop().await;
+    stop_sampling(refresh).await;
+    assert_eq!(get("/ready").await.0, 200);
+    let before = (group.total_samples(), stamps(&group));
+    let mut requests = tokio::task::JoinSet::new();
+    for i in 0..60 {
+        let tls = tls.clone();
+        let valid = auth.clone();
+        let denied = operator::bearer(&format!("private-{i}"));
+        requests.spawn(async move {
+            assert_eq!(
+                operator::get(&tls, address, "/metrics", &denied).await,
+                (401, String::new())
+            );
+            let (code, body) = operator::get(&tls, address, "/metrics", &valid).await;
+            assert_eq!(code, 200);
+            assert!(body.lines().count() <= 59);
+            assert_eq!(body.matches("switchyard_timer_check{").count(), 7);
+            for private in [
+                "tenant",
+                "private-",
+                "orders",
+                "namespace-",
+                "operator",
+                "key-1",
+                "127.0.0.1",
+                "receipt",
+            ] {
+                assert!(!body.contains(private));
+            }
+            body.len()
+        });
+    }
+    let mut max = 0;
+    while let Some(result) = requests.join_next().await {
+        max = max.max(result?);
+    }
+    wait_for("unrefreshed snapshot expires", || {
+        view.snapshot().authority == Check::Unknown
+    })
+    .await;
+    assert_eq!(get("/ready").await.0, 503);
+    let (code, body) = get("/metrics").await;
+    assert_eq!(code, 200);
+    assert!(body.contains("check=\"authority\",state=\"Unknown\""));
+    assert!(!body.contains("apply_gap_entries") && !body.contains("oldest_due_age"));
+    assert_eq!(before, (group.total_samples(), stamps(&group)));
+    println!(
+        "operator: ready -> loss (live) -> fresh ready -> expired; 120 concurrent requests, max {max} bytes, no owner samples or stamps"
+    );
+    export.abort();
+    assert!(export.await.unwrap_err().is_cancelled());
+    retire.request();
+    tcp_task.await?;
+    stop_broker(broker).await;
+    group.finish().await;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -155,6 +155,16 @@ struct Arguments {
     #[arg(long, value_name = "PATH")]
     admin_jwt_policy_file: Option<PathBuf>,
 
+    /// Restricted loopback HTTPS for local replicated readiness and metrics.
+    #[arg(long, requires_all = ["local_replication", "operator_tls_certificate", "operator_tls_private_key", "operator_jwt_policy_file"])]
+    operator_listen: Option<SocketAddr>,
+    #[arg(long, requires = "operator_listen")]
+    operator_tls_certificate: Option<PathBuf>,
+    #[arg(long, requires = "operator_listen")]
+    operator_tls_private_key: Option<PathBuf>,
+    #[arg(long, requires = "operator_listen")]
+    operator_jwt_policy_file: Option<PathBuf>,
+
     #[cfg(feature = "workload-tls")]
     #[arg(long, value_name = "PATH")]
     admin_workload_policy_file: Option<PathBuf>,
@@ -534,6 +544,28 @@ fn run() -> Result<(), StartupError> {
     let atom_config = load_atom_config(&arguments)?;
     let namespace = namespace_from_hostname(&arguments.namespace)?;
     let storage = storage_choice(&arguments)?;
+    let operator = arguments
+        .operator_listen
+        .map(|address| {
+            server::observability::operator::Operator::load(
+                address,
+                &arguments.namespace,
+                arguments
+                    .operator_tls_certificate
+                    .as_deref()
+                    .expect("required by clap"),
+                arguments
+                    .operator_tls_private_key
+                    .as_deref()
+                    .expect("required by clap"),
+                arguments
+                    .operator_jwt_policy_file
+                    .as_deref()
+                    .expect("required by clap"),
+            )
+            .map_err(|reason| StartupError::LocalReplicationConfiguration(reason.into()))
+        })
+        .transpose()?;
     let local = if let Some(path) = &arguments.local_replication {
         let StorageChoice::Durable { directory } = &storage else {
             return Err(StartupError::LocalReplicationConfiguration(
@@ -731,6 +763,12 @@ fn run() -> Result<(), StartupError> {
         #[cfg(feature = "workload-tls")]
         let mut service = prepared_amqp.into_service(listener, arguments.transport);
         let observation = observation.map(|observer| observer.with_listeners(&service, admin.as_ref()));
+        let operator = if let Some(config) = operator {
+            let view = observation.as_ref().expect("local replication required").view();
+            let listener = config.bind(view).await.map_err(|error| StartupError::Runtime(error.to_string()))?;
+            info!(address = %listener.address().map_err(|error| StartupError::Runtime(error.to_string()))?, "operator HTTPS bound");
+            Some(listener)
+        } else { None };
         if let Some(observer) = &observation {
             timer = Some(spawn_timer(observer.timer_handle(handle), sweep_interval)
                 .map_err(|error| StartupError::Runtime(error.to_string()))?);
@@ -761,6 +799,15 @@ fn run() -> Result<(), StartupError> {
             if let Some(owners) = replication.as_mut() {
                 let observer = observation.expect("replicated supervisor");
                 tokio::select! {
+                    error = async move {
+                        match operator {
+                            Some(listener) => listener.serve().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        trigger.request();
+                        Some(StartupError::Runtime(error.to_string()))
+                    }
                     never = observer.run() => match never {},
                     () = serving => None,
                     error = owners.failed() => {
@@ -992,6 +1039,23 @@ async fn forward_signals(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operator_is_opt_in_and_requires_the_full_local_profile() {
+        assert!(
+            Arguments::try_parse_from(["switchyard"])
+                .unwrap()
+                .operator_listen
+                .is_none()
+        );
+        assert!(
+            Arguments::try_parse_from(["switchyard", "--operator-listen", "127.0.0.1:0"]).is_err()
+        );
+        assert!(
+            Arguments::try_parse_from(["switchyard", "--operator-jwt-policy-file", "policy"])
+                .is_err()
+        );
+    }
 
     #[test]
     fn production_refuses_plaintext_before_startup() {
