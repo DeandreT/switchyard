@@ -15,7 +15,7 @@ impl Policy {
         let Self::Committed(p) = self else {
             return [Frontier::Unknown; 7];
         };
-        observe(&StateMachine::new(p.hub.readonly()), ns, until)
+        observe(&StateMachine::new(p.hub.observation(until)), ns, until)
     }
 }
 

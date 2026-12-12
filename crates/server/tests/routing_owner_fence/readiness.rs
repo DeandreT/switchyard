@@ -295,6 +295,11 @@ async fn timer_pages_require_covered_work_and_a_resolved_primary_frontier() -> T
         }
     })
     .await?;
+    println!(
+        "after two timer cycles: {:?} route {:?}",
+        view.snapshot(),
+        router.ingress()
+    );
     wait_for("clean cycles and owner-confirmed drain", || {
         view.snapshot().timers == Check::Ready
     })

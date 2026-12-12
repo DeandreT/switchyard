@@ -565,6 +565,41 @@ fn minimum_value_bound_retains_full_legal_data_and_independent_context() {
 }
 
 #[test]
+fn timer_frontiers_stop_before_a_second_physical_page_and_limit_index_reads() {
+    use tokio::time::Instant;
+    struct SlowCatalog(Instant);
+    impl ConsensusBackend for SlowCatalog {
+        fn get(&self, _: &[u8]) -> Result<Option<Value>, StorageError> {
+            unreachable!()
+        }
+        fn apply(&mut self, _: WriteBatch) -> Result<(), StorageError> {
+            unreachable!()
+        }
+        fn scan_from(
+            &self,
+            p: &[u8],
+            s: &[u8],
+            n: usize,
+        ) -> Result<Vec<(Key, Value)>, StorageError> {
+            assert_eq!(p, s, "expired observation started another physical page");
+            if p == b"index" {
+                assert_eq!(n, 1);
+                return Ok(vec![]);
+            }
+            assert_eq!(n, 64);
+            std::thread::sleep(self.0.saturating_duration_since(Instant::now()));
+            Ok((0..64u8).map(|i| ([p, &[i]].concat(), vec![1])).collect())
+        }
+    }
+    let until = Instant::now() + std::time::Duration::from_millis(100);
+    let hub = Hub::new(Box::new(SlowCatalog(until)), limits());
+    let view = hub.observation(until);
+    assert!(view.scan_prefix(b"index", 1).unwrap().is_empty());
+    assert!(view.scan_prefix(b"catalog", 1025).is_err());
+    assert!(view.apply(WriteBatch::default()).is_err());
+}
+
+#[test]
 fn logical_scan_exclusive_cursors_and_filtered_page_progress_do_not_clip() {
     for durable in [false, true] {
         let (mut b, _d) = fixture(durable);

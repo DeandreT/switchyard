@@ -3063,6 +3063,11 @@ async fn timer_observation_never_replays_a_lost_activation_or_clears_it_on_wrap(
     let [last, idle] = cycle().await?;
     assert_eq!(last.scheduled_activated, 1);
     assert!(idle.is_idle());
+    println!(
+        "after final clean cycle: {:?} route {:?}",
+        view.snapshot(),
+        cluster.forward_router(1).ingress()
+    );
     wait_for("fresh confirmation of drained scheduled index", || {
         view.snapshot().timers == Check::Ready
     })

@@ -89,8 +89,7 @@ impl State {
             s.current(route)
                 && s.route.clock_refusals == route.clock_refusals
                 && now.duration_since(s.started) < policy.freshness
-                && s.barrier
-                    .is_some_and(|b| b.clock.is_some() && b.applied == b.committed)
+                && s.barrier.is_some_and(|b| b.clock.is_some())
         })
     }
 
@@ -101,8 +100,10 @@ impl State {
         started: Instant,
         policy: Policy,
     ) {
-        let current = barrier
-            .filter(|b| matches_route(route, *b) && b.clock.is_some() && b.applied == b.committed);
+        // A probe can land between commit and apply of a worker's own
+        // command. That gap cannot confirm any frontier, but it is not a
+        // change of authority. Only matched, caught-up images pass frontier().
+        let current = barrier.filter(|b| matches_route(route, *b) && b.clock.is_some());
         if !self.timer_scope(route, Instant::now(), policy) || current.is_none() {
             self.timers.epoch += 1;
             // Discard all positive evidence, including in-flight traversal.

@@ -72,7 +72,7 @@ impl Backend {
 pub(super) struct Hub(Arc<Mutex<Physical>>);
 #[derive(Clone, Copy)]
 enum Capability {
-    ReadOnly,
+    ReadOnly(Option<tokio::time::Instant>),
     Consensus,
     Journal,
     Indexed,
@@ -239,7 +239,13 @@ impl Hub {
     pub fn readonly(&self) -> View {
         View {
             hub: self.clone(),
-            capability: Capability::ReadOnly,
+            capability: Capability::ReadOnly(None),
+        }
+    }
+    pub fn observation(&self, until: tokio::time::Instant) -> View {
+        View {
+            hub: self.clone(),
+            capability: Capability::ReadOnly(Some(until)),
         }
     }
     pub fn f2(&self) -> F2View {
@@ -322,6 +328,7 @@ impl Hub {
                 .checked_add(1)
                 .ok_or_else(|| error("row overflow"))?,
             false,
+            None,
         )?;
         let mut p = self.0.lock().map_err(|_| error("physical lock poisoned"))?;
         let mut total = 0usize;
@@ -366,6 +373,7 @@ impl Hub {
         start: &[u8],
         limit: usize,
         f2: bool,
+        until: Option<tokio::time::Instant>,
     ) -> Result<Vec<(Key, Value)>, StorageError> {
         let p = self.0.lock().map_err(|_| error("physical lock poisoned"))?;
         if !p.usable {
@@ -382,8 +390,16 @@ impl Hub {
         loop {
             // Native ConsensusBackend accepts <=64. A logical request of 256,
             // 2001, etc. is assembled without forwarding it or clipping it.
-            let page = p.backend.scan_from(prefix, &cursor, 64)?;
-            if page.len() > 64 {
+            let count = if let Some(deadline) = until {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(error("timer observation expired"));
+                }
+                (limit - result.len()).min(64)
+            } else {
+                64
+            };
+            let page = p.backend.scan_from(prefix, &cursor, count)?;
+            if page.len() > count {
                 return Err(error("oversized physical scan page"));
             }
             if page.is_empty() {
@@ -421,7 +437,7 @@ impl Hub {
         Ok(result)
     }
     fn apply(&self, batch: WriteBatch, capability: Capability) -> Result<(), StorageError> {
-        if matches!(capability, Capability::ReadOnly) {
+        if matches!(capability, Capability::ReadOnly(_)) {
             return Err(error("startup view is read only"));
         }
         let mut p = self.0.lock().map_err(|_| error("physical lock poisoned"))?;
@@ -467,7 +483,7 @@ impl Hub {
                                 )
                             ))
                 }
-                Capability::ReadOnly => false,
+                Capability::ReadOnly(_) => false,
             };
             if !allowed
                 || k.is_empty()
@@ -519,7 +535,7 @@ impl ConsensusBackend for F2View {
         self.hub.get(k)
     }
     fn scan_from(&self, p: &[u8], s: &[u8], n: usize) -> Result<Vec<(Key, Value)>, StorageError> {
-        self.hub.scan(p, s, n, true)
+        self.hub.scan(p, s, n, true, None)
     }
     fn apply(&mut self, b: WriteBatch) -> Result<(), StorageError> {
         self.hub.apply(b, Capability::Consensus)
@@ -530,7 +546,11 @@ impl StateStore for View {
         self.hub.get(k)
     }
     fn scan_from(&self, p: &[u8], s: &[u8], n: usize) -> Result<Vec<(Key, Value)>, StorageError> {
-        self.hub.scan(p, s, n, false)
+        let until = match self.capability {
+            Capability::ReadOnly(deadline) => deadline,
+            _ => None,
+        };
+        self.hub.scan(p, s, n, false, until)
     }
     fn snapshot(&self) -> Result<StoreSnapshot, StorageError> {
         Err(error("private views cannot snapshot or escape an image"))
