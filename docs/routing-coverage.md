@@ -107,7 +107,7 @@ mutation has been submitted at this point.
 
 ## Durable Proposal and `OwnerAdapter` Crosswalk
 
-### Proposal Versions (`V1`–`V20`)
+### Proposal Versions (`V1`–`V21`)
 
 | Version(s) | Carrier & scope | Matrix rows | Replicated consensus status |
 | --- | --- | --- | --- |
@@ -115,6 +115,7 @@ mutation has been submitted at this point.
 | `V2` | `DurableProposal` — legacy `UpdateTopic` and `UpdateSubscription` only | `C09` | Admitted via `ReplicatedProposal::Command`; replicated admin does not expose these updates |
 | `V3`, `V5`, `V8` | `DurableProposal` — non-legacy topic create (`V3`), expiry-DLQ toggle (`V5`), filter-error-DLQ toggle (`V8`) | `C01`, `C09` | Admitted via `ReplicatedProposal::Command` |
 | `V4`, `V9` | `DurableProposal` — typed AMQP content sends and property-patch dispositions (`V4`), Azure text IDs (`V9`) | `C02`, `C04`, `C06` | Admitted via `ReplicatedProposal::Command` |
+| `V21` | `DurableProposal` — single immediate AMQP queue transfer with group ID; older intent keeps its replay semantics | `C02` | Admitted via `ReplicatedProposal::Command` |
 | `V6`, `V10` | `DurableProposal` — SQL filter rule create without action (`V6`); rule create with a SQL action and any supported filter (`V10`) | `C07` | Admitted via `ReplicatedProposal::Command` (AMQP `$management`) |
 | `V7` | `DurableProposal` — finite queue create and queue updates naming `capacity` | `C01`, `C09`, `C11` | `ReplicatedAdapter` refuses before submission (`BrokerError::CapacityStateUnsupported`); direct `PrimaryRouter::propose` can encode and append via `ReplicatedProposal::Command` (for example, explicitly retaining `NonFinite` on update). Apply is subject to the application profile; `V7` does not select the standalone `V11` capacity ledger. |
 | `V11` | Standalone `CapacityIntent` (isolated finite-queue ledger) | `C11` | **Standalone test-only** (`capacity-conservation-test-support`); never admitted by consensus |

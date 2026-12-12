@@ -219,7 +219,9 @@ impl MessageContent {
     /// Original byte length this content contributes to the per-command budget.
     fn original_len(&self) -> usize {
         match self {
-            Self::Amqp(bytes) | Self::AmqpTextIds(bytes) => bytes.len(),
+            Self::Amqp(bytes) | Self::AmqpTextIds(bytes) | Self::AmqpQueueGroupId(bytes) => {
+                bytes.len()
+            }
             Self::Raw(raw) => raw.body.len(),
         }
     }
@@ -236,7 +238,9 @@ impl MessageContent {
                 envelope: None,
             }),
             Self::Amqp(bytes) => derive_amqp(bytes, remaining, false),
-            Self::AmqpTextIds(bytes) => derive_amqp(bytes, remaining, true),
+            Self::AmqpTextIds(bytes) | Self::AmqpQueueGroupId(bytes) => {
+                derive_amqp(bytes, remaining, true)
+            }
         }
     }
 }

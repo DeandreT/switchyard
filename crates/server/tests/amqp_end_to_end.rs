@@ -121,6 +121,76 @@ async fn a_client_sends_a_message_and_another_receives_it() -> Result<(), Box<dy
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn ordinary_queue_accepts_group_id_on_the_same_sender_link() -> Result<(), Box<dyn Error>> {
+    let node = Node::start("orders", QueueConfig::default()).await?;
+    let mut connection = node.connect().await?;
+    let mut session = Session::begin(&mut connection).await?;
+    let mut sender = Sender::attach(&mut session, "sender", "orders").await?;
+    let mut receiver = Receiver::attach(&mut session, "receiver", "orders").await?;
+
+    // Duplicate detection is off. Change only properties.group-id between
+    // unsettled transfers, settling each ordinary delivery before the next send.
+    for (sequence, group_id) in [(1, None), (2, Some("north"))] {
+        let message = Message::builder()
+            .properties(Properties {
+                message_id: Some(String::from("same-id").into()),
+                group_id: group_id.map(str::to_owned),
+                ..Properties::default()
+            })
+            .body(body("payload"))
+            .build();
+        let outcome = tokio::time::timeout(WAIT, sender.send(message)).await??;
+        assert!(
+            matches!(outcome, Outcome::Accepted(_)),
+            "{group_id:?}: {outcome:?}"
+        );
+        let delivery = tokio::time::timeout(WAIT, receiver.recv()).await??;
+        assert_eq!(text_of(delivery.message()), "payload");
+        let properties = delivery.message().properties.as_ref().unwrap();
+        assert_eq!(properties.message_id, Some(String::from("same-id").into()));
+        assert_eq!(properties.group_id.as_deref(), group_id);
+        let annotations = delivery.message().message_annotations.as_ref().unwrap();
+        assert_eq!(
+            annotations.get(&AnnotationKey::from("x-opt-sequence-number")),
+            Some(&Value::Long(sequence))
+        );
+        receiver.accept(&delivery).await?;
+        // A written disposition alone does not prove completion. Peek includes
+        // locked messages, so wait for the broker to remove this exact row.
+        let handle = node.broker.handle();
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let outcome = handle
+                    .submit(
+                        domain::NamespaceName::new("tenant").unwrap(),
+                        domain::EntityPath::new("orders").unwrap(),
+                        CommandKind::Peek {
+                            from_sequence: domain::SequenceNumber::new(1),
+                            max_messages: 1,
+                            session: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let domain::CommandOutcome::Peeked(rows) = outcome else {
+                    panic!("expected peek, got {outcome:?}");
+                };
+                if rows.is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        eprintln!(
+            "ordinary send group-id={group_id:?} accepted, received and completed: {sequence}"
+        );
+    }
+    connection.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_completed_message_is_not_delivered_again() -> Result<(), Box<dyn Error>> {
     let node = Node::start("orders", QueueConfig::default()).await?;
 
@@ -631,6 +701,20 @@ async fn a_session_receiver_gets_only_its_session_in_order() -> Result<(), Box<d
     let mut connection = node.connect().await?;
     let mut session = Session::begin(&mut connection).await?;
     let mut sender = Sender::attach(&mut session, "test-sender", "orders").await?;
+    let missing = Message::builder().body(body("no session")).build();
+    let Outcome::Rejected(rejected) = tokio::time::timeout(WAIT, sender.send(missing)).await??
+    else {
+        panic!("session queue accepted a send without a group-id");
+    };
+    assert_eq!(
+        rejected
+            .error
+            .expect("refusal condition")
+            .condition
+            .as_symbol()
+            .as_str(),
+        "amqp:not-allowed"
+    );
     sender.send(with_session("other", "cart-2")).await?;
     sender.send(with_session("first", "cart-1")).await?;
     sender.send(with_session("second", "cart-1")).await?;

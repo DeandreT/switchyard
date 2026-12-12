@@ -1,5 +1,35 @@
 use super::*;
 
+#[test]
+fn grouped_queue_transfer_preserves_old_refusals_across_reopen() -> TestResult {
+    // Properties: message-id "m", nine null fields, group-id "north".
+    let bytes = b"\x00\x53\x73\xc0\x14\x0b\xa1\x01m@@@@@@@@@\xa1\x05north\x00\x53\x75\xa0\x01*";
+    let mut fixture = Fixture::new(true)?;
+    let send = |at, content| proposal(&queue(), at, CommandKind::SendContent { content });
+    let originals = [
+        create(0),
+        send(1, MessageContent::Amqp(bytes.to_vec())),
+        send(2, MessageContent::AmqpTextIds(bytes.to_vec())),
+        send(3, MessageContent::AmqpQueueGroupId(bytes.to_vec())),
+    ];
+    for (original, version) in originals.iter().zip([1, 4, 9, 21]) {
+        let encoded = original.encode()?;
+        assert_eq!(encoded[7], version);
+        assert_eq!(DurableProposal::decode(&encoded)?, *original);
+    }
+    fixture.proposals(&originals, 4);
+    let first = keys::message(&ns(), &queue(), domain::SequenceNumber::new(1));
+    assert_eq!(fixture.open()?.replay_batch(3)?, progress(3, 4, 3));
+    assert!(fixture.store().get(&first)?.is_none());
+    fixture.reopen()?;
+    assert_eq!(fixture.open()?.replay_batch(1)?, progress(4, 4, 1));
+    let record = domain::MessageRecord::decode(&fixture.store().get(&first)?.unwrap())?;
+    assert_eq!(record.session_id, None);
+    assert_eq!(record.envelope.unwrap().as_bytes(), bytes);
+    domain::snapshot_validation::validate_complete_state(&fixture.snapshot())?;
+    Ok(())
+}
+
 /// A properties section naming `id`, optionally a scheduled-enqueue annotation,
 /// and a one-byte data section: complete AMQP content.
 fn amqp(id: &str, scheduled: Option<u64>) -> MessageContent {

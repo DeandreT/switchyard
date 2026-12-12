@@ -521,20 +521,20 @@ fn v17_codec_boundaries_canonicality_and_version_fences() -> TestResult {
         DurableProposal::decode(&bytes),
         Err(DurableProposalError::UnsupportedVersion(17))
     );
-    for forbidden in [0u32, 1, 10, 11, 12, 15, 16, 18, 19, 20, 21] {
+    for forbidden in [0u32, 1, 10, 11, 12, 15, 16, 18, 19, 20, 21, 22] {
         let mut mutated = bytes.clone();
         mutated[4..8].copy_from_slice(&forbidden.to_be_bytes());
         assert_eq!(
             TransactionProposal::decode(&mutated),
             Err(DurableProposalError::UnsupportedVersion(forbidden))
         );
-        if matches!(forbidden, 0 | 11 | 12 | 16 | 21) {
+        if matches!(forbidden, 0 | 11 | 12 | 16 | 22) {
             assert_eq!(
                 ReplicatedProposal::decode(&mutated),
                 Err(DurableProposalError::UnsupportedVersion(forbidden))
             );
         }
-        if matches!(forbidden, 18..=20) {
+        if matches!(forbidden, 18..=21) {
             assert!(ReplicatedProposal::decode(&mutated).is_err());
         }
     }
