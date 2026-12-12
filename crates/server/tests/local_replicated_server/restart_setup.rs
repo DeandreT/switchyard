@@ -177,6 +177,9 @@ async fn signal_while_replica_open_is_held(
     })?;
     let hold = process.child.stdin.take().expect("piped fixture gate");
     process
+        .wait_log(|line| line.contains("phase=Recovering storage=Unready"))
+        .await?;
+    process
         .wait_log(|line| line.contains("replica store open held for fixture"))
         .await?;
     let signal_at = Instant::now();

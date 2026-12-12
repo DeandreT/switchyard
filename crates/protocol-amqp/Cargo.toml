@@ -19,6 +19,7 @@ message-content.workspace = true
 percent-encoding.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true
+x509-parser.workspace = true
 serde_amqp.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

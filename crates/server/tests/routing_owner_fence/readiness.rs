@@ -41,8 +41,8 @@ async fn readiness_follows_the_serving_route_and_expires_without_refresh() {
     assert_eq!(old.owner, 1);
     assert_eq!(old.applied, old.committed);
     assert_eq!(first.keys, Check::NotRequired);
+    assert_eq!(first.storage, Check::Ready);
     for check in [
-        first.storage,
         first.trust,
         first.clock,
         first.timers,
@@ -70,6 +70,7 @@ async fn readiness_follows_the_serving_route_and_expires_without_refresh() {
     ));
     assert_eq!(router.ingress().unwrap().leader, old.owner);
     assert_eq!(view.snapshot().authority, Check::Unready);
+    assert_eq!(view.snapshot().storage, Check::Unknown);
     assert!(view.snapshot().live);
     group.controls[2].block([0; 3]);
     applied(&view).await;
@@ -90,6 +91,7 @@ async fn readiness_follows_the_serving_route_and_expires_without_refresh() {
     })
     .await;
     assert!(view.snapshot().barrier.is_none());
+    assert_eq!(view.snapshot().storage, Check::Unknown);
     let (draining, task) = supervise(&router, &stop);
     applied(&draining).await;
     stop.request();
@@ -245,7 +247,154 @@ async fn readiness_isolated_incumbent_probe_cannot_take_the_only_original() {
     stop_sampling(task).await;
     group.replicas[0].retire();
     assert_eq!(view.snapshot().authority, Check::Unready);
+    assert_eq!(view.snapshot().storage, Check::Unready);
     group.finish().await;
+}
+
+#[cfg(feature = "workload-tls")]
+#[path = "../workload/mod.rs"]
+mod workload;
+
+#[cfg(feature = "workload-tls")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn certificate_only_manage_and_explicit_denial_share_a_healthy_listener() -> workload::Result
+{
+    let group = ReplicatedCluster::with_limits(1_000, 300, 1).await;
+    group.wait_for_leader(0).await;
+    let router = group.forward_router(1);
+    let broker = Broker::spawn_replicated(router.clone(), Handle::current());
+    let namespace = NamespaceName::new("tenant")?;
+    let f = workload::Fixture::new();
+    let config = AdminTlsConfig::workload(
+        f.endpoint(f.policy(&[&f.old], false, 60), b"h2"),
+        None,
+        ResourceScope::parse(workload::ROOT)?,
+    )
+    .unwrap();
+    let mut admin = AdminListenerService::new(
+        TcpListener::bind("127.0.0.1:0").await?,
+        config,
+        broker.handle(),
+        namespace.clone(),
+        WAIT,
+    );
+    let address = admin.local_addr()?;
+    let retire = admin.retirement_handle();
+    let mut amqp = AmqpListener::new(broker.handle(), namespace)
+        .into_tcp_service(TcpListener::bind("127.0.0.1:0").await?);
+    let stop = amqp.retirement_handle();
+    let observer = Observer::local(router, ShutdownTrigger::default(), DEFAULT_SWEEP_INTERVAL)
+        .with_listeners(&amqp, Some(&admin));
+    let view = observer.view();
+    let admin_task = tokio::spawn(async move {
+        admin.serve().await;
+        admin.finish().await;
+        assert!(admin.take_failure().is_none());
+    });
+    let amqp_task = tokio::spawn(async move {
+        amqp.serve().await;
+        amqp.finish().await;
+        assert!(matches!(
+            amqp.take_exit(),
+            Some(AmqpListenerExit::Complete(Ok(())))
+        ));
+    });
+    let task = tokio::spawn(observer.run());
+    wait_for("authorized listener and fresh owner", || {
+        view.snapshot().reads == Check::Ready
+    })
+    .await;
+    let mut manager = f.rpc(address, Some(&f.manager)).await?;
+    manager.list_entities(tonic::Request::new(list())).await?;
+    let mut denied = tonic::Request::new(list());
+    denied
+        .metadata_mut()
+        .insert("authorization", "Bearer invalid".parse()?);
+    assert_eq!(
+        manager.list_entities(denied).await.unwrap_err().code(),
+        tonic::Code::Unauthenticated
+    );
+    manager.list_entities(tonic::Request::new(list())).await?;
+    drop(manager);
+    assert_eq!(view.snapshot().trust, Check::Ready);
+    stop_sampling(task).await;
+    retire.request();
+    let snapshot = view.snapshot();
+    assert!(snapshot.live);
+    assert_eq!(snapshot.trust, Check::Unready);
+    assert_eq!(snapshot.reads, Check::Unready);
+    stop.request();
+    timeout(WAIT, admin_task).await??;
+    timeout(WAIT, amqp_task).await??;
+    stop_broker(broker).await;
+    group.finish().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expired_tls_identity_requires_a_fresh_listener_and_barrier() -> TestResult {
+    let group = ReplicatedCluster::with_limits(1_000, 300, 1).await;
+    group.wait_for_leader(0).await;
+    let router = group.forward_router(1);
+    let broker = Broker::spawn_replicated(router.clone(), Handle::current());
+    let mut previous: Option<View> = None;
+    for expired in [true, false] {
+        let key = rcgen::KeyPair::generate()?;
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
+        if expired {
+            params.not_after = rcgen::date_time_ymd(2001, 1, 1);
+        }
+        let cert = params.self_signed(&key)?;
+        let identity = protocol_amqp::ServerIdentity::new(
+            cert.pem().as_bytes(),
+            key.serialize_pem().as_bytes(),
+        )?;
+        let mut service = AmqpListener::new(broker.handle(), NamespaceName::new("tenant")?)
+            .with_server_identity(identity)
+            .into_tcp_service(TcpListener::bind("127.0.0.1:0").await?);
+        let stop = service.retirement_handle();
+        let observer = Observer::local(
+            router.clone(),
+            ShutdownTrigger::default(),
+            DEFAULT_SWEEP_INTERVAL,
+        )
+        .with_listeners(&service, None);
+        let view = observer.view();
+        assert_eq!(view.snapshot().storage, Check::Unknown);
+        let serving = tokio::spawn(async move {
+            service.serve().await;
+            service.finish().await;
+            assert!(matches!(
+                service.take_exit(),
+                Some(AmqpListenerExit::Complete(Ok(())))
+            ));
+        });
+        let task = tokio::spawn(observer.run());
+        applied(&view).await;
+        let snapshot = view.snapshot();
+        assert!(snapshot.live);
+        assert_eq!(snapshot.storage, Check::Ready);
+        assert_eq!(
+            snapshot.trust,
+            if expired {
+                Check::Unready
+            } else {
+                Check::Ready
+            }
+        );
+        assert_eq!(snapshot.reads, snapshot.trust);
+        if let Some(old) = previous {
+            assert_eq!(old.snapshot().trust, Check::Unready);
+        }
+        stop_sampling(task).await;
+        stop.request();
+        assert_eq!(view.snapshot().trust, Check::Unready);
+        timeout(WAIT, serving).await??;
+        previous = Some(view);
+    }
+    stop_broker(broker).await;
+    group.finish().await;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -76,6 +76,25 @@ pub async fn reopen_rotating_group_with_provider(
     stores: [RotatingProviderVoterStore<'_>; 3],
     keys: GroupKeys,
 ) -> Result<[(ProtectedRaftPeer, ApplicationHandle); 3], DriverError> {
+    observe_rotating_reopen(
+        identity,
+        entity,
+        stores,
+        keys,
+        &mut ReopenEvidence::default(),
+    )
+    .await
+}
+
+/// Record this attempt's last stage alongside the unchanged owner result.
+/// Publishing can fail after one or more durable per-directory changes.
+pub async fn observe_rotating_reopen(
+    identity: ConsensusIdentity,
+    entity: EntityPath,
+    stores: [RotatingProviderVoterStore<'_>; 3],
+    keys: GroupKeys,
+    evidence: &mut ReopenEvidence,
+) -> Result<[(ProtectedRaftPeer, ApplicationHandle); 3], DriverError> {
     bind(
         identity,
         entity,
@@ -83,6 +102,7 @@ pub async fn reopen_rotating_group_with_provider(
         keys,
         false,
         StoreProfile::Rotating,
+        evidence,
     )
     .await
 }
@@ -108,6 +128,7 @@ pub async fn bind_rotating_group(
         keys,
         fresh,
         StoreProfile::Rotating,
+        &mut ReopenEvidence::default(),
     )
     .await
 }

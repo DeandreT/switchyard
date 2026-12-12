@@ -66,7 +66,7 @@ pub use crate::{
         write_delivery,
     },
     session_filter::{SESSION_FILTER, SessionRequest, read_session_filter, stamp_session_filter},
-    tls::{TlsConfigurationError, tls_server_config},
+    tls::{ServerIdentity, TlsConfigurationError, tls_server_config},
     websocket::{
         AMQP_WEBSOCKET_STANDARD_SUBPROTOCOL, AMQP_WEBSOCKET_SUBPROTOCOL,
         SERVICE_BUS_WEBSOCKET_PATH, WebSocketIo, accept_amqp_websocket,

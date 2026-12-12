@@ -17,7 +17,7 @@ use tokio::net::TcpListener;
 
 use super::{
     ApplicationError, ApplicationHandle, ApplicationLimits, ApplicationOwner, ConsensusDriver,
-    DriverError, DriverOptions, Hub, Policy, original,
+    DriverError, DriverOptions, Hub, Policy, ReopenEvidence, ReopenStage, original,
     projection::Projection,
     validation::{self, Validated},
 };
@@ -35,7 +35,7 @@ mod rotating;
 pub use crate::transport::protected::GroupKeys;
 pub use rotating::{
     RotatingProviderVoterStore, RotatingVoterStore, StoppedRotatingVoter, bind_rotating_group,
-    reopen_rotating_group_with_provider,
+    observe_rotating_reopen, reopen_rotating_group_with_provider,
 };
 
 /// One exclusive directory and the independently injected fixture keys for it.
@@ -117,8 +117,18 @@ pub async fn bind_group_with_provider(
         keys,
         fresh,
         StoreProfile::Fixed,
+        &mut ReopenEvidence::default(),
     )
     .await
+}
+
+fn key_refusal(error: &ApplicationError) -> bool {
+    matches!(
+        error,
+        ApplicationError::Protected(FixtureError::Envelope(
+            storage::encryption::Error::KeyUnavailable
+        ))
+    )
 }
 
 async fn bind(
@@ -128,7 +138,15 @@ async fn bind(
     keys: GroupKeys,
     fresh: bool,
     profile: StoreProfile,
+    attempt: &mut ReopenEvidence,
 ) -> Result<[(ProtectedRaftPeer, ApplicationHandle); 3], DriverError> {
+    attempt.stage = ReopenStage::Validating;
+    attempt.started = Some(tokio::time::Instant::now());
+    #[cfg(test)]
+    {
+        attempt.published = 0;
+        attempt.recovery_calls = 0;
+    }
     let options = options();
     let limits = ApplicationLimits::default();
     limits.validate(&options)?;
@@ -150,7 +168,15 @@ async fn bind(
             .await
             .map_err(TransportError::from)?,
     ];
-    let prepared = prepare_group(&identity, &entity, stores, &options, limits, fresh)?;
+    let prepared = prepare_group(&identity, &entity, stores, &options, limits, fresh).inspect_err(
+        |error| {
+            attempt.stage = if key_refusal(error) {
+                ReopenStage::InventoryKeyRefused
+            } else {
+                ReopenStage::StoreRefused
+            };
+        },
+    )?;
     if !fresh && matches!(profile, StoreProfile::Rotating) {
         for voter in &prepared {
             voter
@@ -159,10 +185,12 @@ async fn bind(
                 .map_err(|_| storage::StorageError::LockPoisoned)?
                 .check_rotation_activation()
                 .map_err(FixtureError::from)
-                .map_err(ApplicationError::from)?;
+                .map_err(ApplicationError::from)
+                .inspect_err(|_| attempt.stage = ReopenStage::StoreRefused)?;
         }
     }
     let claims = array::from_fn(|i| prepared[i].claim);
+    attempt.stage = ReopenStage::AuthenticatingPeers;
     let listeners = admit_group(
         &identity,
         listeners,
@@ -171,10 +199,21 @@ async fn bind(
         options.transport.io_timeout,
         profile,
     )
-    .await?;
+    .await
+    .inspect_err(|_| attempt.stage = ReopenStage::PeerRefused)?;
     if !fresh && matches!(profile, StoreProfile::Rotating) {
-        activate_rotating_group(&prepared)?;
+        attempt.stage = ReopenStage::StagingWriters;
+        activate_rotating_group(&prepared, attempt).inspect_err(|error| {
+            if attempt.stage == ReopenStage::StagingWriters {
+                attempt.stage = if key_refusal(error) {
+                    ReopenStage::WriterKeyRefused
+                } else {
+                    ReopenStage::StoreRefused
+                };
+            }
+        })?;
     }
+    attempt.stage = ReopenStage::Recovering;
     let mut peers = Vec::with_capacity(3);
     for (opened, listener) in prepared.into_iter().zip(listeners) {
         let Prepared {
@@ -203,6 +242,10 @@ async fn bind(
         ));
         let (store, mut projection) = Projection::new(validated, shared.clone())?;
         projection.protected_entity = Some(entity.clone());
+        #[cfg(test)]
+        {
+            attempt.recovery_calls += 1;
+        }
         projection.recover(&store)?;
         let hub = projection.hub.clone();
         let (driver, driver_handle) = ConsensusDriver::bind_protected(
@@ -231,12 +274,16 @@ async fn bind(
         peers.push((peer, handle));
     }
     let mut peers = peers.into_iter();
+    attempt.stage = ReopenStage::Recovered;
     Ok(array::from_fn(|_| {
         peers.next().expect("three protected owners")
     }))
 }
 
-fn activate_rotating_group(prepared: &[Prepared<'_>]) -> Result<(), ApplicationError> {
+fn activate_rotating_group(
+    prepared: &[Prepared<'_>],
+    attempt: &mut ReopenEvidence,
+) -> Result<(), ApplicationError> {
     let mut stores = prepared
         .iter()
         .map(|voter| {
@@ -259,8 +306,16 @@ fn activate_rotating_group(prepared: &[Prepared<'_>]) -> Result<(), ApplicationE
     }
     // No control or wrapped key has been published yet. Each publication is
     // atomic in its own directory; disk failures can still interrupt the set.
+    attempt.stage = ReopenStage::Publishing;
     for activation in activations {
         activation.publish().map_err(FixtureError::from)?;
+        #[cfg(test)]
+        {
+            attempt.published += 1;
+            if attempt.interrupt_after_first {
+                return Err(ApplicationError::Unknown);
+            }
+        }
     }
     Ok(())
 }

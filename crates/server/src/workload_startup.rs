@@ -221,7 +221,7 @@ impl PreparedAmqp {
 pub(super) fn amqp(
     arguments: &Arguments,
     namespace: domain::NamespaceName,
-    tls: Option<ServerConfig>,
+    tls: Option<ServerIdentity>,
     authentication: Option<SharedAccessAuthentication>,
 ) -> Result<(PreparedAmqp, Arc<OnceLock<BrokerHandle>>), StartupError> {
     let slot = Arc::new(OnceLock::new());
@@ -231,7 +231,7 @@ pub(super) fn amqp(
         listener = listener.with_max_connections(limit);
     }
     if let Some(tls) = tls {
-        listener = listener.with_tls(tls);
+        listener = listener.with_server_identity(tls);
     }
     if let Some(authentication) = authentication {
         listener = listener.with_shared_access_authentication(authentication);

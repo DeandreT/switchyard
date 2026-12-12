@@ -1211,6 +1211,7 @@ async fn reopen_refuses_another_voters_store_before_logical_writes() -> Result {
         assert_eq!(&wrong.store, source);
         let (status, log) = wrong.wait().await?;
         assert_eq!(status.code(), Some(1), "{status}:\n{log}");
+        assert!(log.contains("phase=Refused storage=Unready"), "{log}");
         assert!(
             log.contains("persisted consensus identity differs"),
             "{log}"
@@ -1285,6 +1286,10 @@ async fn qualify() -> Result {
         })
         .await?;
     assert!(sampled.contains("aggregate=Unknown"));
+    assert!(
+        sampled.contains("storage=Ready keys=NotRequired trust=Ready"),
+        "{sampled}"
+    );
     println!("follower with quorum: {sampled}");
     let mut admin = admin_tls::client(ingress.admin, &cert, "localhost").await?;
     let mut catalog = Vec::new();

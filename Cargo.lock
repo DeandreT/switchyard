@@ -1567,6 +1567,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "tracing",
+ "x509-parser",
 ]
 
 [[package]]
