@@ -441,6 +441,8 @@ async fn child(config: Config, id: u64) -> Result<()> {
     #[cfg(feature = "consensus-driver-testkit")]
     let forwards = forwarding.mutation_forward_count();
     let mut input = tokio::io::stdin();
+    // Serial libtest leaves its test-name prefix on stdout without a newline.
+    println!();
     emit(id, json!("ready")).await?;
 
     // Retain both originals through canceled serve borrowers. The fixtures

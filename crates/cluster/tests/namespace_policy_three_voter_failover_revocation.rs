@@ -484,6 +484,8 @@ async fn child(config: Config, id: u64, fresh: bool) -> Result<()> {
     let mut retained_alice_epoch1: Option<auth::policy_admin::SealedActor> = None;
 
     let mut input = tokio::io::stdin();
+    // Serial libtest leaves its test-name prefix on stdout without a newline.
+    println!();
     emit(id, json!("ready")).await?;
 
     let stop = async {
