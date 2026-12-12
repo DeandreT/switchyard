@@ -13,6 +13,7 @@ mod broker;
 #[cfg(feature = "capacity-conservation-test-support")]
 pub use broker::capacity_test_adapter::CapacityTestProposer;
 mod clock;
+pub mod observability;
 pub mod policy_admin;
 mod proposer;
 mod shutdown;

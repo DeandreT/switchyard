@@ -24,6 +24,7 @@ pub(super) const REPLY_BYTES: usize = 16 * 1024 * 1024;
 pub(super) enum Request {
     Mutation(Vec<u8>),
     Read(ReadQuery),
+    Observe,
 }
 
 pub(super) enum ReceiptTrace {
@@ -35,6 +36,7 @@ pub(super) enum ReceiptTrace {
 impl Request {
     pub(super) fn from_work(work: &Work) -> Self {
         match work {
+            Work::Observe => Self::Observe,
             Work::Mutate(bytes) => Self::Mutation(bytes.to_vec()),
             Work::Read(query) => Self::Read(query.clone()),
         }
@@ -46,6 +48,7 @@ impl Request {
     ) -> Result<(Work, ReceiptTrace), PrimaryError> {
         let namespace = expected_placement.namespace();
         match self {
+            Self::Observe => Ok((Work::Observe, ReceiptTrace::None)),
             Self::Read(
                 ReadQuery::NamespacePolicy
                 | ReadQuery::NativeAdminEntity(_)
@@ -132,6 +135,7 @@ pub(super) enum Response {
         applied_index: u64,
         value: Value,
     },
+    Observation(super::super::Barrier),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -159,11 +163,13 @@ impl Response {
             } => "indexed refusal",
             Self::Mutation { .. } => "mutation receipt",
             Self::Read { .. } => "consistent read",
+            Self::Observation(_) => "authority observation",
         }
     }
 
     pub(super) fn from_result(result: Result<Reply, AttemptError>) -> Result<Self, PrimaryError> {
         Ok(match result {
+            Ok(Reply::Observation(sample)) => Self::Observation(sample),
             Ok(Reply::Read(result)) => {
                 let value = match result.value {
                     ReadValue::Binding(binding) => {
@@ -215,6 +221,14 @@ impl Response {
     ) -> Result<Reply, AttemptError> {
         let read_failure = || AttemptError::Terminal(PrimaryError::Unavailable);
         match (self, request) {
+            (Self::Observation(sample), Work::Observe)
+                if sample.term != 0
+                    && sample.read_index != 0
+                    && sample.read_index <= sample.committed
+                    && sample.applied <= sample.committed =>
+            {
+                Ok(Reply::Observation(sample))
+            }
             (Self::Reroute, _) => Err(AttemptError::Reroute),
             (Self::Error(error), _) => Err(AttemptError::Terminal(error)),
             (
@@ -315,7 +329,7 @@ impl Response {
                 }))
             }
             (_, Work::Mutate(_)) => Err(AttemptError::Terminal(PrimaryError::Unknown)),
-            (_, Work::Read(_)) => Err(read_failure()),
+            (_, Work::Read(_) | Work::Observe) => Err(read_failure()),
         }
     }
 }

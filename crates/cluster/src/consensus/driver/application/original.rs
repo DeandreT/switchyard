@@ -277,6 +277,7 @@ impl ManagedReceipt {
 }
 pub(super) struct Shared {
     pub pool: Arc<Pool>,
+    pub observation: Arc<Pool>,
     pub status: Mutex<ApplicationStatus>,
     publication: Mutex<Publication>,
 }
@@ -289,6 +290,8 @@ impl Shared {
     pub fn new(pool: Arc<Pool>) -> Arc<Self> {
         Arc::new(Self {
             pool,
+            // One fixed-size, payload-free barrier; never borrow an original.
+            observation: Pool::new(1, 256),
             status: Mutex::new(ApplicationStatus::default()),
             publication: Mutex::new(Publication::default()),
         })

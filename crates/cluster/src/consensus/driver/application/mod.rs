@@ -194,6 +194,9 @@ impl ApplicationHandle {
     pub(super) fn local(&self) -> u64 {
         self.driver.shared.local
     }
+    pub(super) fn reserve_observation(&self) -> Result<Credit, ApplicationError> {
+        self.shared.observation.reserve(256)
+    }
     pub(super) fn reserve_original(&self) -> Result<Credit, ApplicationError> {
         self.shared.pool.reserve(
             self.limits

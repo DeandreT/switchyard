@@ -8,6 +8,9 @@
 //! - adverse error classification boundaries and orderly replicated shutdown.
 
 mod admin_tls;
+#[cfg(feature = "local-partition-test-support")]
+#[path = "routing_owner_fence/readiness.rs"]
+mod readiness;
 #[path = "../src/test_deadline.rs"]
 mod test_deadline;
 
@@ -143,6 +146,8 @@ impl RunningForward {
 }
 
 struct ReplicatedCluster {
+    #[cfg(feature = "local-partition-test-support")]
+    controls: Vec<cluster::consensus::driver::testing::NetworkControl>,
     _directory: TempDir,
     placement: ConsensusIdentity,
     clocks: [CountingClock; 3],
@@ -154,6 +159,10 @@ struct ReplicatedCluster {
 
 impl ReplicatedCluster {
     async fn start(initial_time: u64, election_ticks: usize) -> Self {
+        Self::with_limits(initial_time, election_ticks, 4).await
+    }
+
+    async fn with_limits(initial_time: u64, election_ticks: usize, max_originals: usize) -> Self {
         let directory = TempDir::new().unwrap();
         let namespace = NamespaceName::new("tenant").unwrap();
         let raft_sockets: [_; 3] =
@@ -183,11 +192,13 @@ impl ReplicatedCluster {
             ..DriverOptions::default()
         };
         let mut limits = ApplicationLimits {
-            max_originals: 4,
+            max_originals,
             ..ApplicationLimits::default()
         };
         limits.original_bytes = limits.original_charge().unwrap() * limits.max_originals;
 
+        #[cfg(feature = "local-partition-test-support")]
+        let mut controls = Vec::with_capacity(3);
         let mut replicas = Vec::with_capacity(3);
         let mut owners = Vec::with_capacity(3);
         let mut forwards = Vec::with_capacity(3);
@@ -206,6 +217,19 @@ impl ReplicatedCluster {
             )
             .await
             .unwrap();
+            #[cfg(feature = "local-partition-test-support")]
+            let (forward_owner, router) = {
+                let links = owner.network_control();
+                controls.push(links.clone());
+                forward_placement
+                    .clone()
+                    .bind(voter.id)
+                    .await
+                    .unwrap()
+                    .attach_partition(replica.clone(), links)
+                    .unwrap()
+            };
+            #[cfg(not(feature = "local-partition-test-support"))]
             let (forward_owner, router) =
                 ForwardOwner::bind(forward_placement.clone(), replica.clone())
                     .await
@@ -222,6 +246,8 @@ impl ReplicatedCluster {
         }
 
         Self {
+            #[cfg(feature = "local-partition-test-support")]
+            controls,
             _directory: directory,
             placement,
             clocks,

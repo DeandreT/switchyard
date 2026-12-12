@@ -620,7 +620,7 @@ fn run() -> Result<(), StartupError> {
         let mut signals =
             ProcessSignals::register().map_err(|error| StartupError::Runtime(error.to_string()))?;
         let replicated_startup = local.is_some();
-        let handle = if let Some(config) = local {
+        let (handle, observation) = if let Some(config) = local {
             // Validate, open/recover storage, and start the sole immutable
             // replication owner before any client socket binds or listens.
             // Native open can block. Keep its original task and observe
@@ -642,7 +642,8 @@ fn run() -> Result<(), StartupError> {
                 }
                 joined = &mut startup => joined,
             };
-            let (owner, owners) = joined.map_err(|error| StartupError::Runtime(error.to_string()))??;
+            let (owner, owners, router) = joined.map_err(|error| StartupError::Runtime(error.to_string()))??;
+            let observer = server::observability::Observer::local(router, trigger.clone(), sweep_interval);
             let handle = owner.handle();
             broker = Some(owner);
             replication = Some(owners);
@@ -663,9 +664,9 @@ fn run() -> Result<(), StartupError> {
                 );
                 return owners;
             }
-            handle
+            (handle, Some(observer))
         } else {
-            broker.as_ref().expect("standalone broker was started").handle()
+            (broker.as_ref().expect("standalone broker was started").handle(), None)
         };
         let listener = tokio::net::TcpListener::bind(listen)
             .await
@@ -762,7 +763,9 @@ fn run() -> Result<(), StartupError> {
         } else {
             let serving = serve_all_transports(&mut service, admin.as_mut(), atom.as_mut(), &trigger);
             if let Some(owners) = replication.as_mut() {
+                let observer = observation.expect("replicated supervisor");
                 tokio::select! {
+                    never = observer.run() => match never {},
                     () = serving => None,
                     error = owners.failed() => {
                         trigger.request();

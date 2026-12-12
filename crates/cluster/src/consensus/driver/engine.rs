@@ -355,7 +355,11 @@ impl<B: ConsensusBackend> Engine<B> {
             self.stage(messages)?;
             self.light = None;
             #[cfg(feature = "consensus-driver-testkit")]
-            let confirmed = read_states.len() as u64;
+            // Process fixtures count caller barriers, not periodic observations.
+            let confirmed = read_states
+                .iter()
+                .filter(|s| s.request_ctx.len() == 16)
+                .count() as u64;
             self.primary
                 .observe(read_states, self.core.store().hard_state()?.commit)?;
             #[cfg(feature = "consensus-driver-testkit")]
