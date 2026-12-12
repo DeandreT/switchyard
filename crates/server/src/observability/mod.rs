@@ -2,6 +2,9 @@
 
 mod dependencies;
 pub use dependencies::{FixtureChecks, StorageState, fixture_checks};
+pub(crate) mod timers;
+pub use cluster::consensus::driver::primary::TimerFamily;
+pub use timers::{TimerObservation, TimerProblem};
 
 use std::{
     convert::Infallible,
@@ -50,6 +53,7 @@ pub struct Snapshot {
     pub trust: Check,
     pub clock: Check,
     pub timers: Check,
+    pub families: [TimerObservation; 7],
     pub reads: Check,
     pub writes: Check,
     pub maintenance: Check,
@@ -144,6 +148,7 @@ struct State {
     heartbeat: Option<Instant>,
     full_since: Option<Instant>,
     sample: Option<Sample>,
+    timers: timers::Evidence,
 }
 
 /// Clones retain the same immutable placement, ingress and shutdown fence.
@@ -154,6 +159,12 @@ pub struct View {
     shutdown: ShutdownTrigger,
     policy: Policy,
     state: Arc<Mutex<State>>,
+}
+
+impl std::fmt::Debug for View {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("View").finish_non_exhaustive()
+    }
 }
 
 impl View {
@@ -241,7 +252,19 @@ fn evaluate(
 
     let dependencies = dependencies::local(ingress, barrier, draining, state.trust);
     let [storage, keys, trust] = dependencies;
-    let [clock, timers] = [Check::Unknown; 2];
+    let clock = match (barrier, state.sample, ingress) {
+        (Some(b), Some(s), Some(i))
+            if s.route.clock_refusals == i.clock_refusals && b.clock.is_some() =>
+        {
+            Check::Ready
+        }
+        (Some(_), _, _) => Check::Unready,
+        _ => Check::Unknown,
+    };
+    let families = state
+        .timers
+        .observe(barrier.filter(|_| clock == Check::Ready), policy, now);
+    let timers = required(&families.map(|family| family.check));
     let reads = required(&[authority, applied, pressure, storage, keys, trust]);
     let writes = required(&[reads, caught_up, clock]);
     let maintenance = required(&[writes, timers]);
@@ -259,6 +282,7 @@ fn evaluate(
         pre_admission_full: ingress.map(|i| i.pre_admission_full),
         clock,
         timers,
+        families,
         reads,
         writes,
         maintenance,
@@ -282,6 +306,16 @@ impl Observer {
 
     pub fn view(&self) -> View {
         self.0.clone()
+    }
+
+    /// Attach only to the timer clone of the very same broker route.
+    pub fn timer_handle(&self, mut handle: crate::BrokerHandle) -> crate::BrokerHandle {
+        handle.timer_view = handle
+            .timer_ingress
+            .as_ref()
+            .filter(|token| self.0.router.owns_ingress(token))
+            .map(|_| Arc::new(self.view()));
+        handle
     }
 
     fn heartbeat(&self) {
@@ -332,6 +366,7 @@ impl Observer {
                 .and_then(|old| old.pending_since)
                 .unwrap_or(started)
         });
+        state.refresh_timers(route, barrier, started, view.policy);
         state.sample = Some(Sample {
             started,
             route,
@@ -359,12 +394,15 @@ impl Observer {
                     snapshot.storage,
                     snapshot.keys,
                     snapshot.trust,
+                    snapshot.clock,
+                    snapshot.timers,
                 );
                 if last != Some(checks) {
                     tracing::debug!(
                         authority = ?snapshot.authority, applied = ?snapshot.applied,
                         caught_up = ?snapshot.caught_up, pressure = ?snapshot.pressure,
                         storage = ?snapshot.storage, keys = ?snapshot.keys, trust = ?snapshot.trust,
+                        clock = ?snapshot.clock, timers = ?snapshot.timers,
                         aggregate = ?snapshot.ready, "replicated readiness changed"
                     );
                     last = Some(checks);
@@ -398,6 +436,7 @@ mod tests {
             role: Role::Follower,
             retired: false,
             losses: 0,
+            clock_refusals: 0,
             pre_admission_full: 0,
             free_slots: 4,
         };
@@ -407,9 +446,12 @@ mod tests {
             read_index: 9,
             applied: 9,
             committed: 10,
+            clock: Some(domain::Timestamp::UNIX_EPOCH),
+            frontiers: [cluster::consensus::driver::primary::TimerFrontier::Unknown; 7],
         };
         let state = State {
             trust: Some(Check::Ready),
+            timers: Default::default(),
             heartbeat: Some(now),
             full_since: None,
             sample: Some(Sample {

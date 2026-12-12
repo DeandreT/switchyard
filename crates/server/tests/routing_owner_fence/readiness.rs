@@ -5,6 +5,14 @@ use server::{
     observability::{Check, Observer, View},
 };
 
+fn stamps(group: &ReplicatedCluster) -> u64 {
+    group
+        .clocks
+        .iter()
+        .map(|clock| clock.stamps.load(Ordering::Relaxed))
+        .sum()
+}
+
 fn supervise(
     router: &PrimaryRouter,
     stop: &ShutdownTrigger,
@@ -42,9 +50,9 @@ async fn readiness_follows_the_serving_route_and_expires_without_refresh() {
     assert_eq!(old.applied, old.committed);
     assert_eq!(first.keys, Check::NotRequired);
     assert_eq!(first.storage, Check::Ready);
+    assert_eq!(first.clock, Check::Ready);
     for check in [
         first.trust,
-        first.clock,
         first.timers,
         first.reads,
         first.writes,
@@ -53,7 +61,9 @@ async fn readiness_follows_the_serving_route_and_expires_without_refresh() {
     ] {
         assert_eq!(check, Check::Unknown);
     }
-    assert_eq!(group.total_samples(), 0);
+    assert_eq!(stamps(&group), 0);
+    assert!(group.clocks[0].samples() > 0);
+    assert_eq!(group.clocks[2].samples(), 0);
     // Disconnect the follower while its cached leader is still correct by
     // identity. A real failed read immediately revokes the cached success.
     group.controls[2].enable_process_fixture();
@@ -71,6 +81,7 @@ async fn readiness_follows_the_serving_route_and_expires_without_refresh() {
     assert_eq!(router.ingress().unwrap().leader, old.owner);
     assert_eq!(view.snapshot().authority, Check::Unready);
     assert_eq!(view.snapshot().storage, Check::Unknown);
+    assert_eq!(view.snapshot().clock, Check::Unknown);
     assert!(view.snapshot().live);
     group.controls[2].block([0; 3]);
     applied(&view).await;
@@ -133,10 +144,170 @@ async fn same_term_recovery_needs_a_new_barrier() {
     let stale = view.snapshot();
     assert!(stale.age.unwrap() < server::DEFAULT_REPLICATED_REQUEST_TIMEOUT);
     assert_eq!(stale.authority, Check::Unknown);
+    assert_eq!(stale.clock, Check::Unknown);
+    assert_eq!(stale.timers, Check::Unknown);
     let (new, task) = supervise(&router, &ShutdownTrigger::default());
     applied(&new).await;
     stop_sampling(task).await;
     group.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primary_gate_checks_the_refused_floor_without_stamping_or_blocking_reads() -> TestResult {
+    let group = ReplicatedCluster::start(1_000, 300).await;
+    group.wait_for_leader(0).await;
+    let router = group.forward_router(2);
+    let broker = Broker::spawn_replicated(router.clone(), Handle::current());
+    let handle = broker.handle();
+    let ns = router.namespace().clone();
+    let create = || CommandKind::CreateQueue {
+        config: QueueConfig::default(),
+    };
+    let queue = EntityPath::new("orders")?;
+    handle.submit(ns.clone(), queue.clone(), create()).await?;
+    group.clocks[0].set(5_000);
+    assert!(matches!(
+        handle.submit(ns.clone(), queue.clone(), create()).await,
+        Err(SubmitError::Propose(ProposeError::Broker(_)))
+    ));
+    let last = group.replicas[0].driver_status().observed_last;
+    group.clocks[2].set(99_000);
+    group.clocks[0].set(4_500);
+    let amqp = AmqpListener::new(broker.handle(), ns.clone())
+        .into_tcp_service(TcpListener::bind("127.0.0.1:0").await?);
+    let observer = Observer::local(
+        router.clone(),
+        ShutdownTrigger::default(),
+        DEFAULT_SWEEP_INTERVAL,
+    )
+    .with_listeners(&amqp, None);
+    let view = observer.view();
+    let task = tokio::spawn(observer.run());
+    applied(&view).await;
+    assert_eq!(
+        view.snapshot().barrier.unwrap().clock,
+        Some(Timestamp::from_millis(5_000))
+    );
+    assert_eq!(stamps(&group), 2);
+    group.clocks[0].set(4_499);
+    wait_for("active owner clock regressed", || {
+        view.snapshot().clock == Check::Unready
+    })
+    .await;
+    let s = view.snapshot();
+    assert_eq!(
+        (s.authority, s.applied, s.caught_up),
+        (Check::Ready, Check::Ready, Check::Ready)
+    );
+    assert_eq!((s.writes, s.maintenance), (Check::Unready, Check::Unready));
+    assert_eq!(s.reads, Check::Ready);
+    router
+        .read(
+            &ns,
+            ReadQuery::LastAppliedTime,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await?;
+    assert_eq!(stamps(&group), 2);
+    assert!(matches!(handle.submit(ns, queue, create()).await,
+        Err(SubmitError::Propose(ProposeError::Primary(PrimaryError::ClockRegression {floor, ..})))
+            if floor == Timestamp::from_millis(5_000)));
+    assert_eq!(group.replicas[0].driver_status().observed_last, last);
+    group.clocks[0].set(5_000);
+    wait_for("fresh recovered owner clock", || {
+        view.snapshot().writes == Check::Ready
+    })
+    .await;
+    assert_eq!(stamps(&group), 3);
+    assert_eq!(group.clocks[2].samples(), 0);
+    stop_sampling(task).await;
+    stop_broker(broker).await;
+    group.finish().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timer_pages_require_covered_work_and_a_resolved_primary_frontier() -> TestResult {
+    use server::{TimerWorker, observability::TimerFamily};
+    let group = ReplicatedCluster::start(1_000, 300).await;
+    group.wait_for_leader(0).await;
+    let router = group.forward_router(2);
+    let broker = Broker::spawn_replicated(router.clone(), Handle::current());
+    let observer = Observer::local(
+        router.clone(),
+        ShutdownTrigger::default(),
+        Duration::from_secs(10),
+    );
+    let handle = observer.timer_handle(broker.handle());
+    let ns = router.namespace().clone();
+    for name in ["a", "b"] {
+        handle
+            .submit(
+                ns.clone(),
+                EntityPath::new(name)?,
+                CommandKind::CreateTopic {
+                    config: TopicConfig::default(),
+                },
+            )
+            .await?;
+    }
+    let queue = EntityPath::new("orders")?;
+    handle
+        .submit(
+            ns.clone(),
+            queue.clone(),
+            CommandKind::CreateQueue {
+                config: QueueConfig::default(),
+            },
+        )
+        .await?;
+    let mut send = send_command("due");
+    if let CommandKind::Send {
+        scheduled_enqueue_at,
+        ..
+    } = &mut send
+    {
+        *scheduled_enqueue_at = Some(Timestamp::from_millis(2_000));
+    }
+    handle.submit(ns, queue, send).await?;
+    group.clocks[0].set(30_000);
+    let view = observer.view();
+    let mut supervisor = std::pin::pin!(observer.run());
+    let activation = TimerFamily::QueueActivation as usize;
+    tokio::select! {
+        never = &mut supervisor => match never {},
+        () = wait_for("known overdue queue", || view.snapshot().families[activation].oldest_due_age.is_some()) => {}
+    }
+    let overdue = view.snapshot().families[activation];
+    assert_eq!(overdue.oldest_due_age, Some(Duration::from_secs(28)));
+    assert_eq!(overdue.check, Check::Unready);
+    let observed = view.clone();
+    tokio::task::spawn_blocking(move || {
+        let worker = TimerWorker::with_bounds(&handle, 1, 1, 1);
+        let first = worker.sweep_once().unwrap();
+        assert_eq!(first.topics_swept, 1);
+        assert_eq!(
+            observed.snapshot().families[TimerFamily::TopicHistory as usize].check,
+            Check::Unknown
+        );
+        let second = worker.sweep_once().unwrap();
+        assert_eq!(first.scheduled_activated + second.scheduled_activated, 1);
+        assert_eq!(first.commands_failed + second.commands_failed, 0);
+    })
+    .await?;
+    tokio::select! {
+        never = &mut supervisor => match never {},
+        () = wait_for("complete cycle and owner-confirmed drain", || view.snapshot().timers == Check::Ready) => {}
+    }
+    for family in view.snapshot().families {
+        assert!(
+            family.frontier_known && family.coverage_age.is_some() && family.progress_age.is_some()
+        );
+        assert_eq!(family.oldest_due_age, None);
+    }
+    stop_broker(broker).await;
+    group.finish().await;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -202,7 +373,7 @@ async fn readiness_reports_committed_but_unapplied_without_claiming_a_read() {
     .await;
     sleep(server::DEFAULT_REPLICATED_REQUEST_TIMEOUT).await;
     assert_eq!(view.snapshot().applied, Check::Ready);
-    assert_eq!(group.total_samples(), 2);
+    assert_eq!(stamps(&group), 2);
     assert_eq!(group.replicas[0].driver_status().observed_last, committed);
     stop_sampling(task).await;
     group.finish().await;
@@ -243,7 +414,7 @@ async fn readiness_isolated_incumbent_probe_cannot_take_the_only_original() {
     });
     assert!(result.is_ok());
     applied(&view).await;
-    assert_eq!(group.total_samples(), 0);
+    assert_eq!(stamps(&group), 0);
     stop_sampling(task).await;
     group.replicas[0].retire();
     assert_eq!(view.snapshot().authority, Check::Unready);
@@ -259,7 +430,7 @@ mod workload;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn certificate_only_manage_and_explicit_denial_share_a_healthy_listener() -> workload::Result
 {
-    let group = ReplicatedCluster::with_limits(1_000, 300, 1).await;
+    let group = ReplicatedCluster::start(1_000, 300).await;
     group.wait_for_leader(0).await;
     let router = group.forward_router(1);
     let broker = Broker::spawn_replicated(router.clone(), Handle::current());
@@ -285,6 +456,7 @@ async fn certificate_only_manage_and_explicit_denial_share_a_healthy_listener() 
     let stop = amqp.retirement_handle();
     let observer = Observer::local(router, ShutdownTrigger::default(), DEFAULT_SWEEP_INTERVAL)
         .with_listeners(&amqp, Some(&admin));
+    let timer_handle = observer.timer_handle(broker.handle());
     let view = observer.view();
     let admin_task = tokio::spawn(async move {
         admin.serve().await;
@@ -305,6 +477,51 @@ async fn certificate_only_manage_and_explicit_denial_share_a_healthy_listener() 
     })
     .await;
     let mut manager = f.rpc(address, Some(&f.manager)).await?;
+    manager
+        .create_entity(tonic::Request::new(wire::CreateEntityRequest {
+            namespace: "tenant".into(),
+            path: "scheduled".into(),
+            kind: wire::EntityKind::Queue as i32,
+            ..Default::default()
+        }))
+        .await?;
+    let ns = NamespaceName::new("tenant")?;
+    let queue = EntityPath::new("scheduled")?;
+    let mut send = send_command("future");
+    if let CommandKind::Send {
+        scheduled_enqueue_at,
+        ..
+    } = &mut send
+    {
+        *scheduled_enqueue_at = Some(Timestamp::from_millis(2_000));
+    }
+    broker
+        .handle()
+        .submit(ns.clone(), queue.clone(), send)
+        .await?;
+    assert!(
+        broker
+            .handle()
+            .ready_sequences(ns.clone(), queue.clone(), 1)
+            .await?
+            .is_empty()
+    );
+    group.clocks[0].set(2_000);
+    let timer = TimerThread::spawn(timer_handle, DEFAULT_SWEEP_INTERVAL)?;
+    wait_for(
+        "all seven timer families confirmed through the serving observer",
+        || view.snapshot().ready == Check::Ready,
+    )
+    .await;
+    timer.stop().await;
+    assert_eq!(
+        broker.handle().ready_sequences(ns, queue, 1).await?.len(),
+        1
+    );
+    println!(
+        "ordinary follower: authenticated create, hidden schedule, one activation, consistent read; {:?}",
+        view.snapshot()
+    );
     manager.list_entities(tonic::Request::new(list())).await?;
     let mut denied = tonic::Request::new(list());
     denied
@@ -446,7 +663,7 @@ async fn readiness_saturated_ingress_refuses_excess_before_mutation_and_recovers
     }
     applied(&view).await;
     assert_eq!(view.snapshot().pressure, Check::Ready);
-    assert_eq!(group.total_samples(), 0);
+    assert_eq!(stamps(&group), 0);
     stop_sampling(task).await;
     group.finish().await;
 }

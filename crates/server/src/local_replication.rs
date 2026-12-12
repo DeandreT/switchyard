@@ -171,16 +171,8 @@ impl Configuration {
         let controlled = fixture.is_some();
         let listener = forwarding.bind(local).await.map_err(runtime_error)?;
         let samples = Arc::new(AtomicU64::new(0));
-        let clock = PrimaryClock::new(
-            {
-                let samples = samples.clone();
-                move || {
-                    samples.fetch_add(1, Ordering::Relaxed);
-                    SystemClock.now()
-                }
-            },
-            DEFAULT_MAX_CLOCK_REGRESSION_MILLIS,
-        );
+        let clock = PrimaryClock::new(|| SystemClock.now(), DEFAULT_MAX_CLOCK_REGRESSION_MILLIS)
+            .with_stamp_counter(samples.clone());
         debug!(phase = ?StorageState::Recovering, storage = ?StorageState::Recovering.check(), "replica storage dependency");
         let (primary, replica) = PrimaryOwner::bind(
             identity,

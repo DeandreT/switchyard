@@ -107,6 +107,14 @@ impl Pending {
 }
 
 impl<B: ConsensusBackend> Engine<B> {
+    fn admission_floor(&self, term: u64) -> Timestamp {
+        let applied = self.application.max_applied_time();
+        match self.primary.last_stamp {
+            Some((stamp_term, stamp)) if stamp_term == term => applied.max(stamp),
+            _ => applied,
+        }
+    }
+
     fn trace_primary_refusal(
         &self,
         request: &Request,
@@ -226,12 +234,30 @@ impl<B: ConsensusBackend> Engine<B> {
                     if managed {
                         request.reject(AttemptError::Terminal(PrimaryError::Unavailable));
                     } else {
+                        let floor = e.admission_floor(term);
+                        let clock = e
+                            .primary
+                            .clock
+                            .as_ref()
+                            .ok_or(DriverError::Bound("missing primary clock"))?
+                            .check(floor)
+                            .ok()
+                            .map(|now| now.max(floor));
+                        let frontiers = if applied == committed && clock.is_some() {
+                            let until = request.deadline.min(Instant::now() + e.frontier_budget());
+                            e.application
+                                .timer_frontiers(e.core.store().identity().namespace(), until)
+                        } else {
+                            [super::TimerFrontier::Unknown; 7]
+                        };
                         let _ = request.reply.send(Ok(Answer::Observation(super::Barrier {
                             owner: e.core.raft.id,
                             term,
                             read_index,
                             applied,
                             committed,
+                            clock,
+                            frontiers,
                         })));
                     }
                     Ok(())
@@ -312,12 +338,7 @@ impl<B: ConsensusBackend> Engine<B> {
     fn admit_primary(&mut self, bytes: &[u8], request: Request) -> Result<(), DriverError> {
         let term = self.core.raft.term;
         let before = self.core.raft.raft_log.last_index();
-        let mut floor = self.application.max_applied_time();
-        if let Some((stamp_term, stamp)) = self.primary.last_stamp
-            && stamp_term == term
-        {
-            floor = floor.max(stamp);
-        }
+        let floor = self.admission_floor(term);
         let expected_placement = TransactionPlacement::new(
             self.core.store().identity().namespace().clone(),
             self.core.store().identity().fingerprint(),

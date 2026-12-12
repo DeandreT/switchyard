@@ -334,6 +334,8 @@ fn makes_deliverable(outcome: &CommandOutcome) -> bool {
 /// onto the same owner.
 #[derive(Clone, Debug)]
 pub struct BrokerHandle {
+    pub(crate) timer_ingress: Option<cluster::consensus::driver::primary::IngressToken>,
+    pub(crate) timer_view: Option<Arc<crate::observability::View>>,
     requests: Arc<RequestSlot>,
     fair_wake: Option<flume::Sender<()>>,
     watchers: Arc<Watchers>,
@@ -1100,7 +1102,10 @@ impl Broker {
     /// Explicit local replication path. The replica owners and their runtime
     /// must outlive the broker; clones retain only the common request sender.
     pub fn spawn_replicated(router: PrimaryRouter, runtime: tokio::runtime::Handle) -> Self {
-        Self::spawn_core(ReplicatedAdapter::new(router, runtime), None)
+        let token = router.ingress_token();
+        let mut broker = Self::spawn_core(ReplicatedAdapter::new(router, runtime), None);
+        broker.handle.timer_ingress = token;
+        broker
     }
 
     /// Explicit nondefault-feature test path. Normal spawn always selects the

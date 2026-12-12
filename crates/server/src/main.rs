@@ -615,7 +615,6 @@ fn run() -> Result<(), StartupError> {
         // process outright.
         let mut signals =
             ProcessSignals::register().map_err(|error| StartupError::Runtime(error.to_string()))?;
-        let replicated_startup = local.is_some();
         let (handle, observation) = if let Some(config) = local {
             // Validate, open/recover storage, and start the sole immutable
             // replication owner before any client socket binds or listens.
@@ -689,10 +688,6 @@ fn run() -> Result<(), StartupError> {
             },
             _ => None,
         };
-        if replicated_startup {
-            timer = Some(spawn_timer(handle.clone(), sweep_interval)
-                .map_err(|error| StartupError::Runtime(error.to_string()))?);
-        }
         #[cfg(feature = "workload-tls")]
         broker_slot
             .set(handle.clone())
@@ -713,7 +708,7 @@ fn run() -> Result<(), StartupError> {
         }
         #[cfg(not(feature = "workload-tls"))]
         let mut service = {
-        let amqp = AmqpListener::new(handle, namespace).with_admission_timeout(
+        let amqp = AmqpListener::new(handle.clone(), namespace).with_admission_timeout(
             Duration::from_secs(arguments.admission_timeout_secs.get()),
         );
         let amqp = match arguments.max_connections {
@@ -735,6 +730,11 @@ fn run() -> Result<(), StartupError> {
         };
         #[cfg(feature = "workload-tls")]
         let mut service = prepared_amqp.into_service(listener, arguments.transport);
+        let observation = observation.map(|observer| observer.with_listeners(&service, admin.as_ref()));
+        if let Some(observer) = &observation {
+            timer = Some(spawn_timer(observer.timer_handle(handle), sweep_interval)
+                .map_err(|error| StartupError::Runtime(error.to_string()))?);
+        }
         let timer_retirement = timer.as_ref().map(TimerThread::retirement_handle);
         let (stop_signals, stopped) = tokio::sync::oneshot::channel();
         let signal_task = tokio::spawn({
@@ -757,7 +757,6 @@ fn run() -> Result<(), StartupError> {
             // A startup signal retired admission before these pumps ever ran.
             None
         } else {
-            let observation = observation.map(|observer| observer.with_listeners(&service, admin.as_ref()));
             let serving = serve_all_transports(&mut service, admin.as_mut(), atom.as_mut(), &trigger);
             if let Some(owners) = replication.as_mut() {
                 let observer = observation.expect("replicated supervisor");

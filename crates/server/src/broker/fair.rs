@@ -22,6 +22,8 @@ impl<P: OwnerAdapter> Lane<P> {
         let (requests, incoming) = flume::bounded(depth);
         let watching = Arc::new(Watchers::default());
         let handle = BrokerHandle {
+            timer_ingress: None,
+            timer_view: None,
             requests: Arc::new(RequestSlot(RwLock::new(Some(requests)))),
             fair_wake,
             watchers: watching.clone(),

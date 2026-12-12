@@ -278,6 +278,7 @@ impl ForwardListener {
                 replica: replica.clone(),
                 slots: outbound.clone(),
                 losses: Arc::default(),
+                clock_refusals: Arc::default(),
                 refused: Arc::default(),
                 #[cfg(feature = "consensus-driver-testkit")]
                 mutation_forwards: mutation_forwards.clone(),
@@ -389,6 +390,7 @@ pub(super) struct ForwardRouter {
     replica: PrimaryReplica,
     slots: Arc<Semaphore>,
     losses: Arc<AtomicU64>,
+    clock_refusals: Arc<AtomicU64>,
     refused: Arc<AtomicU64>,
     #[cfg(feature = "consensus-driver-testkit")]
     mutation_forwards: Arc<std::sync::atomic::AtomicUsize>,
@@ -407,12 +409,29 @@ pub struct Ingress {
     pub role: Role,
     pub retired: bool,
     pub losses: u64,
+    pub clock_refusals: u64,
     /// Only caller submissions refused at try_acquire, before any handoff.
     pub pre_admission_full: u64,
     pub free_slots: usize,
 }
 
+/// Identity only; a timer handle cannot retain a voter or acquire a credit.
+#[derive(Clone, Debug)]
+pub struct IngressToken(std::sync::Weak<Semaphore>);
+
 impl PrimaryRouter {
+    pub fn ingress_token(&self) -> Option<IngressToken> {
+        match &self.target {
+            Target::Loopback(router) => Some(IngressToken(Arc::downgrade(&router.slots))),
+            _ => None,
+        }
+    }
+
+    pub fn owns_ingress(&self, token: &IngressToken) -> bool {
+        self.ingress_token()
+            .is_some_and(|own| own.0.ptr_eq(&token.0))
+    }
+
     pub fn ingress(&self) -> Option<Ingress> {
         let Target::Loopback(router) = &self.target else {
             return None;
@@ -434,6 +453,7 @@ impl PrimaryRouter {
                 || status.failure.is_some()
                 || router.slots.is_closed(),
             losses: router.losses.load(Ordering::Acquire),
+            clock_refusals: router.clock_refusals.load(Ordering::Acquire),
             pre_admission_full: router.refused.load(Ordering::Relaxed),
             free_slots: router.slots.available_permits(),
         })
@@ -454,6 +474,10 @@ impl PrimaryRouter {
 impl ForwardRouter {
     pub(super) async fn route(&self, work: Work, deadline: Instant) -> Result<Reply, PrimaryError> {
         let result = self.dispatch(work, deadline).await;
+        if matches!(result, Err(PrimaryError::ClockRegression { .. })) {
+            // Fence even an in-flight positive probe without invalidating reads.
+            self.clock_refusals.fetch_add(1, Ordering::AcqRel);
+        }
         if matches!(
             result,
             Err(PrimaryError::Unavailable | PrimaryError::Unknown)

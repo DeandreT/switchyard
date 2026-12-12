@@ -203,6 +203,19 @@ struct ReplicatedCluster {
 
 impl ReplicatedCluster {
     async fn start(initial_time: u64, election_ticks: usize) -> Self {
+        Self::with_tick(
+            initial_time,
+            election_ticks,
+            Some(Duration::from_millis(30)),
+        )
+        .await
+    }
+
+    async fn with_tick(
+        initial_time: u64,
+        election_ticks: usize,
+        tick_interval: Option<Duration>,
+    ) -> Self {
         let directory = TempDir::new().unwrap();
         let ports = ClusterPorts::reserve();
         let namespace = NamespaceName::new(NAMESPACE).unwrap();
@@ -219,7 +232,7 @@ impl ReplicatedCluster {
         let forward_placement = ForwardPlacement::new(placement.clone(), ports.forward).unwrap();
         let clocks = std::array::from_fn(|_| CountingClock::new(initial_time));
         let options = DriverOptions {
-            tick_interval: Some(Duration::from_millis(30)),
+            tick_interval,
             heartbeat_ticks: 1,
             election_ticks,
             ..DriverOptions::default()
@@ -2974,6 +2987,136 @@ async fn settlement_management_sessions_peek_and_unknown_across_primary_change()
         state_tokens.iter().any(|t| *t != renewed_hold.token),
         "re-accept after clean release must obtain a distinct session token"
     );
+    Ok(())
+}
+
+#[cfg(feature = "local-partition-test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timer_observation_never_replays_a_lost_activation_or_clears_it_on_wrap() -> TestResult {
+    use server::observability::{Check, Observer, TimerFamily, TimerProblem};
+    // Use the serving driver's actual tick budget, not the accelerated
+    // election fixture's 3 ms diagnostic slice, for the full backlog.
+    let cluster =
+        ReplicatedCluster::with_tick(1_000, 300, DriverOptions::default().tick_interval).await;
+    cluster.wait_for_leader(0).await;
+    let router = cluster.forward_router(1);
+    let broker = Broker::spawn_replicated(router.clone(), Handle::current());
+    let observer = Observer::local(
+        router,
+        server::ShutdownTrigger::default(),
+        Duration::from_secs(30),
+    );
+    let handle = observer.timer_handle(broker.handle());
+    let ns = NamespaceName::new(NAMESPACE)?;
+    let queue = EntityPath::new("scheduled")?;
+    handle
+        .submit(
+            ns.clone(),
+            queue.clone(),
+            CommandKind::CreateQueue {
+                config: QueueConfig::default(),
+            },
+        )
+        .await?;
+    let total = 2 * TIMER_SCAN_LIMIT + 1;
+    for start in (0..total).step_by(32) {
+        let messages = (start..(start + 32).min(total))
+            .map(|id| MessageInput {
+                message_id: format!("timer-{id}"),
+                body: vec![1],
+                time_to_live_millis: None,
+                session_id: None,
+                scheduled_enqueue_at: Some(Timestamp::from_millis(2_000)),
+                envelope: None,
+            })
+            .collect();
+        handle
+            .submit(
+                ns.clone(),
+                queue.clone(),
+                CommandKind::SendBatch { messages },
+            )
+            .await?;
+    }
+    cluster.set_all_clocks(3_000);
+    let view = observer.view();
+    // Drive the real supervisor between cycles. An overlapping probe can
+    // legitimately lose admission to a caller's pending ReadIndex; such a
+    // loss must invalidate a traversal, not be mistaken for a clean wrap.
+    let mut supervisor = std::pin::pin!(observer.run());
+    let activation = TimerFamily::QueueActivation as usize;
+    tokio::select! {
+        never = &mut supervisor => match never {},
+        () = wait_for("known scheduled frontier", || {
+            view.snapshot().families[activation].oldest_due_age == Some(Duration::from_secs(1))
+        }) => {}
+    }
+    let count = &cluster.mutation_forward_count[1];
+    let before = count();
+    (cluster.lose_mutation_reply[0])();
+    let cycle = || {
+        let handle = handle.clone();
+        tokio::task::spawn_blocking(move || {
+            let worker = TimerWorker::with_bounds(&handle, 1, 1, 1);
+            [worker.sweep_once().unwrap(), worker.sweep_once().unwrap()]
+        })
+    };
+    let [first, tail] = cycle().await?;
+    assert_eq!((first.commands_failed, tail.commands_failed), (1, 0));
+    assert_eq!(first.scheduled_activated + tail.scheduled_activated, 0);
+    assert_ne!(view.snapshot().authority, Check::Ready);
+    tokio::select! {
+        never = &mut supervisor => match never {},
+        () = wait_for("authority restored after lost timer reply", || {
+            view.snapshot().caught_up == Check::Ready
+        }) => {}
+    }
+    assert_eq!(
+        view.snapshot().families[activation].problem,
+        Some(TimerProblem::Ambiguous)
+    );
+    // One activation and four independent checks on each of queue and DLQ.
+    assert_eq!(count() - before, 9);
+    let [busy, wrap] = cycle().await?;
+    assert_eq!(busy.scheduled_activated as usize, TIMER_SCAN_LIMIT);
+    assert!(busy.work_remaining && wrap.work_remaining);
+    let busy_index = cluster.replicas[0].driver_status().observed_last;
+    tokio::select! {
+        never = &mut supervisor => match never {},
+        () = wait_for("saturated page still has an outstanding row", || {
+            let s = view.snapshot();
+            s.barrier.is_some_and(|b| b.applied == busy_index)
+                && s.families[activation].oldest_due_age == Some(Duration::from_secs(1))
+        }) => {}
+    }
+    assert_eq!(
+        view.snapshot().families[activation].problem,
+        Some(TimerProblem::Ambiguous)
+    );
+    let [last, idle] = cycle().await?;
+    assert_eq!(last.scheduled_activated, 1);
+    assert!(idle.is_idle());
+    assert_ne!(view.snapshot().families[activation].check, Check::Ready);
+    tokio::select! {
+        never = &mut supervisor => match never {},
+        () = wait_for("fresh confirmation of drained scheduled index", || {
+            view.snapshot().families[activation].check == Check::Ready
+        }) => {}
+    }
+    let confirmed = view.snapshot();
+    assert_eq!(confirmed.families[activation].problem, None);
+    assert_eq!(confirmed.families[activation].oldest_due_age, None);
+    for family in confirmed.families {
+        if !family.frontier_known {
+            assert_eq!(family.oldest_due_age, None);
+            assert_ne!(confirmed.timers, Check::Ready);
+        }
+    }
+    println!("owner-confirmed drain after lost activation: {confirmed:?}");
+    assert_eq!(count() - before, 27);
+    assert_eq!(first.commands_failed, 1);
+    stop_broker(broker).await;
+    drop(cluster.finish_and_keep_dir().await);
     Ok(())
 }
 
