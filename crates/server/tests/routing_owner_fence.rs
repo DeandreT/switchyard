@@ -85,6 +85,7 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 struct CountingClock {
     now: Arc<AtomicU64>,
     samples: Arc<AtomicU64>,
+    stamps: Arc<AtomicU64>,
 }
 
 impl CountingClock {
@@ -92,6 +93,7 @@ impl CountingClock {
         Self {
             now: Arc::new(AtomicU64::new(now)),
             samples: Arc::default(),
+            stamps: Arc::default(),
         }
     }
 
@@ -112,6 +114,7 @@ impl CountingClock {
             },
             500,
         )
+        .with_stamp_counter(self.stamps.clone())
     }
 }
 

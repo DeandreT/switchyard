@@ -16,6 +16,7 @@ pub use super::application::{
 };
 pub use loopback::{
     ForwardError, ForwardListener, ForwardOwner, ForwardPlacement, ForwardReport, Ingress,
+    IngressToken,
 };
 pub use managed_forward::{
     MANAGED_FORWARD_ALPN, ManagedForwardError, ManagedForwardHandle, ManagedForwardListener,
@@ -26,7 +27,10 @@ pub(super) use owner::Pending;
 pub use read::{MAX_READY_SEQUENCES, MAX_TIMER_ENTITY_PAGE, ReadQuery, ReadValue, TimerEntityKind};
 pub(super) use request::Request;
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use auth::policy_admin::{
     PolicyAdminError, PolicyAuthority, PolicyMutation, PrincipalTuple, SealedActor, StewardCommand,
@@ -92,6 +96,7 @@ pub enum PrimaryError {
 pub struct PrimaryClock {
     now: Arc<dyn Fn() -> Timestamp + Send + Sync>,
     max_regression_millis: u64,
+    stamp_counter: Option<Arc<AtomicU64>>,
 }
 
 impl PrimaryClock {
@@ -102,10 +107,17 @@ impl PrimaryClock {
         Self {
             now: Arc::new(now),
             max_regression_millis,
+            stamp_counter: None,
         }
     }
 
-    fn stamp(&self, floor: Timestamp) -> Result<Timestamp, PrimaryError> {
+    /// Count real stamp attempts separately from nonmutating observations.
+    pub fn with_stamp_counter(mut self, counter: Arc<AtomicU64>) -> Self {
+        self.stamp_counter = Some(counter);
+        self
+    }
+
+    fn check(&self, floor: Timestamp) -> Result<Timestamp, PrimaryError> {
         let now = (self.now)();
         if floor.as_millis().saturating_sub(now.as_millis()) > self.max_regression_millis {
             return Err(PrimaryError::ClockRegression {
@@ -114,7 +126,14 @@ impl PrimaryClock {
                 allowed_millis: self.max_regression_millis,
             });
         }
-        Ok(now.max(floor))
+        Ok(now)
+    }
+
+    fn stamp(&self, floor: Timestamp) -> Result<Timestamp, PrimaryError> {
+        if let Some(counter) = &self.stamp_counter {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        self.check(floor).map(|now| now.max(floor))
     }
 }
 
@@ -290,6 +309,40 @@ pub struct Barrier {
     pub read_index: u64,
     pub applied: u64,
     pub committed: u64,
+    /// Effective primary time at the admission gate; None on regression.
+    pub clock: Option<Timestamp>,
+    pub frontiers: [TimerFrontier; 7],
+}
+
+/// The worker's independent indexes, in the fixed order used by Barrier.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TimerFamily {
+    TopicActivation,
+    TopicHistory,
+    QueueActivation,
+    QueueHistory,
+    Locks,
+    Messages,
+    Sessions,
+}
+
+impl TimerFamily {
+    pub const ALL: [Self; 7] = [
+        Self::TopicActivation,
+        Self::TopicHistory,
+        Self::QueueActivation,
+        Self::QueueHistory,
+        Self::Locks,
+        Self::Messages,
+        Self::Sessions,
+    ];
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum TimerFrontier {
+    Unknown,
+    Empty,
+    First(Timestamp),
 }
 
 enum Reply {

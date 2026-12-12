@@ -31,6 +31,15 @@ pub(super) struct Engine<B: ConsensusBackend> {
     codec: FrameCodec,
 }
 impl<B: ConsensusBackend> Engine<B> {
+    // Diagnostic scans yield the remaining indexes as unknown rather than
+    // spending a caller budget or an election tick on a large catalog.
+    pub(super) fn frontier_budget(&self) -> std::time::Duration {
+        let cap = std::time::Duration::from_millis(10);
+        self.options
+            .tick_interval
+            .map_or(cap, |tick| cap.min(tick / 10))
+    }
+
     #[cfg(test)]
     pub fn new(
         store: ConsensusStore<B>,

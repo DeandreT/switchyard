@@ -2979,6 +2979,105 @@ async fn settlement_management_sessions_peek_and_unknown_across_primary_change()
 
 #[cfg(feature = "local-partition-test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timer_observation_never_replays_a_lost_activation_or_clears_it_on_wrap() -> TestResult {
+    use server::observability::{Check, Observer, TimerFamily, TimerProblem};
+    let cluster = ReplicatedCluster::start(1_000, 300).await;
+    cluster.wait_for_leader(0).await;
+    let router = cluster.forward_router(1);
+    let broker = Broker::spawn_replicated(router.clone(), Handle::current());
+    let observer = Observer::local(
+        router,
+        server::ShutdownTrigger::default(),
+        Duration::from_secs(30),
+    );
+    let handle = observer.timer_handle(broker.handle());
+    let ns = NamespaceName::new(NAMESPACE)?;
+    let queue = EntityPath::new("scheduled")?;
+    handle
+        .submit(
+            ns.clone(),
+            queue.clone(),
+            CommandKind::CreateQueue {
+                config: QueueConfig::default(),
+            },
+        )
+        .await?;
+    let total = 2 * TIMER_SCAN_LIMIT + 1;
+    for start in (0..total).step_by(32) {
+        let messages = (start..(start + 32).min(total))
+            .map(|id| MessageInput {
+                message_id: format!("timer-{id}"),
+                body: vec![1],
+                time_to_live_millis: None,
+                session_id: None,
+                scheduled_enqueue_at: Some(Timestamp::from_millis(2_000)),
+                envelope: None,
+            })
+            .collect();
+        handle
+            .submit(
+                ns.clone(),
+                queue.clone(),
+                CommandKind::SendBatch { messages },
+            )
+            .await?;
+    }
+    cluster.set_all_clocks(3_000);
+    let view = observer.view();
+    let task = tokio::spawn(observer.run());
+    let activation = TimerFamily::QueueActivation as usize;
+    wait_for("known scheduled frontier", || {
+        view.snapshot().families[activation].oldest_due_age == Some(Duration::from_secs(1))
+    })
+    .await;
+    let count = &cluster.mutation_forward_count[1];
+    let before = count();
+    (cluster.lose_mutation_reply[0])();
+    let cycle = || {
+        let handle = handle.clone();
+        tokio::task::spawn_blocking(move || {
+            let worker = TimerWorker::with_bounds(&handle, 1, 1, 1);
+            [worker.sweep_once().unwrap(), worker.sweep_once().unwrap()]
+        })
+    };
+    let [first, tail] = cycle().await?;
+    assert_eq!((first.commands_failed, tail.commands_failed), (1, 0));
+    assert_eq!(first.scheduled_activated + tail.scheduled_activated, 0);
+    wait_for("authority restored after lost timer reply", || {
+        view.snapshot().caught_up == Check::Ready
+    })
+    .await;
+    assert_eq!(
+        view.snapshot().families[activation].problem,
+        Some(TimerProblem::Ambiguous)
+    );
+    // One activation and four independent checks on each of queue and DLQ.
+    assert_eq!(count() - before, 9);
+    let [busy, wrap] = cycle().await?;
+    assert_eq!(busy.scheduled_activated as usize, TIMER_SCAN_LIMIT);
+    assert!(busy.work_remaining && wrap.work_remaining);
+    assert_eq!(
+        view.snapshot().families[activation].problem,
+        Some(TimerProblem::Ambiguous)
+    );
+    let [last, idle] = cycle().await?;
+    assert_eq!(last.scheduled_activated, 1);
+    assert!(idle.is_idle());
+    wait_for("fresh confirmation of drained scheduled index", || {
+        view.snapshot().timers == Check::Ready
+    })
+    .await;
+    assert_eq!(count() - before, 27);
+    assert_eq!(first.commands_failed, 1);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    stop_broker(broker).await;
+    drop(cluster.finish_and_keep_dir().await);
+    Ok(())
+}
+
+#[cfg(feature = "local-partition-test-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn loopback_lost_mutation_reply_preserves_unknown_without_resubmission() -> TestResult {
     let cluster = ReplicatedCluster::start(1_000, 300).await;
     cluster.wait_for_leader(0).await;

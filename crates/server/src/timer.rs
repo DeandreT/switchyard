@@ -19,6 +19,10 @@ use cluster::consensus::driver::primary::PrimaryError;
 use domain::{CommandKind, CommandOutcome, EntityPath, NamespaceName, TIMER_SCAN_LIMIT};
 use tracing::{debug, warn};
 
+use crate::observability::{
+    TimerFamily as Family, TimerProblem,
+    timers::{Cycle, Page},
+};
 use crate::{BrokerHandle, ProposeError, RequestControl, SubmitError};
 
 /// Queues one sweep will visit. A store with more than this is swept in the
@@ -41,6 +45,7 @@ pub const DEFAULT_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Default)]
 struct CatalogSweepState {
+    coverage: Cycle,
     after: Option<(NamespaceName, EntityPath)>,
     /// Once an entity saturates, keep sweeping without delay until one complete
     /// follow-up catalog cycle finishes without another saturation. This also
@@ -114,6 +119,29 @@ impl SweepReport {
             && !self.work_remaining
             && self.commands_failed == 0
     }
+}
+
+// Isolate only the OR-ed saturation bit. Counters, bounded rounds and the
+// catalog's immediate-follow-up decision still belong to the original sweep.
+fn track(
+    page: &mut Page<'_>,
+    family: Family,
+    report: &mut SweepReport,
+    run: impl FnOnce(&mut SweepReport) -> Result<(), SubmitError>,
+) -> Result<(), SubmitError> {
+    let previous = std::mem::take(&mut report.work_remaining);
+    let before = *report;
+    let result = run(report);
+    if *report != before {
+        page.progress(family);
+    }
+    if let Err(error) = &result {
+        page.fail(family, error);
+    } else if report.work_remaining {
+        page.block(family, TimerProblem::Saturated);
+    }
+    report.work_remaining |= previous;
+    result
 }
 
 pub struct TimerWorker<'a> {
@@ -226,6 +254,13 @@ impl<'a> TimerWorker<'a> {
             .topic_catalog
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let first = catalog.after.is_none();
+        let mut page = Page::begin(
+            self.broker.timer_view.as_deref(),
+            &mut catalog.coverage,
+            first,
+            true,
+        );
         let Some(guard) = shutdown.begin_control() else {
             return Ok(());
         };
@@ -259,7 +294,9 @@ impl<'a> TimerWorker<'a> {
                 break;
             }
             report.topics_swept += 1;
-            match self.activate_scheduled_topic(&namespace, &entity, shutdown, report) {
+            match track(&mut page, Family::TopicActivation, report, |r| {
+                self.activate_scheduled_topic(&namespace, &entity, shutdown, r)
+            }) {
                 Ok(()) => {}
                 Err(SubmitError::Propose(ProposeError::Broker(
                     domain::BrokerError::RetainedCapacityExceeded { .. }
@@ -276,8 +313,9 @@ impl<'a> TimerWorker<'a> {
                 }
             }
             // Independent commands: corrupt due work must not pin history forever.
-            if let Err(error) = self.expire_duplicate_history(&namespace, &entity, shutdown, report)
-            {
+            if let Err(error) = track(&mut page, Family::TopicHistory, report, |r| {
+                self.expire_duplicate_history(&namespace, &entity, shutdown, r)
+            }) {
                 record_entity_failure(report, &error)?;
                 warn!(%namespace, %entity, %error, "topic history expiry failed; continuing sweep");
             }
@@ -293,6 +331,9 @@ impl<'a> TimerWorker<'a> {
         } else {
             next_topic_cursor
         };
+        if !stopped_early && !shutdown.is_signalled() {
+            page.finish(&mut catalog.coverage, next_cursor.is_none());
+        }
         report.work_remaining =
             previous_work_remaining || catalog.finish_page(next_cursor, page_saturated);
         Ok(())
@@ -307,6 +348,13 @@ impl<'a> TimerWorker<'a> {
             .queue_catalog
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let first = catalog.after.is_none();
+        let mut page = Page::begin(
+            self.broker.timer_view.as_deref(),
+            &mut catalog.coverage,
+            first,
+            false,
+        );
         let Some(guard) = shutdown.begin_control() else {
             return Ok(());
         };
@@ -343,7 +391,7 @@ impl<'a> TimerWorker<'a> {
                 break;
             }
             report.queues_swept += 1;
-            let result = self.sweep_queue(&namespace, &entity, shutdown, report);
+            let result = self.sweep_queue(&namespace, &entity, shutdown, report, &mut page);
             if let Err(error) = result {
                 record_entity_failure(report, &error)?;
                 warn!(%namespace, %entity, %error, "queue maintenance failed; continuing sweep");
@@ -360,6 +408,9 @@ impl<'a> TimerWorker<'a> {
         } else {
             next_cursor
         };
+        if !stopped_early && !shutdown.is_signalled() {
+            page.finish(&mut catalog.coverage, next_cursor.is_none());
+        }
         report.work_remaining =
             previous_work_remaining || catalog.finish_page(next_cursor, page_saturated);
         Ok(())
@@ -371,28 +422,39 @@ impl<'a> TimerWorker<'a> {
         entity: &EntityPath,
         shutdown: &Shutdown,
         report: &mut SweepReport,
+        page: &mut Page<'_>,
     ) -> Result<(), SubmitError> {
         // Sends to a dead-letter queue are refused and dead-letter moves enter
         // ready. Do not spend an original on its permanently empty schedule.
         if !entity.is_dead_letter_queue()
-            && let Err(error) = self.activate_scheduled(namespace, entity, shutdown, report)
+            && let Err(error) = track(page, Family::QueueActivation, report, |r| {
+                self.activate_scheduled(namespace, entity, shutdown, r)
+            })
         {
             record_entity_failure(report, &error)?;
             warn!(%namespace, %entity, %error, "queue activation failed; continuing sweep");
         }
-        if let Err(error) = self.expire_duplicate_history(namespace, entity, shutdown, report) {
+        if let Err(error) = track(page, Family::QueueHistory, report, |r| {
+            self.expire_duplicate_history(namespace, entity, shutdown, r)
+        }) {
             record_entity_failure(report, &error)?;
             warn!(%namespace, %entity, %error, "queue history expiry failed; continuing sweep");
         }
-        if let Err(error) = self.expire_locks(namespace, entity, shutdown, report) {
+        if let Err(error) = track(page, Family::Locks, report, |r| {
+            self.expire_locks(namespace, entity, shutdown, r)
+        }) {
             record_entity_failure(report, &error)?;
             warn!(%namespace, %entity, %error, "queue lock expiry failed; continuing sweep");
         }
-        if let Err(error) = self.expire_messages(namespace, entity, shutdown, report) {
+        if let Err(error) = track(page, Family::Messages, report, |r| {
+            self.expire_messages(namespace, entity, shutdown, r)
+        }) {
             record_entity_failure(report, &error)?;
             warn!(%namespace, %entity, %error, "queue message expiry failed; continuing sweep");
         }
-        if let Err(error) = self.expire_session_locks(namespace, entity, shutdown, report) {
+        if let Err(error) = track(page, Family::Sessions, report, |r| {
+            self.expire_session_locks(namespace, entity, shutdown, r)
+        }) {
             record_entity_failure(report, &error)?;
             warn!(%namespace, %entity, %error, "queue session lock expiry failed; continuing sweep");
         }
@@ -1112,7 +1174,14 @@ mod tests {
         clock.advance(1_000);
         let before = samples.load(Ordering::Relaxed);
         let mut report = SweepReport::default();
-        worker.sweep_queue(&namespace, &dead_letter, &Shutdown::default(), &mut report)?;
+        let mut page = Page::begin(None, &mut Cycle::default(), true, false);
+        worker.sweep_queue(
+            &namespace,
+            &dead_letter,
+            &Shutdown::default(),
+            &mut report,
+            &mut page,
+        )?;
         assert_eq!(report.locks_returned_to_ready, 1);
         assert_eq!(
             samples.load(Ordering::Relaxed) - before,

@@ -19,6 +19,8 @@ use storage::StateStore;
 
 use crate::consensus::driver::primary::{PrimaryError, ReadQuery, ReadValue};
 
+mod timer_frontiers;
+
 enum Stage {
     Append(Entry, u64),
     Frontier(Entry, u64),
