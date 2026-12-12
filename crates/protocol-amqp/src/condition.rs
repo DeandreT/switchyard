@@ -97,9 +97,9 @@ pub fn condition_for(error: &BrokerError) -> &'static str {
         | BrokerError::ForwardingCompletionRejected { .. }
         | BrokerError::ForwardingObligationNotPending { .. }
         | BrokerError::ForwardingDestinationNotAuthorized => NOT_ALLOWED,
-        BrokerError::ForwardingDeliveryConflict | BrokerError::ForwardingDestinationTerm { .. } => {
-            PRECONDITION_FAILED
-        }
+        BrokerError::NamespaceLeaseConflict
+        | BrokerError::ForwardingDeliveryConflict
+        | BrokerError::ForwardingDestinationTerm { .. } => PRECONDITION_FAILED,
         BrokerError::QueueConfig(_)
         | BrokerError::TopicConfig(_)
         | BrokerError::SubscriptionConfig(_)
