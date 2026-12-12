@@ -399,6 +399,7 @@ pub(super) struct ForwardRouter {
 /// Cached ingress facts can veto a barrier but cannot establish one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ingress {
+    pub generation: u64,
     pub local: u64,
     pub term: u64,
     pub leader: u64,
@@ -417,6 +418,7 @@ impl PrimaryRouter {
         };
         let status = router.replica.driver_status();
         Some(Ingress {
+            generation: status.route_generation,
             local: router.replica.0.local(),
             term: status.term,
             leader: status.leader_id,

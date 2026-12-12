@@ -100,6 +100,44 @@ async fn readiness_follows_the_serving_route_and_expires_without_refresh() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_term_recovery_needs_a_new_barrier() {
+    let group = ReplicatedCluster::with_limits(1_000, 300, 1).await;
+    group.wait_for_leader(0).await;
+    let router = group.forward_router(2);
+    let (view, task) = supervise(&router, &ShutdownTrigger::default());
+    applied(&view).await;
+    stop_sampling(task).await;
+    let original = router.ingress().unwrap();
+    group.controls[2].enable_process_fixture();
+    group.controls[2].block([1, 2, 0]);
+    group.replicas[2].campaign().unwrap().wait().await.unwrap();
+    wait_for("isolated pre-election", || {
+        router.ingress().unwrap().role == Role::PreCandidate
+    })
+    .await;
+    assert_ne!(view.snapshot().authority, Check::Ready);
+    group.controls[2].block([0; 3]);
+    wait_for("heartbeat restores the same leader", || {
+        let now = router.ingress().unwrap();
+        now.role == Role::Follower && now.leader == original.leader
+    })
+    .await;
+    let restored = router.ingress().unwrap();
+    assert_eq!(
+        (restored.term, restored.losses),
+        (original.term, original.losses)
+    );
+    assert!(restored.generation > original.generation);
+    let stale = view.snapshot();
+    assert!(stale.age.unwrap() < server::DEFAULT_REPLICATED_REQUEST_TIMEOUT);
+    assert_eq!(stale.authority, Check::Unknown);
+    let (new, task) = supervise(&router, &ShutdownTrigger::default());
+    applied(&new).await;
+    stop_sampling(task).await;
+    group.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn readiness_reports_committed_but_unapplied_without_claiming_a_read() {
     let group = ReplicatedCluster::with_limits(1_000, 300, 1).await;
     group.wait_for_leader(0).await;

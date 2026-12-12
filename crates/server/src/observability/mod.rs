@@ -127,7 +127,8 @@ fn matches_route(route: Ingress, barrier: Barrier) -> bool {
 
 impl Sample {
     fn current(self, route: Ingress) -> bool {
-        self.route.losses == route.losses
+        self.route.generation == route.generation
+            && self.route.losses == route.losses
             && self
                 .barrier
                 .is_some_and(|b| matches_route(self.route, b) && matches_route(route, b))
@@ -369,6 +370,7 @@ mod tests {
         let now = Instant::now();
         let policy = Policy::local(Duration::from_secs(1));
         let route = Ingress {
+            generation: 1,
             local: 2,
             term: 3,
             leader: 1,
@@ -407,6 +409,10 @@ mod tests {
             Check::Unready
         );
         for changed in [
+            Ingress {
+                generation: 3,
+                ..route
+            },
             Ingress { leader: 3, ..route },
             Ingress { term: 4, ..route },
             Ingress {
