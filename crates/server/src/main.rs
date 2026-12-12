@@ -583,7 +583,7 @@ fn run() -> Result<(), StartupError> {
             directory.clone(),
             namespace.clone(),
             listen,
-            arguments.admin_listen,
+            [arguments.admin_listen, arguments.operator_listen],
             arguments.local_replication_reopen,
         )?)
     } else {

@@ -311,8 +311,9 @@ keeps custody of the startup task without admitting protocol traffic.
 
 The ordinary development group above can expose its own read-only diagnostics.
 There is no default socket or anonymous probe. On the voter to inspect, add
-these options together, using a distinct loopback address and a certificate
-valid for the hostname your client verifies:
+these options together, using an IPv4 loopback address separate from client
+listeners and every voter's Raft and forwarding endpoints, even offline.
+Use a certificate valid for the hostname your client verifies:
 
 ```text
 --operator-listen 127.0.0.1:18443
