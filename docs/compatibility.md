@@ -574,7 +574,11 @@ and topic profile V3 respectively. The topic fence is retained through profile
 updates and after the placeholder is consumed. Older readers refuse those
 profiles and V14; rollback requires compatible readers or a coherent pre-feature
 state/journal/checkpoint image. Capacity-owned queue V4 and standalone proposal
-versions have separate fences. Other AMQP ingress sends use V9:
+versions have separate fences. A single immediate queue transfer with a group ID
+uses V21: one canonical V4 single AMQP send wrapped as bytes, with Azure text-ID
+projection and queue-specific group handling at apply. Historical V4/V9 sends
+retain their original session checks on replay. Older readers refuse V21; all
+readers must support it before use. Other AMQP ingress sends use V9:
 a transfer as `SendContent`, and a
 Service Bus batch or scheduled-message request as `SendContentBatch` with each child's
 original bytes. Nothing new emits V1 sends; historical V1 sends still decode and replay

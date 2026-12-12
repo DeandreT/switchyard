@@ -182,7 +182,9 @@ async fn ordinary_queue_accepts_group_id_on_the_same_sender_link() -> Result<(),
             }
         })
         .await?;
-        eprintln!("ordinary send group-id={group_id:?} accepted, received and completed: {sequence}");
+        eprintln!(
+            "ordinary send group-id={group_id:?} accepted, received and completed: {sequence}"
+        );
     }
     connection.close().await?;
     Ok(())

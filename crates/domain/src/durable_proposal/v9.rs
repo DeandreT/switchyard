@@ -78,6 +78,9 @@ impl Proposal {
         for message in messages {
             let length = match message {
                 MessageContent::Amqp(bytes) | MessageContent::AmqpTextIds(bytes) => bytes.len(),
+                MessageContent::AmqpQueueGroupId(_) => {
+                    return Err(Error::UnsupportedCommandVersion(9));
+                }
                 MessageContent::Raw(raw) => raw.body.len().saturating_add(raw.message_id.len()),
             };
             size = size.checked_add(length).ok_or(Error::TooLarge)?;

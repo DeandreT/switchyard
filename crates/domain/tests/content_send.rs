@@ -666,7 +666,7 @@ fn ordinary_group_id_grants_no_session_authority_or_duplicate_partition() -> Tes
         },
     )?;
     let grouped = |group| CommandKind::SendContent {
-        content: MessageContent::AmqpTextIds(amqp(Message {
+        content: MessageContent::AmqpQueueGroupId(amqp(Message {
             id: "same-id",
             session: Some(group),
             ..Message::default()

@@ -480,7 +480,7 @@ fn overlay_message_annotations(
     }
 }
 
-fn scheduled_enqueue_at(message: &Message) -> Result<Option<Timestamp>, ProtocolError> {
+pub(crate) fn scheduled_enqueue_at(message: &Message) -> Result<Option<Timestamp>, ProtocolError> {
     let Some(value) = message
         .message_annotations
         .as_ref()

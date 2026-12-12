@@ -47,6 +47,9 @@ pub enum MessageContent {
     /// Duplicate detection still uses the legacy identifier identity. Durable
     /// proposals containing this intent require V9, never V4.
     AmqpTextIds(Vec<u8>),
+    /// V21 single queue transfer. Uses Azure text IDs and permits group-id
+    /// as metadata on immediate sends to ordinary queues.
+    AmqpQueueGroupId(Vec<u8>),
 }
 
 /// A message without a protocol envelope, with its normalized fields stated

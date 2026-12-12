@@ -181,6 +181,9 @@ async fn a_singular_duplicate_is_accepted_but_only_the_first_copy_is_visible()
         sender.send(message(Some("same-id"), "second-body")).await?,
         Outcome::Accepted(_)
     ));
+    let mut grouped = message(Some("same-id"), "grouped-body");
+    grouped.properties.as_mut().unwrap().group_id = Some("north".into());
+    assert!(matches!(sender.send(grouped).await?, Outcome::Accepted(_)));
     assert_eq!(
         node.peek()?.iter().map(stored_text).collect::<Vec<_>>(),
         ["first-body"]

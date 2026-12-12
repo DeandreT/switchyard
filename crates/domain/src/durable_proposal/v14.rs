@@ -46,6 +46,9 @@ pub(super) fn encode(proposal: &DurableProposal) -> Result<Vec<u8>, Error> {
             for message in messages {
                 let size = match message {
                     MessageContent::Amqp(bytes) | MessageContent::AmqpTextIds(bytes) => bytes.len(),
+                    MessageContent::AmqpQueueGroupId(_) => {
+                        return Err(Error::UnsupportedCommandVersion(VERSION));
+                    }
                     MessageContent::Raw(raw) => raw.body.len().saturating_add(raw.message_id.len()),
                 };
                 bytes = bytes.saturating_add(size);

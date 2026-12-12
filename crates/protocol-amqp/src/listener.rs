@@ -962,6 +962,21 @@ async fn send_bound_delivery_pump<'a, B: Broker>(
             },
             SendOutcome::Single,
         ),
+        IncomingMessages::Single(domain::MessageContent::AmqpTextIds(bytes))
+            if has_session
+                && binding.kind() == domain::EntityBindingKind::Queue
+                && matches!(
+                    crate::message::scheduled_enqueue_at(delivery.message()),
+                    Ok(None)
+                ) =>
+        {
+            (
+                CommandKind::SendContent {
+                    content: domain::MessageContent::AmqpQueueGroupId(bytes),
+                },
+                SendOutcome::Single,
+            )
+        }
         IncomingMessages::Single(content) => {
             (CommandKind::SendContent { content }, SendOutcome::Single)
         }

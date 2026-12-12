@@ -40,7 +40,10 @@ impl<'a> SendInput<'a> {
     /// A send derived from original content, stored as a V2 record.
     pub(super) fn content(input: &'a MessageInput, content: &crate::MessageContent) -> Self {
         Self {
-            format: if matches!(content, crate::MessageContent::AmqpTextIds(_)) {
+            format: if matches!(
+                content,
+                MessageContent::AmqpTextIds(_) | MessageContent::AmqpQueueGroupId(_)
+            ) {
                 MessageRecordFormat::V3
             } else {
                 MessageRecordFormat::V2
@@ -143,7 +146,7 @@ impl<S: StateStore> StateMachine<S> {
         let inputs = match (&command.kind, inputs) {
             (
                 CommandKind::SendContent {
-                    content: MessageContent::Amqp(_) | MessageContent::AmqpTextIds(_),
+                    content: MessageContent::AmqpQueueGroupId(_),
                 },
                 [input],
             ) if !config.requires_session && input.scheduled_enqueue_at.is_none() => {
