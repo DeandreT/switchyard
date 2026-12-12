@@ -203,6 +203,19 @@ struct ReplicatedCluster {
 
 impl ReplicatedCluster {
     async fn start(initial_time: u64, election_ticks: usize) -> Self {
+        Self::with_tick(
+            initial_time,
+            election_ticks,
+            Some(Duration::from_millis(30)),
+        )
+        .await
+    }
+
+    async fn with_tick(
+        initial_time: u64,
+        election_ticks: usize,
+        tick_interval: Option<Duration>,
+    ) -> Self {
         let directory = TempDir::new().unwrap();
         let ports = ClusterPorts::reserve();
         let namespace = NamespaceName::new(NAMESPACE).unwrap();
@@ -219,7 +232,7 @@ impl ReplicatedCluster {
         let forward_placement = ForwardPlacement::new(placement.clone(), ports.forward).unwrap();
         let clocks = std::array::from_fn(|_| CountingClock::new(initial_time));
         let options = DriverOptions {
-            tick_interval: Some(Duration::from_millis(30)),
+            tick_interval,
             heartbeat_ticks: 1,
             election_ticks,
             ..DriverOptions::default()
@@ -2981,7 +2994,10 @@ async fn settlement_management_sessions_peek_and_unknown_across_primary_change()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timer_observation_never_replays_a_lost_activation_or_clears_it_on_wrap() -> TestResult {
     use server::observability::{Check, Observer, TimerFamily, TimerProblem};
-    let cluster = ReplicatedCluster::start(1_000, 300).await;
+    // Use the serving driver's actual tick budget, not the accelerated
+    // election fixture's 3 ms diagnostic slice, for the full backlog.
+    let cluster =
+        ReplicatedCluster::with_tick(1_000, 300, DriverOptions::default().tick_interval).await;
     cluster.wait_for_leader(0).await;
     let router = cluster.forward_router(1);
     let broker = Broker::spawn_replicated(router.clone(), Handle::current());
@@ -3068,10 +3084,20 @@ async fn timer_observation_never_replays_a_lost_activation_or_clears_it_on_wrap(
         view.snapshot(),
         cluster.forward_router(1).ingress()
     );
-    wait_for("fresh confirmation of drained scheduled index", || {
-        view.snapshot().timers == Check::Ready
-    })
-    .await;
+    timeout(
+        Duration::from_secs(12),
+        wait_for("fresh confirmation of drained scheduled index", || {
+            view.snapshot().timers == Check::Ready
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "no confirmation: {:?}, {:?}",
+            view.snapshot(),
+            cluster.forward_router(1).ingress()
+        )
+    });
     assert_eq!(count() - before, 27);
     assert_eq!(first.commands_failed, 1);
     task.abort();
