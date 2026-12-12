@@ -653,6 +653,68 @@ fn sent(outcome: CommandOutcome) -> SequenceNumber {
 }
 
 #[test]
+fn ordinary_group_id_grants_no_session_authority_or_duplicate_partition() -> TestResult {
+    use domain::{LockToken, SessionDelivery, SessionHold};
+
+    let fixture = QueueFixture::new(
+        MemoryProvider::new(),
+        "tenant",
+        "orders",
+        QueueConfig {
+            requires_duplicate_detection: true,
+            ..QueueConfig::default()
+        },
+    )?;
+    let grouped = |group| CommandKind::SendContent {
+        content: MessageContent::AmqpTextIds(amqp(Message {
+            id: "same-id",
+            session: Some(group),
+            ..Message::default()
+        })),
+    };
+    let sequence = sent(fixture.at(1, grouped("north"))?);
+    assert!(matches!(
+        fixture.at(2, grouped("south"))?,
+        CommandOutcome::DuplicateSuppressed { .. }
+    ));
+    assert_eq!(validated(&fixture.machine), 1);
+
+    let north = SessionId::new("north")?;
+    let hold = SessionHold::new(north.clone(), LockToken::new(1));
+    for operation in [
+        CommandKind::AcceptSession {
+            session_id: Some(north),
+            lock_duration_millis: None,
+        },
+        CommandKind::Receive {
+            mode: ReceiveMode::PeekLock,
+            lock_duration_millis: None,
+            session: Some(hold.clone()),
+        },
+    ] {
+        assert_eq!(
+            fixture.at(3, operation),
+            Err(BrokerError::SessionNotSupported)
+        );
+    }
+    let delivery = lock(&fixture, 4);
+    assert_eq!(delivery.sequence, sequence);
+    assert_eq!(delivery.session_id, None);
+    let complete = CommandKind::Complete {
+        sequence,
+        lock_token: delivery.lock.expect("ordinary peek-lock").token,
+    };
+    let guarded = SessionDelivery::new(hold, complete.clone()).unwrap();
+    assert_eq!(
+        fixture.at(5, CommandKind::SessionDelivery(guarded)),
+        Err(BrokerError::SessionNotSupported)
+    );
+    fixture.at(6, complete)?;
+    assert_eq!(validated(&fixture.machine), 0);
+    Ok(())
+}
+
+#[test]
 fn duplicate_detection_suppresses_repeated_content_sends_on_a_queue() -> TestResult {
     let fixture = QueueFixture::new(
         MemoryProvider::new(),

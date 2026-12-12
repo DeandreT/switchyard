@@ -3,8 +3,9 @@
 use storage::{StateStore, WriteBatch};
 
 use crate::{
-    BrokerError, Command, CommandOutcome, MAX_MESSAGE_ID_CHARACTERS, MessageEnvelope, MessageInput,
-    MessageRecord, MessageRecordFormat, MessageState, QueueConfig, SequenceNumber, codec, keys,
+    BrokerError, Command, CommandKind, CommandOutcome, MAX_MESSAGE_ID_CHARACTERS, MessageContent,
+    MessageEnvelope, MessageInput, MessageRecord, MessageRecordFormat, MessageState, QueueConfig,
+    SequenceNumber, codec, keys,
 };
 
 use super::{StateMachine, require_session_agreement};
@@ -135,6 +136,25 @@ impl<S: StateStore> StateMachine<S> {
             return Err(BrokerError::SubscriptionSendNotAllowed);
         }
         let config = self.load_config(command)?;
+        // On an ordinary queue a single AMQP transfer's group-id is metadata,
+        // not a request for session ownership. Keep the original envelope but
+        // use the ordinary ready index, including on later redelivery.
+        let ordinary;
+        let inputs = match (&command.kind, inputs) {
+            (
+                CommandKind::SendContent {
+                    content: MessageContent::Amqp(_) | MessageContent::AmqpTextIds(_),
+                },
+                [input],
+            ) if !config.requires_session && input.scheduled_enqueue_at.is_none() => {
+                ordinary = [SendInput {
+                    session_id: None,
+                    ..*input
+                }];
+                &ordinary[..]
+            }
+            _ => inputs,
+        };
         for input in inputs {
             validate_input(&config, input)?;
         }
