@@ -341,7 +341,11 @@ impl Observer {
                     snapshot.pressure,
                 );
                 if last != Some(checks) {
-                    tracing::debug!(?checks, aggregate = ?snapshot.ready, "replicated readiness changed");
+                    tracing::debug!(
+                        authority = ?snapshot.authority, applied = ?snapshot.applied,
+                        caught_up = ?snapshot.caught_up, pressure = ?snapshot.pressure,
+                        aggregate = ?snapshot.ready, "replicated readiness changed"
+                    );
                     last = Some(checks);
                 }
             }
