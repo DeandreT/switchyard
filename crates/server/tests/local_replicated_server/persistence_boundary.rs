@@ -147,6 +147,7 @@ async fn join_voters(nodes: &mut [Process], faulted: Option<u64>) -> Result<Vec<
         let checked = if Some(voter) == faulted {
             require(
                 status.code() == Some(1)
+                    && log.contains("phase=Uncertain storage=Unready")
                     && log.matches(HELD).count() == 1
                     && log.split_once(SHUTDOWN_COMPLETE).is_some_and(|(_, after)| {
                         after.lines().any(|line| {

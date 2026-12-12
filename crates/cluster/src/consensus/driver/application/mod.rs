@@ -29,6 +29,43 @@ pub(super) use projection::Policy;
 use std::sync::Arc;
 use storage::ConsensusBackend;
 
+/// Last boundary reached by one non-serving rotating fixture reopen. No
+/// progress from another attempt is carried forward, even on cancellation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReopenStage {
+    #[default]
+    Validating,
+    StoreRefused,
+    InventoryKeyRefused,
+    AuthenticatingPeers,
+    PeerRefused,
+    StagingWriters,
+    WriterKeyRefused,
+    Publishing,
+    Recovering,
+    Recovered,
+}
+
+/// One fixture's latest explicit reopen. Not a serving capability or a
+/// renewable provider lease. Starting a new attempt consumes the old facts.
+#[derive(Default)]
+pub struct ReopenEvidence {
+    stage: ReopenStage,
+    started: Option<tokio::time::Instant>,
+    #[cfg(test)]
+    interrupt_after_first: bool,
+    #[cfg(test)]
+    published: usize,
+    #[cfg(test)]
+    recovery_calls: usize,
+}
+
+impl ReopenEvidence {
+    pub fn observation(&self) -> (ReopenStage, Option<tokio::time::Instant>) {
+        (self.stage, self.started)
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ApplicationError {
     #[error("application input/budget busy before admission")]

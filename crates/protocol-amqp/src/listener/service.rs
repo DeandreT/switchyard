@@ -230,6 +230,23 @@ impl<B: Broker> AmqpListenerService<B> {
         self.retirement.clone()
     }
 
+    /// Read-only admission fence; observing it cannot keep the sender alive.
+    pub fn retirement_signal(&self) -> watch::Receiver<bool> {
+        self.retirement.requested.subscribe()
+    }
+
+    /// Outer None is plain TCP; a TLS listener may lack observable bounds.
+    pub fn listener_validity(&self) -> Option<Option<(u64, u64)>> {
+        #[cfg(feature = "workload-tls")]
+        if let Some(endpoint) = &self.config.workload_endpoint {
+            return Some(endpoint.listener_validity());
+        }
+        self.config
+            .tls_acceptor
+            .as_ref()
+            .map(|_| self.config.tls_validity)
+    }
+
     /// Records terminal admission without extracting errors or draining tasks.
     /// Call `finish` before `take_exit`; cancellation preserves this owner.
     pub async fn serve(&mut self) {
@@ -265,6 +282,7 @@ impl<B: Broker> AmqpListenerService<B> {
                         namespace: self.config.namespace.clone(),
                         container_id: self.config.container_id.clone(),
                         tls_acceptor: self.config.tls_acceptor.clone(),
+                        tls_validity: self.config.tls_validity,
                         #[cfg(feature = "workload-tls")]
                         workload_endpoint: self.config.workload_endpoint.clone(),
                         shared_access_authentication: self

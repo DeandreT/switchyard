@@ -1,5 +1,8 @@
 //! Fixed-group development profile only. Diagnostics never admit requests.
 
+mod dependencies;
+pub use dependencies::{FixtureChecks, StorageState, fixture_checks};
+
 use std::{
     convert::Infallible,
     sync::{Arc, Mutex},
@@ -137,6 +140,7 @@ impl Sample {
 
 #[derive(Default, Clone, Copy)]
 struct State {
+    trust: Option<Check>,
     heartbeat: Option<Instant>,
     full_since: Option<Instant>,
     sample: Option<Sample>,
@@ -145,6 +149,7 @@ struct State {
 /// Clones retain the same immutable placement, ingress and shutdown fence.
 #[derive(Clone)]
 pub struct View {
+    listeners: Option<dependencies::Listeners>,
     router: PrimaryRouter,
     shutdown: ShutdownTrigger,
     policy: Policy,
@@ -155,7 +160,18 @@ impl View {
     /// No I/O, provider calls, queue admission or refresh. Even a stopped
     /// sampler cannot freeze a positive decision. Only cached facts can veto.
     pub fn snapshot(&self) -> Snapshot {
-        let state = *self.state.lock().expect("readiness state");
+        let state = {
+            let mut state = self.state.lock().expect("readiness state");
+            // Only veto cached evidence. A corrected wall clock cannot restore
+            // an expired identity without a new observation.
+            if let Some(listeners) = &self.listeners {
+                let current = listeners.check();
+                if matches!(current, Check::Unready | Check::Unknown) {
+                    state.trust = Some(current);
+                }
+            }
+            *state
+        };
         let ingress = self.router.ingress();
         evaluate(
             state,
@@ -223,11 +239,9 @@ fn evaluate(
         Check::Unknown
     };
 
-    // Ordinary Fjall has no protected wrapping provider. Listener trust
-    // and storage, active-owner time and complete timer coverage require
-    // their own evidence. Never turn absence into a positive verdict.
-    let keys = Check::NotRequired;
-    let [storage, trust, clock, timers] = [Check::Unknown; 4];
+    let dependencies = dependencies::local(ingress, barrier, draining, state.trust);
+    let [storage, keys, trust] = dependencies;
+    let [clock, timers] = [Check::Unknown; 2];
     let reads = required(&[authority, applied, pressure, storage, keys, trust]);
     let writes = required(&[reads, caught_up, clock]);
     let maintenance = required(&[writes, timers]);
@@ -258,6 +272,7 @@ pub struct Observer(View);
 impl Observer {
     pub fn local(router: PrimaryRouter, shutdown: ShutdownTrigger, sweep: Duration) -> Self {
         Self(View {
+            listeners: None,
             router,
             shutdown,
             policy: Policy::local(sweep),
@@ -305,6 +320,7 @@ impl Observer {
             .and_then(Result::ok)
             .filter(|_| Instant::now() < deadline);
         let mut state = view.state.lock().expect("readiness state");
+        state.trust = view.listeners.as_ref().map(dependencies::Listeners::check);
         let pending_since = barrier.filter(|b| b.committed > b.applied).map(|b| {
             state
                 .sample
@@ -340,11 +356,15 @@ impl Observer {
                     snapshot.applied,
                     snapshot.caught_up,
                     snapshot.pressure,
+                    snapshot.storage,
+                    snapshot.keys,
+                    snapshot.trust,
                 );
                 if last != Some(checks) {
                     tracing::debug!(
                         authority = ?snapshot.authority, applied = ?snapshot.applied,
                         caught_up = ?snapshot.caught_up, pressure = ?snapshot.pressure,
+                        storage = ?snapshot.storage, keys = ?snapshot.keys, trust = ?snapshot.trust,
                         aggregate = ?snapshot.ready, "replicated readiness changed"
                     );
                     last = Some(checks);
@@ -370,6 +390,7 @@ mod tests {
         let now = Instant::now();
         let policy = Policy::local(Duration::from_secs(1));
         let route = Ingress {
+            storage_uncertain: false,
             generation: 1,
             local: 2,
             term: 3,
@@ -388,6 +409,7 @@ mod tests {
             committed: 10,
         };
         let state = State {
+            trust: Some(Check::Ready),
             heartbeat: Some(now),
             full_since: None,
             sample: Some(Sample {
@@ -398,6 +420,37 @@ mod tests {
             }),
         };
         let read = evaluate(state, Some(route), false, policy, now);
+        assert_eq!(read.reads, Check::Ready);
+        for trust in [Check::Unready, Check::Unknown] {
+            let denied = evaluate(
+                State {
+                    trust: Some(trust),
+                    ..state
+                },
+                Some(route),
+                false,
+                policy,
+                now,
+            );
+            assert!(denied.live);
+            assert_eq!(denied.authority, Check::Ready);
+            assert_eq!(denied.storage, Check::Ready);
+            assert_eq!(denied.reads, trust);
+        }
+        let uncertain = evaluate(
+            state,
+            Some(Ingress {
+                storage_uncertain: true,
+                retired: true,
+                ..route
+            }),
+            false,
+            policy,
+            now,
+        );
+        assert!(uncertain.live);
+        assert_eq!(uncertain.storage, Check::Unready);
+        assert_eq!(uncertain.ready, Check::Unready);
         assert_eq!(read.applied, Check::Ready);
         assert_eq!(read.caught_up, Check::Unready);
         assert_eq!(read.writes, Check::Unready);

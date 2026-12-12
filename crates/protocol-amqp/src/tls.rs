@@ -16,23 +16,57 @@ pub fn tls_server_config(
     certificate_chain_pem: &[u8],
     private_key_pem: &[u8],
 ) -> Result<ServerConfig, TlsConfigurationError> {
-    let certificate_chain = rustls_pemfile::certs(&mut Cursor::new(certificate_chain_pem))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| TlsConfigurationError::MalformedCertificate(error.to_string()))?;
-    if certificate_chain.is_empty() {
-        return Err(TlsConfigurationError::MissingCertificate);
+    Ok(ServerIdentity::new(certificate_chain_pem, private_key_pem)?.config)
+}
+
+/// Immutable association with the chain actually installed in rustls.
+/// Missing diagnostic bounds do not change authentication or startup.
+pub struct ServerIdentity {
+    config: ServerConfig,
+    validity: Option<(u64, u64)>,
+}
+
+impl ServerIdentity {
+    pub fn into_parts(self) -> (ServerConfig, Option<(u64, u64)>) {
+        (self.config, self.validity)
     }
 
-    let private_key = rustls_pemfile::private_key(&mut Cursor::new(private_key_pem))
-        .map_err(|error| TlsConfigurationError::MalformedPrivateKey(error.to_string()))?
-        .ok_or(TlsConfigurationError::MissingPrivateKey)?;
+    pub fn new(
+        certificate_chain_pem: &[u8],
+        private_key_pem: &[u8],
+    ) -> Result<Self, TlsConfigurationError> {
+        let certificate_chain = rustls_pemfile::certs(&mut Cursor::new(certificate_chain_pem))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| TlsConfigurationError::MalformedCertificate(error.to_string()))?;
+        if certificate_chain.is_empty() {
+            return Err(TlsConfigurationError::MissingCertificate);
+        }
 
-    ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
-        .with_protocol_versions(&[&TLS13, &TLS12])
-        .map_err(|error| TlsConfigurationError::InvalidIdentity(error.to_string()))?
-        .with_no_client_auth()
-        .with_single_cert(certificate_chain, private_key)
-        .map_err(|error| TlsConfigurationError::InvalidIdentity(error.to_string()))
+        let private_key = rustls_pemfile::private_key(&mut Cursor::new(private_key_pem))
+            .map_err(|error| TlsConfigurationError::MalformedPrivateKey(error.to_string()))?
+            .ok_or(TlsConfigurationError::MissingPrivateKey)?;
+
+        let validity = certificate_chain
+            .iter()
+            .try_fold((0u64, u64::MAX), |(start, end), der| {
+                let (rest, cert) = x509_parser::parse_x509_certificate(der.as_ref()).ok()?;
+                if !rest.is_empty() {
+                    return None;
+                }
+                let interval = cert.validity();
+                Some((
+                    start.max(u64::try_from(interval.not_before.timestamp()).ok()?),
+                    end.min(u64::try_from(interval.not_after.timestamp()).ok()?),
+                ))
+            });
+        let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_protocol_versions(&[&TLS13, &TLS12])
+            .map_err(|error| TlsConfigurationError::InvalidIdentity(error.to_string()))?
+            .with_no_client_auth()
+            .with_single_cert(certificate_chain, private_key)
+            .map_err(|error| TlsConfigurationError::InvalidIdentity(error.to_string()))?;
+        Ok(Self { config, validity })
+    }
 }
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]

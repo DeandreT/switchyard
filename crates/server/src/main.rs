@@ -17,10 +17,8 @@ use clap::{Parser, ValueEnum};
 use cluster::{ClusterConfig, DeploymentMode};
 use protocol_amqp::{
     AmqpListener, AmqpListenerExit, AmqpListenerFailure, AmqpListenerRetirement,
-    DEFAULT_ADMISSION_TIMEOUT, SharedAccessAuthentication, namespace_from_hostname,
-    tls_server_config,
+    DEFAULT_ADMISSION_TIMEOUT, ServerIdentity, SharedAccessAuthentication, namespace_from_hostname,
 };
-use rustls::ServerConfig;
 #[cfg(debug_assertions)]
 use server::TimerWorker;
 use server::{
@@ -219,7 +217,7 @@ fn load_tls_config(
     mode: DeploymentMode,
     certificate_path: Option<&Path>,
     private_key_path: Option<&Path>,
-) -> Result<Option<ServerConfig>, StartupError> {
+) -> Result<Option<ServerIdentity>, StartupError> {
     let (certificate_path, private_key_path) = match (certificate_path, private_key_path) {
         (None, None) if mode == DeploymentMode::Production => {
             return Err(StartupError::TlsRequiredInProduction);
@@ -231,7 +229,7 @@ fn load_tls_config(
 
     let certificate = read_tls_file(certificate_path)?;
     let private_key = read_tls_file(private_key_path)?;
-    Ok(Some(tls_server_config(&certificate, &private_key)?))
+    Ok(Some(ServerIdentity::new(&certificate, &private_key)?))
 }
 
 fn read_tls_file(path: &Path) -> Result<Vec<u8>, StartupError> {
@@ -270,7 +268,7 @@ fn load_admin_config(arguments: &Arguments) -> Result<Option<AdminTlsConfig>, St
         (Some(_), Some(cert), Some(key), Some(policy)) => (cert, key, policy),
         _ => return Err(invalid()),
     };
-    let tls = tls_server_config(&read_tls_file(paths.0)?, &read_tls_file(paths.1)?)?;
+    let identity = ServerIdentity::new(&read_tls_file(paths.0)?, &read_tls_file(paths.1)?)?;
     // Match the offline profile's 64 KiB bound, reading one extra byte so an
     // oversized file is refused by the policy parser rather than truncated.
     let mut json = String::new();
@@ -289,9 +287,7 @@ fn load_admin_config(arguments: &Arguments) -> Result<Option<AdminTlsConfig>, St
         format!("{}.servicebus.windows.net", arguments.namespace)
     };
     let root = auth::ResourceScope::namespace(&host)?;
-    AdminTlsConfig::new(tls, policy, root)
-        .map(Some)
-        .map_err(|error| StartupError::AdminConfiguration(error.to_owned()))
+    AdminTlsConfig::from_identity(identity, policy, root).map(Some)
 }
 
 fn load_atom_config(arguments: &Arguments) -> Result<Option<AtomConfiguration>, StartupError> {
@@ -725,7 +721,7 @@ fn run() -> Result<(), StartupError> {
             None => amqp,
         };
         let amqp = match tls {
-            Some(config) => amqp.with_tls(config),
+            Some(config) => amqp.with_server_identity(config),
             None => amqp,
         };
         let amqp = match shared_access_authentication {
@@ -761,6 +757,7 @@ fn run() -> Result<(), StartupError> {
             // A startup signal retired admission before these pumps ever ran.
             None
         } else {
+            let observation = observation.map(|observer| observer.with_listeners(&service, admin.as_ref()));
             let serving = serve_all_transports(&mut service, admin.as_mut(), atom.as_mut(), &trigger);
             if let Some(owners) = replication.as_mut() {
                 let observer = observation.expect("replicated supervisor");

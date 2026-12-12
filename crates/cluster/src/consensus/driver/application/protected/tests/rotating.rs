@@ -192,10 +192,22 @@ async fn rotating_group_reopens_mixed_versions_and_rejects_missing_or_mismatched
     interrupt_rewrite(&fixture, &keys, [1, 1, 1], 0);
     interrupt_rewrite(&fixture, &keys, [2, 1, 1], 1);
     let before: [Image; 3] = array::from_fn(|i| image(&fixture.paths[i]));
+    let mut attempt = ReopenEvidence::default();
     assert!(matches!(
-        group(&fixture, &keys, [2, 2, 1], false).await,
+        bind(
+            fixture.identity.clone(),
+            fixture.entity.clone(),
+            stores(&fixture, &keys, [2, 2, 1]).map(Into::into),
+            fixture.keys.clone(),
+            false,
+            StoreProfile::Rotating,
+            &mut attempt
+        )
+        .await,
         Err(DriverError::Transport(TransportError::ProtectedPeer))
     ));
+    assert_eq!(attempt.stage, ReopenStage::PeerRefused);
+    assert_eq!((attempt.published, attempt.recovery_calls), (0, 0));
     assert_eq!(before, array::from_fn(|i| image(&fixture.paths[i])));
 
     interrupt_rewrite(&fixture, &keys, [2, 2, 1], 2);
@@ -212,15 +224,28 @@ async fn rotating_group_reopens_mixed_versions_and_rejects_missing_or_mismatched
             .collect();
         assert_eq!(versions, BTreeSet::from([1, 2]));
     }
-    let old = keys[2].remove(&1).unwrap();
-    assert!(matches!(
-        group(&fixture, &keys, [2; 3], false).await,
-        Err(DriverError::Application(ApplicationError::Protected(
-            FixtureError::Envelope(EnvelopeError::KeyUnavailable)
-        )))
-    ));
-    assert_eq!(before, array::from_fn(|i| image(&fixture.paths[i])));
-    keys[2].insert(1, old);
+    for version in [1, 2] {
+        let old = keys[2].remove(&version).unwrap();
+        assert!(matches!(
+            bind(
+                fixture.identity.clone(),
+                fixture.entity.clone(),
+                stores(&fixture, &keys, [2; 3]).map(Into::into),
+                fixture.keys.clone(),
+                false,
+                StoreProfile::Rotating,
+                &mut attempt
+            )
+            .await,
+            Err(DriverError::Application(ApplicationError::Protected(
+                FixtureError::Envelope(EnvelopeError::KeyUnavailable)
+            )))
+        ));
+        assert_eq!(before, array::from_fn(|i| image(&fixture.paths[i])));
+        assert_eq!(attempt.stage, ReopenStage::InventoryKeyRefused);
+        assert_eq!((attempt.published, attempt.recovery_calls), (0, 0));
+        keys[2].insert(version, old);
+    }
     assert!(matches!(
         fixture
             .group(
@@ -400,6 +425,7 @@ async fn retry_operation_only_restart(
         Operation::Verify(2),
         Operation::Wrap(2),
     ];
+    let mut evidence = ReopenEvidence::default();
     for refuse in [true, false] {
         let operations: [_; 3] = array::from_fn(|i| RestartOperations {
             keys: FixtureKeyOperations(&keys[i]),
@@ -417,17 +443,24 @@ async fn retry_operation_only_restart(
             operations: &operations[i],
             index: fixture.index.clone(),
         });
-        let result = reopen_rotating_group_with_provider(
+        let result = observe_rotating_reopen(
             fixture.identity.clone(),
             fixture.entity.clone(),
             stores,
             fixture.keys.clone(),
+            &mut evidence,
         )
         .await;
+        let (stage, started) = evidence.observation();
+        assert!(started.is_some());
         assert_eq!(std::mem::take(&mut *events.lock().unwrap()), expected);
         if !refuse {
+            assert_eq!(stage, ReopenStage::Recovered);
+            assert_eq!((evidence.published, evidence.recovery_calls), (3, 3));
             return result.unwrap();
         }
+        assert_eq!(stage, ReopenStage::WriterKeyRefused);
+        assert_eq!((evidence.published, evidence.recovery_calls), (0, 0));
         assert!(matches!(
             result,
             Err(DriverError::Application(ApplicationError::Protected(
@@ -437,6 +470,43 @@ async fn retry_operation_only_restart(
         assert_eq!(*before, array::from_fn(|i| image(&fixture.paths[i])));
     }
     unreachable!("second attempt returns the reopened group")
+}
+
+#[tokio::test]
+async fn interrupted_writer_publication_is_not_a_group_or_a_rollback() {
+    let fixture = Fixture::new();
+    let keys = array::from_fn(|_| BTreeMap::from([(1, WrappingKey::generate(1).unwrap())]));
+    let (tasks, handles) = launch(group(&fixture, &keys, [1; 3], true).await.unwrap());
+    drop(finish(tasks, &handles).await);
+    let before: [Image; 3] = array::from_fn(|i| image(&fixture.paths[i]));
+    let mut attempt = ReopenEvidence {
+        interrupt_after_first: true,
+        ..Default::default()
+    };
+    let result = bind(
+        fixture.identity.clone(),
+        fixture.entity.clone(),
+        stores(&fixture, &keys, [1; 3]).map(Into::into),
+        fixture.keys.clone(),
+        false,
+        StoreProfile::Rotating,
+        &mut attempt,
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(DriverError::Application(ApplicationError::Unknown))
+    ));
+    assert_eq!(attempt.stage, ReopenStage::Publishing);
+    assert_eq!((attempt.published, attempt.recovery_calls), (1, 0));
+    assert_ne!(before[0], image(&fixture.paths[0]));
+    for i in [1, 2] {
+        assert_eq!(before[i], image(&fixture.paths[i]));
+    }
+    // Only an explicit new authorized reopen can validate the mixed images.
+    let (tasks, handles) = launch(group(&fixture, &keys, [1; 3], false).await.unwrap());
+    elect(&handles[0]).await;
+    drop(finish(tasks, &handles).await);
 }
 
 async fn refuse_full_inventory(fixture: &Fixture, keys: &mut [BTreeMap<u64, WrappingKey>; 3]) {

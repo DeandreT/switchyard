@@ -47,6 +47,7 @@ const DEFAULT_MAX_IN_FLIGHT_RPCS: usize = 1_024;
 
 /// Prepared before the durable backend is opened. The only supported ALPN is h2.
 pub struct AdminTlsConfig {
+    validity: Option<(u64, u64)>,
     tls: Option<Arc<ServerConfig>>,
     policy: Option<JwtPolicy>,
     #[cfg(feature = "workload-tls")]
@@ -56,6 +57,19 @@ pub struct AdminTlsConfig {
 }
 
 impl AdminTlsConfig {
+    /// Preserve the time bounds of the exact identity loaded at startup.
+    pub fn from_identity(
+        identity: protocol_amqp::ServerIdentity,
+        policy: JwtPolicy,
+        root: ResourceScope,
+    ) -> Result<Self, crate::StartupError> {
+        let (tls, validity) = identity.into_parts();
+        let mut config = Self::new(tls, policy, root)
+            .map_err(|e| crate::StartupError::AdminConfiguration(e.into()))?;
+        config.validity = validity;
+        Ok(config)
+    }
+
     pub fn new(
         mut tls: ServerConfig,
         policy: JwtPolicy,
@@ -66,6 +80,7 @@ impl AdminTlsConfig {
         }
         tls.alpn_protocols = vec![b"h2".to_vec()];
         Ok(Self {
+            validity: None,
             tls: Some(Arc::new(tls)),
             policy: Some(policy),
             #[cfg(feature = "workload-tls")]
@@ -89,6 +104,7 @@ impl AdminTlsConfig {
             return Err("optional client certificates require alternative JWT credentials");
         }
         Ok(Self {
+            validity: endpoint.listener_validity(),
             tls: None,
             policy,
             workload: Some(endpoint),
@@ -701,6 +717,10 @@ impl AdminListenerService {
 
     pub fn retirement_handle(&self) -> AdminRetirement {
         self.retirement.clone()
+    }
+
+    pub(crate) fn trust_input(&self) -> (watch::Receiver<bool>, Option<(u64, u64)>) {
+        (self.retirement.signal.subscribe(), self.config.validity)
     }
 
     /// Cancellation-safe accept pump: all admitted sockets belong to `self`.

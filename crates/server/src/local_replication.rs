@@ -41,7 +41,7 @@ use domain::NamespaceName;
 use serde::Deserialize;
 use server::{
     Broker, Clock, DEFAULT_MAX_CLOCK_REGRESSION_MILLIS, ShutdownBudget, ShutdownExpired,
-    ShutdownStage, StartupError, SystemClock,
+    ShutdownStage, StartupError, SystemClock, observability::StorageState,
 };
 use storage::ConsensusFjallStore;
 use tokio::{
@@ -181,6 +181,7 @@ impl Configuration {
             },
             DEFAULT_MAX_CLOCK_REGRESSION_MILLIS,
         );
+        debug!(phase = ?StorageState::Recovering, storage = ?StorageState::Recovering.check(), "replica storage dependency");
         let (primary, replica) = PrimaryOwner::bind(
             identity,
             local,
@@ -219,6 +220,10 @@ impl Configuration {
             },
         )
         .await
+        .inspect_err(|error| {
+            let phase = StorageState::failed_open(error);
+            debug!(?phase, storage = ?phase.check(), "replica storage dependency");
+        })
         .map_err(runtime_error)?;
         #[cfg(all(
             feature = "local-partition-test-support",
@@ -410,6 +415,9 @@ async fn run_primary(
         "local replica driver and peer transport joined"
     );
     let status = replica.driver_status();
+    if status.storage_uncertain || replica.status().uncertain {
+        debug!(phase = ?StorageState::Uncertain, storage = ?StorageState::Uncertain.check(), "replica storage dependency");
+    }
     let result = match owner.error() {
         Some(error) => Err(runtime_error(error)),
         None if !requested || report.panics != 0 || report.listener_errors != 0 => Err(

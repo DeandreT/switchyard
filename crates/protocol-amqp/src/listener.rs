@@ -73,6 +73,7 @@ pub struct AmqpListener<B> {
     namespace: NamespaceName,
     container_id: String,
     tls_acceptor: Option<TlsAcceptor>,
+    tls_validity: Option<(u64, u64)>,
     #[cfg(feature = "workload-tls")]
     workload_endpoint: Option<auth::workload::PreparedWorkloadTls>,
     shared_access_authentication: Option<SharedAccessAuthentication>,
@@ -92,6 +93,7 @@ impl<B: Broker> AmqpListener<B> {
             namespace,
             container_id: String::from("switchyard"),
             tls_acceptor: None,
+            tls_validity: None,
             #[cfg(feature = "workload-tls")]
             workload_endpoint: None,
             shared_access_authentication: None,
@@ -135,8 +137,16 @@ impl<B: Broker> AmqpListener<B> {
 
     /// Secures accepted sockets before AMQP and SASL negotiation begin.
     pub fn with_tls(mut self, config: ServerConfig) -> Self {
+        self.tls_validity = None;
         self.tls_acceptor = Some(TlsAcceptor::from(std::sync::Arc::new(config)));
         self
+    }
+
+    pub fn with_server_identity(self, identity: crate::ServerIdentity) -> Self {
+        let (config, validity) = identity.into_parts();
+        let mut listener = self.with_tls(config);
+        listener.tls_validity = validity;
+        listener
     }
 
     /// Freezes TLS/credential configuration after validating this listener's

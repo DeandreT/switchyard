@@ -42,6 +42,7 @@ const WALL_RECHECK: Duration = Duration::from_secs(1);
 /// Clone shares identity; preparing another endpoint creates a different identity.
 #[derive(Clone)]
 pub struct PreparedWorkloadTls {
+    listener_interval: Option<Interval>,
     policy: WorkloadPolicy,
     config: Arc<ServerConfig>,
     identity: Arc<()>,
@@ -57,6 +58,12 @@ impl fmt::Debug for PreparedWorkloadTls {
 }
 
 impl PreparedWorkloadTls {
+    /// Diagnostic intersection of the configured server chain and client
+    /// trust bundle. Individual peer leases are deliberately excluded.
+    pub fn listener_validity(&self) -> Option<(u64, u64)> {
+        self.listener_interval.map(|i| (i.from, i.until))
+    }
+
     /// The locally configured audience root, for consumer/listener configuration
     /// checks. Peer-controlled hostnames do not select this namespace.
     pub fn namespace(&self) -> &ResourceScope {
@@ -90,8 +97,11 @@ impl PreparedWorkloadTls {
         }
         let chain = pem_certificates(certificate_chain_pem, MAX_CHAIN_CERTS)?;
         // Validate bounded, full-consumption DER for our own prepared identity too.
+        let mut listener_interval = Some(policy.0.root_interval);
         for der in &chain {
-            certificate(der)?;
+            let cert = certificate(der)?;
+            listener_interval =
+                listener_interval.and_then(|i| i.intersection(interval(&cert).ok()?).ok());
         }
         let key_pem = private_key_pem.trim_ascii();
         if ![
@@ -145,6 +155,7 @@ impl PreparedWorkloadTls {
         config.send_half_rtt_data = false;
         config.alpn_protocols = alpn;
         Ok(Self {
+            listener_interval,
             policy,
             config: Arc::new(config),
             identity: Arc::new(()),
