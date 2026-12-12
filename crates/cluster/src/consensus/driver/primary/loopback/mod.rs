@@ -274,7 +274,7 @@ impl ForwardListener {
         let router = PrimaryRouter {
             placement: placement.identity.clone(),
             target: Target::Loopback(ForwardRouter {
-                placement: placement.clone(),
+                placement: Arc::new(placement.clone()),
                 replica: replica.clone(),
                 slots: outbound.clone(),
                 losses: Arc::default(),
@@ -385,7 +385,7 @@ impl ForwardOwner {
 
 #[derive(Clone)]
 pub(super) struct ForwardRouter {
-    placement: ForwardPlacement,
+    placement: Arc<ForwardPlacement>,
     replica: PrimaryReplica,
     slots: Arc<Semaphore>,
     losses: Arc<AtomicU64>,
