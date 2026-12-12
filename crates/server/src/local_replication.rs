@@ -86,21 +86,24 @@ impl Configuration {
         directory: PathBuf,
         namespace: NamespaceName,
         listen: SocketAddr,
-        admin: Option<SocketAddr>,
+        [admin, operator]: [Option<SocketAddr>; 2],
         reopen: bool,
     ) -> Result<Self, StartupError> {
         if voters != 3 {
             return Err(invalid("requires --voters 3"));
         }
-        if [Some(listen), admin].into_iter().flatten().any(
+        let listeners = [Some(listen), admin, operator];
+        if listeners.into_iter().flatten().any(
             |address| !matches!(address, SocketAddr::V4(address) if address.ip().is_loopback()),
         ) {
             return Err(invalid(
                 "client listeners require explicit IPv4 loopback addresses",
             ));
         }
-        if admin == Some(listen) && listen.port() != 0 {
-            return Err(invalid("client listeners must use distinct addresses"));
+        for (index, address) in listeners.iter().enumerate() {
+            if address.is_some_and(|a| a.port() != 0) && listeners[..index].contains(address) {
+                return Err(invalid("client listeners must use distinct addresses"));
+            }
         }
         let mut bytes = Vec::new();
         File::open(path)
@@ -116,7 +119,7 @@ impl Configuration {
             id: voter.id,
             endpoint: voter.raft,
         });
-        for address in [Some(listen), admin].into_iter().flatten() {
+        for address in listeners.into_iter().flatten() {
             if forwarding.contains(&address) || voters.iter().any(|voter| voter.endpoint == address)
             {
                 return Err(invalid(
@@ -546,11 +549,32 @@ mod tests {
                 data_dir.clone(),
                 namespace.clone(),
                 listen,
-                Some(admin),
+                [Some(admin), None],
                 false,
             )
             .is_ok()
         );
+
+        // An offline voter's sockets remain reserved even when bind would succeed.
+        for operator in [
+            listen,
+            admin,
+            "127.0.0.1:45011".parse().unwrap(),
+            "127.0.0.1:45012".parse().unwrap(),
+        ] {
+            assert!(matches!(
+                Configuration::load(
+                    &valid_path,
+                    3,
+                    data_dir.clone(),
+                    namespace.clone(),
+                    listen,
+                    [Some(admin), Some(operator)],
+                    false,
+                ),
+                Err(StartupError::LocalReplicationConfiguration(_))
+            ));
+        }
 
         // Wrong voter counts (1, 2, 4, 5) are refused.
         for voters in [0, 1, 2, 4, 5] {
@@ -561,7 +585,7 @@ mod tests {
                     data_dir.clone(),
                     namespace.clone(),
                     listen,
-                    Some(admin),
+                    [Some(admin), None],
                     false,
                 ),
                 Err(StartupError::LocalReplicationConfiguration(_))
@@ -576,7 +600,7 @@ mod tests {
                 data_dir.clone(),
                 namespace.clone(),
                 listen,
-                Some(admin),
+                [Some(admin), None],
                 false,
             ),
             Err(StartupError::LocalReplicationConfiguration(_))
@@ -597,7 +621,7 @@ mod tests {
                     data_dir.clone(),
                     namespace.clone(),
                     bad_listen,
-                    bad_admin,
+                    [bad_admin, None],
                     false,
                 ),
                 Err(StartupError::LocalReplicationConfiguration(_))
@@ -659,7 +683,7 @@ mod tests {
                         data_dir.clone(),
                         namespace.clone(),
                         listen,
-                        Some(admin),
+                        [Some(admin), None],
                         false,
                     ),
                     Err(StartupError::LocalReplicationConfiguration(_))

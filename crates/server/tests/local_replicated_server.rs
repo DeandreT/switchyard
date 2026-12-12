@@ -8,6 +8,7 @@ mod custody;
 mod endpoints;
 #[path = "local_replicated_server/native_publication.rs"]
 mod native_publication;
+mod operator;
 #[cfg(all(feature = "local-partition-test-support", debug_assertions))]
 #[path = "local_replicated_server/partition.rs"]
 mod partition;
@@ -241,6 +242,11 @@ impl Process {
         }
         configure(&mut command);
         let child = command.spawn()?;
+        eprintln!(
+            "native start pid={} utc={}",
+            child.id(),
+            time::OffsetDateTime::now_utc()
+        );
         Ok(Self {
             child,
             amqp,
@@ -1237,8 +1243,19 @@ async fn qualify() -> Result {
     let lease = EndpointLease::reserve()?;
     let endpoints = lease.addresses();
     let voters = voter_placement(endpoints);
+    let tls = operator::setup(path);
     let start = |voter| {
         Process::start_with(path, voter, endpoints, &voters, |command| {
+            if voter == 3 {
+                command
+                    .args(["--operator-listen", "127.0.0.1:0"])
+                    .arg("--operator-tls-certificate")
+                    .arg(path.join("ops.pem"))
+                    .arg("--operator-tls-private-key")
+                    .arg(path.join("ops-key.pem"))
+                    .arg("--operator-jwt-policy-file")
+                    .arg(path.join("ops.json"));
+            }
             command
                 .env("SWITCHYARD_TRACE_SESSION_QUEUE_CREATE", "1")
                 .env(
@@ -1291,6 +1308,43 @@ async fn qualify() -> Result {
         "{sampled}"
     );
     println!("follower with quorum: {sampled}");
+    assert!(!fs::read_to_string(&first.log)?.contains("operator HTTPS bound"));
+    let bound = ingress
+        .wait_log(|line| line.contains("operator HTTPS bound"))
+        .await?;
+    let address = bound
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("address="))
+        .ok_or("operator address missing")?
+        .parse()?;
+    let auth = operator::bearer("operator");
+    for denied in [
+        String::new(),
+        format!("Authorization: Bearer {token}\r\n"),
+        "Authorization: SharedAccessSignature invalid\r\n".into(),
+        operator::bearer("sender"),
+        operator::bearer("foreign"),
+        operator::bearer("entity"),
+        auth.repeat(2),
+    ] {
+        assert_eq!(
+            operator::get(&tls, address, "/metrics", &denied).await,
+            (401, String::new())
+        );
+    }
+    ingress
+        .wait_log(|line| line.contains("aggregate=Ready"))
+        .await?;
+    assert_eq!(
+        operator::get(&tls, address, "/ready", &auth).await,
+        (200, "1\n".into())
+    );
+    let (status, metrics) = operator::get(&tls, address, "/metrics", &auth).await;
+    assert_eq!(status, 200);
+    assert!(metrics.contains("check=\"aggregate\",state=\"Ready\""));
+    println!(
+        "authenticated follower before create, timer activation, TTL and catalog read:\n{metrics}"
+    );
     let mut admin = admin_tls::client(ingress.admin, &cert, "localhost").await?;
     let mut catalog = Vec::new();
     for queue in ["orders", TTL_QUEUE] {

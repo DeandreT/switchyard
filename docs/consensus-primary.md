@@ -283,7 +283,7 @@ different `local` voter ID. Each voter entry has an `id`, a `raft` address and a
 
 Use a distinct explicit IPv4 loopback `--listen` on each process. Optional
 native administration uses its existing TLS and authentication configuration
-and a separate loopback address. This profile only exposes native AMQP TCP
+and a separate loopback address. Client traffic uses native AMQP TCP
 and native administration; peer traffic is confined to the fixed loopback
 placement and is unauthenticated. Production refuses this opt-in. Standalone
 capacity and retirement are not available in this profile.
@@ -306,6 +306,97 @@ status-3 exit, without claiming that later stages ran.
 The local forwarding socket is reserved before a fresh store is opened. If a
 signal arrives during that open, it starts the same deadline and the server
 keeps custody of the startup task without admitting protocol traffic.
+
+### Local operator HTTPS
+
+The ordinary development group above can expose its own read-only diagnostics.
+There is no default socket or anonymous probe. On the voter to inspect, add
+these options together, using an IPv4 loopback address separate from client
+listeners and every voter's Raft and forwarding endpoints, even offline.
+Use a certificate valid for the hostname your client verifies:
+
+```text
+--operator-listen 127.0.0.1:18443
+--operator-tls-certificate ops-chain.pem
+--operator-tls-private-key ops-key.pem
+--operator-jwt-policy-file ops.json
+```
+
+Use a separate [offline JWT policy](offline-jwt.md) with only trusted operator
+bindings. For `--namespace tenant`, set `audience` to
+`urn:switchyard:operator:tenant.servicebus.windows.net` and bind the operator
+subject to `amqps://tenant.servicebus.windows.net` with `["manage"]`.
+For a dotted namespace use its lower-case host in both places. Reserve that
+audience for diagnostics. A grant on another listener does not confer access
+here. Send one `Authorization: Bearer <JWT>` over verified TLS with each
+HTTP/1.1 GET. Missing or invalid grants, entity-only Manage, Send, Listen and
+HTTP SAS receive no detail. There is no certificate-only operator fallback.
+Native administration keeps its own authentication rules.
+
+* `/live` reports a supervisor heartbeat less than one second old. It can
+  pass while isolated, overloaded or unable to apply.
+* `/ready` requires all three surfaces below. Both probes return `200` and
+  `1` on success or `503` and `0` otherwise.
+* `/metrics` returns Prometheus text. A 200 means the scrape worked, **not**
+  that the route is ready. Check `switchyard_check{check="aggregate",state="Ready"}`
+  in the current response. Missing data never implies success.
+
+Each response uses one age-checked view, without refreshing the owner,
+enumerating entities or consulting a remote provider. Allow up to eight active
+connections per listener, five seconds each including TLS, one request each,
+32 headers, a 16 KiB HTTP read buffer and at most 8 KiB of response body.
+Excess connections wait in the socket backlog or fail. There are at most
+59 samples per scrape, no histograms and no namespace, entity or principal
+labels. `switchyard_live` is independent. Check and timer-check samples
+have value 1 for the reported state only. `Unknown` (missing, stale or
+inconclusive) and `Unready` (known veto) both block. `NotRequired` applies
+only to absent requirements: ordinary storage needs no wrapping key, and
+plain development TCP without native administration needs no TLS identity.
+
+1. **Reads** need a fresh matched quorum barrier on this route, application
+   through its read index, at most one committed entry outstanding and no
+   three-second apply stall. Storage requires verified recovery and matched
+   persistence; uncertainty vetoes it. Configured client listeners must be
+   active with current identity and applicable workload trust intervals.
+   Individual denials are not listener failures. Full forwarding ingress
+   blocks immediately and becomes Unready after one second of observed
+   saturation. The supervisor probes every half second with a one-second
+   budget. Evidence expires three seconds from attempt start; known loss,
+   retirement, drain or generation change invalidates it sooner.
+2. **Writes** also require zero apply gap and an accepted primary clock
+   against its admission floor. A clock refusal fences earlier evidence.
+3. **Maintenance** also requires confirmed clean coverage and progress for
+   topic and queue activation and history, locks, messages and sessions.
+   Ages must be below one sweep interval plus three seconds. A due row
+   blocks readiness and is overdue at two sweep intervals. A blocked index,
+   partial traversal or ambiguous original cannot be cleared by cursor wrap.
+   Recovery requires clean traversal and subsequent current owner evidence.
+   The owner checks at most 1,024 usable catalog rows per kind plus lookahead.
+   The limit of eight applies to scheduling retries per index, not catalog
+   size. Overflow or exhausted observation budget leaves affected frontiers
+   unknown.
+
+`switchyard_sample_age_seconds` measures time since attempt start;
+`switchyard_apply_gap_entries` is committed minus applied at a matched barrier.
+`switchyard_timer_*_age_seconds` measures coverage from traversal start,
+progress from work or completed traversal (including idle), and oldest due
+from the owner's effective time minus its first due deadline at observation.
+Absent ages and gaps are omitted. No due age means no due row only with
+`switchyard_timer_frontier_known` equal to 1. `switchyard_timer_problem`
+identifies an observed problem, not an entity count or mutation receipt.
+
+`switchyard_pre_admission_full_total` counts local non-observer forwarding
+slot refusals since router creation, not all overload or caller outcomes.
+Back off and retry only a known pre-admission refusal, such as an exhausted
+native RPC permit. A generic Unavailable, timeout or disconnect does not
+prove non-admission. Never automatically resubmit a possibly admitted
+mutation, including an ambiguous native Internal or AMQP internal error.
+Later readiness cannot settle it. Every operation still needs its own
+authorization, admission and consistency checks.
+
+This view attests neither future disk writes nor authenticated peers,
+external KMS, protected serving, standalone or managed placements,
+production readiness or release qualification.
 
 ## Qualification
 

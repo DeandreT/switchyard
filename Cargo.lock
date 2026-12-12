@@ -1958,6 +1958,7 @@ dependencies = [
  "fjall",
  "flume",
  "hmac",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "protocol-amqp",

@@ -108,9 +108,10 @@ fn finish_child(child: &mut Child, log: &Path, store: &Path, mut receipt: impl W
     // A failed diagnostic must not panic during cleanup of a failing test.
     let _ = writeln!(
         receipt,
-        "fixture child exit: pid={pid} log={} store={} {outcome}",
+        "fixture child exit: pid={pid} log={} store={} {outcome} reaped_utc={}",
         log.display(),
         store.display(),
+        time::OffsetDateTime::now_utc(),
     );
 }
 
@@ -211,10 +212,13 @@ mod tests {
             &mut receipt,
         );
         let receipt = String::from_utf8(receipt)?;
+        let (outcome, utc) = receipt.split_once(" reaped_utc=").expect("UTC receipt");
+        assert!(utc.ends_with(" +00:00:00\n"));
+        assert_eq!(receipt.lines().count(), 1);
         assert_eq!(
-            receipt,
+            outcome,
             format!(
-                "fixture child exit: pid={} log={} store={} cleanup=none status={status}\n",
+                "fixture child exit: pid={} log={} store={} cleanup=none status={status}",
                 process.child.id(),
                 process.log.display(),
                 process.store.display(),

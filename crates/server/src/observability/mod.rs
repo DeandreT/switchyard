@@ -1,6 +1,7 @@
 //! Fixed-group development profile only. Diagnostics never admit requests.
 
 mod dependencies;
+pub mod operator;
 pub use dependencies::{FixtureChecks, StorageState, fixture_checks};
 pub(crate) mod timers;
 pub use cluster::consensus::driver::primary::TimerFamily;
