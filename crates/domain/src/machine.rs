@@ -112,6 +112,7 @@ const MAX_SESSION_SCAN: usize = 32;
 pub struct StateMachine<S> {
     store: S,
     topic_accounting: Option<TopicOwner>,
+    pub(crate) single_topic_activation: bool,
     #[cfg(feature = "capacity-conservation-test-support")]
     capacity: Option<capacity::TransitionContext>,
 }
@@ -181,6 +182,7 @@ impl<S: StateStore> StateMachine<S> {
         Self {
             store,
             topic_accounting: None,
+            single_topic_activation: false,
             #[cfg(feature = "capacity-conservation-test-support")]
             capacity: None,
         }

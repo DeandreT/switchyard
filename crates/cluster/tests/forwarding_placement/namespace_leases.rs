@@ -77,6 +77,139 @@ fn committed(result: Outcome) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn namespace_leases_reservation_survives_unavailable_install() {
+    let mut root = Graph::new("root", tenant(), true).await;
+    let mut borrower = Graph::new("borrower", tenant(), true).await;
+    if root.placement.fingerprint() > borrower.placement.fingerprint() {
+        std::mem::swap(&mut root, &mut borrower);
+    }
+    root.elect(0).await;
+    borrower.elect(0).await;
+    let authority = root.router(1);
+    let stale = borrower.router(1);
+    let escrow = NamespaceLeases::provision(&[authority.clone(), stale.clone()], 1, deadline())
+        .await
+        .unwrap();
+    create(&stale).await;
+    borrower = borrower.cold_reopen().await;
+    borrower.elect(1).await;
+    let live = borrower.router(1);
+    let grant = lease(1, 1, 5000);
+    assert!(matches!(
+        escrow.acquire(&stale, grant, deadline()).await,
+        Err(PrimaryError::Unknown)
+    ));
+    exhausted(send(&live, "not-installed").await);
+    exhausted(
+        escrow
+            .acquire(&authority, grant, deadline())
+            .await
+            .unwrap()
+            .outcome,
+    );
+    committed(
+        escrow
+            .acquire(&live, grant, deadline())
+            .await
+            .unwrap()
+            .outcome,
+    );
+    sent(send(&live, "recovered").await, 1);
+    root.finish().await;
+    borrower.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn namespace_leases_due_publications_make_atomic_progress() {
+    let mut graph = Graph::new("scheduled", tenant(), true).await;
+    graph.elect(0).await;
+    let r = graph.router(1);
+    let escrow = NamespaceLeases::provision(std::slice::from_ref(&r), 3, deadline())
+        .await
+        .unwrap();
+    committed(
+        escrow
+            .acquire(&r, lease(1, 3, 5000), deadline())
+            .await
+            .unwrap()
+            .outcome,
+    );
+    assert_eq!(
+        submit(
+            &r,
+            CommandKind::CreateTopic {
+                config: TopicConfig::default()
+            }
+        )
+        .await,
+        Outcome::Applied(CommandOutcome::TopicCreated)
+    );
+    for name in ["first", "second"] {
+        assert!(matches!(
+            submit(
+                &r,
+                CommandKind::CreateSubscription {
+                    name: sub_name(name),
+                    config: SubscriptionConfig::default()
+                }
+            )
+            .await,
+            Outcome::Applied(_)
+        ));
+    }
+    for id in ["one", "two"] {
+        assert!(matches!(
+            submit(
+                &r,
+                CommandKind::Send {
+                    message_id: id.into(),
+                    body: vec![42],
+                    time_to_live_millis: None,
+                    session_id: None,
+                    scheduled_enqueue_at: Some(Timestamp::from_millis(2000)),
+                    envelope: None,
+                }
+            )
+            .await,
+            Outcome::Applied(_)
+        ));
+    }
+    graph = graph.cold_reopen().await;
+    graph.elect(1).await;
+    let r = graph.router(1);
+    for id in ["one", "two"] {
+        assert!(matches!(
+            submit(&r, CommandKind::ActivateScheduled).await,
+            Outcome::Applied(CommandOutcome::ScheduledActivated { activated: 1, .. })
+        ));
+        if id == "one" {
+            exhausted(submit(&r, CommandKind::ActivateScheduled).await);
+        }
+        for name in ["first", "second"] {
+            let sub = path("inbox").subscription(&sub_name(name)).unwrap();
+            let result = r
+                .propose(
+                    r.namespace(),
+                    sub,
+                    CommandKind::Receive {
+                        mode: ReceiveMode::ReceiveAndDelete,
+                        lock_duration_millis: None,
+                        session: None,
+                    },
+                    deadline(),
+                )
+                .await
+                .unwrap();
+            let Outcome::Applied(CommandOutcome::Received(Some(message))) = result.outcome else {
+                panic!("missing copy")
+            };
+            assert_eq!(message.message_id, id);
+        }
+    }
+    graph.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn namespace_leases_conserve_across_independent_groups_and_fjall_failover() {
     let mut a = Graph::new("a", tenant(), true).await;
     let mut b = Graph::new("b", tenant(), true).await;

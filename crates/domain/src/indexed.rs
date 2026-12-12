@@ -210,7 +210,8 @@ impl<S: StateStore> IndexedWriter<S> {
             }
             Some(checkpoint)
         };
-        let machine = StateMachine::new(store);
+        let mut machine = StateMachine::new(store);
+        machine.single_topic_activation = owner_version == LEASED_OWNER_VERSION;
         if matches!(policy, OpenPolicy::Ordinary) && checkpoint.is_some() {
             validate_forwarding_outbox(&machine, None).map_err(IndexedApplyError::Domain)?;
             validate_destination_state(&machine, None).map_err(IndexedApplyError::Domain)?;
@@ -750,6 +751,7 @@ impl<S: StateStore> IndexedWriter<S> {
             match crate::admission::control(self.machine.store(), proposal, index == 1)? {
                 Ok((live, batch)) => {
                     self.owner_version = LEASED_OWNER_VERSION;
+                    self.machine.single_topic_activation = true;
                     (
                         IndexedApplyOutcome::Applied(CommandOutcome::NamespaceLeaseCommitted {
                             live,

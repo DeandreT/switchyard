@@ -41,10 +41,11 @@ impl NamespaceLeases {
             root: (*root).clone(),
             members,
         };
-        for router in ordered {
+        for (index, router) in ordered.into_iter().enumerate() {
             let result = routes
                 .commit(router, LeaseAction::Provision(budget.clone()), deadline)
-                .await?;
+                .await
+                .map_err(|e| if index == 0 { e } else { PrimaryError::Unknown })?;
             Self::receipt(&result)?;
         }
         Ok(routes)
@@ -96,6 +97,7 @@ impl NamespaceLeases {
         Self::receipt(&reserved)?;
         self.commit(borrower, LeaseAction::Install(lease), deadline)
             .await
+            .map_err(|_| PrimaryError::Unknown)
     }
 
     /// The borrower's *committed* close supplies the remaining live count.
@@ -127,5 +129,6 @@ impl NamespaceLeases {
             deadline,
         )
         .await
+        .map_err(|_| PrimaryError::Unknown)
     }
 }
