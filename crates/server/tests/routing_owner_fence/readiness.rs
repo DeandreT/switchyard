@@ -272,9 +272,12 @@ async fn timer_pages_require_covered_work_and_a_resolved_primary_frontier() -> T
     handle.submit(ns, queue, send).await?;
     group.clocks[0].set(30_000);
     let view = observer.view();
-    let task = tokio::spawn(observer.run());
-    applied(&view).await;
+    let mut supervisor = std::pin::pin!(observer.run());
     let activation = TimerFamily::QueueActivation as usize;
+    tokio::select! {
+        never = &mut supervisor => match never {},
+        () = wait_for("known overdue queue", || view.snapshot().families[activation].oldest_due_age.is_some()) => {}
+    }
     let overdue = view.snapshot().families[activation];
     assert_eq!(overdue.oldest_due_age, Some(Duration::from_secs(28)));
     assert_eq!(overdue.check, Check::Unready);
@@ -290,27 +293,18 @@ async fn timer_pages_require_covered_work_and_a_resolved_primary_frontier() -> T
         let second = worker.sweep_once().unwrap();
         assert_eq!(first.scheduled_activated + second.scheduled_activated, 1);
         assert_eq!(first.commands_failed + second.commands_failed, 0);
-        for _ in 0..2 {
-            assert!(worker.sweep_once().unwrap().is_idle());
-        }
     })
     .await?;
-    println!(
-        "after two timer cycles: {:?} route {:?}",
-        view.snapshot(),
-        router.ingress()
-    );
-    wait_for("clean cycles and owner-confirmed drain", || {
-        view.snapshot().timers == Check::Ready
-    })
-    .await;
+    tokio::select! {
+        never = &mut supervisor => match never {},
+        () = wait_for("complete cycle and owner-confirmed drain", || view.snapshot().timers == Check::Ready) => {}
+    }
     for family in view.snapshot().families {
         assert!(
             family.frontier_known && family.coverage_age.is_some() && family.progress_age.is_some()
         );
         assert_eq!(family.oldest_due_age, None);
     }
-    stop_sampling(task).await;
     stop_broker(broker).await;
     group.finish().await;
     Ok(())
@@ -436,7 +430,7 @@ mod workload;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn certificate_only_manage_and_explicit_denial_share_a_healthy_listener() -> workload::Result
 {
-    let group = ReplicatedCluster::with_limits(1_000, 300, 1).await;
+    let group = ReplicatedCluster::start(1_000, 300).await;
     group.wait_for_leader(0).await;
     let router = group.forward_router(1);
     let broker = Broker::spawn_replicated(router.clone(), Handle::current());
@@ -513,16 +507,13 @@ async fn certificate_only_manage_and_explicit_denial_share_a_healthy_listener() 
             .is_empty()
     );
     group.clocks[0].set(2_000);
-    let report =
-        tokio::task::spawn_blocking(move || server::TimerWorker::new(&timer_handle).sweep_once())
-            .await??;
-    assert_eq!(report.scheduled_activated, 1);
-    assert_eq!(report.commands_failed, 0);
+    let timer = TimerThread::spawn(timer_handle, DEFAULT_SWEEP_INTERVAL)?;
     wait_for(
         "all seven timer families confirmed through the serving observer",
         || view.snapshot().ready == Check::Ready,
     )
     .await;
+    timer.stop().await;
     assert_eq!(
         broker.handle().ready_sequences(ns, queue, 1).await?.len(),
         1

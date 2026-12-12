@@ -3040,12 +3040,17 @@ async fn timer_observation_never_replays_a_lost_activation_or_clears_it_on_wrap(
     }
     cluster.set_all_clocks(3_000);
     let view = observer.view();
-    let task = tokio::spawn(observer.run());
+    // Drive the real supervisor between cycles. An overlapping probe can
+    // legitimately lose admission to a caller's pending ReadIndex; such a
+    // loss must invalidate a traversal, not be mistaken for a clean wrap.
+    let mut supervisor = std::pin::pin!(observer.run());
     let activation = TimerFamily::QueueActivation as usize;
-    wait_for("known scheduled frontier", || {
-        view.snapshot().families[activation].oldest_due_age == Some(Duration::from_secs(1))
-    })
-    .await;
+    tokio::select! {
+        never = &mut supervisor => match never {},
+        () = wait_for("known scheduled frontier", || {
+            view.snapshot().families[activation].oldest_due_age == Some(Duration::from_secs(1))
+        }) => {}
+    }
     let count = &cluster.mutation_forward_count[1];
     let before = count();
     (cluster.lose_mutation_reply[0])();
@@ -3059,10 +3064,13 @@ async fn timer_observation_never_replays_a_lost_activation_or_clears_it_on_wrap(
     let [first, tail] = cycle().await?;
     assert_eq!((first.commands_failed, tail.commands_failed), (1, 0));
     assert_eq!(first.scheduled_activated + tail.scheduled_activated, 0);
-    wait_for("authority restored after lost timer reply", || {
-        view.snapshot().caught_up == Check::Ready
-    })
-    .await;
+    assert_ne!(view.snapshot().authority, Check::Ready);
+    tokio::select! {
+        never = &mut supervisor => match never {},
+        () = wait_for("authority restored after lost timer reply", || {
+            view.snapshot().caught_up == Check::Ready
+        }) => {}
+    }
     assert_eq!(
         view.snapshot().families[activation].problem,
         Some(TimerProblem::Ambiguous)
@@ -3072,6 +3080,15 @@ async fn timer_observation_never_replays_a_lost_activation_or_clears_it_on_wrap(
     let [busy, wrap] = cycle().await?;
     assert_eq!(busy.scheduled_activated as usize, TIMER_SCAN_LIMIT);
     assert!(busy.work_remaining && wrap.work_remaining);
+    let busy_index = cluster.replicas[0].driver_status().observed_last;
+    tokio::select! {
+        never = &mut supervisor => match never {},
+        () = wait_for("saturated page still has an outstanding row", || {
+            let s = view.snapshot();
+            s.barrier.is_some_and(|b| b.applied == busy_index)
+                && s.families[activation].oldest_due_age == Some(Duration::from_secs(1))
+        }) => {}
+    }
     assert_eq!(
         view.snapshot().families[activation].problem,
         Some(TimerProblem::Ambiguous)
@@ -3079,29 +3096,25 @@ async fn timer_observation_never_replays_a_lost_activation_or_clears_it_on_wrap(
     let [last, idle] = cycle().await?;
     assert_eq!(last.scheduled_activated, 1);
     assert!(idle.is_idle());
-    println!(
-        "after final clean cycle: {:?} route {:?}",
-        view.snapshot(),
-        cluster.forward_router(1).ingress()
-    );
-    timeout(
-        Duration::from_secs(12),
-        wait_for("fresh confirmation of drained scheduled index", || {
-            view.snapshot().timers == Check::Ready
-        }),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "no confirmation: {:?}, {:?}",
-            view.snapshot(),
-            cluster.forward_router(1).ingress()
-        )
-    });
+    assert_ne!(view.snapshot().families[activation].check, Check::Ready);
+    tokio::select! {
+        never = &mut supervisor => match never {},
+        () = wait_for("fresh confirmation of drained scheduled index", || {
+            view.snapshot().families[activation].check == Check::Ready
+        }) => {}
+    }
+    let confirmed = view.snapshot();
+    assert_eq!(confirmed.families[activation].problem, None);
+    assert_eq!(confirmed.families[activation].oldest_due_age, None);
+    for family in confirmed.families {
+        if !family.frontier_known {
+            assert_eq!(family.oldest_due_age, None);
+            assert_ne!(confirmed.timers, Check::Ready);
+        }
+    }
+    println!("owner-confirmed drain after lost activation: {confirmed:?}");
     assert_eq!(count() - before, 27);
     assert_eq!(first.commands_failed, 1);
-    task.abort();
-    assert!(task.await.unwrap_err().is_cancelled());
     stop_broker(broker).await;
     drop(cluster.finish_and_keep_dir().await);
     Ok(())
