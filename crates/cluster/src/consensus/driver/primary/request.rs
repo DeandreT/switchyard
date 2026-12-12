@@ -27,13 +27,17 @@ pub(super) enum Intent {
     Transaction(PlacementGroupTransaction),
     ForwardingOutbox(Box<ForwardingOutboxOperation>),
     ForwardingDelivery(Box<ForwardingDestinationOperation>),
+    Lease(Box<domain::LeaseProposal>),
 }
 
 impl Intent {
     pub(super) fn kind(&self) -> Option<&CommandKind> {
         match self {
             Self::Named(_, kind) | Self::Bound(_, kind) => Some(kind),
-            Self::Transaction(_) | Self::ForwardingOutbox(_) | Self::ForwardingDelivery(_) => None,
+            Self::Transaction(_)
+            | Self::ForwardingOutbox(_)
+            | Self::ForwardingDelivery(_)
+            | Self::Lease(_) => None,
         }
     }
 
@@ -41,6 +45,7 @@ impl Intent {
     /// is not sampled from a clock and never reaches the Raft proposal path.
     pub(super) fn encode(self, namespace: &NamespaceName) -> Result<Arc<[u8]>, PrimaryError> {
         match self {
+            Self::Lease(p) => Ok(p.encode()?.into()),
             Self::Named(entity, kind) => {
                 let proposal = DurableProposal::unbound(Command::new(
                     namespace.clone(),

@@ -148,6 +148,10 @@ impl<B: ConsensusBackend> Engine<B> {
                         original.finish(Err(super::application::ApplicationError::Busy));
                         return Ok(());
                     }
+                    if e.application.requires_primary_clock() {
+                        original.finish(Err(super::application::ApplicationError::InvalidProposal));
+                        return Ok(());
+                    }
                     if e.application.managed_profile().is_some() {
                         if domain::ManagedProposal::decode(&original.data).is_err() {
                             original
@@ -211,6 +215,9 @@ impl<B: ConsensusBackend> Engine<B> {
                             || engine.core.raft.term != term
                         {
                             return Ok(Err(AdmissionError::NotLeader));
+                        }
+                        if engine.application.requires_primary_clock() {
+                            return Ok(Err(AdmissionError::InvalidProposal));
                         }
                         let before = engine.core.raft.raft_log.last_index();
                         match engine.core.propose(context, data) {

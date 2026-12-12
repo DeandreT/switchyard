@@ -8,7 +8,7 @@ foreign request namespace, or changed persisted identity is refused. Each
 `PrimaryOwner` keeps exclusive custody of its replica's existing profile 4 store.
 Fresh bootstrap still requires a physically empty store; reopen consumes a
 finished owner and retains its placement and clock. There is no placement update,
-membership change, store adoption or cross-group operation.
+membership change, store adoption or cross-group atomic commit.
 
 `PrimaryRouter::new` is process-local. Replication and ReadIndex heartbeats run
 over the existing TCP peer transport between the real Raft owners. A router
@@ -16,6 +16,46 @@ uses diagnostics only to order candidates. Each call tries each fixed voter
 at most once under the caller's deadline; a role or term mismatch can redirect
 before admission. There is no ongoing election wait or automatic resubmission
 after a mutation may have started.
+
+## Namespace message leases
+
+`NamespaceLeases::provision` takes the complete trusted set of fixed in-process
+routers for a fresh namespace (1–64 groups) and a retained-message slot limit.
+As with fixed placement, the host owns membership: there is no discovery,
+merge of separately provisioned deployments, or conversion of existing stores.
+Provision before serving. Every group commits the same sorted fingerprints
+and ceiling as its first application original. The lowest fingerprint owns
+the **one** reservation table. Reconnect by repeating the exact manifest;
+a different membership or limit conflicts. A partially provisioned namespace
+cannot obtain a handle until all members confirm the same manifest.
+
+`acquire` reserves an absolute ceiling at the budget owner, then installs it
+at the named borrower. Epochs start at one per borrower and advance only
+after close and return. Retry the exact epoch, ceiling and expiry after an
+interruption. A lost reply or unavailable borrower can strand slots; neither
+is a release. Expiry uses the borrower's primary-stamped time, with equality
+expired. `reclaim` verifies the reservation, commits the borrower's close
+(even if install was delayed), then returns only the unused slots. A delayed
+install cannot reopen a closed epoch. Further settlements can lower the held
+balance on a repeated reclaim. Live copies count against the next ceiling.
+The root never reissues slots on its own timeout or a local usage estimate.
+
+`IndexedWriter` counts final presence changes to message rows (including
+scheduled placeholders, subscription copies and dead letters) and pending
+forwarding obligations. This is a count, not an estimate of retained bytes.
+Entity byte checks remain independent. A new copy requires a live lease;
+duplicate suppression and settlement do not consume another slot. While
+forwarding, source custody and destination copies each need room until
+acknowledgement. A refused batch advances only the indexed checkpoint.
+The broker receives `RetainedCapacityExceeded`; loss of a mutation receipt
+still reports uncertainty. Provisioning is opt-in, not a CLI or managed-policy
+route. Ordinary unprovisioned stores retain their previous behavior.
+
+The V20 control original is reserved to in-process primary admission. The
+checksummed `0x1c` ledger and indexed owner version 3 commit together. On
+reopen the application checks genesis against the owner marker and ledger,
+placement, reservation bounds and the count of retained rows. Older V1/V2
+indexed owner identities and V18/V19 proposal encodings are unchanged.
 
 ## Mutation and read authority
 

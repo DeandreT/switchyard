@@ -136,7 +136,7 @@ fn structure_and_identity(durable: bool) -> TestResult {
             6 => WriteBatch::default().put(key(F1, 1), checkpoint(2, &originals[1])),
             7 => WriteBatch::default().put(key(F1, 1), checkpoint(1, &noop(10))),
             8 => WriteBatch::default().put(key(F0, 0), 3_u32.to_be_bytes().to_vec()),
-            _ => WriteBatch::default().put(key(F1, 0), owner_record(3)),
+            _ => WriteBatch::default().put(key(F1, 0), owner_record(4)),
         };
         fixture.raw(batch);
         let before = fixture.snapshot();
@@ -170,7 +170,7 @@ fn structure_and_identity(durable: bool) -> TestResult {
             _ => assert!(matches!(
                 result,
                 Err(ReplayError::Indexed(
-                    IndexedApplyError::UnsupportedVersion { found: 3, .. }
+                    IndexedApplyError::UnsupportedVersion { found: 4, .. }
                 ))
             )),
         }

@@ -955,6 +955,92 @@ fn peek_ids(handle: &BrokerHandle, path: &EntityPath) -> TestResult<Vec<String>>
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn namespace_leases_gate_bound_and_unbound_replicated_broker_writes() -> TestResult {
+    use cluster::consensus::driver::primary::NamespaceLeases;
+    use domain::{IndexedApplyOutcome, admission::Lease};
+
+    let cluster = ReplicatedCluster::start(1_000).await;
+    cluster.wait_for_leader(0).await;
+    let follower = cluster.forward_router(1);
+    let owner = PrimaryRouter::new(follower.placement().clone(), cluster.replicas.clone(), 3)?;
+    let deadline = || Instant::now() + Duration::from_secs(10);
+    let escrow = NamespaceLeases::provision(std::slice::from_ref(&owner), 2, deadline()).await?;
+    let broker = Broker::spawn_replicated(follower, tokio::runtime::Handle::current());
+    let handle = broker.handle();
+    let topic = entity_path("publications");
+    handle
+        .submit(
+            ns(),
+            topic.clone(),
+            CommandKind::CreateTopic {
+                config: TopicConfig::default(),
+            },
+        )
+        .await?;
+    let mut paths = Vec::new();
+    for name in ["one", "two"] {
+        let name = SubscriptionName::new(name)?;
+        paths.push(topic.subscription(&name)?);
+        handle
+            .submit(
+                ns(),
+                topic.clone(),
+                CommandKind::CreateSubscription {
+                    name,
+                    config: SubscriptionConfig::default(),
+                },
+            )
+            .await?;
+    }
+    let binding = handle.bind_entity(ns(), topic.clone()).await?;
+    let send = |id: &str| CommandKind::SendContent {
+        content: MessageContent::Raw(domain::RawMessage {
+            message_id: id.into(),
+            body: vec![17],
+            ..Default::default()
+        }),
+    };
+    assert!(matches!(
+        handle.submit_bound(binding.clone(), send("missing")).await,
+        Err(SubmitError::Propose(ProposeError::Broker(
+            BrokerError::RetainedCapacityExceeded { limit: 0, .. }
+        )))
+    ));
+    let acquired = escrow
+        .acquire(
+            &owner,
+            Lease {
+                epoch: 1,
+                slots: 2,
+                expires: Timestamp::from_millis(2000),
+            },
+            deadline(),
+        )
+        .await?;
+    assert!(matches!(
+        acquired.outcome,
+        IndexedApplyOutcome::Applied(CommandOutcome::NamespaceLeaseCommitted { live: 0 })
+    ));
+    handle.submit_bound(binding, send("accepted")).await?;
+    assert!(matches!(
+        handle.submit(ns(), topic, send("full")).await,
+        Err(SubmitError::Propose(ProposeError::Broker(
+            BrokerError::RetainedCapacityExceeded {
+                committed: 4,
+                limit: 2
+            }
+        )))
+    ));
+    for path in paths {
+        assert_eq!(peek_ids(&handle, &path)?, ["accepted"]);
+    }
+    drop(handle);
+    stop_broker(broker).await;
+    cluster.finish().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replicated_entity_admin_amqp_rules_and_box2_atom_refusals() -> TestResult {
     let mut cluster = ReplicatedCluster::start(1_000).await;
     cluster.wait_for_leader(0).await;

@@ -109,6 +109,7 @@ impl Request {
                     Ok((Work::Mutate(Arc::from(bytes)), ReceiptTrace::None))
                 }
                 ReplicatedProposal::ForwardingOutbox(_)
+                | ReplicatedProposal::Lease(_)
                 | ReplicatedProposal::ForwardingDelivery(_) => Err(PrimaryError::Unavailable),
             },
         }

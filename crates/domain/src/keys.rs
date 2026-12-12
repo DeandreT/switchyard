@@ -31,7 +31,7 @@ use crate::{
 const TAG_CLOCK: u8 = 0x00;
 const TAG_QUEUE_CONFIG: u8 = 0x01;
 const TAG_QUEUE_COUNTERS: u8 = 0x02;
-const TAG_MESSAGE: u8 = 0x03;
+pub(crate) const TAG_MESSAGE: u8 = 0x03;
 const TAG_READY: u8 = 0x04;
 const TAG_LOCK: u8 = 0x05;
 const TAG_EXPIRY: u8 = 0x06;
@@ -57,6 +57,8 @@ pub const TAG_FORWARDING_OUTBOX_RECORD: u8 = 0x19;
 pub const TAG_FORWARDING_DESTINATION_LEDGER: u8 = 0x1a;
 /// Destination-owned committed receipt, keyed by source operation identity (#515).
 pub const TAG_FORWARDING_DESTINATION_RECEIPT: u8 = 0x1b;
+/// One fixed-group namespace escrow ledger, including any local lease.
+pub const TAG_NAMESPACE_LEASE: u8 = 0x1c;
 
 pub const FORWARDING_DESTINATION_TAGS: [u8; 2] = [
     TAG_FORWARDING_DESTINATION_LEDGER,

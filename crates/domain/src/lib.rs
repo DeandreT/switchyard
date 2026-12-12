@@ -18,6 +18,7 @@ pub mod snapshot_validation;
 // Retained-byte kernel (#341); independent of live admission and SQL budgets.
 pub mod retained_accounting;
 
+pub mod admission;
 mod command;
 mod content;
 mod durable_proposal;
@@ -48,7 +49,7 @@ pub use content::{CONTENT_LIMITS, MessageContentError, PROPERTY_PATCH_HEADROOM_B
 pub use durable_proposal::{
     DurableProposal, DurableProposalAuthority, DurableProposalError,
     FORWARDING_DELIVERY_PROPOSAL_VERSION, FORWARDING_OUTBOX_PROPOSAL_VERSION,
-    ForwardingDeliveryProposal, ForwardingOutboxProposal, IndexedRetirementProposal,
+    ForwardingDeliveryProposal, ForwardingOutboxProposal, IndexedRetirementProposal, LeaseProposal,
     MAX_ACTOR_EVIDENCE_BYTES, MAX_DURABLE_PROPOSAL_BYTES, MAX_NAMESPACE_POLICY_PAYLOAD_BYTES,
     MAX_TRANSACTION_PROPOSAL_BYTES, ManagedProposal, ManagedProposalKind, ReplicatedProposal,
     TRANSACTION_PROPOSAL_VERSION, TransactionProposal, is_maintenance_command,

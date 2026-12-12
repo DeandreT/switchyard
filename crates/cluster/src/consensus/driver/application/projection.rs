@@ -211,6 +211,9 @@ impl Projection {
                 }
                 let proposal = ReplicatedProposal::decode(&entry.data)?;
                 let (outcome, issued_at) = match &proposal {
+                    ReplicatedProposal::Lease(p) => {
+                        (self.writer.apply_lease(*n, p)?, p.issued_at())
+                    }
                     ReplicatedProposal::Command(command) => {
                         (self.writer.apply(*n, command)?, command.command().issued_at)
                     }
@@ -288,6 +291,19 @@ impl Projection {
     }
 }
 impl Policy {
+    /// Raw application submissions carry caller-supplied time. Only primary
+    /// admission can stamp an original for a leased namespace.
+    pub fn requires_primary_clock(&self) -> bool {
+        let Self::Committed(p) = self else {
+            return false;
+        };
+        match &p.writer {
+            Writer::Ordinary(writer) => writer.requires_primary_clock(),
+            #[cfg(any(test, feature = "protected-peer-fixture"))]
+            Writer::Protected(_) => false,
+        }
+    }
+
     #[cfg(any(test, feature = "protected-peer-fixture"))]
     pub fn admits_original(
         &self,

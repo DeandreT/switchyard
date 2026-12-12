@@ -7,6 +7,8 @@
 
 #[path = "forwarding_placement/delivery_worker.rs"]
 mod delivery_worker;
+#[path = "forwarding_placement/namespace_leases.rs"]
+mod namespace_leases;
 #[path = "forwarding_placement/source_outbox.rs"]
 mod source_outbox;
 

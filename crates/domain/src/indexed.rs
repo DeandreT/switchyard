@@ -26,6 +26,7 @@ const OWNER_TAG: u8 = 0;
 const CHECKPOINT_TAG: u8 = 1;
 const VERSION: u32 = 1;
 const ANCHORED_OWNER_VERSION: u32 = 2;
+const LEASED_OWNER_VERSION: u32 = 3;
 const OWNER_MAGIC: &[u8; 4] = b"SWIA";
 const OWNER_BYTES: usize = 40;
 const CHECKPOINT_BYTES: usize = 72;
@@ -182,6 +183,9 @@ impl<S: StateStore> IndexedWriter<S> {
                 return Err(corrupt("ownership keys are incomplete or noncanonical"));
             }
             owner_version = decode_owner(&entries[0].1)?;
+            if owner_version == LEASED_OWNER_VERSION {
+                crate::admission::validate(&store, None)?;
+            }
             let checkpoint = decode_checkpoint(&entries[1].1)?;
             match &policy {
                 OpenPolicy::Ordinary => crate::capacity_fence::check_recovery(&store)
@@ -206,7 +210,8 @@ impl<S: StateStore> IndexedWriter<S> {
             }
             Some(checkpoint)
         };
-        let machine = StateMachine::new(store);
+        let mut machine = StateMachine::new(store);
+        machine.single_topic_activation = owner_version == LEASED_OWNER_VERSION;
         if matches!(policy, OpenPolicy::Ordinary) && checkpoint.is_some() {
             validate_forwarding_outbox(&machine, None).map_err(IndexedApplyError::Domain)?;
             validate_destination_state(&machine, None).map_err(IndexedApplyError::Domain)?;
@@ -238,6 +243,10 @@ impl<S: StateStore> IndexedWriter<S> {
     pub fn applied_index(&self) -> Result<u64, IndexedApplyError> {
         self.require_usable()?;
         Ok(self.checkpoint.map_or(0, |checkpoint| checkpoint.index))
+    }
+
+    pub fn requires_primary_clock(&self) -> bool {
+        self.owner_version == LEASED_OWNER_VERSION
     }
 
     /// The owner's canonical proposal digest, not a journal or snapshot checksum.
@@ -445,6 +454,11 @@ impl<S: StateStore> IndexedWriter<S> {
         authorize_command: impl FnOnce(&Command, Option<&[u8]>, &[u8]) -> ManagedCommandGate<R>,
     ) -> Result<ManagedApplyOutcome<A, R>, IndexedApplyError> {
         self.require_usable()?;
+        if self.requires_primary_clock() {
+            return Err(IndexedApplyError::Domain(
+                BrokerError::CapacityStateUnsupported,
+            ));
+        }
         if index == 0 {
             return Err(IndexedApplyError::ZeroIndex);
         }
@@ -649,7 +663,7 @@ impl<S: StateStore> IndexedWriter<S> {
                 return Err(IndexedApplyError::Domain(error));
             }
         };
-        self.commit_indexed_batch(index, proposal_hash, batch, result)
+        self.commit_indexed_batch(index, proposal_hash, batch, result, proposal.issued_at())
     }
 
     /// Commits one V18 source transition, outbox and quota rows, Clock, and
@@ -661,13 +675,18 @@ impl<S: StateStore> IndexedWriter<S> {
         expected_placement: Option<&TransactionPlacement>,
     ) -> Result<IndexedApplyOutcome, IndexedApplyError> {
         self.require_usable()?;
-        self.apply_forwarding_core(index, &proposal.encode()?, |machine| {
-            machine.prepare_forwarding_outbox(
-                proposal.operation(),
-                proposal.issued_at(),
-                expected_placement,
-            )
-        })
+        self.apply_forwarding_core(
+            index,
+            &proposal.encode()?,
+            proposal.issued_at(),
+            |machine| {
+                machine.prepare_forwarding_outbox(
+                    proposal.operation(),
+                    proposal.issued_at(),
+                    expected_placement,
+                )
+            },
+        )
     }
 
     /// Commits the destination effect, charge, receipt and checkpoint together.
@@ -678,15 +697,19 @@ impl<S: StateStore> IndexedWriter<S> {
         expected_placement: Option<&TransactionPlacement>,
     ) -> Result<IndexedApplyOutcome, IndexedApplyError> {
         self.require_usable()?;
-        self.apply_forwarding_core(index, &proposal.encode()?, |machine| {
-            machine.prepare_forwarding_delivery(proposal, expected_placement)
-        })
+        self.apply_forwarding_core(
+            index,
+            &proposal.encode()?,
+            proposal.issued_at(),
+            |machine| machine.prepare_forwarding_delivery(proposal, expected_placement),
+        )
     }
 
     fn apply_forwarding_core(
         &mut self,
         index: u64,
         original: &[u8],
+        now: Timestamp,
         prepare: impl FnOnce(
             &StateMachine<S>,
         ) -> Result<(CommandOutcome, WriteBatch), ForwardingOutboxFailure>,
@@ -704,7 +727,41 @@ impl<S: StateStore> IndexedWriter<S> {
                 return Err(IndexedApplyError::Domain(error));
             }
         };
-        self.commit_indexed_batch(index, proposal_hash, batch, outcome)
+        self.commit_indexed_batch(index, proposal_hash, batch, outcome, now)
+    }
+
+    pub fn verify_latest_lease(
+        &self,
+        proposal: &crate::LeaseProposal,
+    ) -> Result<(), IndexedApplyError> {
+        self.verify_digest(checksum(PROPOSAL_HASH_SCOPE, &proposal.encode()?))
+    }
+
+    pub fn apply_lease(
+        &mut self,
+        index: u64,
+        proposal: &crate::LeaseProposal,
+    ) -> Result<IndexedApplyOutcome, IndexedApplyError> {
+        self.require_usable()?;
+        let hash = checksum(PROPOSAL_HASH_SCOPE, &proposal.encode()?);
+        if let Some(outcome) = self.check_next_index(index, hash)? {
+            return Ok(outcome);
+        }
+        let (outcome, batch) =
+            match crate::admission::control(self.machine.store(), proposal, index == 1)? {
+                Ok((live, batch)) => {
+                    self.owner_version = LEASED_OWNER_VERSION;
+                    self.machine.single_topic_activation = true;
+                    (
+                        IndexedApplyOutcome::Applied(CommandOutcome::NamespaceLeaseCommitted {
+                            live,
+                        }),
+                        batch,
+                    )
+                }
+                Err(e) => (IndexedApplyOutcome::Refused(e), WriteBatch::default()),
+            };
+        self.commit_indexed_batch(index, hash, batch, outcome, proposal.issued_at())
     }
 
     fn check_next_index(
@@ -742,8 +799,20 @@ impl<S: StateStore> IndexedWriter<S> {
         index: u64,
         proposal_hash: [u8; 32],
         mut batch: WriteBatch,
-        result: IndexedApplyOutcome,
+        mut result: IndexedApplyOutcome,
+        now: Timestamp,
     ) -> Result<IndexedApplyOutcome, IndexedApplyError> {
+        if self.requires_primary_clock()
+            && !batch.is_empty()
+            && !matches!(
+                result,
+                IndexedApplyOutcome::Applied(CommandOutcome::NamespaceLeaseCommitted { .. })
+            )
+            && let Some(error) = crate::admission::charge(self.machine.store(), &mut batch, now)?
+        {
+            batch = WriteBatch::default();
+            result = IndexedApplyOutcome::Refused(error);
+        }
         let checkpoint = Checkpoint {
             index,
             proposal_hash,
@@ -785,7 +854,7 @@ impl<S: StateStore> IndexedWriter<S> {
             ),
             Err(error) => return Err(IndexedApplyError::Domain(error.into_broker())),
         };
-        self.commit_indexed_batch(index, proposal_hash, batch, result)
+        self.commit_indexed_batch(index, proposal_hash, batch, result, command.issued_at)
     }
 
     fn require_usable(&self) -> Result<(), IndexedApplyError> {
@@ -1061,7 +1130,10 @@ fn decode_owner(bytes: &[u8]) -> Result<u32, IndexedApplyError> {
         return Err(corrupt("owner checksum does not match"));
     }
     let version = u32::from_be_bytes(bytes[4..8].try_into().expect("four version bytes"));
-    if version != VERSION && version != ANCHORED_OWNER_VERSION {
+    if !matches!(
+        version,
+        VERSION | ANCHORED_OWNER_VERSION | LEASED_OWNER_VERSION
+    ) {
         return Err(IndexedApplyError::UnsupportedVersion {
             found: version,
             expected: VERSION,
@@ -1296,8 +1368,8 @@ mod tests {
         assert_eq!(writer.applied_index(), Ok(2));
         assert_eq!(IndexedWriter::persisted_owner_version(&store), Ok(Some(2)));
         assert!(matches!(
-            decode_owner(&encode_owner_version(3)),
-            Err(IndexedApplyError::UnsupportedVersion { found: 3, .. })
+            decode_owner(&encode_owner_version(4)),
+            Err(IndexedApplyError::UnsupportedVersion { found: 4, .. })
         ));
     }
 }

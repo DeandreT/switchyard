@@ -92,6 +92,14 @@ impl<S: StateStore> StateMachine<S> {
                 .map(|(_, rules)| rules.maximum_copies())
                 .sum(),
         );
+        // Under namespace escrow, two individually affordable publications
+        // can exceed the ceiling together. The timer retries positive pages;
+        // commit one indivisible publication before considering the next.
+        let activation_limit = if self.single_topic_activation {
+            1
+        } else {
+            activation_limit
+        };
         let due = self
             .store()
             .scan_prefix(&scheduled_prefix, activation_limit)?;

@@ -163,6 +163,18 @@ impl Writer {
         }
     }
 
+    pub fn apply_lease(
+        &mut self,
+        index: u64,
+        proposal: &domain::LeaseProposal,
+    ) -> Result<IndexedApplyOutcome, ApplicationError> {
+        match self {
+            Self::Ordinary(writer) => Ok(writer.apply_lease(index, proposal)?),
+            #[cfg(any(test, feature = "protected-peer-fixture"))]
+            Self::Protected(_) => Err(ApplicationError::InvalidProposal),
+        }
+    }
+
     pub fn apply_forwarding_delivery(
         &mut self,
         index: u64,
@@ -451,6 +463,7 @@ impl Hub {
                                         | &TAG_FORWARDING_OUTBOX_RECORD
                                         | &TAG_FORWARDING_DESTINATION_LEDGER
                                         | &TAG_FORWARDING_DESTINATION_RECEIPT
+                                        | &domain::keys::TAG_NAMESPACE_LEASE
                                 )
                             ))
                 }
