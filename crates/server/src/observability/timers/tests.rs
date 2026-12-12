@@ -82,6 +82,118 @@ impl Fixture {
 }
 
 #[test]
+fn operator_requires_every_serving_input_independently_of_heartbeat() {
+    use crate::observability::operator::render;
+    use hyper::StatusCode;
+
+    let mut f = Fixture::new();
+    for family in Family::ALL {
+        let mut cycle = Cycle::default();
+        f.page(family, &mut cycle, true).finish(&mut cycle, true);
+    }
+    f.refresh();
+    let mut complete = *f.state.lock().unwrap();
+    let now = Instant::now();
+    complete.trust = Some(Check::Ready);
+    complete.heartbeat = Some(now);
+    let check = |state, route, pass| {
+        let s = evaluate(state, Some(route), false, f.policy, now);
+        assert_eq!(render("/live", s).0, StatusCode::OK);
+        assert_eq!(
+            render("/ready", s).0,
+            if pass {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        );
+        assert_eq!(
+            render("/metrics", s)
+                .1
+                .contains("check=\"aggregate\",state=\"Ready\""),
+            pass
+        );
+    };
+    check(complete, f.route, true);
+    check(
+        State {
+            sample: None,
+            ..complete
+        },
+        f.route,
+        false,
+    );
+    check(
+        State {
+            trust: None,
+            ..complete
+        },
+        f.route,
+        false,
+    );
+    check(
+        complete,
+        Ingress {
+            storage_uncertain: true,
+            ..f.route
+        },
+        false,
+    );
+    check(
+        complete,
+        Ingress {
+            free_slots: 0,
+            ..f.route
+        },
+        false,
+    );
+    check(
+        complete,
+        Ingress {
+            generation: 2,
+            ..f.route
+        },
+        false,
+    );
+    check(
+        complete,
+        Ingress {
+            clock_refusals: 1,
+            ..f.route
+        },
+        false,
+    );
+    let missing = |barrier| {
+        let mut state = complete;
+        state.sample.as_mut().unwrap().barrier = Some(barrier);
+        check(state, f.route, false);
+    };
+    missing(Barrier {
+        applied: 9,
+        ..f.barrier
+    });
+    missing(Barrier {
+        committed: 11,
+        ..f.barrier
+    });
+    missing(Barrier {
+        clock: None,
+        ..f.barrier
+    });
+    for family in Family::ALL {
+        let mut barrier = f.barrier;
+        barrier.frontiers[family as usize] = TimerFrontier::Unknown;
+        missing(barrier);
+        let mut state = complete;
+        state.timers.tracks[family as usize].covered_from = None;
+        check(state, f.route, false);
+        let mut state = complete;
+        state.timers.tracks[family as usize].progress = None;
+        check(state, f.route, false);
+    }
+}
+
+#[test]
 fn real_clock_refusal_fences_a_concurrent_positive_reply_without_losing_read_authority() {
     let mut f = Fixture::new();
     let mut cycle = Cycle::default();

@@ -186,7 +186,7 @@ impl Access {
     }
 }
 
-fn render(path: &str, s: Snapshot) -> (StatusCode, String) {
+pub(super) fn render(path: &str, s: Snapshot) -> (StatusCode, String) {
     if path != "/metrics" {
         let pass = if path == "/live" {
             s.live
