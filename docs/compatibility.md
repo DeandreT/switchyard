@@ -164,6 +164,12 @@ refused. Valid URI escapes are decoded once, consistently with SAS scopes. The
 low-level `parse_attachment` API accepts relative paths; callers with absolute
 input must first use `normalize_link_address` with a trusted authority.
 
+On ordinary non-partitioned queues, a valid AMQP `properties.group-id` on
+a single immediate send stays in the delivered envelope but grants no session
+affinity. An unfiltered receiver can receive and settle it. Duplicate detection
+still uses the message ID. Session queues still require a session ID. This
+exception does not cover batches, scheduled sends or transactional sends.
+
 Session receiver filters accept the legacy raw string/null form and recognized
 described forms of `com.microsoft:session-filter`. Symbolic descriptors, the
 historical Service Bus numeric descriptor, and the vendor/descriptor numeric

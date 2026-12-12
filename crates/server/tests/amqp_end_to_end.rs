@@ -146,12 +146,43 @@ async fn ordinary_queue_accepts_group_id_on_the_same_sender_link() -> Result<(),
         );
         let delivery = tokio::time::timeout(WAIT, receiver.recv()).await??;
         assert_eq!(text_of(delivery.message()), "payload");
+        let properties = delivery.message().properties.as_ref().unwrap();
+        assert_eq!(properties.message_id, Some(String::from("same-id").into()));
+        assert_eq!(properties.group_id.as_deref(), group_id);
         let annotations = delivery.message().message_annotations.as_ref().unwrap();
         assert_eq!(
             annotations.get(&AnnotationKey::from("x-opt-sequence-number")),
             Some(&Value::Long(sequence))
         );
         receiver.accept(&delivery).await?;
+        // A written disposition alone does not prove completion. Peek includes
+        // locked messages, so wait for the broker to remove this exact row.
+        let handle = node.broker.handle();
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let outcome = handle
+                    .submit(
+                        domain::NamespaceName::new("tenant").unwrap(),
+                        domain::EntityPath::new("orders").unwrap(),
+                        CommandKind::Peek {
+                            from_sequence: domain::SequenceNumber::new(1),
+                            max_messages: 1,
+                            session: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let domain::CommandOutcome::Peeked(rows) = outcome else {
+                    panic!("expected peek, got {outcome:?}");
+                };
+                if rows.is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        eprintln!("ordinary send group-id={group_id:?} accepted, received and completed: {sequence}");
     }
     connection.close().await?;
     Ok(())
