@@ -1284,6 +1284,7 @@ async fn namespace_policy_bounds_identity_and_authority() {
     })
     .await;
 
+    let previous_last = cluster.replicas[0].driver_status().observed_last;
     let (dir, identity, owners) = cluster.shutdown().await;
 
     // Reopen all 3 ClosedPrimaryOwners and verify policy survives restart cleanly.
@@ -1308,9 +1309,11 @@ async fn namespace_policy_bounds_identity_and_authority() {
         .wait()
         .await
         .unwrap();
-    wait_for("reopened leader ready", || {
+    // ReadIndex requires a current-term commit. The recovered log already
+    // has applied entries, so wait for the new leader's blank entry.
+    wait_for("reopened leader applied current-term blank", || {
         let s = reopened_replicas[0].driver_status();
-        s.role == Role::Leader && s.leader_id == 1
+        s.role == Role::Leader && s.leader_id == 1 && s.applied > previous_last
     })
     .await;
     let reopened_router =
