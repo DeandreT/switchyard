@@ -212,10 +212,13 @@ mod tests {
             &mut receipt,
         );
         let receipt = String::from_utf8(receipt)?;
+        let (outcome, utc) = receipt.split_once(" reaped_utc=").expect("UTC receipt");
+        assert!(utc.ends_with(" +00:00:00\n"));
+        assert_eq!(receipt.lines().count(), 1);
         assert_eq!(
-            receipt,
+            outcome,
             format!(
-                "fixture child exit: pid={} log={} store={} cleanup=none status={status}\n",
+                "fixture child exit: pid={} log={} store={} cleanup=none status={status}",
                 process.child.id(),
                 process.log.display(),
                 process.store.display(),
