@@ -965,6 +965,53 @@ fn peek_ids(handle: &BrokerHandle, path: &EntityPath) -> TestResult<Vec<String>>
     Ok(rows.into_iter().map(|row| row.message_id).collect())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn namespace_rate_drop_drains_pending_request_on_only_runtime_thread() -> TestResult {
+    use cluster::consensus::driver::primary::NamespaceLeases;
+    use domain::admission::NamespaceRate;
+    use std::{future::Future, task::Context};
+
+    let cluster = ReplicatedCluster::start(1000).await;
+    cluster.wait_for_leader(0).await;
+    let router = PrimaryRouter::new(
+        cluster.forward_router(1).placement().clone(),
+        cluster.replicas.clone(),
+        2,
+    )?;
+    let escrow = NamespaceLeases::provision_rated(
+        std::slice::from_ref(&router),
+        1,
+        NamespaceRate {
+            originals: 1,
+            window_millis: 1000,
+        },
+        Instant::now() + WAIT,
+    )
+    .await?;
+    let broker =
+        server::FairBroker::spawn(vec![(&escrow, 1)], 1, tokio::runtime::Handle::current())?;
+    let handle = broker.handle(&router).unwrap();
+    let create = || CommandKind::CreateQueue {
+        config: QueueConfig::default(),
+    };
+    let mut call = Box::pin(handle.submit(ns(), entity_path("pending"), create()));
+    assert!(
+        call.as_mut()
+            .poll(&mut Context::from_waker(std::task::Waker::noop()))
+            .is_pending()
+    );
+    // The primary cannot complete before this thread yields. Joining
+    // synchronously here would prevent both apply and its deadline.
+    drop(broker);
+    assert_eq!(
+        handle.submit(ns(), entity_path("late"), create()).await,
+        Err(SubmitError::BrokerStopped)
+    );
+    assert_eq!(timeout(WAIT, call).await??, CommandOutcome::QueueCreated);
+    cluster.finish().await;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn namespace_rate_weighted_broker_bounds_waiters_and_serves_quiet_tenant() -> TestResult {
     use cluster::consensus::driver::primary::NamespaceLeases;
@@ -1115,7 +1162,7 @@ async fn namespace_rate_weighted_broker_bounds_waiters_and_serves_quiet_tenant()
         order.drain().collect::<Vec<_>>(),
         ["noisy", "quiet", "noisy", "noisy", "quiet", "noisy"]
     );
-    tokio::task::spawn_blocking(move || drop(broker)).await?;
+    broker.shutdown().await.unwrap();
     let restarted = spawn()?;
     assert_eq!(
         restarted
@@ -1125,7 +1172,7 @@ async fn namespace_rate_weighted_broker_bounds_waiters_and_serves_quiet_tenant()
             .await,
         limited
     );
-    tokio::task::spawn_blocking(move || drop(restarted)).await?;
+    restarted.shutdown().await.unwrap();
     for cluster in clusters {
         cluster.finish().await;
     }

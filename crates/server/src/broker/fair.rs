@@ -191,17 +191,34 @@ impl FairBroker {
     pub fn handle(&self, router: &PrimaryRouter) -> Option<BrokerHandle> {
         self.handles.get(&router.placement().fingerprint()).cloned()
     }
-}
-
-impl Drop for FairBroker {
-    fn drop(&mut self) {
+    fn stop(&self) {
         for handle in self.handles.values() {
             drop(handle.requests.take());
         }
         self.stopping.store(true, Ordering::Release);
         let _ = self.wake.try_send(());
-        if let Some(owner) = self.owner.take() {
-            let _ = owner.join();
+    }
+
+    /// Close all inboxes, drain accepted requests and join the owner while
+    /// leaving the runtime available to complete primary requests and timers.
+    pub async fn shutdown(mut self) -> Result<(), tokio::task::JoinError> {
+        self.stop();
+        let owner = self.owner.take().expect("owned until shutdown");
+        tokio::task::spawn_blocking(move || {
+            if let Err(panic) = owner.join() {
+                std::panic::resume_unwind(panic);
+            }
+        })
+        .await
+    }
+}
+
+impl Drop for FairBroker {
+    fn drop(&mut self) {
+        // Never join synchronously: the dropping thread may be the only
+        // executor driving the current proposal. The owner exits after drain.
+        if self.owner.is_some() {
+            self.stop();
         }
     }
 }

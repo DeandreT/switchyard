@@ -141,10 +141,14 @@ fn namespace_v21_grouped_send_replay_and_duplicate_do_not_spend_twice() -> TestR
         let mut f = f.reopen()?;
         assert_eq!(f.writer.apply(index, &first)?, AlreadyApplied);
         assert_eq!(domain_snapshot(f.store())?, before);
-        assert!(matches!(
+        // A new suppressed original advances the queue sequence, but
+        // creates no retained copy. Replaying an index advances neither.
+        assert_eq!(
             f.writer.apply(index + 1, &original("first", "south", 3)?)?,
-            Applied(CommandOutcome::DuplicateSuppressed { .. })
-        ));
+            Applied(CommandOutcome::DuplicateSuppressed {
+                sequence: SequenceNumber::new(2)
+            })
+        );
         let second = original("second", "south", 4)?;
         let mut next = index + 2;
         if rated {
@@ -168,7 +172,7 @@ fn namespace_v21_grouped_send_replay_and_duplicate_do_not_spend_twice() -> TestR
         assert_eq!(
             f.writer.apply(next, &retry)?,
             Applied(CommandOutcome::Sent {
-                sequence: SequenceNumber::new(2)
+                sequence: SequenceNumber::new(3)
             })
         );
         assert_eq!(

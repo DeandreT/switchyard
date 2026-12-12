@@ -88,6 +88,10 @@ requests, plus one in flight across the broker. Full inboxes immediately
 return `NamespaceBacklogFull`. Direct primary paths share the committed
 rate check but do not traverse the broker scheduler.
 
+Keep the primary runtime running while draining. `broker.shutdown().await`
+closes the inboxes and joins the owner without blocking the executor.
+Dropping the broker signals the same drain but does not wait for it.
+
 ## Mutation and read authority
 
 The destination owner checks its actual elected role and term, requires a
