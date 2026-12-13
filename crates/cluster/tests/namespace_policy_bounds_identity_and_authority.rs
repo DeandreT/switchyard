@@ -257,8 +257,9 @@ impl ManagedCluster {
         let profile = ManagedPolicyProfile::new(&identity, verify_profile).unwrap();
         let clock = ManualClock::new(NOW_MS);
         let options = DriverOptions {
-            tick_interval: Some(Duration::from_millis(25)),
-            election_ticks: 20,
+            // This proof campaigns voter 1 explicitly and requires it throughout
+            // enrollment. Don't turn uneven task scheduling into an election.
+            tick_interval: None,
             ..Default::default()
         };
         let mut limits = ApplicationLimits {
