@@ -524,6 +524,7 @@ async fn follower_routing_inheritance_reopen_and_cross_group_refusals() {
         initial_queue_binding,
         initial_topic_binding,
         initial_sub_binding,
+        completed,
         expected_frozen_bound_bytes,
     ) = {
         let result = std::panic::AssertUnwindSafe(async {
@@ -822,6 +823,16 @@ async fn follower_routing_inheritance_reopen_and_cross_group_refusals() {
                 sequence: delivery.sequence,
                 lock_token,
             };
+            // Leave voter 1 at Receive across shutdown. Voters 2 and 3 can
+            // still commit the single completion through follower ingress.
+            #[cfg(feature = "consensus-driver-testkit")]
+            {
+                wait_for("voter 1 applied Receive", || {
+                    graph.replicas[0].status().applied_ordinal == received.application_ordinal
+                })
+                .await;
+                graph.controls[1].block([1, 0, 0]);
+            }
             let completed = fixed
                 .propose_with_authority(
                     &router,
@@ -856,6 +867,7 @@ async fn follower_routing_inheritance_reopen_and_cross_group_refusals() {
                 q_cap.binding().clone(),
                 inherited.parent().binding().clone(),
                 inherited.subscription().binding().clone(),
+                completed,
                 expected_frozen,
             )
         })
@@ -877,6 +889,8 @@ async fn follower_routing_inheritance_reopen_and_cross_group_refusals() {
         let router = graph.router(1);
         let fixed = FixedPlacement::resolve_ingress(&ns, Some(router.placement())).unwrap();
         assert_eq!(fixed.identity(), &graph.placement);
+        #[cfg(feature = "consensus-driver-testkit")]
+        graph.controls[2].block([1, 0, 0]);
         graph.elect(2).await;
 
         let reopened_q = fixed
@@ -907,6 +921,25 @@ async fn follower_routing_inheritance_reopen_and_cross_group_refusals() {
             reopened_inherited.placement(),
             fixed.transaction_placement()
         );
+
+        // Quorum reads can succeed while a reopened follower is still behind.
+        // Election blanks advance Raft, but do not consume an F0 ordinal.
+        let all_applied = || {
+            graph.replicas.iter().all(|replica| {
+                let status = replica.status();
+                status.committed_raft >= completed.raft_index
+                    && status.applied_raft >= completed.raft_index
+                    && status.projected_commit >= completed.application_ordinal
+                    && status.applied_ordinal >= completed.application_ordinal
+            })
+        };
+        #[cfg(feature = "consensus-driver-testkit")]
+        {
+            assert!(graph.replicas[0].driver_status().observed_commit < completed.raft_index);
+            assert!(!all_applied());
+            graph.controls[2].block([0; 3]);
+        }
+        wait_for("all reopened voters applied Complete", all_applied).await;
     })
     .catch_unwind()
     .await;
@@ -932,7 +965,12 @@ async fn follower_routing_inheritance_reopen_and_cross_group_refusals() {
             .read_committed(1, 64)
             .unwrap();
         let last = entries.last().expect("committed proposals");
-        assert_eq!(last.payload(), expected_frozen_bound_bytes.as_slice());
+        assert_eq!(last.index(), completed.application_ordinal, "store-{slot}");
+        assert_eq!(
+            last.payload(),
+            expected_frozen_bound_bytes.as_slice(),
+            "store-{slot}"
+        );
         let decoded = DurableProposal::decode(last.payload()).unwrap();
         assert_eq!(
             decoded.authority(),
