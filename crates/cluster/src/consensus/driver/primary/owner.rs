@@ -21,6 +21,15 @@ use crate::consensus::driver::{
     engine::Engine,
 };
 
+#[cfg(test)]
+impl super::PrimaryReplica {
+    pub(in crate::consensus::driver) fn for_protected_test(
+        handle: super::ApplicationHandle,
+    ) -> Self {
+        Self(handle)
+    }
+}
+
 struct Waiting {
     context: Vec<u8>,
     index: Option<u64>,
@@ -405,6 +414,16 @@ impl<B: ConsensusBackend> Engine<B> {
                 return Ok(());
             }
         };
+        #[cfg(any(test, feature = "protected-peer-fixture"))]
+        if !self
+            .application
+            .admits_original(self.core.store().identity().namespace(), &encoded)?
+        {
+            request.reject(AttemptError::Terminal(PrimaryError::InvalidCommand(
+                domain::DurableProposalError::InvalidAuthority,
+            )));
+            return Ok(());
+        }
         // Only this winner can append. After this point an interrupted
         // durability/completion path is ambiguous to its original borrower.
         if !request.begin_mutation() {
