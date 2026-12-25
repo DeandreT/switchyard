@@ -217,6 +217,17 @@ each empty directory separately. A later failure can leave earlier stores
 initialized. During stopped cutover, supply each voter's current version;
 maintenance validates all three stores before activating the selected voter.
 
+Keep the group stopped and supply operations for every retained version on
+each voter. After `rotate_to`, follow `rewrite_page` cursors to completion;
+after interruption, restart at the empty cursor to skip already rewritten
+rows. Rewriting alone leaves old wrapped keys in the inventory. Call
+`StoppedRotatingVoter::retire_fixture_version` separately on each voter while
+its old operations are still available. Active versions, live references and
+image pins block retirement. Success removes only that voter's local inventory
+for the version. It neither revokes a provider key nor establishes that other
+stores or backups can do without it. Retain the independent index secret and
+its version across the cutover.
+
 On group reopen, after validating every
 store and authenticating all voters, the group verifies each retained control
 tag again and stages every new wrapped writer key. If an operation is refused

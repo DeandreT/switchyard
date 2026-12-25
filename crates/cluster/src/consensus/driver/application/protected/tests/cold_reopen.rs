@@ -20,7 +20,6 @@ use tokio::{
 use zeroize::Zeroizing;
 
 const INDEX_VERSION: u64 = 7;
-const WRAPPING_VERSION: u64 = 1;
 const MATERIAL_BYTES: usize = 7 * 32; // Index, three wrapping keys, three pair keys.
 const CHILD_LIMIT: Duration = Duration::from_secs(240);
 const CHILD_STAGE: &str = "SWITCHYARD_COLD_REOPEN_CHILD";
@@ -86,6 +85,15 @@ async fn run_child(root: &Path, stage: &str, ports: &[u8; 6], material: &[u8]) -
 
 #[tokio::test]
 async fn rotating_group_cold_reopen_with_caller_held_index_material() {
+    cold_reopen(false).await;
+}
+
+#[tokio::test]
+async fn cold_reopen_after_interrupted_rewrite_and_local_retirement() {
+    cold_reopen(true).await;
+}
+
+async fn cold_reopen(retire: bool) {
     let mut builder = tempfile::Builder::new();
     builder.prefix("switchyard-protected-cold-reopen-");
     let temporary;
@@ -105,7 +113,21 @@ async fn rotating_group_cold_reopen_with_caller_held_index_material() {
     SystemRandom::new().fill(&mut *material).unwrap();
     drop(sockets);
     let writer = run_child(&root, "cold_writer", &ports, &material[..]).await;
-    let reader = run_child(&root, "cold_reader", &ports, &material[..]).await;
+    let reader = if retire {
+        let mut both = Zeroizing::new([0; MATERIAL_BYTES + 3 * 32]);
+        both[..MATERIAL_BYTES].copy_from_slice(&material[..]);
+        SystemRandom::new()
+            .fill(&mut both[MATERIAL_BYTES..])
+            .unwrap();
+        run_child(&root, "interrupt_cutover", &ports, &both[..]).await;
+        run_child(&root, "resume_cutover", &ports, &both[..]).await;
+        // Replace all three old keys before constructing the reader's pipe.
+        material[32..4 * 32].copy_from_slice(&both[MATERIAL_BYTES..]);
+        drop(both);
+        run_child(&root, "retired_reader", &ports, &material[..]).await
+    } else {
+        run_child(&root, "cold_reader", &ports, &material[..]).await
+    };
     assert_ne!(writer, reader);
 }
 
@@ -113,7 +135,7 @@ async fn rotating_group_cold_reopen_with_caller_held_index_material() {
 #[ignore = "executed only by the cold-reopen parent with a private fixture pipe"]
 async fn cold_writer() {
     if std::env::var(CHILD_STAGE).as_deref() == Ok("cold_writer") {
-        open_in_child(true).await;
+        open_in_child("cold_writer").await;
     }
 }
 
@@ -121,12 +143,37 @@ async fn cold_writer() {
 #[ignore = "executed only by the cold-reopen parent with a private fixture pipe"]
 async fn cold_reader() {
     if std::env::var(CHILD_STAGE).as_deref() == Ok("cold_reader") {
-        open_in_child(false).await;
+        open_in_child("cold_reader").await;
     }
 }
 
-async fn open_in_child(fresh: bool) {
-    let stage = if fresh { "cold_writer" } else { "cold_reader" };
+#[tokio::test]
+#[ignore = "executed only by the cold-reopen parent with a private fixture pipe"]
+async fn interrupt_cutover() {
+    if std::env::var(CHILD_STAGE).as_deref() == Ok("interrupt_cutover") {
+        open_in_child("interrupt_cutover").await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "executed only by the cold-reopen parent with a private fixture pipe"]
+async fn resume_cutover() {
+    if std::env::var(CHILD_STAGE).as_deref() == Ok("resume_cutover") {
+        open_in_child("resume_cutover").await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "executed only by the cold-reopen parent with a private fixture pipe"]
+async fn retired_reader() {
+    if std::env::var(CHILD_STAGE).as_deref() == Ok("retired_reader") {
+        open_in_child("retired_reader").await;
+    }
+}
+
+async fn open_in_child(stage: &str) {
+    let fresh = stage == "cold_writer";
+    let active = if stage == "retired_reader" { 2 } else { 1 };
     event("child-start", stage, json!({}));
     let mut ports = [0; 6];
     let mut material = Zeroizing::new([0; MATERIAL_BYTES]);
@@ -134,14 +181,10 @@ async fn open_in_child(fresh: bool) {
     let mut pipe = File::open("/dev/stdin").unwrap();
     pipe.read_exact(&mut ports).unwrap();
     pipe.read_exact(&mut *material).unwrap();
-    drop(pipe);
     let key = |i: usize| <&[u8; 32]>::try_from(&material[i * 32..][..32]).unwrap();
     let index = Arc::new(IndexSecret::from_key_material(INDEX_VERSION, key(0)).unwrap());
     let versions: [_; 3] = array::from_fn(|i| {
-        BTreeMap::from([(
-            WRAPPING_VERSION,
-            WrappingKey::test_key(WRAPPING_VERSION, key(i + 1)).unwrap(),
-        )])
+        BTreeMap::from([(active, WrappingKey::test_key(active, key(i + 1)).unwrap())])
     });
     let [ab, ac, bc] = array::from_fn(|i| {
         Arc::new(LinkKey(ring::hmac::Key::new(
@@ -174,6 +217,17 @@ async fn open_in_child(fresh: bool) {
     .unwrap();
     let entity = EntityPath::new("orders").unwrap();
     let paths: [PathBuf; 3] = array::from_fn(|i| PathBuf::from(format!("voter-{i}")));
+    if matches!(stage, "interrupt_cutover" | "resume_cutover") {
+        let mut new_keys = Zeroizing::new([[0; 32]; 3]);
+        for bytes in new_keys.iter_mut() {
+            pipe.read_exact(bytes).unwrap();
+        }
+        cutover(
+            &identity, &entity, &paths, &index, versions, &new_keys, stage,
+        );
+        return;
+    }
+    drop(pipe);
     let before = if fresh {
         assert!(paths.iter().all(|path| !path.exists()));
         None
@@ -182,14 +236,20 @@ async fn open_in_child(fresh: bool) {
         Some(paths.each_ref().map(|path| image(path)))
     };
     let operations = versions.each_ref().map(FixtureKeyOperations);
-    let reopen = |candidate: Arc<IndexSecret>| {
+    let empty = BTreeMap::<u64, WrappingKey>::new();
+    let unavailable = FixtureKeyOperations(&empty);
+    let reopen = |candidate: Arc<IndexSecret>, missing: bool| {
         reopen_rotating_group_with_provider(
             identity.clone(),
             entity.clone(),
             array::from_fn(|i| RotatingProviderVoterStore {
                 path: &paths[i],
-                active: WRAPPING_VERSION,
-                operations: &operations[i],
+                active,
+                operations: if missing && i == 2 {
+                    &unavailable
+                } else {
+                    &operations[i]
+                },
                 index: if i == 1 {
                     candidate.clone()
                 } else {
@@ -206,7 +266,7 @@ async fn open_in_child(fresh: bool) {
             ("wrong-version", wrong_version.unwrap()),
         ] {
             assert!(matches!(
-                reopen(candidate).await,
+                reopen(candidate, false).await,
                 Err(DriverError::Application(ApplicationError::Protected(
                     FixtureError::Envelope(EnvelopeError::Corrupt)
                 )))
@@ -218,14 +278,21 @@ async fn open_in_child(fresh: bool) {
                 json!({"case": label, "images_unchanged": true}),
             );
         }
-        reopen(index.clone()).await.unwrap()
+        assert!(matches!(
+            reopen(index.clone(), true).await,
+            Err(DriverError::Application(ApplicationError::Protected(
+                FixtureError::Envelope(EnvelopeError::KeyUnavailable)
+            )))
+        ));
+        assert!(*before == paths.each_ref().map(|path| image(path)));
+        reopen(index.clone(), false).await.unwrap()
     } else {
         bind_rotating_group(
             identity.clone(),
             entity.clone(),
             array::from_fn(|i| RotatingVoterStore {
                 path: &paths[i],
-                active: WRAPPING_VERSION,
+                active,
                 keys: &versions[i],
                 index: index.clone(),
             }),
@@ -236,45 +303,46 @@ async fn open_in_child(fresh: bool) {
         .unwrap()
     };
     let session = SessionId::new(SESSION).unwrap();
+    let proposal = |time, kind| {
+        DurableProposal::unbound(Command::new(
+            identity.namespace().clone(),
+            entity.clone(),
+            Timestamp::from_millis(time),
+            kind,
+        ))
+        .encode()
+        .unwrap()
+    };
+    let create = proposal(
+        1,
+        CommandKind::CreateQueue {
+            config: QueueConfig {
+                requires_session: true,
+                ..QueueConfig::default()
+            },
+        },
+    );
+    let send = proposal(
+        2,
+        CommandKind::Send {
+            message_id: MESSAGE_ID.into(),
+            body: BODY.to_vec(),
+            time_to_live_millis: None,
+            session_id: Some(session.clone()),
+            scheduled_enqueue_at: None,
+            envelope: None,
+        },
+    );
+    let context = b"cold session send";
     let peers = if fresh {
         let (tasks, handles) = launch(owners);
         elect(&handles[0]).await;
-        let proposal = |time, kind| {
-            DurableProposal::unbound(Command::new(
-                identity.namespace().clone(),
-                entity.clone(),
-                Timestamp::from_millis(time),
-                kind,
-            ))
-            .encode()
-            .unwrap()
-        };
-        let create = proposal(
-            1,
-            CommandKind::CreateQueue {
-                config: QueueConfig {
-                    requires_session: true,
-                    ..QueueConfig::default()
-                },
-            },
-        );
-        let send = proposal(
-            2,
-            CommandKind::Send {
-                message_id: MESSAGE_ID.into(),
-                body: BODY.to_vec(),
-                time_to_live_millis: None,
-                session_id: Some(session.clone()),
-                scheduled_enqueue_at: None,
-                envelope: None,
-            },
-        );
         assert_eq!(
             replicate(&handles, &create, b"").await.outcome,
             IndexedApplyOutcome::Applied(CommandOutcome::QueueCreated)
         );
         assert_eq!(
-            replicate(&handles, &send, b"").await.outcome,
+            replicate(&handles, &send, context).await.outcome,
             IndexedApplyOutcome::Applied(CommandOutcome::Sent {
                 sequence: SequenceNumber::new(1)
             })
@@ -304,20 +372,40 @@ async fn open_in_child(fresh: bool) {
         assert_eq!(peer.0.local, voter.id);
         assert_eq!(peer.0.identity.fingerprint(), group);
         let view = peer.0.hub.readonly();
-        assert_eq!(
-            IndexedWriter::open(view.clone())
-                .unwrap()
-                .applied_index()
-                .unwrap(),
-            2
-        );
+        let f2 = ConsensusStore::open(
+            peer.0.hub.f2(),
+            identity.clone(),
+            voter.id,
+            options().retained,
+        )
+        .unwrap();
+        let commit = f2.hard_state().unwrap().commit;
+        assert_eq!(f2.application_ordinal(commit).unwrap(), Some(2));
+        let entries = f2.read_entries(commit - 1, 2).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].data.as_ref(), create.as_slice());
+        assert_eq!(entries[1].data.as_ref(), send.as_slice());
+        assert_eq!(entries[1].context.as_ref(), context);
+        drop(f2);
+        let writer = IndexedWriter::open(view.clone()).unwrap();
+        assert_eq!(writer.applied_index().unwrap(), 2);
+        writer
+            .verify_latest_applied(&DurableProposal::decode(&send).unwrap())
+            .unwrap();
+        drop(writer);
         let journal = Journal::open(view.clone()).unwrap();
         assert_eq!(journal.last_appended_index().unwrap(), 2);
+        assert_eq!(journal.committed_index().unwrap(), 2);
+        assert_eq!(
+            journal.read_committed(1, 1).unwrap()[0].payload(),
+            create.as_slice()
+        );
         let sent = journal.read_committed(2, 1).unwrap();
         let [sent] = sent.as_slice() else {
             panic!("expected the one committed send");
         };
         assert_eq!(sent.index(), 2);
+        assert_eq!(sent.payload(), send.as_slice());
         let original_sha256: [u8; 32] = Sha256::digest(sent.payload()).into();
         drop(journal);
         assert_eq!(
@@ -334,6 +422,21 @@ async fn open_in_child(fresh: bool) {
             // Epoch activation adds inventory metadata. The index and applied
             // records must already have been present before the cold reopen.
             assert!(before[i].records == after.records);
+            let mut expected = b"switchyard/fixture/key/".to_vec();
+            expected.extend_from_slice(&active.to_be_bytes());
+            let added: Vec<_> = after
+                .metadata
+                .iter()
+                .filter(|row| !before[i].metadata.iter().any(|old| old.0 == row.0))
+                .collect();
+            assert_eq!(added.len(), 1);
+            assert!(added[0].0.starts_with(&expected));
+            assert!(
+                before[i]
+                    .metadata
+                    .iter()
+                    .all(|row| after.metadata.contains(row))
+            );
         }
         event(
             "retained-index",
@@ -353,4 +456,102 @@ async fn open_in_child(fresh: bool) {
         stage,
         json!({"submitted": if fresh { 2 } else { 0 }}),
     );
+}
+
+fn cutover(
+    identity: &ConsensusIdentity,
+    entity: &EntityPath,
+    paths: &[PathBuf; 3],
+    index: &Arc<IndexSecret>,
+    mut versions: [BTreeMap<u64, WrappingKey>; 3],
+    new_keys: &[[u8; 32]; 3],
+    stage: &str,
+) {
+    for (keys, bytes) in versions.iter_mut().zip(new_keys) {
+        keys.insert(2, WrappingKey::test_key(2, bytes).unwrap());
+    }
+    let both = versions.each_ref().map(FixtureKeyOperations);
+    let current = new_keys
+        .each_ref()
+        .map(|bytes| BTreeMap::from([(2, WrappingKey::test_key(2, bytes).unwrap())]));
+    let new_only = current.each_ref().map(FixtureKeyOperations);
+    let maintain = |selected: usize, active: [u64; 3], retired: usize| {
+        StoppedRotatingVoter::reopen_with_provider(
+            identity,
+            entity,
+            identity.voters()[selected].id,
+            array::from_fn(|i| RotatingProviderVoterStore {
+                path: &paths[i],
+                active: active[i],
+                operations: if i < retired { &new_only[i] } else { &both[i] },
+                index: index.clone(),
+            }),
+        )
+    };
+    if stage == "interrupt_cutover" {
+        let mut active = [1; 3];
+        for i in 0..3 {
+            let mut voter = maintain(i, active, 0).unwrap();
+            voter.rotate_to(2).unwrap();
+            active[i] = 2;
+            let page = voter.rewrite_page(b"").unwrap();
+            assert!(page.rewritten > 0 && page.next.is_some());
+            assert!(matches!(
+                voter.retire_fixture_version(1),
+                Err(ApplicationError::Protected(FixtureError::Envelope(
+                    EnvelopeError::VersionInUse
+                )))
+            ));
+        }
+        return; // Exit this process without retaining any cursors.
+    }
+
+    let images = || paths.each_ref().map(|path| image(path));
+    for i in 0..3 {
+        let mut voter = maintain(i, [2; 3], i).unwrap();
+        let first = voter.rewrite_page(b"").unwrap();
+        assert_eq!(first.rewritten, 0);
+        let mut cursor = first.next.unwrap();
+        let mut rewritten = 0;
+        loop {
+            let page = voter.rewrite_page(&cursor).unwrap();
+            rewritten += page.rewritten;
+            let Some(next) = page.next else { break };
+            assert!(next > cursor);
+            cursor = next;
+        }
+        assert!(rewritten > 0);
+        drop(voter);
+
+        // Voter i still needs its old inventory even to maintain another voter.
+        let before = images();
+        assert!(
+            before[i]
+                .records
+                .iter()
+                .all(|(_, frame)| frame[1..9] == 2u64.to_be_bytes())
+        );
+        assert!(matches!(
+            maintain((i + 1) % 3, [2; 3], i + 1),
+            Err(ApplicationError::Protected(FixtureError::Envelope(
+                EnvelopeError::KeyUnavailable
+            )))
+        ));
+        assert!(images() == before);
+        let mut voter = maintain(i, [2; 3], i).unwrap();
+        assert!(matches!(
+            voter.retire_fixture_version(2),
+            Err(ApplicationError::Protected(FixtureError::Envelope(
+                EnvelopeError::VersionInUse
+            )))
+        ));
+        voter.retire_fixture_version(1).unwrap();
+        drop(voter);
+        for (j, after) in images().iter().enumerate() {
+            assert!(before[j].records == after.records);
+            if i != j {
+                assert!(before[j] == *after);
+            }
+        }
+    }
 }

@@ -253,4 +253,15 @@ impl<'a> StoppedRotatingVoter<'a> {
             .rewrite_page(cursor, |address| self.authority.address(address))
             .map_err(FixtureError::from)?)
     }
+
+    /// Remove obsolete inventory from this voter only. Live rows and pinned
+    /// images must release the version first. Provider keys are unaffected.
+    pub fn retire_fixture_version(&mut self, version: u64) -> Result<(), ApplicationError> {
+        self.storage
+            .lock()
+            .map_err(|_| storage::StorageError::LockPoisoned)?
+            .retire_fixture_version(version)
+            .map_err(FixtureError::from)?;
+        Ok(())
+    }
 }
