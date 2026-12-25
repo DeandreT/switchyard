@@ -2,6 +2,8 @@
 //! transactions over three distinct Fjall stores, real Raft peer TCP, and real
 //! loopback forwarding (`ForwardOwner` / `PrimaryRouter`).
 
+#![recursion_limit = "256"]
+
 use std::{
     net::SocketAddr,
     sync::{

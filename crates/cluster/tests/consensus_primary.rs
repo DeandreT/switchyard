@@ -1,5 +1,8 @@
 //! Three distinct retained Fjall owners use the real Raft core and peer TCP
 //! path. This graph exercises the in-process primary API, not server consumers.
+
+#![recursion_limit = "256"]
+
 use std::{
     sync::{
         Arc,

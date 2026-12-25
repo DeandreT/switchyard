@@ -1,5 +1,8 @@
 //! Custody/fault fixtures use trusted peer input, not fabricated quorum evidence.
 //! The separate process fixture establishes real majority/live leader results.
+
+#![recursion_limit = "256"]
+
 use cluster::{
     consensus::{
         ConsensusIdentity, Voter,
