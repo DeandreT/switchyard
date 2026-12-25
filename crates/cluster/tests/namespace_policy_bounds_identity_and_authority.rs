@@ -19,6 +19,8 @@
 //! - Zero secret, private key, or raw principal leakage in retained V16
 //!   entries, `RedactedPolicyView`, errors, or `Debug` output.
 
+#![recursion_limit = "256"]
+
 use std::{
     sync::{
         Arc,

@@ -3,6 +3,8 @@
 //! and independent frozen fingerprint / binding byte verification over three
 //! distinct Fjall stores and real peer TCP.
 
+#![recursion_limit = "256"]
+
 use std::{
     net::SocketAddr,
     sync::{
