@@ -35,7 +35,8 @@ mod rotating;
 pub use crate::transport::protected::GroupKeys;
 pub use rotating::{
     RotatingProviderVoterStore, RotatingVoterStore, StoppedRotatingVoter, bind_rotating_group,
-    observe_rotating_reopen, reopen_rotating_group_with_provider,
+    create_rotating_group_with_provider, observe_rotating_reopen,
+    reopen_rotating_group_with_provider,
 };
 
 /// One exclusive directory and the independently injected fixture keys for it.

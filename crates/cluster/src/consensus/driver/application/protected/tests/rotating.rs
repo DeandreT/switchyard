@@ -340,6 +340,122 @@ async fn rotating_group_reopens_mixed_versions_and_rejects_missing_or_mismatched
     refuse_full_inventory(&fixture, &mut keys).await;
 }
 
+#[tokio::test]
+async fn injected_operations_bootstrap_and_rotate_stopped_voters() {
+    let fixture = Fixture::new();
+    let keys: [_; 3] = array::from_fn(|_| {
+        BTreeMap::from([
+            (1, WrappingKey::generate(1).unwrap()),
+            (2, WrappingKey::generate(2).unwrap()),
+        ])
+    });
+    let operations = keys.each_ref().map(FixtureKeyOperations);
+    let inputs = |active: [u64; 3]| {
+        array::from_fn(|i| RotatingProviderVoterStore {
+            path: &fixture.paths[i],
+            active: active[i],
+            operations: &operations[i],
+            index: fixture.index.clone(),
+        })
+    };
+    let create = |stores| {
+        create_rotating_group_with_provider(
+            fixture.identity.clone(),
+            fixture.entity.clone(),
+            stores,
+            fixture.keys.clone(),
+        )
+    };
+    assert!(matches!(
+        create(inputs([1, 1, 2])).await,
+        Err(DriverError::Transport(TransportError::ProtectedPeer))
+    ));
+    assert!(fixture.paths.iter().all(|path| !path.exists()));
+    let (tasks, handles) = launch(create(inputs([1; 3])).await.unwrap());
+    elect(&handles[0]).await;
+    let original = fixture.create();
+    let context = b"created through operations";
+    let created = replicate(&handles, &original, context).await;
+    assert_eq!(
+        created.outcome,
+        IndexedApplyOutcome::Applied(CommandOutcome::QueueCreated)
+    );
+    drop(finish(tasks, &handles).await);
+
+    let maintain = |i: usize, stores| {
+        StoppedRotatingVoter::reopen_with_provider(
+            &fixture.identity,
+            &fixture.entity,
+            fixture.identity.voters()[i].id,
+            stores,
+        )
+    };
+    let images = || array::from_fn::<_, 3, _>(|i| image(&fixture.paths[i]));
+    let before = images();
+    assert!(matches!(
+        maintain(0, inputs([1, 1, 2])),
+        Err(ApplicationError::Corrupt(
+            "unexpected active wrapping version"
+        ))
+    ));
+    assert_eq!(before, images());
+    let mut wrong = inputs([1; 3]);
+    wrong[2].operations = &operations[0];
+    assert!(matches!(
+        maintain(0, wrong),
+        Err(ApplicationError::Protected(FixtureError::Envelope(
+            EnvelopeError::Corrupt
+        )))
+    ));
+    assert_eq!(before, images());
+    let empty = BTreeMap::<u64, WrappingKey>::new();
+    let unavailable = FixtureKeyOperations(&empty);
+    let mut missing = inputs([1; 3]);
+    missing[2].operations = &unavailable;
+    assert!(matches!(
+        maintain(0, missing),
+        Err(ApplicationError::Protected(FixtureError::Envelope(
+            EnvelopeError::KeyUnavailable
+        )))
+    ));
+    assert_eq!(before, images());
+
+    let mut active = [1; 3];
+    for i in 0..3 {
+        let mut stopped = maintain(i, inputs(active)).unwrap();
+        assert!(matches!(
+            stopped.rotate_to(3),
+            Err(ApplicationError::Protected(FixtureError::Envelope(
+                EnvelopeError::KeyUnavailable
+            )))
+        ));
+        stopped.rotate_to(2).unwrap();
+        let page = stopped.rewrite_page(b"").unwrap();
+        assert!(page.rewritten > 0 && page.next.is_some());
+        active[i] = 2;
+    }
+    for image in images() {
+        let versions: BTreeSet<_> = image
+            .records
+            .iter()
+            .map(|(_, frame)| u64::from_be_bytes(frame[1..9].try_into().unwrap()))
+            .collect();
+        assert_eq!(versions, BTreeSet::from([1, 2]));
+    }
+    let reopened = reopen_rotating_group_with_provider(
+        fixture.identity.clone(),
+        fixture.entity.clone(),
+        inputs(active),
+        fixture.keys.clone(),
+    )
+    .await
+    .unwrap();
+    for (peer, _) in &reopened {
+        assert_original(peer, &open_f2(&fixture, peer), &created, &original, context);
+        assert_checkpoint(peer, &original);
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Operation {
     Verify(usize),

@@ -67,6 +67,34 @@ impl<'a> From<RotatingProviderVoterStore<'a>> for StoreInput<'a> {
     }
 }
 
+fn check_bootstrap_versions([first, second, third]: [u64; 3]) -> Result<(), DriverError> {
+    if first != second || first != third {
+        return Err(TransportError::ProtectedPeer.into());
+    }
+    Ok(())
+}
+
+/// Bootstrap three empty voter stores through operations only. Creation is
+/// per directory: a later failure can leave earlier stores initialized.
+pub async fn create_rotating_group_with_provider(
+    identity: ConsensusIdentity,
+    entity: EntityPath,
+    stores: [RotatingProviderVoterStore<'_>; 3],
+    keys: GroupKeys,
+) -> Result<[(ProtectedRaftPeer, ApplicationHandle); 3], DriverError> {
+    check_bootstrap_versions(stores.each_ref().map(|store| store.active))?;
+    bind(
+        identity,
+        entity,
+        stores.map(Into::into),
+        keys,
+        true,
+        StoreProfile::Rotating,
+        &mut ReopenEvidence::default(),
+    )
+    .await
+}
+
 /// Reopen the existing rotating fixture through operations only. The group
 /// authenticates all voters before staging new writer epochs, and publishes
 /// none if any voter cannot prepare its epoch.
@@ -118,8 +146,8 @@ pub async fn bind_rotating_group(
     keys: GroupKeys,
     fresh: bool,
 ) -> Result<[(ProtectedRaftPeer, ApplicationHandle); 3], DriverError> {
-    if fresh && stores.iter().any(|store| store.active != stores[0].active) {
-        return Err(TransportError::ProtectedPeer.into());
+    if fresh {
+        check_bootstrap_versions(stores.each_ref().map(|store| store.active))?;
     }
     bind(
         identity,
@@ -149,6 +177,26 @@ impl<'a> StoppedRotatingVoter<'a> {
         local: u64,
         stores: [RotatingVoterStore<'a>; 3],
     ) -> Result<Self, ApplicationError> {
+        Self::open(identity, entity, local, stores.map(Into::into))
+    }
+
+    /// Validate all stopped voters and activate only the selected voter.
+    /// Each voter supplies its own current version during a rolling cutover.
+    pub fn reopen_with_provider(
+        identity: &ConsensusIdentity,
+        entity: &EntityPath,
+        local: u64,
+        stores: [RotatingProviderVoterStore<'a>; 3],
+    ) -> Result<Self, ApplicationError> {
+        Self::open(identity, entity, local, stores.map(Into::into))
+    }
+
+    fn open(
+        identity: &ConsensusIdentity,
+        entity: &EntityPath,
+        local: u64,
+        stores: [StoreInput<'a>; 3],
+    ) -> Result<Self, ApplicationError> {
         let voters = identity.voters();
         let selected = voters.iter().position(|voter| voter.id == local).ok_or(
             crate::consensus::ConsensusError::Identity("local ID is not a configured voter"),
@@ -161,7 +209,7 @@ impl<'a> StoppedRotatingVoter<'a> {
         let mut prepared = prepare_group(
             identity,
             entity,
-            stores.map(Into::into),
+            stores,
             &options(),
             ApplicationLimits::default(),
             false,
