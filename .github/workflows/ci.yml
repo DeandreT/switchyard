@@ -5,14 +5,24 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: '2'
+  RUSTUP_AUTO_INSTALL: '0'
 
 jobs:
   workspace:
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON(github.repository == 'DeandreT/switchyard' &&
+          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          '["self-hosted","linux","x64","atlas"]' || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Verification helper unit tests
         working-directory: tools/tests
         env:
@@ -25,10 +35,14 @@ jobs:
           PYTHONDONTWRITEBYTECODE: '1'
         run: python3 -m unittest discover -s crates/conformance/tests -v
       - name: Install pinned Rust toolchain
+        if: runner.environment == 'github-hosted'
+        run: rustup toolchain install --no-self-update --no-update
+      - name: Verify pinned Rust toolchain
         run: |
-          rustup toolchain install --no-self-update --no-update
           rustc -vV
           cargo -vV
+          cargo fmt --version
+          cargo clippy --version
           rustc -Zunstable-options --jobs-frontend=2 --print cfg > /dev/null
       - name: Guarded Cargo handoff fixture
         run: |
@@ -38,14 +52,18 @@ jobs:
           taskset -c "$cpus" python3 -B tools/tests/cargo_handoff_fixture.py "$fixture_parent/run"
           cat "$fixture_parent/run/01-a-guarded/cargo.stdout"
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
       - name: Install protobuf compiler
+        if: runner.environment == 'github-hosted'
         run: sudo apt-get update && sudo apt-get install --yes protobuf-compiler
+      - name: Verify system protobuf compiler
+        run: protoc --version
       - name: Format
         run: cargo fmt --all --check
       - name: Build
         run: cargo build --workspace --locked --verbose
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: |
           cargo test -p server --test amqp_durable_content_end_to_end --locked --no-run --message-format=json > "$RUNNER_TEMP/durable-content-artifact.json"
@@ -71,7 +89,7 @@ jobs:
             /tmp/switchyard-held-replica-open-*/store-*/
             /tmp/switchyard-native-publication-*/voter-*.log
             /tmp/switchyard-native-publication-*/store-*/
-          include-hidden-files: true
+          include-hidden-files: ${{ runner.environment == 'github-hosted' }}
           if-no-files-found: ignore
       - name: Fixed-group forwarded reply loss
         run: cargo test --locked -p cluster --test consensus_forwarding_process --features consensus-driver-testkit
@@ -120,7 +138,7 @@ jobs:
             /tmp/switchyard-native-crash-recovery-*/voter-*.log
             /tmp/switchyard-native-crash-recovery-*/store-*/
             /tmp/switchyard-native-crash-recovery-*/store-inspection-*/
-          include-hidden-files: true
+          include-hidden-files: ${{ runner.environment == 'github-hosted' }}
           if-no-files-found: ignore
       - name: Native Create persistence boundary
         shell: bash
@@ -138,7 +156,7 @@ jobs:
           path: |
             /tmp/switchyard-native-persistence-*/voter-*.log
             /tmp/switchyard-native-persistence-*/store-*/
-          include-hidden-files: true
+          include-hidden-files: ${{ runner.environment == 'github-hosted' }}
           if-no-files-found: ignore
       - name: Protected retained Raft feature
         run: |
