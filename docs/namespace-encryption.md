@@ -210,8 +210,14 @@ persisted active wrapping version for this profile. Unequal versions or
 profiles refuse admission. Existing nonrotating peers and stores keep
 their original profile and compatibility field.
 
-The [operation-only opener][rotating-reopen] accepts per-voter rotation
-operations without taking custody of a wrapping key. After validating every
+The [rotating fixture][rotating-reopen] accepts per-voter rotation operations
+for creation, stopped maintenance and reopen without taking custody of a
+wrapping key. Creation requires one agreed active version and initializes
+each empty directory separately. A later failure can leave earlier stores
+initialized. During stopped cutover, supply each voter's current version;
+maintenance validates all three stores before activating the selected voter.
+
+On group reopen, after validating every
 store and authenticating all voters, the group verifies each retained control
 tag again and stages every new wrapped writer key. If an operation is refused
 during staging, the group publishes no writer epochs and does not replay
