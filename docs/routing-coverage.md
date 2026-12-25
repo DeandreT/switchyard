@@ -6,13 +6,34 @@ link/management operation, and durable proposal profile against its selected
 owner adapter, admission/read/commit path, explicit refusals, and durable
 source and test anchors.
 
-Production mode remains gated by `StartupError::ReplicationUnavailableInProduction`
-([server/src/lib.rs](../crates/server/src/lib.rs),
-[server/src/main.rs](../crates/server/src/main.rs),
-[startup_guards.rs](../crates/server/tests/startup_guards.rs)). Replicated
-routing described here runs only on explicit development or library profiles;
-test-only and standalone fixtures are called out explicitly and are never
-selected as fallbacks on ordinary or replicated routes.
+Only development standalone can start `LocalProposer` from the CLI.
+`--local-replication` selects the development loopback owner. Production
+without a placement retains the standalone refusal. Replicated routes below
+run only in development or explicit library compositions.
+
+## Production preflight
+
+`--mode production --production-replication <file>` selects a separate
+[preflight](../crates/server/src/production_replication.rs). Supply `--voters 3`,
+`--storage fjall`, a per-voter `--data-dir`, explicit `--namespace`,
+`--tls-certificate`, `--tls-private-key` and `--jwt-policy-file`. Only AMQP
+TCP is considered. All offline JWT bindings must fall under the configured
+namespace authority. SAS, workload policies, other listeners and local
+replication options are refused.
+
+The placement is a JSON object (4096 bytes maximum) with `cluster`, `group`,
+`local` (this voter's ID), `startup` and `voters`. Each of the three voters
+has `id` and `raft` (a concrete IP socket address). IDs must be unique and
+nonzero; peer and client sockets must be distinct. The configured namespace
+and sorted voters form the fixed consensus identity. `startup` must be
+`bootstrap` for an absent or empty directory or `reopen` for a populated
+directory. Directory inspection cannot establish store identity or custody.
+
+Even complete input returns `ProductionReplicationUnavailable` before any
+store opens or socket binds. The protected storage owner and authenticated
+peer transport are not integrated. No loopback forwarding, plaintext
+transport or local owner can substitute for them. See the
+[process guards](../crates/server/tests/startup_guards/production.rs).
 
 ## Owner Profiles and Startup Boundaries
 
@@ -110,7 +131,7 @@ mutation has been submitted at this point.
 | **T01** | **Timer catalog discovery & scheduling loop:** `TimerThread` / `TimerWorker::sweep_once` calling `queues_after_blocking_with_control` and `topics_after_blocking_with_control` (`R03`) under shutdown-cancellable `RequestControl`. | Bounded per-sweep catalog pagination (`MAX_QUEUES_PER_SWEEP`, `MAX_TOPICS_PER_SWEEP`, `MAX_ROUNDS_PER_INDEX`); pre-admission shutdown cancellation aborts queued sweeps cleanly without recording command failure; wakeups remain hints only. | **Replicated, Local, Local lifecycle, FiniteTopic:** supported. CLI starts `TimerThread` on ordinary standalone and `--local-replication` profiles; `FiniteTopic` is library-only. **Managed-policy:** `read_maintenance` exists (`R03`); `TimerWorker` takes a `BrokerHandle` and never invokes the managed maintenance APIs. | **Source:** [timer.rs](../crates/server/src/timer.rs), [shutdown.rs](../crates/server/src/shutdown.rs), [main.rs](../crates/server/src/main.rs). **Exercised:** [routing_amqp_timer.rs](../crates/server/tests/routing_amqp_timer.rs), [timer.rs](../crates/server/src/timer.rs) unit tests. |
 | **T02** | **Scheduled activation & duplicate-history cleanup:** `TimerWorker` → `CommandKind::{ActivateScheduled, ExpireDuplicateHistory}` via `Request::Apply` (`submit_blocking_with_control`). | Unbound maintenance original (`V1`); `PrimaryOwner` stamps once; topic scheduled activation fans out to matching subscriptions and wakes deliverable watchers only on positive activation; capacity-deferred finite-topic activations leave independently rediscovered work without erroring the sweep. | **Replicated, Local, Local lifecycle, FiniteTopic:** supported (`FiniteTopic` records `topic_activations_deferred_for_capacity` and retries after settlement). **Protected Raft fixture only:** `ActivateScheduled` within the restricted schedule profile; no `ExpireDuplicateHistory`. **Managed-policy:** `propose_maintenance` (`V16`) is a library API, unwired from the timer (`T01`). | **Source:** [timer.rs](../crates/server/src/timer.rs), [replicated_adapter.rs](../crates/server/src/broker/replicated_adapter.rs), [finite_topic.rs](../crates/server/src/broker/finite_topic.rs). **Exercised:** [routing_amqp_timer.rs](../crates/server/tests/routing_amqp_timer.rs), [finite_topic_local_owner.rs](../crates/server/tests/finite_topic_local_owner.rs), [expiry_runtime.rs](../crates/server/tests/expiry_runtime.rs). |
 | **T03** | **Lock, message TTL, and session-lock expiry:** `TimerWorker` → `CommandKind::{ExpireLocks, ExpireMessages, ExpireSessionLocks}` via `Request::Apply` (`submit_blocking_with_control`). | Unbound maintenance original (`V1`); sweeps queue, subscription, and DLQ shadows independently; preserves `CommandOutcome::LocksExpiredWithReschedules` across `V1`/loopback codecs; deletes or dead-letters expired messages per entity policy and releases finite-topic charged bytes on deletion. | **Replicated, Local, Local lifecycle, FiniteTopic:** supported (replicated sweeps append bounded maintenance originals per visited entity). **Managed-policy:** `propose_maintenance` (`V16`) is a library API, unwired from the timer (`T01`). **Both protected fixtures:** excluded. | **Source:** [timer.rs](../crates/server/src/timer.rs), [domain/src/command.rs](../crates/domain/src/command.rs), [replicated_adapter.rs](../crates/server/src/broker/replicated_adapter.rs). **Exercised:** [routing_amqp_timer.rs](../crates/server/tests/routing_amqp_timer.rs), [routing_admin_capacity.rs](../crates/server/tests/routing_admin_capacity.rs), [expiry_runtime.rs](../crates/server/tests/expiry_runtime.rs). |
-| **T04** | **Broker stop, retirement cleanup loop, and production startup guard:** `Request::Stop`, `OwnerAdapter::cleanup_retirement_page`, `shut_down_with_admin` / `shut_down_all_transports`, and `server::open` (`StartupError::ReplicationUnavailableInProduction`). | `Request::Stop` exits the broker loop after work ahead of the marker; it only stops the broker. The CLI signals timer retirement and retires transport admissions, drains transport work, joins the timer, stops the broker, then finishes forwarding owners and retires primary replicas under one `ShutdownBudget`. Library callers own the lifecycle of the services they start. | **Replicated:** `cleanup_retirement_page` is a no-op. **Local lifecycle & FiniteTopic:** `Cleanup::run_due` runs one bounded retirement page per due turn and resumes persisted jobs after reopen. **Production mode:** `StartupError::ReplicationUnavailableInProduction` (and `--mode production --local-replication` `LocalReplicationConfiguration`) refuses startup before opening storage or binding sockets. | **Source:** [broker.rs](../crates/server/src/broker.rs), [admin_retirement.rs](../crates/server/src/broker/admin_retirement.rs), [shutdown.rs](../crates/server/src/shutdown.rs), [lib.rs](../crates/server/src/lib.rs), [main.rs](../crates/server/src/main.rs). **Exercised:** [routing_owner_fence.rs](../crates/server/tests/routing_owner_fence.rs), [routing_admin_capacity.rs](../crates/server/tests/routing_admin_capacity.rs), [admin_tls_lifecycle.rs](../crates/server/tests/admin_tls_lifecycle.rs), [atom_https_lifecycle.rs](../crates/server/tests/atom_https_lifecycle.rs), [startup_guards.rs](../crates/server/tests/startup_guards.rs). |
+| **T04** | **Broker stop, retirement cleanup loop, and production startup guard:** `Request::Stop`, `OwnerAdapter::cleanup_retirement_page`, `shut_down_with_admin` / `shut_down_all_transports`, `server::open` and [production preflight](#production-preflight). | `Request::Stop` exits the broker loop after work ahead of the marker; it only stops the broker. The CLI signals timer retirement and retires transport admissions, drains transport work, joins the timer, stops the broker, then finishes forwarding owners and retires primary replicas under one `ShutdownBudget`. Library callers own the lifecycle of the services they start. | **Replicated:** `cleanup_retirement_page` is a no-op. **Local lifecycle & FiniteTopic:** `Cleanup::run_due` runs one bounded retirement page per due turn and resumes persisted jobs after reopen. **Production mode:** standalone, local and production replication selections all refuse before opening storage or binding sockets. | **Source:** [broker.rs](../crates/server/src/broker.rs), [admin_retirement.rs](../crates/server/src/broker/admin_retirement.rs), [shutdown.rs](../crates/server/src/shutdown.rs), [lib.rs](../crates/server/src/lib.rs), [main.rs](../crates/server/src/main.rs). **Exercised:** [routing_owner_fence.rs](../crates/server/tests/routing_owner_fence.rs), [routing_admin_capacity.rs](../crates/server/tests/routing_admin_capacity.rs), [admin_tls_lifecycle.rs](../crates/server/tests/admin_tls_lifecycle.rs), [atom_https_lifecycle.rs](../crates/server/tests/atom_https_lifecycle.rs), [startup_guards.rs](../crates/server/tests/startup_guards.rs). |
 
 ## Durable Proposal and `OwnerAdapter` Crosswalk
 
@@ -146,7 +167,7 @@ ordinary primary only; projected and replayed from committed originals.
 
 ## Recorded Gaps and Held Boundaries
 
-1. **Production activation held:** `StartupError::ReplicationUnavailableInProduction` remains enforced in [crates/server/src/lib.rs](../crates/server/src/lib.rs) and `--mode production --local-replication` is refused in [crates/server/src/main.rs](../crates/server/src/main.rs).
+1. **Production startup:** [Preflight](#production-preflight) always refuses activation. [Standalone open](../crates/server/src/lib.rs) retains `StartupError::ReplicationUnavailableInProduction`; [CLI selection](../crates/server/src/main.rs) rejects `--mode production --local-replication`.
 2. **Replicated admin, rule, retirement, and capacity exclusions:** On `Broker::spawn_replicated`, native `UpdateEntity`, native `SubscriptionRuleService`, native/Atom retirement (`V12`), Atom entity/rule writes (including both Atom SQL `$Default` profiles: initial SQL on subscription create and `If-Match: *` replacement), and finite entity capacity (`FiniteTopic`, `V7`/`V11` finite queues) all refuse pre-submission without local or standalone-owner fallback.
 3. **CLI vs library opt-in wiring:** The shipped `--local-replication` CLI profile wires only `Broker::spawn_replicated`, AMQP TCP, optional native `AdminListenerService`, and `TimerThread`. Both AMQP coordinator profiles, `ManagedAdminListenerService` / `ScopedPolicyAtomHandler` (`V16`), `FiniteTopic`, and Atom delete/rule wrappers are explicit library opt-ins.
 4. **Managed-policy composition gaps:** `ManagedForward` does not carry `V17` placement-group transactions; the managed owner refuses `ReadQuery::ValidateTransactionTarget`. No shipped `server` broker wrapper routes AMQP links through `PrimaryRouter::{read_authorized, propose_authorized, propose_bound_authorized}`, and the shipped timer does not use the managed maintenance APIs. A dedicated AMQP test broker exercises managed CBS revocation.

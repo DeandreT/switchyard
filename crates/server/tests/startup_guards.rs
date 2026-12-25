@@ -13,6 +13,11 @@ use std::{
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use tempfile::TempDir;
 
+#[allow(dead_code)]
+mod admin_tls;
+#[path = "startup_guards/production.rs"]
+mod production;
+
 #[path = "../src/test_deadline.rs"]
 mod test_deadline;
 
@@ -126,6 +131,21 @@ impl StartupFixture {
         );
         Ok(())
     }
+}
+
+#[test]
+fn development_default_still_reaches_the_standalone_listener() -> Result<(), Box<dyn Error>> {
+    let fixture = StartupFixture::new()?;
+    let output = bounded_output(
+        Command::new(env!("CARGO_BIN_EXE_switchyard"))
+            .arg("--listen")
+            .arg(fixture.occupied_listener.local_addr()?.to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8(output.stderr)?.contains("could not listen on"));
+    Ok(())
 }
 
 #[test]

@@ -111,6 +111,12 @@ pub enum StartupError {
     MemoryStorageInProduction,
     #[error("production mode requires quorum replication, which is not implemented")]
     ReplicationUnavailableInProduction,
+    #[error("production replication configuration is invalid: {0}")]
+    ProductionReplicationConfiguration(&'static str),
+    #[error(
+        "production replication unavailable: protected storage owner and authenticated peer transport are not integrated"
+    )]
+    ProductionReplicationUnavailable,
     #[error("the durable backend needs a data directory")]
     MissingDataDirectory,
     #[error("could not listen on {address}: {detail}")]

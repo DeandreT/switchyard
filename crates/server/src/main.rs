@@ -33,6 +33,7 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 mod local_replication;
+mod production_replication;
 #[cfg(feature = "workload-tls")]
 mod workload_startup;
 
@@ -63,6 +64,15 @@ struct Arguments {
     /// Reopen this voter's retained store instead of bootstrapping it.
     #[arg(long, hide = true, requires = "local_replication")]
     local_replication_reopen: bool,
+
+    /// Preflight fixed-three production placement. Serving remains unavailable.
+    #[arg(
+        long,
+        value_name = "PATH",
+        requires = "namespace",
+        conflicts_with = "local_replication"
+    )]
+    production_replication: Option<PathBuf>,
 
     #[arg(long, default_value_t = DEFAULT_SWEEP_INTERVAL.as_millis() as u64)]
     sweep_interval_millis: u64,
@@ -447,12 +457,7 @@ fn load_amqp_authentication(
         arguments.shared_access_key_name.as_deref(),
         arguments.shared_access_key_file.as_deref(),
     )?;
-    let mut json = String::new();
-    fs::File::open(path)
-        .and_then(|file| file.take(64 * 1024 + 1).read_to_string(&mut json))
-        .map_err(|_| StartupError::JwtConfiguration("could not read policy file"))?;
-    let policy = auth::JwtPolicy::from_json(&json)
-        .map_err(|_| StartupError::JwtConfiguration("policy file is invalid"))?;
+    let (policy, _) = load_amqp_policy(path)?;
     let authentication = match sas {
         Some(authentication) => authentication,
         None => {
@@ -465,6 +470,49 @@ fn load_amqp_authentication(
         }
     };
     Ok(Some(authentication.with_jwt_policy(policy)))
+}
+
+fn load_amqp_policy(path: &Path) -> Result<(auth::JwtPolicy, String), StartupError> {
+    let mut json = String::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(64 * 1024 + 1).read_to_string(&mut json))
+        .map_err(|_| StartupError::JwtConfiguration("could not read policy file"))?;
+    let policy = auth::JwtPolicy::from_json(&json)
+        .map_err(|_| StartupError::JwtConfiguration("policy file is invalid"))?;
+    Ok((policy, json))
+}
+
+#[derive(Debug, PartialEq)]
+enum Startup<'a> {
+    DevelopmentStandalone,
+    DevelopmentReplicated(&'a Path),
+    ProductionReplicated(&'a Path),
+    ProductionWithoutPlacement,
+}
+
+impl Arguments {
+    fn startup(&self) -> Result<Startup<'_>, StartupError> {
+        match (
+            self.mode,
+            self.local_replication.as_deref(),
+            self.production_replication.as_deref(),
+        ) {
+            (_, Some(_), Some(_)) | (ModeArgument::Development, _, Some(_)) => {
+                Err(StartupError::ProductionReplicationConfiguration(
+                    "requires production mode without local replication",
+                ))
+            }
+            (ModeArgument::Development, None, None) => Ok(Startup::DevelopmentStandalone),
+            (ModeArgument::Development, Some(path), None) => {
+                Ok(Startup::DevelopmentReplicated(path))
+            }
+            (ModeArgument::Production, Some(_), None) => Err(
+                StartupError::LocalReplicationConfiguration("requires development mode".into()),
+            ),
+            (ModeArgument::Production, None, None) => Ok(Startup::ProductionWithoutPlacement),
+            (ModeArgument::Production, None, Some(path)) => Ok(Startup::ProductionReplicated(path)),
+        }
+    }
 }
 
 /// Reports why startup failed in the words the error was written in, rather
@@ -498,10 +546,9 @@ fn run() -> Result<(), StartupError> {
 
     let arguments = Arguments::parse();
     let mode = DeploymentMode::from(arguments.mode);
-    if mode == DeploymentMode::Production && arguments.local_replication.is_some() {
-        return Err(StartupError::LocalReplicationConfiguration(
-            "requires development mode".into(),
-        ));
+    let startup = arguments.startup()?;
+    if let Startup::ProductionReplicated(path) = startup {
+        return production_replication::run(&arguments, path);
     }
     let cluster = ClusterConfig {
         mode,
@@ -566,7 +613,7 @@ fn run() -> Result<(), StartupError> {
             .map_err(|reason| StartupError::LocalReplicationConfiguration(reason.into()))
         })
         .transpose()?;
-    let local = if let Some(path) = &arguments.local_replication {
+    let local = if let Startup::DevelopmentReplicated(path) = startup {
         let StorageChoice::Durable { directory } = &storage else {
             return Err(StartupError::LocalReplicationConfiguration(
                 "requires --storage fjall and a separate --data-dir per voter".into(),
@@ -596,11 +643,18 @@ fn run() -> Result<(), StartupError> {
         tls,
         shared_access_authentication,
     )?;
+    if startup == Startup::ProductionWithoutPlacement {
+        cluster.validate()?;
+        return Err(match storage {
+            StorageChoice::Memory => StartupError::MemoryStorageInProduction,
+            StorageChoice::Durable { .. } => StartupError::ReplicationUnavailableInProduction,
+        });
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|error| StartupError::Runtime(error.to_string()))?;
-    let standalone = if local.is_none() {
+    let standalone = if startup == Startup::DevelopmentStandalone {
         Some(server::open(cluster, storage)?)
     } else {
         None
@@ -1039,6 +1093,46 @@ async fn forward_signals(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_selects_only_explicit_replication_profiles() {
+        let defaults = Arguments::try_parse_from(["switchyard"]).unwrap();
+        assert_eq!(defaults.startup().unwrap(), Startup::DevelopmentStandalone);
+        let local =
+            Arguments::try_parse_from(["switchyard", "--local-replication", "placement"]).unwrap();
+        assert_eq!(
+            local.startup().unwrap(),
+            Startup::DevelopmentReplicated(Path::new("placement"))
+        );
+        let args = [
+            "switchyard",
+            "--namespace",
+            "tenant",
+            "--production-replication",
+            "placement",
+        ];
+        assert!(Arguments::try_parse_from(args).unwrap().startup().is_err());
+        let production =
+            Arguments::try_parse_from(args.into_iter().chain(["--mode", "production"])).unwrap();
+        assert_eq!(
+            production.startup().unwrap(),
+            Startup::ProductionReplicated(Path::new("placement"))
+        );
+        assert!(
+            Arguments::try_parse_from(args.into_iter().chain(["--local-replication", "local"]))
+                .is_err()
+        );
+        assert!(
+            Arguments::try_parse_from([
+                "switchyard",
+                "--mode",
+                "production",
+                "--production-replication",
+                "placement"
+            ])
+            .is_err()
+        );
+    }
 
     #[test]
     fn operator_is_opt_in_and_requires_the_full_local_profile() {
