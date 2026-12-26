@@ -18,7 +18,7 @@ use crate::{
 };
 
 const MAGIC: &[u8; 4] = b"SWPA";
-const CLAIM_BYTES: usize = 76;
+pub(super) const CLAIM_BYTES: usize = 76;
 pub(super) const TAG_BYTES: usize = 32;
 const HELLO_BYTES: usize = 4 + CLAIM_BYTES + 32;
 // Fixed scratch/transcript reservation beyond the normal frame charge.
@@ -53,7 +53,12 @@ pub(super) struct Endpoint {
 /// exchange. Its own claim and credentials are reused on every new connection.
 pub(crate) struct AdmittedListener {
     pub(super) listener: TcpListener,
-    pub(super) endpoint: Arc<Endpoint>,
+    pub(super) endpoint: AdmittedEndpoint,
+}
+
+pub(super) enum AdmittedEndpoint {
+    Fixture(Arc<Endpoint>),
+    Tls(Arc<super::protected_tls::Endpoint>),
 }
 
 pub(crate) async fn admit_group(
@@ -123,7 +128,7 @@ pub(crate) async fn admit_group(
         .zip(endpoints)
         .map(|(listener, endpoint)| AdmittedListener {
             listener,
-            endpoint: Arc::new(endpoint),
+            endpoint: AdmittedEndpoint::Fixture(Arc::new(endpoint)),
         });
     Ok(array::from_fn(|_| admitted.next().expect("three voters")))
 }

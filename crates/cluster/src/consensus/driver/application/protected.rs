@@ -31,6 +31,7 @@ use crate::{
     },
 };
 
+pub mod replica;
 mod rotating;
 pub use crate::transport::protected::GroupKeys;
 pub use rotating::{
@@ -214,8 +215,21 @@ async fn bind(
             }
         })?;
     }
+    recover_owners(&identity, &entity, prepared, listeners, fresh, attempt).await
+}
+
+async fn recover_owners<const N: usize>(
+    identity: &ConsensusIdentity,
+    entity: &EntityPath,
+    prepared: Vec<Prepared<'_>>,
+    listeners: [crate::transport::protected::AdmittedListener; N],
+    fresh: bool,
+    attempt: &mut ReopenEvidence,
+) -> Result<[(ProtectedRaftPeer, ApplicationHandle); N], DriverError> {
+    let options = options();
+    let limits = ApplicationLimits::default();
     attempt.stage = ReopenStage::Recovering;
-    let mut peers = Vec::with_capacity(3);
+    let mut peers = Vec::with_capacity(N);
     for (opened, listener) in prepared.into_iter().zip(listeners) {
         let Prepared {
             validated,
@@ -274,11 +288,8 @@ async fn bind(
         });
         peers.push((peer, handle));
     }
-    let mut peers = peers.into_iter();
     attempt.stage = ReopenStage::Recovered;
-    Ok(array::from_fn(|_| {
-        peers.next().expect("three protected owners")
-    }))
+    peers.try_into().map_err(|_| DriverError::Options)
 }
 
 fn activate_rotating_group(
@@ -537,7 +548,7 @@ pub(super) fn checked_original(
     }
 }
 
-pub(super) fn check_entries(
+pub(crate) fn check_entries(
     namespace: &NamespaceName,
     entity: &EntityPath,
     entries: &[Entry],

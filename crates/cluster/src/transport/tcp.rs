@@ -23,6 +23,8 @@ enum Protection {
     Ordinary,
     Tls(RaftTls),
     #[cfg(any(test, feature = "protected-peer-fixture"))]
+    ProtectedTls(Arc<super::protected_tls::Endpoint>),
+    #[cfg(any(test, feature = "protected-peer-fixture"))]
     Fixture(Arc<super::protected::Endpoint>),
 }
 
@@ -31,6 +33,8 @@ impl Protection {
         match self {
             Self::Ordinary => 0,
             Self::Tls(_) => super::tls::IO_BYTES,
+            #[cfg(any(test, feature = "protected-peer-fixture"))]
+            Self::ProtectedTls(_) => super::tls::IO_BYTES + super::protected::IO_BYTES,
             #[cfg(any(test, feature = "protected-peer-fixture"))]
             Self::Fixture(_) => super::protected::IO_BYTES,
         }
@@ -168,7 +172,7 @@ impl<H: PeerHandler> PeerTransport<H> {
             Protection::Tls(tls) => Some(tls.clone()),
             Protection::Ordinary => None,
             #[cfg(any(test, feature = "protected-peer-fixture"))]
-            Protection::Fixture(_) => None,
+            Protection::Fixture(_) | Protection::ProtectedTls(_) => None,
         }
     }
 
@@ -216,12 +220,12 @@ impl<H: PeerHandler> PeerTransport<H> {
         admitted: super::protected::AdmittedListener,
         handler: H,
     ) -> (Self, PeerSender) {
-        Self::from_listener(
-            codec,
-            admitted.listener,
-            handler,
-            Protection::Fixture(admitted.endpoint),
-        )
+        use super::protected::AdmittedEndpoint;
+        let protection = match admitted.endpoint {
+            AdmittedEndpoint::Fixture(endpoint) => Protection::Fixture(endpoint),
+            AdmittedEndpoint::Tls(endpoint) => Protection::ProtectedTls(endpoint),
+        };
+        Self::from_listener(codec, admitted.listener, handler, protection)
     }
 
     fn from_listener(
@@ -468,6 +472,17 @@ async fn receive<H: PeerHandler>(
                 &mut tls
             }
             #[cfg(any(test, feature = "protected-peer-fixture"))]
+            Protection::ProtectedTls(endpoint) => {
+                let (admitted, source, probe) =
+                    until(&mut stop, deadline, endpoint.accept(stream, deadline, None)).await?;
+                if probe {
+                    return Ok(());
+                }
+                verified = Some((source, admitted.peer().ok_or(TransportError::Tls)?.clone()));
+                tls = admitted;
+                &mut tls
+            }
+            #[cfg(any(test, feature = "protected-peer-fixture"))]
             Protection::Fixture(endpoint) => {
                 auth = Some(until(&mut stop, deadline, endpoint.accept(&mut stream)).await?);
                 &mut stream
@@ -509,6 +524,10 @@ async fn receive<H: PeerHandler>(
         }
         let message = codec.body(parsed, &body)?;
         drop(body);
+        #[cfg(any(test, feature = "protected-peer-fixture"))]
+        if let Protection::ProtectedTls(endpoint) = &protection {
+            endpoint.check_message(&message)?;
+        }
         if let Some((_, peer)) = verified {
             peer.ensure_live().map_err(|_| TransportError::Tls)?;
         }
@@ -530,6 +549,15 @@ async fn send(
     protection: (Protection, u64),
 ) -> Result<(), TransportError> {
     let stream = io_until(&mut stop, deadline, TcpStream::connect(address)).await?;
+    #[cfg(any(test, feature = "protected-peer-fixture"))]
+    if let (Protection::ProtectedTls(endpoint), peer) = &protection {
+        return until(
+            &mut stop,
+            deadline,
+            endpoint.send(stream, *peer, deadline, Some(&frame)),
+        )
+        .await;
+    }
     if let (Protection::Tls(tls), peer) = &protection {
         let mut stream = until(&mut stop, deadline, tls.connect(stream, *peer, deadline)).await?;
         io_until(&mut stop, deadline, stream.write_all(&frame)).await?;
@@ -546,7 +574,7 @@ async fn send(
         let mut stream = stream;
         let tag = match protection.0 {
             Protection::Ordinary => None,
-            Protection::Tls(_) => return Err(TransportError::Tls),
+            Protection::Tls(_) | Protection::ProtectedTls(_) => return Err(TransportError::Tls),
             Protection::Fixture(endpoint) => {
                 let auth = until(
                     &mut stop,

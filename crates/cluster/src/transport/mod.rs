@@ -6,6 +6,8 @@ mod budget;
 mod frame;
 #[cfg(any(test, feature = "protected-peer-fixture"))]
 pub(crate) mod protected;
+#[cfg(any(test, feature = "protected-peer-fixture"))]
+pub(crate) mod protected_tls;
 mod tcp;
 mod tls;
 
