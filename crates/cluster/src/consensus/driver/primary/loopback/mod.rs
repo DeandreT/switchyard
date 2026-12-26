@@ -159,7 +159,23 @@ impl ForwardPlacement {
         server: auth::workload::PreparedWorkloadTls,
         client: auth::policy_admin::transport::PreparedForwardClientTls,
     ) -> Result<Self, ForwardError> {
+        let fingerprint = Self::tls_fingerprint(&placement, addresses, TLS_MAGIC)?;
         let identity = placement.identity().clone();
+        let tls = RaftTls::new(placement, server, client).map_err(|_| ForwardError::Tls)?;
+        Ok(Self {
+            identity,
+            addresses,
+            fingerprint,
+            tls: Some(tls),
+        })
+    }
+
+    pub(in crate::consensus::driver) fn tls_fingerprint(
+        placement: &VoterPlacement,
+        addresses: [SocketAddr; 3],
+        protocol: &[u8],
+    ) -> Result<[u8; 32], ForwardError> {
+        let identity = placement.identity();
         let mut distinct = BTreeSet::new();
         for voter in identity.voters() {
             let ip = voter.endpoint.ip();
@@ -168,7 +184,7 @@ impl ForwardPlacement {
             }
         }
         let mut hash = Sha256::new();
-        hash.update(TLS_MAGIC);
+        hash.update(protocol);
         hash.update(identity.fingerprint());
         for (voter, address) in identity.voters().iter().zip(addresses) {
             let ip = address.ip().to_canonical();
@@ -191,13 +207,7 @@ impl ForwardPlacement {
                 hash.update(field.as_bytes());
             }
         }
-        let tls = RaftTls::new(placement, server, client).map_err(|_| ForwardError::Tls)?;
-        Ok(Self {
-            identity,
-            addresses,
-            fingerprint: hash.finalize().into(),
-            tls: Some(tls),
-        })
+        Ok(hash.finalize().into())
     }
 
     /// Reserve the actual forwarding socket before opening a fresh replica
