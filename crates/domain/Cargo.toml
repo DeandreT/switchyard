@@ -11,6 +11,7 @@ capacity-conservation-test-support = []
 local-primary-replies = ["message-content/local-primary-replies", "domain-scalars/local-primary-replies"]
 protected-index-fixture = ["dep:ring", "storage/namespace-envelope-fixture"]
 namespace-catalog-fixture = ["storage/namespace-catalog-fixture"]
+namespace-bootstrap-fixture = ["namespace-catalog-fixture", "storage/namespace-bootstrap-fixture"]
 
 [dependencies]
 domain-scalars.workspace = true

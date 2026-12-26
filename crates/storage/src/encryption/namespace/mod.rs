@@ -25,7 +25,7 @@ struct Group(Scope);
 #[derive(Clone, Copy)]
 enum Intent {
     Resume(u64),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "namespace-bootstrap-fixture"))]
     Rotate {
         active: u64,
         next: u64,
@@ -36,7 +36,7 @@ impl Intent {
     fn writer_version(self, retained: u64) -> Result<u64, Error> {
         match self {
             Self::Resume(active) if active == retained => Ok(active),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "namespace-bootstrap-fixture"))]
             Self::Rotate { active, next } if active == retained && next > active => Ok(next),
             _ => Err(Error::KeyUnavailable),
         }
@@ -52,6 +52,8 @@ impl Group {
 }
 
 enum Binding {
+    #[cfg(feature = "namespace-bootstrap-fixture")]
+    Clock,
     Catalog,
     Queue {
         target: String,
@@ -63,6 +65,8 @@ enum Binding {
 impl Binding {
     fn record(&self) -> Record<'_> {
         match self {
+            #[cfg(feature = "namespace-bootstrap-fixture")]
+            Self::Clock => Record::Clock,
             Self::Catalog => Record::Owner,
             Self::Queue {
                 target,
@@ -214,16 +218,29 @@ struct Store {
 impl Store {
     fn create(
         path: &Path,
+        group: Group,
+        operations: &dyn RotationOperations,
+        version: u64,
+    ) -> Result<Self, Error> {
+        Self::initialize(path, group, operations, version, |_, _| {
+            Ok(WriteBatch::default())
+        })
+    }
+
+    fn initialize(
+        path: &Path,
         Group(scope): Group,
         operations: &dyn RotationOperations,
         version: u64,
+        bootstrap: impl FnOnce(&Scope, &mut Epoch) -> Result<WriteBatch, Error>,
     ) -> Result<Self, Error> {
         let mut inventory = Inventory {
             entries: Vec::new(),
             keys: BTreeMap::new(),
         };
-        let (writer, metadata) = inventory.prepare(&scope, operations, version)?;
-        let native = FjallStore::create_envelope_fixture(path, PROFILE)?;
+        let (mut writer, metadata) = inventory.prepare(&scope, operations, version)?;
+        let records = bootstrap(&scope, &mut writer)?;
+        let native = FjallStore::create_envelope_fixture(path, scope.profile)?;
         native.require_empty_fixture()?;
         Self::publish(
             Reader {
@@ -234,6 +251,7 @@ impl Store {
             },
             writer,
             metadata,
+            records,
         )
     }
 
@@ -259,7 +277,7 @@ impl Store {
         intent: Intent,
         validate: impl FnOnce(&Reader) -> Result<T, Error>,
     ) -> Result<(Self, T), Error> {
-        let native = FjallStore::recover_envelope_fixture(path, PROFILE)?;
+        let native = FjallStore::recover_envelope_fixture(path, scope.profile)?;
         let control = native.namespace_control(CONTROL)?;
         let (inventory, version) = Inventory::recover(&scope, operations, &control, intent)?;
         let mut reader = Reader {
@@ -272,13 +290,19 @@ impl Store {
         let (writer, metadata) = reader
             .inventory
             .prepare(&reader.scope, operations, version)?;
-        Ok((Self::publish(reader, writer, metadata)?, facts))
+        Ok((
+            Self::publish(reader, writer, metadata, WriteBatch::default())?,
+            facts,
+        ))
     }
 
-    fn publish(mut reader: Reader, writer: Epoch, metadata: WriteBatch) -> Result<Self, Error> {
-        reader
-            .native
-            .publish_fixture(metadata, WriteBatch::default())?;
+    fn publish(
+        mut reader: Reader,
+        writer: Epoch,
+        metadata: WriteBatch,
+        records: WriteBatch,
+    ) -> Result<Self, Error> {
+        reader.native.publish_fixture(metadata, records)?;
         reader.writer = Some(writer);
         Ok(Self {
             reader,

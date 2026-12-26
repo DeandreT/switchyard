@@ -30,8 +30,7 @@ use crate::{
 
 use domain_scalars::keys::{SEPARATOR, TAG_QUEUE_CONFIG, TAG_TOPIC_CONFIG, catalog_scope_parts};
 pub(crate) use domain_scalars::keys::{catalog_entity_parts, entity_scope};
-pub use domain_scalars::keys::{entity_metadata, queue_config, queue_counters};
-const TAG_CLOCK: u8 = 0x00;
+pub use domain_scalars::keys::{clock, entity_metadata, queue_config, queue_counters};
 pub(crate) const TAG_MESSAGE: u8 = 0x03;
 const TAG_READY: u8 = 0x04;
 const TAG_LOCK: u8 = 0x05;
@@ -79,11 +78,6 @@ fn session_scope(
 fn with_u64(mut key: Vec<u8>, value: u64) -> Vec<u8> {
     key.extend_from_slice(&value.to_be_bytes());
     key
-}
-
-/// The single record holding the highest timestamp the machine has applied.
-pub fn clock() -> Vec<u8> {
-    vec![TAG_CLOCK]
 }
 
 /// Canonical committed namespace policy record (`0x17 || namespace || 0x00`).

@@ -343,6 +343,38 @@ messages, logs and every other row family. Identifier indexes and replicated
 content require separate index-secret confirmation before admission. The
 fixed generation-one index fixture keeps its own profile and limits.
 
+### Namespace Clock and index confirmation
+
+The opt-in `namespace-bootstrap-fixture` exposes `NamespaceCatalog` and
+`GroupIndexSecret` under the domain's `index_encoding::namespace` module.
+Fresh experimental profile `0x5359_4602` retains the scalar catalog checks
+and physical limits above. Both profiles require their own marker and
+authenticated scope. Neither adopts, relabels or repairs the other.
+
+After the native marker, a single synchronous Fjall batch publishes the
+first signed inventory and two required v1 encrypted records. A directory
+with just a marker is unusable. Even a namespace with no queues requires:
+
+- Clock at `[0x00]`, bound as `Record::Clock`. Its value is the canonical
+  domain encoding of `Timestamp` (version 1, then postcard milliseconds).
+  It starts at `UNIX_EPOCH`. A typed queue seed writes its nondecreasing
+  timestamp and the complete new pair in the same batch.
+- Index confirmation at `0xf3 || "switchyard/index-epoch" || NUL`, bound as
+  `Record::Owner`. Its value is the independently held nonzero index version
+  (big-endian u64) and a full HMAC-SHA-256 tag. The existing index v1 input
+  uses purpose **4**, the canonical namespace, an empty entity field and the
+  32-byte group as the last field. All three fields retain their big-endian
+  u32 lengths. No queue is selected. The caller supplies the independent
+  32-byte index key on every open; the store cannot recover it.
+
+Before preparing a new writer, authenticate both records, require canonical
+Clock bytes, verify the exact index authority and complete catalog checks.
+Ordinary reopen requires the current wrapping version. Explicit stopped
+rotation checks the same index authority and Clock before appending a writer
+under a higher wrapping version. It leaves all records unchanged and still
+requires all historical wrapping versions. There is no index rotation,
+command admission, token storage, replication or serving integration.
+
 ## Threat Model
 
 The protected profile protects retained bytes from a reader or modifier of the
