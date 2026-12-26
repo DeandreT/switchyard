@@ -1,4 +1,12 @@
 use crate::{EntityPath, NamespaceName};
+pub const CLOCK: &[u8] = &[0x00];
+pub const INDEX_EPOCH: &[u8] = b"\xf3switchyard/index-epoch\0";
+
+/// The single record holding the highest timestamp the machine has applied.
+pub fn clock() -> Vec<u8> {
+    CLOCK.to_vec()
+}
+
 pub const TAG_QUEUE_CONFIG: u8 = 0x01;
 pub const TAG_QUEUE_COUNTERS: u8 = 0x02;
 pub const TAG_TOPIC_CONFIG: u8 = 0x0E;

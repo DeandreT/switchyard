@@ -21,9 +21,14 @@
 //! fn bypass() { let _ = QueueCatalog::reopen::<()>; }
 //! ```
 
+#[cfg(feature = "namespace-bootstrap-fixture")]
+mod bootstrap;
+#[cfg(feature = "namespace-bootstrap-fixture")]
+pub use bootstrap::{GroupIndexSecret, NamespaceCatalog};
+
 use super::{Binding, Error, Group, Intent, Reader, RotationOperations, Store, WriteBatch};
 use domain_scalars::{
-    EntityPath, NamespaceName, QueueConfig, QueueCounters, codec,
+    EntityPath, NamespaceName, QueueConfig, QueueCounters, Timestamp, codec,
     head::{Kind, Record, decode_live},
     identifier::{DEAD_LETTER_QUEUE_SUFFIX, primary},
     keys::{self, TAG_ENTITY_METADATA, TAG_QUEUE_CONFIG, TAG_QUEUE_COUNTERS},
@@ -111,6 +116,15 @@ impl QueueCatalog {
     /// Atomically seed a new pair. Both endpoint bindings and the live head
     /// derive from the same generation; the shadow is always derived locally.
     pub fn insert(&mut self, owner: EntityPath, queue: Queue) -> Result<(), Error> {
+        self.seed(owner, queue, None)
+    }
+
+    fn seed(
+        &mut self,
+        owner: EntityPath,
+        queue: Queue,
+        clock: Option<Timestamp>,
+    ) -> Result<(), Error> {
         if self.store.retired {
             return Err(Error::Retired);
         }
@@ -127,7 +141,14 @@ impl QueueCatalog {
             kind: Kind::Queue,
             retired: false,
         };
-        let mut batch = WriteBatch::default().put(
+        let mut batch = WriteBatch::default();
+        if let Some(time) = clock {
+            batch.push_put(
+                keys::CLOCK,
+                codec::encode(&time).map_err(|_| Error::Corrupt)?,
+            );
+        }
+        batch.push_put(
             keys::entity_metadata(&self.namespace, &owner),
             codec::encode(&head).map_err(|_| Error::Corrupt)?,
         );
@@ -149,6 +170,10 @@ impl QueueCatalog {
             }
         }
         self.store.apply(batch, |reader, key| {
+            #[cfg(feature = "namespace-bootstrap-fixture")]
+            if key == keys::CLOCK && reader.scope.profile == bootstrap::PROFILE {
+                return Ok(Binding::Clock);
+            }
             let (owner, target) = location(reader, key)?;
             Ok(binding(key, owner, target, queue.generation))
         })?;

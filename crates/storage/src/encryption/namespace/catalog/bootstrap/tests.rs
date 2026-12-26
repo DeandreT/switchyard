@@ -1,0 +1,272 @@
+use super::*;
+use crate::{
+    FjallStore,
+    durable::FORMAT_VERSION_KEY,
+    encryption::{
+        FixtureKeyOperations,
+        namespace::tests::{image, keys},
+    },
+};
+
+const GROUP: [u8; 32] = [9; 32];
+
+fn ns() -> NamespaceName {
+    NamespaceName::new("warehouse").unwrap()
+}
+
+fn index() -> GroupIndexSecret {
+    GroupIndexSecret::from_key_material(11, &[42; 32]).unwrap()
+}
+
+fn create(path: &Path) -> NamespaceCatalog {
+    NamespaceCatalog::create(
+        path,
+        ns(),
+        GROUP,
+        &FixtureKeyOperations(&keys()),
+        1,
+        &index(),
+    )
+    .unwrap()
+}
+
+fn reopen(path: &Path) -> Result<NamespaceCatalog, Error> {
+    NamespaceCatalog::reopen(
+        path,
+        ns(),
+        GROUP,
+        &FixtureKeyOperations(&keys()),
+        1,
+        &index(),
+    )
+}
+
+#[test]
+fn exact_singleton_bytes_and_group_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = create(dir.path());
+    let reader = &catalog.catalog.store.reader;
+    let secret = index();
+    let mut expected =
+        b"switchyard/fixture/index/v1\0\0\0\0\0\0\0\0\x0b\x04\0\0\0\x09warehouse\0\0\0\0\0\0\0\x20"
+            .to_vec();
+    expected.extend_from_slice(&GROUP);
+    assert_eq!(secret.input(&reader.scope), expected);
+    assert!(GroupIndexSecret::from_key_material(0, &[42; 32]).is_err());
+    let confirmation = reader.catalog(INDEX_EPOCH).unwrap().unwrap();
+    assert_eq!(confirmation.len(), 40);
+    assert_eq!(&confirmation[..8], &11_u64.to_be_bytes());
+    hmac::verify(
+        &hmac::Key::new(hmac::HMAC_SHA256, &[42; 32]),
+        &expected,
+        &confirmation[8..],
+    )
+    .unwrap();
+    for (namespace, id) in [
+        (ns(), [8; 32]),
+        (NamespaceName::new("other").unwrap(), GROUP),
+    ] {
+        assert!(
+            secret
+                .verify(&group(&namespace, id).unwrap().0, &confirmation)
+                .is_err()
+        );
+    }
+    let frame = reader.native.namespace_catalog(CLOCK).unwrap().unwrap();
+    assert_eq!(reader.open(CLOCK, &frame, Binding::Clock).unwrap(), [1, 0]);
+    assert!(reader.catalog(CLOCK).is_err());
+    drop(catalog);
+    let (meta, records) = image(dir.path());
+    assert_eq!(meta.len(), 2);
+    assert_eq!(meta[0].1, PROFILE.to_be_bytes());
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].0, CLOCK);
+    assert_eq!(records[1].0, INDEX_EPOCH);
+    assert!(!records[1].1.windows(40).any(|w| w == confirmation));
+    assert_eq!(&records[0].1[1..41], &records[1].1[1..41]);
+    assert_ne!(&records[0].1[41..53], &records[1].1[41..53]);
+}
+
+#[test]
+fn authenticated_foreign_confirmation_and_transplanted_clock_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut catalog = create(path);
+    let foreign = index().confirmation(&group(&ns(), [8; 32]).unwrap().0);
+    catalog
+        .catalog
+        .store
+        .apply(WriteBatch::default().put(INDEX_EPOCH, foreign), |_, _| {
+            Ok(Binding::Catalog)
+        })
+        .unwrap();
+    drop(catalog);
+    let before = image(path);
+    assert!(matches!(reopen(path), Err(Error::Corrupt)));
+    assert_eq!(image(path), before);
+
+    let other = tempfile::tempdir().unwrap();
+    let catalog = create(other.path());
+    catalog
+        .catalog
+        .store
+        .reader
+        .native
+        .publish_fixture(
+            WriteBatch::default(),
+            WriteBatch::default().put(CLOCK, before.1[0].1.clone()),
+        )
+        .unwrap();
+    drop(catalog);
+    let before = image(other.path());
+    assert!(matches!(reopen(other.path()), Err(Error::Corrupt)));
+    assert_eq!(image(other.path()), before);
+}
+
+#[test]
+fn malformed_or_missing_authenticated_singletons_fail_before_writer_preparation() {
+    for (key, value) in [
+        (CLOCK, None),
+        (INDEX_EPOCH, None),
+        (CLOCK, Some(vec![1, 0, 0])),
+        (CLOCK, Some(vec![2, 0])),
+        (CLOCK, Some(vec![1, 128, 0])),
+        (INDEX_EPOCH, Some(vec![0; 40])),
+        (INDEX_EPOCH, Some(vec![0; 41])),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut store = create(path);
+        let batch = match value {
+            None => WriteBatch::default().delete(key),
+            Some(value) => WriteBatch::default().put(key, value),
+        };
+        store
+            .catalog
+            .store
+            .apply(batch, |_, key| {
+                Ok(if key == CLOCK {
+                    Binding::Clock
+                } else {
+                    Binding::Catalog
+                })
+            })
+            .unwrap();
+        drop(store);
+        let before = image(path);
+        // Version 3 is deliberately unavailable. Preparing it before the
+        // mandatory singleton checks would mask the integrity failure.
+        assert!(matches!(
+            NamespaceCatalog::rotate(
+                path,
+                ns(),
+                GROUP,
+                &FixtureKeyOperations(&keys()),
+                1,
+                3,
+                &index()
+            ),
+            Err(Error::Corrupt)
+        ));
+        assert_eq!(image(path), before);
+    }
+}
+
+#[test]
+fn scalar_only_relabel_interruption_and_mixed_frames_are_not_adopted() {
+    let dir = tempfile::tempdir().unwrap();
+    let ops = FixtureKeyOperations(&keys());
+    let scalar = dir.path().join("scalar");
+    drop(QueueCatalog::create(&scalar, ns(), GROUP, &ops, 1).unwrap());
+    let before = image(&scalar);
+    assert!(reopen(&scalar).is_err());
+    assert_eq!(image(&scalar), before);
+    let native =
+        FjallStore::recover_envelope_fixture(&scalar, crate::encryption::namespace::PROFILE)
+            .unwrap();
+    native
+        .publish_fixture(
+            WriteBatch::default().put(FORMAT_VERSION_KEY, PROFILE.to_be_bytes()),
+            WriteBatch::default(),
+        )
+        .unwrap();
+    drop(native);
+    let partial = dir.path().join("partial");
+    drop(FjallStore::create_envelope_fixture(&partial, PROFILE).unwrap());
+    let mixed = dir.path().join("mixed");
+    drop(create(&mixed));
+    let pristine = image(&mixed);
+    assert!(QueueCatalog::reopen(&mixed, ns(), GROUP, &ops, 1).is_err());
+    assert!(FjallStore::open(&mixed).is_err());
+    assert_eq!(image(&mixed), pristine);
+    let native = FjallStore::recover_envelope_fixture(&mixed, PROFILE).unwrap();
+    native
+        .publish_fixture(
+            WriteBatch::default(),
+            WriteBatch::default().put(CLOCK, vec![1, 0]),
+        )
+        .unwrap();
+    drop(native);
+    for path in [&scalar, &partial, &mixed] {
+        let before = image(path);
+        assert!(reopen(path).is_err());
+        assert!(matches!(
+            NamespaceCatalog::create(path, ns(), GROUP, &ops, 1, &index()),
+            Err(Error::NotFresh)
+        ));
+        assert_eq!(image(path), before);
+    }
+}
+
+#[test]
+fn rejected_scalar_seed_never_advances_clock() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = EntityPath::new("orders").unwrap();
+    let queue = Queue {
+        generation: 7,
+        config: Default::default(),
+        counters: Default::default(),
+        shadow_counters: Default::default(),
+    };
+    let mut catalog = create(dir.path());
+    let time = Timestamp::from_millis(300);
+    catalog.insert(owner.clone(), queue, time).unwrap();
+    drop(catalog);
+    let mut reopened = reopen(dir.path()).unwrap();
+    let prior = reopened
+        .catalog
+        .store
+        .reader
+        .native
+        .namespace_catalog(CLOCK)
+        .unwrap()
+        .unwrap();
+    assert!(
+        reopened
+            .insert(owner, queue, Timestamp::from_millis(400))
+            .is_err()
+    );
+    assert!(
+        reopened
+            .insert(
+                EntityPath::new("other").unwrap(),
+                queue,
+                Timestamp::from_millis(299)
+            )
+            .is_err()
+    );
+    assert_eq!(reopened.clock(), time);
+    assert_eq!(
+        reopened
+            .catalog
+            .store
+            .reader
+            .native
+            .namespace_catalog(CLOCK)
+            .unwrap()
+            .unwrap(),
+        prior
+    );
+    drop(reopened);
+    assert_eq!(reopen(dir.path()).unwrap().clock(), time);
+}

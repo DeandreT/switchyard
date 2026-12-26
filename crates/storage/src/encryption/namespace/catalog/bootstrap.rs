@@ -1,0 +1,231 @@
+//! Fresh-only group bootstrap. No queue identity participates in either singleton.
+
+use std::{num::NonZeroU64, path::Path};
+
+use domain_scalars::{
+    EntityPath, NamespaceName, Timestamp, codec,
+    keys::{CLOCK, INDEX_EPOCH},
+};
+use ring::hmac;
+
+use super::{
+    Binding, Error, Facts, Group, Intent, Queue, QueueCatalog, RotationOperations, Store,
+    WriteBatch, resolve,
+};
+use crate::encryption::{Record, Scope};
+
+pub(super) const PROFILE: u32 = 0x5359_4602;
+
+/// Independent, caller-held fixture material. No export or token operation.
+pub struct GroupIndexSecret {
+    version: NonZeroU64,
+    key: hmac::Key,
+}
+
+impl GroupIndexSecret {
+    pub fn from_key_material(version: u64, material: &[u8; 32]) -> Result<Self, Error> {
+        Ok(Self {
+            version: NonZeroU64::new(version).ok_or(Error::Address)?,
+            key: hmac::Key::new(hmac::HMAC_SHA256, material),
+        })
+    }
+
+    // Index v1 framing, purpose 4. The entity field is deliberately empty:
+    // selecting any catalog entry would change the identity of an empty group.
+    fn input(&self, scope: &Scope) -> Vec<u8> {
+        let mut input = codec::INDEX_V1.to_vec();
+        input.extend_from_slice(&self.version.get().to_be_bytes());
+        input.push(4);
+        for field in [scope.namespace.as_bytes(), &[], &scope.store_id] {
+            input.extend_from_slice(&(field.len() as u32).to_be_bytes());
+            input.extend_from_slice(field);
+        }
+        input
+    }
+
+    fn confirmation(&self, scope: &Scope) -> Vec<u8> {
+        let mut value = self.version.get().to_be_bytes().to_vec();
+        value.extend_from_slice(hmac::sign(&self.key, &self.input(scope)).as_ref());
+        value
+    }
+
+    fn verify(&self, scope: &Scope, value: &[u8]) -> Result<(), Error> {
+        let tag = value
+            .strip_prefix(&self.version.get().to_be_bytes())
+            .ok_or(Error::Corrupt)?;
+        hmac::verify(&self.key, &self.input(scope), tag).map_err(|_| Error::Corrupt)
+    }
+}
+
+fn group(namespace: &NamespaceName, id: [u8; 32]) -> Result<Group, Error> {
+    let mut group = Group::new(namespace.as_str().into(), id)?;
+    group.0.profile = PROFILE;
+    Ok(group)
+}
+
+/// Checked scalar facts plus a persistent domain Clock. No plaintext row API.
+pub struct NamespaceCatalog {
+    catalog: QueueCatalog,
+    clock: Timestamp,
+}
+
+impl NamespaceCatalog {
+    pub fn create(
+        path: &Path,
+        namespace: NamespaceName,
+        id: [u8; 32],
+        operations: &dyn RotationOperations,
+        active: u64,
+        index: &GroupIndexSecret,
+    ) -> Result<Self, Error> {
+        let clock = Timestamp::UNIX_EPOCH;
+        let store = Store::initialize(
+            path,
+            group(&namespace, id)?,
+            operations,
+            active,
+            |scope, writer| {
+                let time = codec::encode(&clock).map_err(|_| Error::Corrupt)?;
+                Ok(WriteBatch::default()
+                    .put(CLOCK, writer.seal(scope, Record::Clock, CLOCK, &time)?)
+                    .put(
+                        INDEX_EPOCH,
+                        writer.seal(
+                            scope,
+                            Record::Owner,
+                            INDEX_EPOCH,
+                            &index.confirmation(scope),
+                        )?,
+                    ))
+            },
+        )?;
+        Ok(Self {
+            catalog: QueueCatalog {
+                namespace,
+                store,
+                queues: Default::default(),
+            },
+            clock,
+        })
+    }
+
+    pub fn reopen(
+        path: &Path,
+        namespace: NamespaceName,
+        id: [u8; 32],
+        operations: &dyn RotationOperations,
+        active: u64,
+        index: &GroupIndexSecret,
+    ) -> Result<Self, Error> {
+        Self::recover(
+            path,
+            namespace,
+            id,
+            operations,
+            Intent::Resume(active),
+            index,
+        )
+    }
+
+    /// Reopen a stopped namespace under a newer wrapping version, keeping
+    /// the exact existing index authority and all retained record bytes.
+    pub fn rotate(
+        path: &Path,
+        namespace: NamespaceName,
+        id: [u8; 32],
+        operations: &dyn RotationOperations,
+        active: u64,
+        next: u64,
+        index: &GroupIndexSecret,
+    ) -> Result<Self, Error> {
+        Self::recover(
+            path,
+            namespace,
+            id,
+            operations,
+            Intent::Rotate { active, next },
+            index,
+        )
+    }
+
+    fn recover(
+        path: &Path,
+        namespace: NamespaceName,
+        id: [u8; 32],
+        operations: &dyn RotationOperations,
+        intent: Intent,
+        index: &GroupIndexSecret,
+    ) -> Result<Self, Error> {
+        let (store, (clock, queues)) =
+            Store::recover(path, group(&namespace, id)?, operations, intent, |reader| {
+                let mut facts = Facts::default();
+                let mut clock = None;
+                let mut confirmed = false;
+                reader.visit(
+                    |reader, key| match key {
+                        CLOCK => Ok(Binding::Clock),
+                        INDEX_EPOCH => Ok(Binding::Catalog),
+                        _ => resolve(reader, key),
+                    },
+                    |key, raw| match key {
+                        CLOCK => {
+                            let time: Timestamp = codec::decode(raw).map_err(|_| Error::Corrupt)?;
+                            if codec::encode(&time).map_err(|_| Error::Corrupt)? != raw {
+                                return Err(Error::Corrupt);
+                            }
+                            clock = Some(time);
+                            Ok(())
+                        }
+                        INDEX_EPOCH => {
+                            index.verify(&reader.scope, raw)?;
+                            confirmed = true;
+                            Ok(())
+                        }
+                        _ => facts.observe(key, raw),
+                    },
+                )?;
+                if !confirmed {
+                    return Err(Error::Corrupt);
+                }
+                Ok((clock.ok_or(Error::Corrupt)?, facts.finish()?))
+            })?;
+        Ok(Self {
+            catalog: QueueCatalog {
+                namespace,
+                store,
+                queues,
+            },
+            clock,
+        })
+    }
+
+    /// Seed a typed queue projection and its Clock together. No independent
+    /// Clock write or replacement of retained owners is exposed.
+    pub fn insert(
+        &mut self,
+        owner: EntityPath,
+        queue: Queue,
+        clock: Timestamp,
+    ) -> Result<(), Error> {
+        if self.catalog.store.retired {
+            return Err(Error::Retired);
+        }
+        if clock < self.clock {
+            return Err(Error::Address);
+        }
+        self.catalog.seed(owner, queue, Some(clock))?;
+        self.clock = clock;
+        Ok(())
+    }
+
+    pub fn clock(&self) -> Timestamp {
+        self.clock
+    }
+
+    pub fn queue(&self, owner: &EntityPath) -> Option<&Queue> {
+        self.catalog.queue(owner)
+    }
+}
+
+#[cfg(test)]
+mod tests;

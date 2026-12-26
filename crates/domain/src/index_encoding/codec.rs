@@ -5,7 +5,7 @@ use storage::{Key, Value, encryption::Error};
 
 use crate::{EntityPath, NamespaceName, SessionId};
 
-pub(super) const CHECK: &[u8] = b"\xf3switchyard/index-epoch\0";
+pub(super) use domain_scalars::keys::INDEX_EPOCH as CHECK;
 const TOKEN_BYTES: usize = 32;
 const MAX_ID_BYTES: usize = crate::MAX_MESSAGE_ID_CHARACTERS * 4;
 
@@ -41,7 +41,7 @@ impl IndexSecret {
         id: &[u8],
     ) -> hmac::Tag {
         let mut input = hmac::Context::with_key(&self.key);
-        input.update(b"switchyard/fixture/index/v1\0");
+        input.update(domain_scalars::codec::INDEX_V1);
         input.update(&self.version.get().to_be_bytes());
         input.update(&[purpose]);
         for field in [

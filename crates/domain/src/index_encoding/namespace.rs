@@ -1,4 +1,6 @@
-//! The scalar catalog has no index or command authority.
+//! Non-serving, typed namespace fixtures. Neither admits commands.
+#[cfg(feature = "namespace-bootstrap-fixture")]
+pub use storage::encryption::catalog::{GroupIndexSecret, NamespaceCatalog};
 pub use storage::encryption::catalog::{Queue, QueueCatalog};
 
 #[cfg(test)]

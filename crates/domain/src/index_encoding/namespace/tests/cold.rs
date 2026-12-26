@@ -7,6 +7,9 @@ use std::{
 };
 use tokio::{process::Command, time::timeout};
 
+#[cfg(feature = "namespace-bootstrap-fixture")]
+mod bootstrap;
+
 const CHILD_ROOT: &str = "SWITCHYARD_CATALOG_CHILD_ROOT";
 
 fn event(kind: &str, stage: &str, child: u32, status: Option<i32>, timed_out: bool) {
@@ -33,6 +36,7 @@ async fn child(root: &Path, stage: &str) {
         ])
         .env(CHILD_ROOT, root)
         .stdin(Stdio::null())
+        .stderr(Stdio::null())
         .stdout(output.try_clone().unwrap())
         .kill_on_drop(true)
         .spawn()
@@ -46,21 +50,30 @@ async fn child(root: &Path, stage: &str) {
         Ok(Ok(status)) => status,
         _ => {
             let _ = process.start_kill();
-            timeout(Duration::from_secs(5), process.wait())
-                .await
-                .unwrap()
-                .unwrap()
+            match timeout(Duration::from_secs(5), process.wait()).await {
+                Ok(Ok(status)) => status,
+                _ => {
+                    event("reap_failed", stage, pid, None, timed_out);
+                    panic!("catalog child could not be reaped");
+                }
+            }
         }
     };
     event("reaped", stage, pid, status.code(), timed_out);
-    assert!(waited && status.success());
     output.rewind().unwrap();
     let mut summary = String::new();
     output.take(8192).read_to_string(&mut summary).unwrap();
-    assert!(
-        summary.contains("test result: ok. 1 passed; 0 failed"),
-        "expected one passing child test"
+    // Never echo a child's panic or its assertion operands.
+    let passed =
+        waited && status.success() && summary.contains("test result: ok. 1 passed; 0 failed");
+    event(
+        if passed { "passed" } else { "failed" },
+        stage,
+        pid,
+        status.code(),
+        timed_out,
     );
+    assert!(passed, "expected one passing catalog child test");
 }
 
 #[test]

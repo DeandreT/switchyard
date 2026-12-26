@@ -3,6 +3,9 @@ use thiserror::Error;
 
 pub mod queue;
 
+/// Common preamble for the v1 index HMAC, before its three length-prefixed fields.
+pub const INDEX_V1: &[u8] = b"switchyard/fixture/index/v1\0";
+
 /// Leading byte of every stored value.
 pub const VALUE_FORMAT_V1: u8 = 1;
 
