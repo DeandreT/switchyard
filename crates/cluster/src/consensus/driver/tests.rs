@@ -65,7 +65,7 @@ fn step<B: ConsensusBackend>(e: &mut Engine<B>, message: Message) {
     })
     .unwrap();
 }
-fn settle(nodes: &mut [Engine<ConsensusMemoryStore>; 3]) {
+pub(super) fn settle(nodes: &mut [Engine<impl ConsensusBackend>; 3]) {
     for _ in 0..1000 {
         let message = nodes.iter_mut().find_map(Engine::pop);
         let Some(message) = message else {

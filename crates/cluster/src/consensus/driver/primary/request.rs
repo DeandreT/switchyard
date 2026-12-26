@@ -21,6 +21,9 @@ use crate::consensus::driver::{
     application::{ApplicationHandle, ApplicationReceipt, Credit, ManagedReceipt},
 };
 
+#[cfg(test)]
+mod reply_credit;
+
 pub(super) enum Intent {
     Named(EntityPath, CommandKind),
     Bound(EntityBinding, CommandKind),
@@ -121,6 +124,30 @@ pub(super) enum AttemptError {
     Terminal(PrimaryError),
 }
 
+// Sending can wake a borrower synchronously. Keep terminal replies charged
+// until consumed or discarded; admitted work is charged through Original.
+pub(super) enum Reply {
+    Observation(super::Barrier, Credit),
+    Read(Result<ReadResult, AttemptError>, Credit),
+    Rejected(AttemptError, Credit),
+    Admitted(ApplicationReceipt),
+    ManagedAdmitted(ManagedReceipt),
+}
+
+impl Reply {
+    fn consume(self) -> Result<Answer, AttemptError> {
+        let (result, credit) = match self {
+            Self::Observation(sample, credit) => (Ok(Answer::Observation(sample)), credit),
+            Self::Read(result, credit) => (result.map(Answer::Read), credit),
+            Self::Rejected(reason, credit) => (Err(reason), credit),
+            Self::Admitted(receipt) => return Ok(Answer::Admitted(receipt)),
+            Self::ManagedAdmitted(receipt) => return Ok(Answer::ManagedAdmitted(receipt)),
+        };
+        drop(credit);
+        result
+    }
+}
+
 const WAITING: u8 = 0;
 const CANCELED: u8 = 1;
 const BEGUN: u8 = 2;
@@ -155,7 +182,7 @@ pub(in crate::consensus::driver) struct Request {
     pub(super) credit: Credit,
     pub(super) deadline: Instant,
     admission: Arc<AtomicU8>,
-    pub(super) reply: oneshot::Sender<Result<Answer, AttemptError>>,
+    pub(super) reply: oneshot::Sender<Reply>,
     pub(super) receipt_trace: tracing::Span,
 }
 
@@ -192,7 +219,7 @@ impl Request {
                 tracing::debug!(target: "switchyard_receipt", outcome, "owner rejected admission");
             });
         }
-        let _ = self.reply.send(Err(reason));
+        let _ = self.reply.send(Reply::Rejected(reason, self.credit));
     }
 }
 
@@ -261,7 +288,7 @@ async fn attempt_core(
             }
         })?;
     match timeout_at(deadline, receiver).await {
-        Ok(Ok(result)) => result,
+        Ok(Ok(reply)) => reply.consume(),
         other => {
             let error = cancel.cancel();
             if !trace.is_disabled() {
