@@ -107,10 +107,248 @@ impl Production {
                 .stderr(Stdio::piped()),
         )?;
         assert!(!String::from_utf8_lossy(&output.stdout).contains("configuration is valid"));
+        for stream in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            for sensitive in [
+                "peer-private",
+                "-----BEGIN",
+                "spiffe://",
+                "node2.example",
+                "sentinel-secret",
+            ] {
+                assert!(
+                    !text.contains(sensitive),
+                    "peer input exposed in CLI output"
+                );
+            }
+        }
         assert_refused_before_listen(output, expected)?;
         assert_eq!(fixture.data_directory.exists(), existed);
         Ok(())
     }
+}
+
+const INVALID_TLS: &str = "invalid local peer TLS credentials";
+
+impl Production {
+    fn pair(&self, protocol: &str) -> Result<Value, Box<dyn Error>> {
+        use rcgen::{
+            BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+            KeyUsagePurpose, SanType,
+        };
+        let mut ca = CertificateParams::default();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let issuer = KeyPair::generate()?;
+        let ca = ca.self_signed(&issuer)?;
+        let save = |field: &str, data: String| -> io::Result<String> {
+            let name = format!("peer-private-{protocol}-{field}");
+            fs::write(self.fixture._directory.path().join(&name), data)?;
+            Ok(name)
+        };
+        let bindings = [1, 2, 3].map(|id| {
+            json!({
+                "principal":format!("spiffe://example/node/{id}"),
+                "scope":format!("{}/orders", admin_tls::ROOT), "permissions":["send"]
+            })
+        });
+        let policy = json!({
+            "version":1, "trust_domain":"example", "roots_pem":[ca.pem()],
+            "client_auth":"required", "bindings":bindings
+        });
+        let mut files = json!({
+            "server_policy":save("policy", policy.to_string())?,
+            "client_root":save("root", ca.pem())?,
+            "client_domain":save("domain", "example\n".into())?
+        });
+        for id in [1, 2] {
+            for role in ["server", "client"] {
+                let mut leaf = CertificateParams::default();
+                leaf.subject_alt_names.push(SanType::URI(
+                    format!("spiffe://example/node/{id}").try_into().unwrap(),
+                ));
+                leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+                leaf.extended_key_usages = vec![if role == "server" {
+                    leaf.subject_alt_names.push(SanType::DnsName(
+                        format!("node{id}.example").try_into().unwrap(),
+                    ));
+                    ExtendedKeyUsagePurpose::ServerAuth
+                } else {
+                    ExtendedKeyUsagePurpose::ClientAuth
+                }];
+                let key = KeyPair::generate()?;
+                let cert = leaf.signed_by(&key, &ca, &issuer)?;
+                for (kind, data) in [("chain", cert.pem()), ("key", key.serialize_pem())] {
+                    let name = save(&format!("{role}-{kind}-{id}"), data)?;
+                    if id == 2 {
+                        files[format!("{role}_{kind}")] = json!(name);
+                    }
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    fn with_credentials(&self) -> Result<Value, Box<dyn Error>> {
+        let mut manifest = self.manifest();
+        manifest["peer_tls"] = json!({"raft":self.pair("raft")?, "forward":self.pair("forward")?});
+        Ok(manifest)
+    }
+}
+
+#[test]
+fn both_peer_pairs_are_checked_before_bootstrap_and_reopen() -> Result<(), Box<dyn Error>> {
+    let setup = Production::new()?;
+    let mut manifest = setup.with_credentials()?;
+    let directory = &setup.fixture.data_directory;
+    let mut store = None;
+    for intent in ["bootstrap", "reopen"] {
+        if intent == "reopen" {
+            let mut held = ConsensusFjallStore::open(directory)?;
+            held.apply(WriteBatch::default().put(b"sentinel".to_vec(), b"retained".to_vec()))?;
+            store = Some(held);
+        }
+        manifest["startup"] = json!(intent);
+        setup.write(&manifest)?;
+        // All seven listeners stay occupied. Reopen also holds the exclusive store lock.
+        setup.refuse(&[], UNAVAILABLE)?;
+        for protocol in ["raft", "forward"] {
+            for role in ["server", "client"] {
+                let mut wrong = manifest.clone();
+                for kind in ["chain", "key"] {
+                    wrong["peer_tls"][protocol][format!("{role}_{kind}")] =
+                        json!(format!("peer-private-{protocol}-{role}-{kind}-1"));
+                }
+                setup.write(&wrong)?;
+                setup.refuse(&[], INVALID_TLS)?;
+            }
+            let mut wrong = manifest.clone();
+            let other = if protocol == "raft" {
+                "forward"
+            } else {
+                "raft"
+            };
+            wrong["peer_tls"][protocol]["client_root"] =
+                manifest["peer_tls"][other]["client_root"].clone();
+            setup.write(&wrong)?;
+            setup.refuse(&[], INVALID_TLS)?;
+        }
+        if store.is_none() {
+            assert!(!directory.exists());
+        }
+    }
+    drop(store);
+    assert_eq!(
+        ConsensusFjallStore::reopen(directory)?.scan_from(b"", b"", 64)?,
+        vec![(b"sentinel".to_vec(), b"retained".to_vec())]
+    );
+    Ok(())
+}
+
+#[test]
+fn peer_files_are_explicit_bounded_and_independent_of_amqp() -> Result<(), Box<dyn Error>> {
+    let setup = Production::new()?;
+    let valid = setup.with_credentials()?;
+    let mut legacy = setup.legacy();
+    legacy["peer_tls"] = valid["peer_tls"].clone();
+    setup.write(&legacy)?;
+    setup.refuse(&[], "requires complete voter placement")?;
+    for pointer in [
+        "/peer_tls",
+        "/peer_tls/raft",
+        "/peer_tls/forward/client_domain",
+    ] {
+        let mut bad = valid.clone();
+        *bad.pointer_mut(pointer).unwrap() = Value::Null;
+        setup.write(&bad)?;
+        setup.refuse(&[], "expected fixed-three")?;
+    }
+    for protocol in ["raft", "forward"] {
+        let mut bad = valid.clone();
+        bad["peer_tls"].as_object_mut().unwrap().remove(protocol);
+        setup.write(&bad)?;
+        setup.refuse(&[], "expected fixed-three")?;
+        for field in valid["peer_tls"][protocol].as_object().unwrap().keys() {
+            let mut bad = valid.clone();
+            bad["peer_tls"][protocol]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            setup.write(&bad)?;
+            setup.refuse(&[], "expected fixed-three")?;
+        }
+    }
+    let duplicate = valid.to_string().replacen(
+        r#""client_key":"#,
+        r#""client_key":"sentinel-secret","client_key":"#,
+        1,
+    );
+    fs::write(&setup.placement, duplicate)?;
+    setup.refuse(&[], "expected fixed-three")?;
+    let root = setup.fixture._directory.path();
+    fs::write(root.join("peer-private-large"), vec![b' '; 32 * 1024 + 1])?;
+    fs::write(root.join("peer-private-invalid"), "sentinel-secret")?;
+    for name in [
+        "",
+        "../peer-private",
+        "peer-private-missing",
+        "peer-private-large",
+        "peer-private-invalid",
+        "-----BEGIN PRIVATE KEY-----\nsentinel-secret",
+    ] {
+        let mut bad = valid.clone();
+        bad["peer_tls"]["forward"]["client_key"] = json!(name);
+        setup.write(&bad)?;
+        setup.refuse(&[], INVALID_TLS)?;
+    }
+    setup.write(&valid)?;
+    let cert = root.join("peer-private-raft-server-chain-2");
+    let key = root.join("peer-private-raft-server-key-2");
+    setup.refuse(
+        &[
+            ("--tls-certificate", cert.to_str()),
+            ("--tls-private-key", key.to_str()),
+        ],
+        INVALID_TLS,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn both_peer_policies_require_scoped_explicit_voter_bindings() -> Result<(), Box<dyn Error>> {
+    let setup = Production::new()?;
+    let valid = setup.with_credentials()?;
+    setup.write(&valid)?;
+    for protocol in ["raft", "forward"] {
+        let path = setup.fixture._directory.path().join(
+            valid["peer_tls"][protocol]["server_policy"]
+                .as_str()
+                .unwrap(),
+        );
+        let policy: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        for (pointer, value) in [
+            ("/client_auth", json!("optional")),
+            (
+                "/bindings/0/scope",
+                json!("amqps://other.servicebus.windows.net"),
+            ),
+            ("/bindings/2/permissions", json!([])),
+            ("/bindings/0/principal", json!("spiffe://example/node/99")),
+            ("/trust_domain", json!("other")),
+        ] {
+            let mut bad = policy.clone();
+            *bad.pointer_mut(pointer).unwrap() = value;
+            fs::write(&path, bad.to_string())?;
+            setup.refuse(&[], INVALID_TLS)?;
+        }
+        let mut absent = policy.clone();
+        absent.as_object_mut().unwrap().remove("client_auth");
+        fs::write(&path, absent.to_string())?;
+        setup.refuse(&[], INVALID_TLS)?;
+        fs::write(path, policy.to_string())?;
+    }
+    setup.refuse(&[], UNAVAILABLE)?;
+    Ok(())
 }
 
 #[test]

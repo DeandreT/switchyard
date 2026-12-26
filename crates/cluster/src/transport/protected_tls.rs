@@ -14,7 +14,7 @@ use tokio::{
 };
 
 use super::{
-    FrameCodec, RaftTls, TransportError,
+    RaftTls, TransportError,
     protected::{AdmittedEndpoint, AdmittedListener, CLAIM_BYTES},
 };
 use crate::{
@@ -123,10 +123,6 @@ impl Endpoint {
 pub(crate) struct Listener {
     listener: TcpListener,
     endpoint: Endpoint,
-}
-
-pub(crate) async fn validate(tls: &RaftTls, codec: &FrameCodec) -> Result<(), TransportError> {
-    tls.validate(codec).await
 }
 
 impl Listener {

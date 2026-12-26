@@ -243,6 +243,14 @@ fn load_tls_config(
     certificate_path: Option<&Path>,
     private_key_path: Option<&Path>,
 ) -> Result<Option<ServerIdentity>, StartupError> {
+    Ok(load_tls_identity(mode, certificate_path, private_key_path)?.map(|(identity, _)| identity))
+}
+
+fn load_tls_identity(
+    mode: DeploymentMode,
+    certificate_path: Option<&Path>,
+    private_key_path: Option<&Path>,
+) -> Result<Option<(ServerIdentity, Vec<u8>)>, StartupError> {
     let (certificate_path, private_key_path) = match (certificate_path, private_key_path) {
         (None, None) if mode == DeploymentMode::Production => {
             return Err(StartupError::TlsRequiredInProduction);
@@ -254,7 +262,10 @@ fn load_tls_config(
 
     let certificate = read_tls_file(certificate_path)?;
     let private_key = read_tls_file(private_key_path)?;
-    Ok(Some(ServerIdentity::new(&certificate, &private_key)?))
+    Ok(Some((
+        ServerIdentity::new(&certificate, &private_key)?,
+        private_key,
+    )))
 }
 
 fn read_tls_file(path: &Path) -> Result<Vec<u8>, StartupError> {
