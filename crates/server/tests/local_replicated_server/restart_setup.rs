@@ -7,9 +7,9 @@ use serde_json::Value as Json;
 use tokio::time::{Instant, sleep, timeout_at};
 use tonic::{Code, transport::Channel};
 
+use super::{Create, Process, Result, WAIT, admin_tls, create, observe_create};
 #[cfg(debug_assertions)]
 use super::{EndpointLease, voter_placement};
-use super::{Process, Result, WAIT, admin_tls, create};
 
 pub(super) fn retain_fixture() -> bool {
     std::env::var_os("SWITCHYARD_RETAIN_LOCAL_SERVER_FIXTURE").is_some()
@@ -141,7 +141,15 @@ pub(super) async fn create_restart_queue(
     eprintln!("fresh mutation: voter {voter} CreateEntity tenant/orders (once)");
     let attempt = timeout_at(
         deadline,
-        admin.create_entity(admin_tls::request(create("orders"), token)),
+        observe_create(
+            if voter == 2 {
+                Create::WrongVoter
+            } else {
+                Create::Restart
+            },
+            nodes.each_ref(),
+            admin.create_entity(admin_tls::request(create("orders"), token)),
+        ),
     )
     .await;
     let elapsed = began.elapsed();
@@ -153,10 +161,7 @@ pub(super) async fn create_restart_queue(
         Ok(Err(status)) => Err(status.into()),
         Err(deadline) => Err(deadline.into()),
     };
-    if let Err(error) = &result {
-        eprintln!(
-            "fresh mutation: voter {voter} CreateEntity failed after {elapsed:?}: {error:?}; retiring original group"
-        );
+    if result.is_err() {
         finish_failed_restart_group(nodes).await;
     }
     result
