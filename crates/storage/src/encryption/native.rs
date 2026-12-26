@@ -9,7 +9,7 @@ use crate::{
 };
 
 impl FjallStore {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "namespace-catalog-fixture"))]
     pub(crate) fn namespace_control(&self, address: &[u8]) -> Result<fjall::UserValue, Error> {
         // Recovery already checked the marker. Require exactly one other
         // entry, without going through the legacy epoch enumeration limit.
@@ -29,14 +29,14 @@ impl FjallStore {
         Ok(value)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "namespace-catalog-fixture"))]
     pub(crate) fn namespace_catalog(&self, key: &[u8]) -> Result<Option<fjall::UserValue>, Error> {
         self.records
             .get(key)
             .map_err(|err| StorageError::backend("read namespace owner", &err).into())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "namespace-catalog-fixture"))]
     pub(crate) fn namespace_page(
         &self,
         start: Key,

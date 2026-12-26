@@ -14,7 +14,7 @@ fn group() -> Group {
     Group::new("local".into(), [9; 32]).unwrap()
 }
 
-fn keys() -> BTreeMap<u64, WrappingKey> {
+pub(super) fn keys() -> BTreeMap<u64, WrappingKey> {
     BTreeMap::from([
         (1, WrappingKey::test_key(1, &[7; 32]).unwrap()),
         (2, WrappingKey::test_key(2, &[8; 32]).unwrap()),
@@ -87,7 +87,7 @@ fn with_intent(path: &Path, intent: Intent) -> Result<Store, Error> {
 
 type Entries = Vec<(Key, Value)>;
 
-fn image(path: &Path) -> (Entries, Entries) {
+pub(super) fn image(path: &Path) -> (Entries, Entries) {
     let (_db, meta, records) = recover_existing(path).unwrap();
     let entries =
         |space: fjall::Keyspace| space.iter().map(|row| read_entry(row).unwrap()).collect();

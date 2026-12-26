@@ -27,6 +27,13 @@ mod error;
 mod identifier;
 #[cfg(any(test, feature = "protected-index-fixture"))]
 pub mod index_encoding;
+#[cfg(all(
+    feature = "namespace-catalog-fixture",
+    not(any(test, feature = "protected-index-fixture"))
+))]
+pub mod index_encoding {
+    pub mod namespace;
+}
 mod indexed;
 #[cfg(feature = "local-primary-replies")]
 mod local_primary_reply;
