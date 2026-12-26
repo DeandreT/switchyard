@@ -1,6 +1,8 @@
 //! One-hop ordinary requests over development loopback or voter mTLS.
 
 mod link;
+#[cfg(any(test, feature = "protected-peer-fixture"))]
+mod protected;
 mod voter;
 mod wire;
 

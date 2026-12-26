@@ -215,7 +215,10 @@ async fn bind(
             }
         })?;
     }
-    recover_owners(&identity, &entity, prepared, listeners, fresh, attempt).await
+    recover_owners(
+        &identity, &entity, prepared, listeners, fresh, attempt, options,
+    )
+    .await
 }
 
 async fn recover_owners<const N: usize>(
@@ -225,8 +228,8 @@ async fn recover_owners<const N: usize>(
     listeners: [crate::transport::protected::AdmittedListener; N],
     fresh: bool,
     attempt: &mut ReopenEvidence,
+    options: DriverOptions,
 ) -> Result<[(ProtectedRaftPeer, ApplicationHandle); N], DriverError> {
-    let options = options();
     let limits = ApplicationLimits::default();
     attempt.stage = ReopenStage::Recovering;
     let mut peers = Vec::with_capacity(N);

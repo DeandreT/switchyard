@@ -3,6 +3,8 @@ use crate::consensus::driver::primary::{MANAGED_FORWARD_ALPN, ORDINARY_FORWARD_A
 use replica::forward::{self, Control, Input};
 use std::net::SocketAddr;
 
+mod dispatch;
+
 struct Links {
     _leases: [endpoints::Lease; 3],
     addresses: [SocketAddr; 3],

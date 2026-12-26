@@ -351,6 +351,8 @@ enum Target {
         protected_entity: Option<EntityPath>,
     },
     Loopback(loopback::ForwardRouter),
+    #[cfg(any(test, feature = "protected-peer-fixture"))]
+    ProtectedForward(Box<super::application::protected::replica::forward::Control>),
     ManagedForward(Box<managed_forward::ManagedForwardRouter>),
 }
 
@@ -844,6 +846,8 @@ impl PrimaryRouter {
         match &self.target {
             // Ordinary voter authentication grants no managed policy authority.
             Target::Loopback(_) => Err(PrimaryError::Unavailable),
+            #[cfg(any(test, feature = "protected-peer-fixture"))]
+            Target::ProtectedForward(_) => Err(PrimaryError::Unavailable),
             Target::ManagedForward(router) => router.route_managed(wire, deadline).await,
             #[cfg(any(test, feature = "protected-peer-fixture"))]
             Target::InProcess {
@@ -960,6 +964,8 @@ impl PrimaryRouter {
                 (replicas, *ingress)
             }
             Target::Loopback(router) => return router.route(work, deadline).await,
+            #[cfg(any(test, feature = "protected-peer-fixture"))]
+            Target::ProtectedForward(control) => return control.route(work, deadline).await,
             Target::ManagedForward(_) => {
                 return Err(PrimaryError::Policy(PolicyAdminError::Unauthenticated));
             }
