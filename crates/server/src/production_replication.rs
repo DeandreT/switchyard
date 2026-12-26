@@ -11,7 +11,7 @@ use auth::{ResourceScope, policy_admin::transport::valid_destination_syntax};
 use cluster::{
     DeploymentMode,
     consensus::{ConsensusIdentity, Voter, driver::primary::ForwardPlacement},
-    transport::{VoterPlacement, VoterTrust},
+    transport::{PreparedVoterTls, VoterPlacement, VoterTrust},
 };
 use domain::NamespaceName;
 use protocol_amqp::{ServerIdentity, SharedAccessAuthentication, namespace_from_hostname};
@@ -22,8 +22,11 @@ use server::{
 };
 
 use super::{
-    Arguments, TransportArgument, listen_address, load_amqp_policy, load_tls_config, storage_choice,
+    Arguments, TransportArgument, listen_address, load_amqp_policy, load_tls_identity,
+    storage_choice,
 };
+
+mod credentials;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +36,7 @@ struct Placement {
     local: u64,
     startup: Intent,
     voters: Members,
+    peer_tls: Option<credentials::Files>,
 }
 
 // Decode the entire array as one format. Null, partial and mixed records
@@ -71,6 +75,7 @@ struct Member {
 struct PreparedPeers {
     placement: VoterPlacement,
     forwarding: [SocketAddr; 3],
+    credentials: Option<PreparedVoterTls>,
 }
 
 impl Placement {
@@ -88,6 +93,9 @@ impl Placement {
         let shape: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| malformed.clone())?;
         if !shape["startup"].is_string()
+            || shape
+                .get("peer_tls")
+                .is_some_and(|tls| !tls["raft"].is_object() || !tls["forward"].is_object())
             || !shape["voters"]
                 .as_array()
                 .is_some_and(|members| members.iter().all(serde_json::Value::is_object))
@@ -103,7 +111,7 @@ impl Placement {
         namespace: NamespaceName,
         listen: SocketAddr,
         directory: &Path,
-    ) -> Result<PreparedPeers, StartupError> {
+    ) -> Result<(PreparedPeers, Option<credentials::Files>), StartupError> {
         let (voters, complete) = match self.voters {
             Members::Legacy(members) => (
                 members.map(|m| Voter {
@@ -142,6 +150,9 @@ impl Placement {
             return Err(invalid("local voter is not in the placement"));
         }
         let Some(members) = complete else {
+            if self.peer_tls.is_some() {
+                return Err(invalid("peer TLS requires complete voter placement"));
+            }
             self.startup.check(directory)?;
             return Err(StartupError::ProductionReplicationUnavailable);
         };
@@ -165,10 +176,14 @@ impl Placement {
         let placement = VoterPlacement::new(identity, trust)
             .map_err(|_| invalid("voter DNS names and principals must be unique"))?;
         self.startup.check(directory)?;
-        Ok(PreparedPeers {
-            placement,
-            forwarding,
-        })
+        Ok((
+            PreparedPeers {
+                placement,
+                forwarding,
+                credentials: None,
+            },
+            self.peer_tls,
+        ))
     }
 }
 
@@ -194,7 +209,9 @@ impl Intent {
     }
 }
 
-fn client_policy(arguments: &Arguments) -> Result<SharedAccessAuthentication, StartupError> {
+fn client_policy(
+    arguments: &Arguments,
+) -> Result<(SharedAccessAuthentication, ResourceScope), StartupError> {
     let path = arguments
         .jwt_policy_file
         .as_deref()
@@ -239,10 +256,11 @@ fn client_policy(arguments: &Arguments) -> Result<SharedAccessAuthentication, St
             "JWT bindings must belong to the configured namespace",
         ));
     }
-    Ok(
+    Ok((
         SharedAccessAuthentication::new(auth::SharedAccessPolicy::default(), host)?
             .with_jwt_policy(policy),
-    )
+        root,
+    ))
 }
 
 pub(super) fn run(arguments: &Arguments, path: &Path) -> Result<(), StartupError> {
@@ -278,19 +296,22 @@ pub(super) fn run(arguments: &Arguments, path: &Path) -> Result<(), StartupError
     {
         return Err(invalid("workload policies are unsupported"));
     }
-    let tls = load_tls_config(
+    let (tls, amqp_key) = load_tls_identity(
         DeploymentMode::Production,
         arguments.tls_certificate.as_deref(),
         arguments.tls_private_key.as_deref(),
     )?
     .ok_or(StartupError::TlsRequiredInProduction)?;
-    let authentication = client_policy(arguments)?;
+    let (authentication, root) = client_policy(arguments)?;
     let namespace = namespace_from_hostname(&arguments.namespace)?;
     let placement = Placement::read(path)?;
     let listen = concrete(listen_address(arguments.listen, arguments.transport, true))?;
     let local = placement.local;
     let intent = placement.startup;
-    let peers = placement.prepare(namespace, listen, &directory)?;
+    let (mut peers, files) = placement.prepare(namespace, listen, &directory)?;
+    if let Some(files) = files {
+        peers.credentials = Some(files.prepare(path, &root, &amqp_key, &peers.placement, local)?);
+    }
     start(
         peers,
         local,
@@ -319,6 +340,7 @@ fn start(
     PreparedPeers {
         placement: _placement,
         forwarding: _forwarding,
+        credentials: _credentials,
     }: PreparedPeers,
     _local: u64,
     _intent: Intent,
@@ -353,7 +375,7 @@ mod tests {
                 "cluster":"test", "group":"orders", "local":24, "startup":"bootstrap", "voters":voters
             });
             fs::write(&path, manifest.to_string()).unwrap();
-            let peers = Placement::read(&path)
+            let (peers, _) = Placement::read(&path)
                 .unwrap()
                 .prepare(
                     namespace_from_hostname("tenant").unwrap(),

@@ -13,6 +13,7 @@ use super::{FrameCodec, TransportError, frame::allocation_charge};
 use crate::consensus::ConsensusIdentity;
 
 pub const RAFT_ALPN: &[u8] = b"switchyard-raft/1";
+pub const PROTECTED_FORWARD_ALPN: &[u8] = b"switchyard-protected-forward/1";
 // Logical reservation for TLS buffers and handshake state, in addition to
 // frame accounting. Connection limits also apply before authentication.
 pub(super) const IO_BYTES: usize = 256 * 1024;
@@ -65,6 +66,56 @@ impl VoterPlacement {
 
 #[derive(Clone)]
 pub struct RaftTls(Arc<Endpoint>);
+
+/// Local credentials only. No listener, membership claim or storage authority.
+pub struct PreparedVoterTls {
+    _raft: RaftTls,
+    _forward: RaftTls,
+}
+
+impl PreparedVoterTls {
+    pub async fn prepare(
+        placement: &VoterPlacement,
+        local: u64,
+        raft: (PreparedWorkloadTls, PreparedForwardClientTls),
+        forward: (PreparedWorkloadTls, PreparedForwardClientTls),
+    ) -> Result<Self, TransportError> {
+        let codec = FrameCodec::new(
+            placement.identity().clone(),
+            local,
+            super::TransportLimits::default(),
+        )?;
+        Ok(Self {
+            _raft: Self::raft(placement, &codec, raft).await?,
+            _forward: Self::forward(placement, &codec, forward).await?,
+        })
+    }
+
+    pub(crate) async fn raft(
+        placement: &VoterPlacement,
+        codec: &FrameCodec,
+        (server, client): (PreparedWorkloadTls, PreparedForwardClientTls),
+    ) -> Result<RaftTls, TransportError> {
+        let tls = RaftTls::new(placement.clone(), server, client)?;
+        tls.validate(codec).await?;
+        Ok(tls)
+    }
+
+    pub(crate) async fn forward(
+        placement: &VoterPlacement,
+        codec: &FrameCodec,
+        (server, client): (PreparedWorkloadTls, PreparedForwardClientTls),
+    ) -> Result<RaftTls, TransportError> {
+        let tls = RaftTls::new(placement.clone(), server, client)?;
+        tls.validate_local(
+            codec.local_id(),
+            PROTECTED_FORWARD_ALPN,
+            Instant::now() + codec.limits().io_timeout,
+        )
+        .await?;
+        Ok(tls)
+    }
+}
 
 struct Endpoint {
     placement: VoterPlacement,

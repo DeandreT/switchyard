@@ -14,7 +14,9 @@ mod tls;
 pub use budget::{TransportStatus, Usage};
 pub use frame::{FRAME_HEADER_BYTES, FRAME_VERSION, FrameCodec, MIN_FRAME_BYTES};
 pub use tcp::{PeerHandler, PeerSender, PeerTransport, SendReceipt, TransportReport};
-pub use tls::{RAFT_ALPN, RaftTls, VoterPlacement, VoterTrust};
+pub use tls::{
+    PROTECTED_FORWARD_ALPN, PreparedVoterTls, RAFT_ALPN, RaftTls, VoterPlacement, VoterTrust,
+};
 
 use std::time::Duration;
 

@@ -75,6 +75,25 @@ async fn drain<const N: usize>(owners: [forward::Owner; N]) {
 }
 
 #[tokio::test]
+async fn local_pairs_must_negotiate_their_own_protocol() {
+    use crate::transport::PreparedVoterTls;
+    let (f, raft, _) = setup();
+    let links = Links::new(&f, &raft);
+    let pair = |keys: &Keys| (keys.server[1].clone(), keys.client[1].clone());
+    let local = f.identity.voters()[1].id;
+    PreparedVoterTls::prepare(&raft.placement, local, pair(&raft), pair(&links.keys))
+        .await
+        .unwrap();
+    // Each pair is internally consistent, even when assigned to the wrong protocol.
+    for wrong in [&raft, &links.keys] {
+        assert!(matches!(
+            PreparedVoterTls::prepare(&raft.placement, local, pair(wrong), pair(wrong)).await,
+            Err(TransportError::Tls)
+        ));
+    }
+}
+
+#[tokio::test]
 async fn real_listener_pairs_release_on_failure_cancellation_and_retirement() {
     let (f, mut raft, keys) = setup();
     let ops = keys.each_ref().map(FixtureKeyOperations);

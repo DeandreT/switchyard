@@ -33,7 +33,7 @@ use crate::consensus::driver::{
 };
 use stream::{Endpoint, Kind};
 
-pub const ALPN: &[u8] = b"switchyard-protected-forward/1";
+pub use crate::transport::PROTECTED_FORWARD_ALPN as ALPN;
 const SLOTS: usize = 4;
 pub(in crate::consensus::driver) const BUDGET: Duration = Duration::from_secs(5);
 

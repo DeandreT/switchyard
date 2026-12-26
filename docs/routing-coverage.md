@@ -27,7 +27,7 @@ This composition exposes no protected owner or production startup route.
 `--storage fjall`, a per-voter `--data-dir`, explicit `--namespace`,
 `--tls-certificate`, `--tls-private-key` and `--jwt-policy-file`. Only AMQP
 TCP is considered. All offline JWT bindings must fall under the configured
-namespace authority. SAS, workload policies, other listeners and local
+namespace authority. SAS, client-facing workload policies, other listeners and local
 replication options are refused.
 
 Supply a JSON object of at most 4096 bytes with exactly three voters:
@@ -54,6 +54,31 @@ Directory inspection cannot establish store identity or custody.
 Partial or mixed records are invalid. If all three legacy records contain
 only `id` and `raft`, otherwise valid input retains the unavailable diagnostic.
 Preflight never infers forwarding or trust, or prepares legacy input for startup.
+
+With complete voter records, optionally add a top-level `peer_tls` object.
+Omitting it preserves the existing placement checks and diagnostics. If present,
+both `raft` and `forward` must be objects with all seven fields below. Each
+value names a regular file beside the manifest (1–128 ASCII letters, digits,
+periods, underscores or hyphens; no paths or symlinks). The 4096-byte manifest
+limit still applies. Keep keys out of the manifest and command line.
+
+| Field | File contents | Maximum |
+| --- | --- | --- |
+| `server_policy` | Version 1 workload policy JSON with explicit `trust_domain`, `roots_pem`, `client_auth: "required"` and `bindings` | 256 KiB |
+| `server_chain`, `client_chain` | Respective PEM certificate chains, leaf first | 64 KiB each |
+| `server_key`, `client_key` | Matching private keys in PEM, independent of AMQP | 32 KiB each |
+| `client_domain` | Server trust domain as UTF-8 text, optionally newline-terminated | 255 bytes |
+| `client_root` | One PEM CA certificate for server verification | 64 KiB |
+
+Both policies must explicitly bind all three voter principals, including self.
+The existing workload rules require scopes under the configured namespace and
+nonempty permissions. Preflight adds no grants and never uses these policies
+for client authorization. It checks each local server DNS name, both leaf
+principals and mutual trust in memory against `local`, using `switchyard-raft/1`
+and `switchyard-protected-forward/1` respectively. Invalid file contents,
+unreadable files and failed local checks report `invalid local peer TLS credentials`
+without naming files or identities. Malformed objects fail placement parsing.
+These checks establish neither live peer identity nor group membership.
 
 Even complete input returns `ProductionReplicationUnavailable` before any
 store opens or socket binds. The protected storage owner and authenticated

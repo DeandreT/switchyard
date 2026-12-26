@@ -14,7 +14,7 @@ use crate::{
         AdmissionError, DriverStatus, Receipt,
         application::{ApplicationReceipt, ApplicationStatus},
     },
-    transport::{RaftTls, VoterPlacement, protected_tls},
+    transport::{PreparedVoterTls, RaftTls, VoterPlacement, protected_tls},
 };
 
 /// One pinned identity, private directory and independently supplied operations.
@@ -232,8 +232,7 @@ impl<'a> LocalVoter<'a> {
             return Err(TransportError::Identity.into());
         }
         let codec = options.validate(identity, id)?;
-        let raft = RaftTls::new(placement.clone(), voter.server, voter.client)?;
-        protected_tls::validate(&raft, &codec).await?;
+        let raft = PreparedVoterTls::raft(placement, &codec, (voter.server, voter.client)).await?;
         let forwarding = match (plan, selected.forwarding) {
             (None, None) => None,
             (Some(plan), Some((server, client))) => {
@@ -241,13 +240,7 @@ impl<'a> LocalVoter<'a> {
                 if endpoint == address || !endpoint.ip().is_loopback() {
                     return Err(TransportError::Identity.into());
                 }
-                let tls = RaftTls::new(placement.clone(), server, client)?;
-                tls.validate_local(
-                    id,
-                    forward::ALPN,
-                    Instant::now() + options.transport.io_timeout,
-                )
-                .await?;
+                let tls = PreparedVoterTls::forward(placement, &codec, (server, client)).await?;
                 Some((endpoint, tls))
             }
             _ => return Err(DriverError::Options),
