@@ -11,6 +11,15 @@ Only development standalone can start `LocalProposer` from the CLI.
 without a placement retains the standalone refusal. Replicated routes below
 run only in development or explicit library compositions.
 
+In the ordinary TLS library composition, `PreparedOrdinaryVoter` takes the
+Raft voter placement as the sole trust map. It checks both local credential
+pairs, protocol identifiers, disjoint endpoints and owner limits before binding
+either listener. Both sockets are reserved before the Fjall factory runs.
+The follower router feeds the existing `Broker::spawn_replicated` and
+`ReplicatedAdapter` paths for queue creation, bound sends and quorum reads
+([broker restart fixture](../crates/server/tests/routing_owner_fence/ordinary_tls.rs)).
+This composition exposes no protected owner or production startup route.
+
 ## Production preflight
 
 `--mode production --production-replication <file>` selects a separate

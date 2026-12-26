@@ -184,7 +184,7 @@ impl ApplicationLimits {
                 .is_some_and(|n| n <= driver.max_event_bytes)
     }
 
-    fn validate(self, driver: &DriverOptions) -> Result<(), ApplicationError> {
+    pub(super) fn validate(self, driver: &DriverOptions) -> Result<(), ApplicationError> {
         // Complete F2 value + 40-byte record frame, full F0 proposal + 48-byte
         // envelope, ordinary owner/checkpoint and immutable-root/headroom.
         let minimum = 2usize
