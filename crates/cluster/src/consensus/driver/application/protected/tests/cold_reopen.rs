@@ -5,7 +5,6 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::Read,
-    net::{Ipv4Addr, TcpListener},
     os::unix::process::ExitStatusExt,
     process::Stdio,
     time::{SystemTime, UNIX_EPOCH},
@@ -104,14 +103,13 @@ async fn cold_reopen(retire: bool) {
         temporary.path().to_owned()
     };
     event("fixture", "parent", json!({"path": root}));
-    let sockets: [_; 3] = array::from_fn(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+    let leases = endpoints::reserve();
     let mut ports = [0; 6];
-    for (dst, socket) in ports.as_chunks_mut::<2>().0.iter_mut().zip(&sockets) {
-        *dst = socket.local_addr().unwrap().port().to_be_bytes();
+    for (dst, lease) in ports.as_chunks_mut::<2>().0.iter_mut().zip(&leases) {
+        *dst = endpoints::address(lease).port().to_be_bytes();
     }
     let mut material = Zeroizing::new([0; MATERIAL_BYTES]);
     SystemRandom::new().fill(&mut *material).unwrap();
-    drop(sockets);
     let writer = run_child(&root, "cold_writer", &ports, &material[..]).await;
     let reader = if retire {
         let mut both = Zeroizing::new([0; MATERIAL_BYTES + 3 * 32]);
@@ -208,7 +206,7 @@ async fn open_in_child(stage: &str) {
         array::from_fn(|i| Voter {
             id: 10 + i as u64,
             endpoint: (
-                Ipv4Addr::LOCALHOST,
+                endpoints::HOST,
                 u16::from_be_bytes([ports[2 * i], ports[2 * i + 1]]),
             )
                 .into(),
