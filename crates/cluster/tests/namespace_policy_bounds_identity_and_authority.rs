@@ -47,7 +47,7 @@ use cluster::consensus::{
         DriverOptions, Role,
         application::{
             ApplicationLimits, AuthorizedMutationOutcome, ManagedPolicyProfile,
-            ManagedSubmissionOutcome, PolicyMutationOutcome,
+            ManagedSubmissionOutcome, PolicyMutationOutcome, PolicyMutationResult,
         },
         primary::{
             PrimaryClock, PrimaryError, PrimaryOwner, PrimaryReplica, PrimaryRouter, ReadQuery,
@@ -70,7 +70,8 @@ use ring::{
 use serde_json::json;
 use storage::{ConsensusBackend, ConsensusFjallStore};
 use tokio::{
-    task::JoinHandle,
+    sync::oneshot,
+    task::{JoinHandle, JoinSet},
     time::{Instant, sleep, timeout},
 };
 
@@ -232,6 +233,77 @@ fn scan_all_rows(store: &impl ConsensusBackend) -> Vec<(Vec<u8>, Vec<u8>)> {
     rows
 }
 
+// JoinSet aborts the worker if an assertion unwinds the fixture. On normal
+// shutdown finish any admitted tick before retiring even the first replica.
+struct LeaderHeartbeats {
+    stop: oneshot::Sender<()>,
+    worker: JoinSet<()>,
+}
+
+impl LeaderHeartbeats {
+    fn start(leader: &PrimaryReplica) -> Self {
+        let leader = leader.clone();
+        let term = leader.driver_status().term;
+        let (stop, mut stopped) = oneshot::channel();
+        let mut worker = JoinSet::new();
+        worker.spawn(async move {
+            let period = DriverOptions::default().tick_interval.unwrap();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stopped => return,
+                    _ = sleep(period) => {}
+                }
+                let s = leader.driver_status();
+                assert_eq!((s.role, s.leader_id, s.term), (Role::Leader, 1, term));
+                let mut tick = leader.tick().expect("admit leader tick");
+                timeout(WAIT, tick.wait())
+                    .await
+                    .expect("leader tick deadline")
+                    .expect("complete leader tick");
+                let s = leader.driver_status();
+                assert_eq!((s.role, s.leader_id, s.term), (Role::Leader, 1, term));
+            }
+        });
+        Self { stop, worker }
+    }
+
+    async fn finish(mut self) {
+        let stopped = self.stop.send(());
+        timeout(WAIT, self.worker.join_next())
+            .await
+            .expect("heartbeat shutdown deadline")
+            .unwrap()
+            .expect("leader heartbeats");
+        stopped.expect("heartbeat worker stopped early");
+    }
+}
+
+#[derive(Debug)]
+enum Edit {
+    Applied(u64),
+    StaleCommitted,
+    StaleBeforeAdmission,
+    Unavailable,
+    Unknown,
+    OtherRefusal,
+    OtherError,
+}
+
+fn summarize_edit(result: Result<PolicyMutationResult, PrimaryError>) -> Edit {
+    match result {
+        Ok(r) => match r.outcome {
+            PolicyMutationOutcome::Applied(receipt) => Edit::Applied(receipt.revision.get()),
+            PolicyMutationOutcome::Refused(PolicyAdminError::StaleRevision) => Edit::StaleCommitted,
+            PolicyMutationOutcome::Refused(_) => Edit::OtherRefusal,
+        },
+        Err(PrimaryError::Policy(PolicyAdminError::StaleRevision)) => Edit::StaleBeforeAdmission,
+        Err(PrimaryError::Unavailable) => Edit::Unavailable,
+        Err(PrimaryError::Unknown) => Edit::Unknown,
+        Err(_) => Edit::OtherError,
+    }
+}
+
 struct ManagedCluster {
     dir: tempfile::TempDir,
     identity: ConsensusIdentity,
@@ -373,6 +445,7 @@ async fn namespace_policy_bounds_identity_and_authority() {
     let verify_profile = build_verify_profile(&subject_refs);
 
     let cluster = ManagedCluster::start(verify_profile.clone()).await;
+    let heartbeats = LeaderHeartbeats::start(&cluster.replicas[0]);
     let router = cluster.router(2); // enter through follower 2
     let ns = namespace();
     let authority = cluster.profile.authority().clone();
@@ -760,35 +833,14 @@ async fn namespace_policy_bounds_identity_and_authority() {
             deadline(),
         ),
     );
-    let mut race_applied = 0usize;
-    let mut race_stale = 0usize;
-    let mut missing_subject: Option<&str> = None;
-    for (subject, res) in [("sender-orders", e1), ("listener-orders", e2)] {
-        match res {
-            Ok(r) if matches!(r.outcome, PolicyMutationOutcome::Applied(rec) if rec.revision.get() == 3) =>
-            {
-                race_applied += 1;
-            }
-            Ok(r)
-                if r.outcome == PolicyMutationOutcome::Refused(PolicyAdminError::StaleRevision) =>
-            {
-                race_stale += 1;
-                missing_subject = Some(subject);
-            }
-            Err(PrimaryError::Policy(PolicyAdminError::StaleRevision)) => {
-                race_stale += 1;
-                missing_subject = Some(subject);
-            }
-            other => panic!("unexpected concurrent edit outcome: {other:?}"),
+    let (missing_subject, missing_role) = match (summarize_edit(e1), summarize_edit(e2)) {
+        (Edit::Applied(3), Edit::StaleCommitted | Edit::StaleBeforeAdmission) => {
+            ("listener-orders", OperationalRole::Listen)
         }
-    }
-    assert_eq!(race_applied, 1);
-    assert_eq!(race_stale, 1);
-    let missing_subject = missing_subject.unwrap();
-    let missing_role = if missing_subject == "sender-orders" {
-        OperationalRole::Send
-    } else {
-        OperationalRole::Listen
+        (Edit::StaleCommitted | Edit::StaleBeforeAdmission, Edit::Applied(3)) => {
+            ("sender-orders", OperationalRole::Send)
+        }
+        (first, second) => panic!("concurrent edits: first={first:?}, second={second:?}"),
     };
     // Subsequent valid edit targeting revision 3 succeeds!
     let follow_up = router
@@ -1288,6 +1340,7 @@ async fn namespace_policy_bounds_identity_and_authority() {
     .await;
 
     let previous_last = cluster.replicas[0].driver_status().observed_last;
+    heartbeats.finish().await;
     let (dir, identity, owners) = cluster.shutdown().await;
 
     // Reopen all 3 ClosedPrimaryOwners and verify policy survives restart cleanly.
@@ -1319,6 +1372,7 @@ async fn namespace_policy_bounds_identity_and_authority() {
         s.role == Role::Leader && s.leader_id == 1 && s.applied > previous_last
     })
     .await;
+    let heartbeats = LeaderHeartbeats::start(&reopened_replicas[0]);
     let reopened_router =
         PrimaryRouter::new(identity.clone(), reopened_replicas.clone(), 2).unwrap();
     let ReadValue::NamespacePolicy(after_reopen) = reopened_router
@@ -1336,6 +1390,7 @@ async fn namespace_policy_bounds_identity_and_authority() {
     };
     assert_eq!(after_reopen, redacted_view);
 
+    heartbeats.finish().await;
     for replica in &reopened_replicas {
         replica.retire();
     }

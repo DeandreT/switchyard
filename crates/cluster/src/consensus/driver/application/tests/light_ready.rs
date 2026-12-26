@@ -80,11 +80,17 @@ fn step(e: &mut Engine<F2View>, m: Message) {
 }
 
 impl ApplicationHandle {
-    /// Drive one real primary event at a time, without a background task.
-    pub(in crate::consensus::driver) fn primary_fixture() -> (Self, u64, impl FnMut()) {
+    pub(in crate::consensus::driver) fn primary_nodes(
+        originals: usize,
+    ) -> (
+        Self,
+        [Engine<impl ConsensusBackend>; 3],
+        tokio::sync::mpsc::Receiver<crate::consensus::driver::input::Event>,
+    ) {
         use crate::consensus::driver::{input, tests::settle};
 
-        let shared = Shared::with_observation(Pool::new(1, limits().original_bytes), 1);
+        let shared =
+            Shared::with_observation(Pool::new(originals, originals * limits().original_bytes), 1);
         let mut nodes = std::array::from_fn(|i| {
             let hub = Hub::new(fixture(false).0, limits());
             let state = if i == 0 {
@@ -101,8 +107,7 @@ impl ApplicationHandle {
         nodes[0].application_turn();
         assert_eq!(nodes[0].status.role, Role::Leader);
         assert_eq!(nodes[0].status.applied, 1);
-        let term = nodes[0].status.term;
-        let (queue, mut input) = tokio::sync::mpsc::channel(options().max_events);
+        let (queue, input) = tokio::sync::mpsc::channel(options().max_events);
         let handle = Self {
             driver: DriverHandle {
                 shared: input::Shared::new(identity(), 1, &options()),
@@ -111,6 +116,15 @@ impl ApplicationHandle {
             shared,
             limits: limits(),
         };
+        (handle, nodes, input)
+    }
+
+    /// Drive one real primary event at a time, without a background task.
+    pub(in crate::consensus::driver) fn primary_fixture() -> (Self, u64, impl FnMut()) {
+        use crate::consensus::driver::tests::settle;
+
+        let (handle, mut nodes, mut input) = Self::primary_nodes(1);
+        let term = nodes[0].status.term;
         (handle, term, move || {
             nodes[0].process(input.try_recv().unwrap());
             settle(&mut nodes);
