@@ -537,6 +537,7 @@ dependencies = [
 name = "domain"
 version = "0.1.0"
 dependencies = [
+ "domain-scalars",
  "fjall",
  "message-content",
  "postcard",
@@ -548,6 +549,15 @@ dependencies = [
  "storage",
  "tempfile",
  "testkit",
+ "thiserror 2.0.19",
+]
+
+[[package]]
+name = "domain-scalars"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
  "thiserror 2.0.19",
 ]
 

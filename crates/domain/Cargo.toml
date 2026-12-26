@@ -8,10 +8,11 @@ repository.workspace = true
 
 [features]
 capacity-conservation-test-support = []
-local-primary-replies = ["message-content/local-primary-replies"]
+local-primary-replies = ["message-content/local-primary-replies", "domain-scalars/local-primary-replies"]
 protected-index-fixture = ["dep:ring", "storage/namespace-envelope-fixture"]
 
 [dependencies]
+domain-scalars.workspace = true
 fjall.workspace = true
 message-content.workspace = true
 postcard.workspace = true
