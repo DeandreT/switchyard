@@ -185,7 +185,10 @@ async fn start_selected<const N: usize>(
     forwarding: Option<forward::Plan<'_, N>>,
 ) -> Result<([Owner; N], Vec<forward::Bound>), DriverError> {
     let identity = group.placement.identity();
-    let options = options();
+    let mut options = options();
+    if forwarding.as_ref().is_some_and(forward::Plan::dispatch) {
+        options.tick_interval = DriverOptions::default().tick_interval;
+    }
     let limits = ApplicationLimits::default();
     limits.validate(&options)?;
     if identity
@@ -332,8 +335,16 @@ async fn start_selected<const N: usize>(
     if !fresh {
         activate_rotating_group(&prepared, attempt)?;
     }
-    let owners =
-        recover_owners::<N>(identity, &group.entity, prepared, admitted, fresh, attempt).await?;
+    let owners = recover_owners::<N>(
+        identity,
+        &group.entity,
+        prepared,
+        admitted,
+        fresh,
+        attempt,
+        options,
+    )
+    .await?;
     let mut roots = roots.into_iter();
     let owners = owners.map(|(peer, handle)| {
         (

@@ -1,9 +1,14 @@
-//! Coordinated, non-serving protected forwarding admission. No requests are
-//! dispatched here. Run both owners and finish forwarding before Raft retirement.
+//! Coordinated protected forwarding admission. Only [`dispatch`] enables
+//! requests. Run both owners and finish forwarding before Raft retirement.
 
+pub mod dispatch;
 mod stream;
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use auth::{
     policy_admin::transport::{AdmittedForwardClientStream, PreparedForwardClientTls},
@@ -22,12 +27,15 @@ use super::{
     ProtectedRaftPeer, RaftTls, ReopenEvidence, Replica, TransportError, VoterInput,
     VoterPlacement, start_selected,
 };
-use crate::consensus::driver::primary::ForwardPlacement;
+use crate::consensus::driver::{
+    application::ApplicationHandle,
+    primary::{ForwardPlacement, PrimaryClock},
+};
 use stream::{Endpoint, Kind};
 
 pub const ALPN: &[u8] = b"switchyard-protected-forward/1";
 const SLOTS: usize = 4;
-const BUDGET: Duration = Duration::from_secs(5);
+pub(in crate::consensus::driver) const BUDGET: Duration = Duration::from_secs(5);
 
 /// Forwarding leaves are separate from the Raft pair in `voter`.
 pub struct Input<'a> {
@@ -38,6 +46,8 @@ pub struct Input<'a> {
 
 #[cfg_attr(test, derive(Clone))]
 struct Cohort {
+    // Only a complete, live triple may enable request admission.
+    dispatch: Option<OnceLock<()>>,
     addresses: [SocketAddr; 3],
     placement: [u8; 32],
     // Separates coordinated admissions, even for the same reopened roots.
@@ -63,6 +73,10 @@ pub(super) struct Bound {
 }
 
 impl<'a, const N: usize> Plan<'a, N> {
+    pub(super) fn dispatch(&self) -> bool {
+        self.cohort.dispatch.is_some()
+    }
+
     pub(super) async fn prepare(
         self,
         placement: &VoterPlacement,
@@ -101,6 +115,7 @@ impl Cohort {
             .fill(&mut incarnation)
             .map_err(|_| TransportError::ProtectedPeer)?;
         Ok(Self {
+            dispatch: None,
             addresses,
             placement,
             incarnation,
@@ -185,13 +200,15 @@ impl Bound {
     }
 }
 
-/// No raw submission, router, TLS stream or ordinary reopen authority.
+/// No raw submission, TLS stream or ordinary reopen authority.
 #[derive(Clone)]
 pub struct Control {
     replica: Replica,
     endpoint: Arc<Endpoint>,
     slots: Arc<Semaphore>,
     stopped: watch::Receiver<()>,
+    #[cfg(test)]
+    pub(in crate::consensus::driver) proof: Arc<dispatch::Proof>,
 }
 
 impl Control {
@@ -208,11 +225,28 @@ impl Control {
         self.replica.retire();
     }
 
-    fn live(&self) -> Result<(), TransportError> {
+    pub(in crate::consensus::driver) fn live(&self) -> Result<(), TransportError> {
         if self.slots.is_closed() {
             return Err(TransportError::Retired);
         }
         stream::live(&self.replica)
+    }
+
+    pub(in crate::consensus::driver) fn local(&self) -> (&ApplicationHandle, &EntityPath) {
+        (&self.replica.handle, &self.replica.group.entity)
+    }
+
+    pub(in crate::consensus::driver) fn stopping(&self) -> watch::Receiver<()> {
+        self.stopped.clone()
+    }
+
+    pub(in crate::consensus::driver) async fn connect_live(
+        &self,
+        peer: u64,
+        deadline: Instant,
+    ) -> Result<(AdmittedForwardClientStream<TcpStream>, SemaphorePermit<'_>), TransportError> {
+        let (io, slot) = self.exchange(peer, Kind::Live, deadline).await?;
+        Ok((io.ok_or(TransportError::ProtectedPeer)?, slot))
     }
 
     /// Authenticate a fresh live exchange and close it without sending work.
@@ -354,12 +388,16 @@ impl Service {
                         tokio::select! {
                             biased;
                             _ = stopped.changed() => Err(TransportError::Retired),
-                            result = timeout_at(deadline, control.endpoint.accept(
-                                tcp, stream::Receiver::Live(&control.replica), deadline,
-                            )) => {
-                                let _admitted = result.map_err(|_| TransportError::Deadline)??;
+                            result = timeout_at(deadline, async {
+                                if let Some((io, sent)) = control.endpoint.accept(
+                                    tcp, stream::Receiver::Live(&control.replica), deadline,
+                                ).await?
+                                    && control.endpoint.cohort.dispatch.as_ref().and_then(OnceLock::get).is_some()
+                                {
+                                    control.incoming(io, sent, deadline).await?;
+                                }
                                 Ok(())
-                            }
+                            }) => result.map_err(|_| TransportError::Deadline)?,
                         }
                     });
                 }
@@ -372,6 +410,12 @@ impl Service {
         self.listener.take();
         self.control.slots.close();
         self.stop.send_replace(());
+        self.join_pending().await
+    }
+
+    pub(in crate::consensus::driver::application::protected) async fn join_pending(
+        &mut self,
+    ) -> Report {
         while let Some(result) = self.tasks.join_next().await {
             self.joined(result);
         }
@@ -395,7 +439,15 @@ pub async fn bootstrap(
     addresses: [SocketAddr; 3],
     inputs: [Input<'_>; 3],
 ) -> Result<[Owner; 3], DriverError> {
-    start(placement, entity, addresses, inputs, Intent::Bootstrap).await
+    start(
+        placement,
+        entity,
+        addresses,
+        inputs,
+        Intent::Bootstrap,
+        None,
+    )
+    .await
 }
 
 /// Same retained membership and maintenance attestations as `super::restart`.
@@ -405,7 +457,7 @@ pub async fn restart<const N: usize>(
     addresses: [SocketAddr; 3],
     inputs: [Input<'_>; N],
 ) -> Result<[Owner; N], DriverError> {
-    start(placement, entity, addresses, inputs, Intent::Restart).await
+    start(placement, entity, addresses, inputs, Intent::Restart, None).await
 }
 
 async fn start<const N: usize>(
@@ -414,21 +466,34 @@ async fn start<const N: usize>(
     addresses: [SocketAddr; 3],
     inputs: [Input<'_>; N],
     intent: Intent<'_>,
+    clocks: Option<[PrimaryClock; N]>,
 ) -> Result<[Owner; N], DriverError> {
-    let cohort = Arc::new(Cohort::new(&placement, addresses)?);
+    let mut cohort = Cohort::new(&placement, addresses)?;
+    cohort.dispatch = clocks.as_ref().map(|_| OnceLock::new());
     attach(
         Arc::new(Group { placement, entity }),
-        cohort,
+        Arc::new(cohort),
         inputs,
         intent,
         None,
+        clocks,
     )
     .await
 }
 
 /// Both admitted services and their corresponding Raft peers must be running.
 pub async fn rejoin(active: [&Control; 2], input: Input<'_>) -> Result<Owner, DriverError> {
-    if !Arc::ptr_eq(&active[0].endpoint.cohort, &active[1].endpoint.cohort) {
+    rejoin_inner(active, input, None).await
+}
+
+async fn rejoin_inner(
+    active: [&Control; 2],
+    input: Input<'_>,
+    clock: Option<PrimaryClock>,
+) -> Result<Owner, DriverError> {
+    if !Arc::ptr_eq(&active[0].endpoint.cohort, &active[1].endpoint.cohort)
+        || active[0].endpoint.cohort.dispatch.is_some() != clock.is_some()
+    {
         return Err(TransportError::ProtectedPeer.into());
     }
     for peer in active {
@@ -440,6 +505,7 @@ pub async fn rejoin(active: [&Control; 2], input: Input<'_>) -> Result<Owner, Dr
         [input],
         Intent::Rejoin(active.map(|c| &c.replica)),
         Some(active),
+        clock.map(|clock| [clock]),
     )
     .await?;
     Ok(owner)
@@ -451,6 +517,7 @@ async fn attach<const N: usize>(
     inputs: [Input<'_>; N],
     intent: Intent<'_>,
     active: Option<[&Control; 2]>,
+    clocks: Option<[PrimaryClock; N]>,
 ) -> Result<[Owner; N], DriverError> {
     let credentials = inputs
         .each_ref()
@@ -469,7 +536,11 @@ async fn attach<const N: usize>(
     )
     .await?;
     let mut bound = bound.into_iter();
-    Ok(owners.map(|(peer, replica)| {
+    let mut clocks = clocks.into_iter().flatten();
+    Ok(owners.map(|(mut peer, replica)| {
+        if let Some(clock) = clocks.next() {
+            peer.0.set_primary_clock(clock);
+        }
         let Bound { listener, endpoint } = bound.next().expect("one listener per admitted voter");
         let (stop, stopped) = watch::channel(());
         let control = Control {
@@ -477,6 +548,8 @@ async fn attach<const N: usize>(
             endpoint,
             slots: Arc::new(Semaphore::new(SLOTS)),
             stopped,
+            #[cfg(test)]
+            proof: Arc::default(),
         };
         let service = Service {
             listener: Some(listener),

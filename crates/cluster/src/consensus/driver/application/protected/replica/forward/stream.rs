@@ -166,7 +166,7 @@ impl Endpoint {
         tcp: TcpStream,
         receiver: Receiver<'_>,
         deadline: Instant,
-    ) -> Result<Option<AdmittedWorkloadStream<TcpStream>>, TransportError> {
+    ) -> Result<Option<(AdmittedWorkloadStream<TcpStream>, Instant)>, TransportError> {
         remaining(deadline)?;
         let (mut io, source) = self.tls.accept_protocol(tcp, ALPN, deadline).await?;
         if source == self.id() {
@@ -195,9 +195,12 @@ impl Endpoint {
             remaining(deadline)
         };
         check(&io)?;
+        // Anchor the caller's remaining budget before READY, so network
+        // latency can only shorten its original deadline.
+        let sent = Instant::now();
         io.write_all(&self.record(reply, self.id(), source)).await?;
         io.flush().await?;
         check(&io)?;
-        Ok((!probe).then_some(io))
+        Ok((!probe).then_some((io, sent)))
     }
 }
