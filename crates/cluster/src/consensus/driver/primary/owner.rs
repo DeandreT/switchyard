@@ -8,6 +8,9 @@ use raft::{ReadState, StateRole};
 use storage::ConsensusBackend;
 use tokio::time::Instant;
 
+#[cfg(test)]
+mod heartbeat;
+
 use super::{
     PrimaryClock, PrimaryError, ReadResult,
     request::{AttemptError, Reply, Request, RequestWork},
