@@ -16,7 +16,12 @@ impl Links {
     fn new(f: &Fixture, raft: &Keys) -> Self {
         let leases = endpoints::reserve();
         let addresses = leases.each_ref().map(endpoints::address);
-        let sockets = raft.sockets.each_ref().map(|s| s.try_clone().unwrap());
+        let sockets = raft
+            .sockets
+            .as_ref()
+            .unwrap()
+            .each_ref()
+            .map(|s| s.try_clone().unwrap());
         let (keys, other_protocols) = Keys::with_protocol(
             f,
             sockets,
@@ -67,6 +72,106 @@ async fn drain<const N: usize>(owners: [forward::Owner; N]) {
         assert_eq!((report.panics, report.cancelled), (0, 0));
         assert!(peer.error().is_none());
     }
+}
+
+#[tokio::test]
+async fn real_listener_pairs_release_on_failure_cancellation_and_retirement() {
+    let (f, mut raft, keys) = setup();
+    let ops = keys.each_ref().map(FixtureKeyOperations);
+    let mut links = Links::new(&f, &raft);
+    // Keep only the fixture's port leases. Startup must bind both TCP sockets.
+    raft.sockets = None;
+    links.keys.sockets = None;
+    let addresses = f.identity.voters().each_ref().map(|v| v.endpoint);
+    let inputs = || [2, 0, 1].map(|i| links.input(raft.input(&f, i, &ops[i]), i));
+    let bootstrap = |inputs| {
+        forward::bootstrap(
+            raft.placement.clone(),
+            f.entity.clone(),
+            links.addresses,
+            inputs,
+        )
+    };
+    let released = || {
+        let _raft = addresses.map(Links::rebind);
+        links.released();
+        for path in &f.paths {
+            assert!(path.read_dir().unwrap().next().is_none());
+        }
+    };
+    let held = |addr| {
+        assert_eq!(
+            std::net::TcpListener::bind(addr).unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        )
+    };
+    let busy = Links::rebind(addresses[2]);
+    let mut wrong = inputs();
+    wrong[2].voter.id = 99;
+    assert!(matches!(
+        bootstrap(wrong).await,
+        Err(DriverError::Transport(TransportError::Identity))
+    ));
+    let mut wrong = inputs();
+    wrong[2].voter.client = raft.client[0].clone();
+    assert!(matches!(
+        bootstrap(wrong).await,
+        Err(DriverError::Transport(TransportError::Tls))
+    ));
+    let mut wrong = inputs();
+    wrong[2].server = raft.server[1].clone();
+    wrong[2].client = raft.client[1].clone();
+    assert!(matches!(
+        bootstrap(wrong).await,
+        Err(DriverError::Transport(TransportError::Tls))
+    ));
+    drop(busy);
+    released();
+
+    // Even the first root's metadata must wait for the final reservation.
+    let missing = f.paths[2].join("missing");
+    for addr in [links.addresses[2], addresses[1], links.addresses[1]] {
+        let busy = Links::rebind(addr);
+        let mut voters = inputs();
+        voters[0].voter.store.path = &missing;
+        assert!(matches!(bootstrap(voters).await,
+            Err(DriverError::Transport(TransportError::Io(e))) if e.kind() == std::io::ErrorKind::AddrInUse));
+        drop(busy);
+        released();
+    }
+    let (pause, paused) = tokio::sync::oneshot::channel();
+    let mut voters = inputs();
+    voters[2].voter.pause_after_raft = Some(pause);
+    let mut startup = Box::pin(bootstrap(voters));
+    tokio::select! {
+        _ = &mut startup => panic!("startup passed the reservation barrier"),
+        result = paused => result.unwrap(),
+    }
+    for addr in addresses {
+        held(addr);
+    }
+    held(links.addresses[2]);
+    held(links.addresses[0]);
+    drop(Links::rebind(links.addresses[1]));
+    drop(startup);
+    released();
+
+    let owners = bootstrap(inputs()).await.unwrap();
+    assert_eq!(owners.each_ref().map(|o| o.2.id()), [12, 10, 11]);
+    for addr in addresses.into_iter().chain(links.addresses) {
+        held(addr);
+    }
+    drain(owners).await;
+    let before = f.paths.each_ref().map(|p| image(p));
+    let busy = Links::rebind(links.addresses[1]);
+    assert!(matches!(
+        forward::restart(raft.placement.clone(), f.entity.clone(), links.addresses, inputs()).await,
+        Err(DriverError::Transport(TransportError::Io(e))) if e.kind() == std::io::ErrorKind::AddrInUse
+    ));
+    drop(busy);
+    assert_eq!(before, f.paths.each_ref().map(|p| image(p)));
+    let _raft = addresses.map(Links::rebind);
+    links.released();
 }
 
 #[tokio::test]
