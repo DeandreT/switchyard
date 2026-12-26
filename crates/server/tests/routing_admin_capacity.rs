@@ -12,6 +12,8 @@
 //!   send/settlement/expiry/retirement + reopen, and ordinary-route
 //!   pre-submission refusals.
 
+#![cfg_attr(test, recursion_limit = "256")]
+
 #[allow(dead_code)]
 mod admin_tls;
 #[cfg(target_os = "linux")]

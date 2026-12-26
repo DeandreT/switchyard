@@ -7,6 +7,8 @@
 //!   ready probes, unsupported-surface refusal, and minority refusal;
 //! - adverse error classification boundaries and orderly replicated shutdown.
 
+#![cfg_attr(test, recursion_limit = "256")]
+
 mod admin_tls;
 #[path = "routing_owner_fence/ordinary_tls.rs"]
 mod ordinary_tls;

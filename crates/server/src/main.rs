@@ -1,4 +1,9 @@
 #![forbid(unsafe_code)]
+// Tests can inherit the protected owner through Cargo feature unification.
+#![cfg_attr(
+    any(test, feature = "protected-broker-test-support"),
+    recursion_limit = "256"
+)]
 
 use std::{
     fs,

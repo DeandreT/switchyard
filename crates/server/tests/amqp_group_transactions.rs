@@ -1,6 +1,7 @@
 //! End-to-end AMQP wire, management, authorization, and replicated Fjall
 //! qualification for #537 / V17 immutable placement-group transactions.
 #![cfg(target_os = "linux")]
+#![cfg_attr(test, recursion_limit = "256")]
 
 #[path = "local_replicated_server/endpoints.rs"]
 mod endpoints;

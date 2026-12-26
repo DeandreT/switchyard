@@ -36,6 +36,8 @@
 //! 8. Production startup (`ReplicationUnavailableInProduction`) and default
 //!    closed Atom routes (`ClosedRoutes`) remain unactivated.
 
+#![cfg_attr(test, recursion_limit = "256")]
+
 #[path = "local_replicated_server/endpoints.rs"]
 mod endpoints;
 #[path = "namespace_policy_native_atom_parity/fixture.rs"]
