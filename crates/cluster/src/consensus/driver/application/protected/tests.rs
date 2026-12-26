@@ -24,6 +24,7 @@ use tokio::{
 
 #[cfg(unix)]
 mod cold_reopen;
+mod endpoints;
 mod primary;
 mod provider;
 mod scheduling;
@@ -63,6 +64,7 @@ fn image(path: &Path) -> Image {
 
 struct Fixture {
     _root: tempfile::TempDir,
+    _leases: [endpoints::Lease; 3],
     paths: [PathBuf; 3],
     identity: ConsensusIdentity,
     entity: EntityPath,
@@ -74,15 +76,15 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
-        let sockets: [_; 3] =
-            array::from_fn(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+        let leases = endpoints::reserve();
+        let addresses = leases.each_ref().map(endpoints::address);
         let identity = ConsensusIdentity::new(
             "protected-test".into(),
-            format!("group-{}", sockets[0].local_addr().unwrap().port()),
+            format!("group-{}", addresses[0].port()),
             NamespaceName::new("tenant").unwrap(),
             array::from_fn(|i| Voter {
                 id: 10 + i as u64,
-                endpoint: sockets[i].local_addr().unwrap(),
+                endpoint: addresses[i],
             }),
         )
         .unwrap();
@@ -90,6 +92,7 @@ impl Fixture {
         Self {
             paths: array::from_fn(|i| root.path().join(format!("voter-{i}"))),
             _root: root,
+            _leases: leases,
             identity,
             entity: EntityPath::new("orders").unwrap(),
             wrapping: array::from_fn(|_| WrappingKey::generate(1).unwrap()),
@@ -563,16 +566,22 @@ async fn protected_raft_refuses_a_voter_without_the_protected_profile() {
         .unwrap(),
     );
     let before: [_; 2] = array::from_fn(|i| fixture.sealed_rows(i, fixture.index.clone()));
-    assert!(matches!(
-        fixture
-            .group(
-                false,
-                array::from_fn(|_| fixture.index.clone()),
-                fixture.keys.clone()
-            )
-            .await,
-        Err(DriverError::Application(ApplicationError::Protected(_)))
-    ));
+    let outcome = fixture
+        .group(
+            false,
+            array::from_fn(|_| fixture.index.clone()),
+            fixture.keys.clone(),
+        )
+        .await
+        .map(drop);
+    assert!(
+        matches!(
+            outcome,
+            Err(DriverError::Application(ApplicationError::Protected(_)))
+        ),
+        "expected protected profile refusal at {:?}, got {outcome:?}",
+        identity.voters().each_ref().map(|voter| voter.endpoint),
+    );
     assert_eq!(
         before,
         array::from_fn(|i| fixture.sealed_rows(i, fixture.index.clone()))
