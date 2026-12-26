@@ -1,6 +1,7 @@
 //! Opt-in, non-serving protected queue index fixture. The adapter is private:
 //! only the selected domain consumers can observe its token order.
 
+mod authority;
 mod codec;
 mod composition;
 mod store;

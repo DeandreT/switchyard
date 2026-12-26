@@ -5,14 +5,17 @@ use std::{
 
 use storage::{
     Key, Mutation, StateStore, StorageError, StoreSnapshot, Value, WriteBatch,
-    encryption::{Entity, EntityKind, Error, FixtureStore, Record, Scope},
+    encryption::{Error, FixtureStore, Record, Scope},
 };
 
 use crate::{
     EntityPath, MessageState, NamespaceName, SessionId, SessionRecord, Timestamp, codec, keys,
 };
 
-use super::codec::{CHECK, Family, IndexScope, IndexSecret};
+use super::{
+    authority::ExpectedOwner,
+    codec::{CHECK, Family, IndexScope, IndexSecret},
+};
 
 pub(super) const F0: &[u8] = b"\xf0switchyard/journal\0";
 pub(super) const F1: &[u8] = b"\xf1switchyard/replay\0";
@@ -89,7 +92,9 @@ impl Authority {
         mut inspect: impl FnMut(Key, Value),
     ) -> Result<(), Error> {
         self.verify_epoch(store)?;
+        let catalog = self.expected_owner().catalog(store, &[])?;
         self.visit_physical_rows(store, b"", |key, value| {
+            catalog.check(&key)?;
             self.validate_companion(store, &key, &value)?;
             inspect(key, value);
             Ok(())
@@ -106,47 +111,12 @@ impl Authority {
         Ok(())
     }
 
+    fn expected_owner(&self) -> ExpectedOwner<'_> {
+        ExpectedOwner::fixture(&self.namespace, &self.entity, &self.dlq, self.composed)
+    }
+
     pub fn address(&self, key: &[u8]) -> Result<Record<'_>, Error> {
-        if key == keys::clock() {
-            return Ok(Record::Clock);
-        }
-        if key == CHECK || key == keys::entity_metadata(&self.namespace, &self.entity) {
-            return Ok(Record::Owner);
-        }
-        if matches!(key.strip_prefix(F1), Some([0 | 1])) {
-            return Ok(Record::Checkpoint);
-        }
-        if self.composed {
-            for (prefix, record) in [(F0, Record::Journal), (F2, Record::Consensus)] {
-                if let Some(suffix) = key.strip_prefix(prefix) {
-                    return match suffix {
-                        [0 | 1] => Ok(record),
-                        [2, index @ ..] if index.len() == 8 => Ok(record),
-                        _ => Err(Error::Address),
-                    };
-                }
-            }
-        }
-        if !matches!(key.first(), Some(1..=13)) {
-            return Err(Error::Address);
-        }
-        let (namespace, target) = keys::entity_scope_parts(key).ok_or(Error::Address)?;
-        if namespace != self.namespace.as_str() {
-            return Err(Error::Address);
-        }
-        let target = if target == self.entity.as_str() {
-            &self.entity
-        } else if target == self.dlq.as_str() && Family::from_key(key).is_none() {
-            &self.dlq
-        } else {
-            return Err(Error::Address);
-        };
-        Ok(Record::Entity(Entity {
-            target: target.as_str(),
-            owner: self.entity.as_str(),
-            kind: EntityKind::Queue,
-            generation: 1,
-        }))
+        self.expected_owner().physical(key)
     }
 
     fn index_scope(&self) -> IndexScope<'_> {
@@ -291,6 +261,7 @@ impl Authority {
     }
 
     fn stage(&self, store: &FixtureStore, batch: WriteBatch) -> Result<WriteBatch, Error> {
+        let catalog = self.expected_owner().catalog(store, batch.mutations())?;
         let mut result = WriteBatch::default();
         let mut staged = BTreeMap::<Key, Key>::new();
         for mutation in batch.into_mutations() {
@@ -298,7 +269,7 @@ impl Authority {
                 Mutation::Put { key, value } => (key, Some(value)),
                 Mutation::Delete { key } => (key, None),
             };
-            self.address(&key)?;
+            catalog.check(&key)?;
             let physical = self.physical_key(&key)?;
             if let Some(family) = Family::from_key(&key) {
                 // Authenticate an existing occupant before either replacement
