@@ -1,7 +1,6 @@
 //! Post-apply process death of both private forwarding owners.
 
 use std::{
-    net::TcpListener,
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::Stdio,
@@ -59,17 +58,16 @@ async fn delivery_worker_retries_after_process_kill() {
         .tempdir()
         .unwrap();
     let root = fixture.path();
-    let sockets: [TcpListener; 6] =
-        std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").unwrap());
-    let endpoints: [[SocketAddr; 3]; 2] = std::array::from_fn(|group| {
-        std::array::from_fn(|i| sockets[group * 3 + i].local_addr().unwrap())
-    });
+    // The parent keeps both groups reserved through SIGKILL and recovery.
+    let leases = [leases::reserve(), leases::reserve()];
+    let endpoints = leases
+        .each_ref()
+        .map(|group| group.each_ref().map(leases::address));
     std::fs::write(
         root.join("endpoints.json"),
         serde_json::to_vec(&endpoints).unwrap(),
     )
     .unwrap();
-    drop(sockets);
 
     let mut original = spawn_child(root, "commit");
     let original_pid = original.id().unwrap();

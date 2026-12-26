@@ -7,6 +7,8 @@
 
 #[path = "forwarding_placement/delivery_worker.rs"]
 mod delivery_worker;
+#[path = "../src/consensus/driver/application/protected/tests/endpoints.rs"]
+mod leases;
 #[path = "forwarding_placement/namespace_leases.rs"]
 mod namespace_leases;
 #[path = "forwarding_placement/source_outbox.rs"]
@@ -158,7 +160,11 @@ impl Clock {
 }
 
 enum StoreDirectory {
-    Temporary(tempfile::TempDir),
+    // Keep the reservations with the stores across both kinds of reopen.
+    Temporary {
+        directory: tempfile::TempDir,
+        _leases: [leases::Lease; 3],
+    },
     #[cfg(unix)]
     Process(std::path::PathBuf),
 }
@@ -166,7 +172,7 @@ enum StoreDirectory {
 impl StoreDirectory {
     fn path(&self) -> &Path {
         match self {
-            Self::Temporary(directory) => directory.path(),
+            Self::Temporary { directory, .. } => directory.path(),
             #[cfg(unix)]
             Self::Process(directory) => directory,
         }
@@ -186,11 +192,12 @@ struct Graph {
 
 impl Graph {
     async fn new(group: &str, namespace: NamespaceName, automatic: bool) -> Self {
-        let directory = StoreDirectory::Temporary(tempfile::tempdir().unwrap());
-        let sockets: [_; 3] =
-            std::array::from_fn(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-        let endpoints = std::array::from_fn(|i| sockets[i].local_addr().unwrap());
-        drop(sockets);
+        let leases = leases::reserve();
+        let endpoints = leases.each_ref().map(leases::address);
+        let directory = StoreDirectory::Temporary {
+            directory: tempfile::tempdir().unwrap(),
+            _leases: leases,
+        };
         Self::start(directory, group, namespace, endpoints, automatic, true).await
     }
 
