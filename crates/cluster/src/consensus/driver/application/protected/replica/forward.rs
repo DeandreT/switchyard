@@ -55,15 +55,8 @@ struct Cohort {
     incarnation: [u8; 32],
 }
 
-pub(super) struct Plan<'a, const N: usize> {
+pub(super) struct Plan<'a> {
     cohort: Arc<Cohort>,
-    credentials: [(PreparedWorkloadTls, PreparedForwardClientTls); N],
-    active: Option<[&'a Control; 2]>,
-}
-
-pub(super) struct Reserved<'a> {
-    cohort: Arc<Cohort>,
-    sockets: Vec<(TcpListener, RaftTls)>,
     active: Option<[&'a Control; 2]>,
 }
 
@@ -72,34 +65,17 @@ pub(super) struct Bound {
     endpoint: Arc<Endpoint>,
 }
 
-impl<'a, const N: usize> Plan<'a, N> {
+impl Plan<'_> {
     pub(super) fn dispatch(&self) -> bool {
         self.cohort.dispatch.is_some()
     }
 
-    pub(super) async fn prepare(
-        self,
+    pub(super) fn address(
+        &self,
         placement: &VoterPlacement,
-        checked: &[(VoterInput<'_>, RaftTls)],
-        timeout: Duration,
-    ) -> Result<Reserved<'a>, TransportError> {
-        let mut validated = Vec::with_capacity(N);
-        for ((voter, _), (server, client)) in checked.iter().zip(self.credentials) {
-            let tls = RaftTls::new(placement.clone(), server, client)?;
-            tls.validate_local(voter.id, ALPN, Instant::now() + timeout)
-                .await?;
-            let address = self.cohort.address(placement, voter.id)?;
-            validated.push((address, tls));
-        }
-        let mut sockets = Vec::with_capacity(N);
-        for (address, tls) in validated {
-            sockets.push((TcpListener::bind(address).await?, tls));
-        }
-        Ok(Reserved {
-            cohort: self.cohort,
-            sockets,
-            active: self.active,
-        })
+        id: u64,
+    ) -> Result<SocketAddr, TransportError> {
+        self.cohort.address(placement, id)
     }
 }
 
@@ -137,14 +113,15 @@ impl Cohort {
     }
 }
 
-impl Reserved<'_> {
+impl Plan<'_> {
     pub(super) async fn admit(
         self,
+        sockets: Vec<(TcpListener, RaftTls)>,
         prepared: &[Prepared<'_>],
         deadline: Instant,
     ) -> Result<Vec<Bound>, TransportError> {
         let mut bound = Vec::with_capacity(prepared.len());
-        for ((listener, tls), opened) in self.sockets.into_iter().zip(prepared) {
+        for ((listener, tls), opened) in sockets.into_iter().zip(prepared) {
             let endpoint = Arc::new(Endpoint::new(tls, opened.claim, self.cohort.clone())?);
             bound.push(Bound { listener, endpoint });
         }
@@ -519,17 +496,13 @@ async fn attach<const N: usize>(
     active: Option<[&Control; 2]>,
     clocks: Option<[PrimaryClock; N]>,
 ) -> Result<[Owner; N], DriverError> {
-    let credentials = inputs
-        .each_ref()
-        .map(|i| (i.server.clone(), i.client.clone()));
-    let plan = Plan {
-        cohort,
-        credentials,
-        active,
-    };
+    let plan = Plan { cohort, active };
     let (owners, bound) = start_selected(
         group,
-        inputs.map(|i| i.voter),
+        inputs.map(|i| super::Selected {
+            voter: i.voter,
+            forwarding: Some((i.server, i.client)),
+        }),
         intent,
         &mut ReopenEvidence::default(),
         Some(plan),

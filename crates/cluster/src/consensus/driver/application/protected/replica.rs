@@ -1,6 +1,6 @@
 //! Non-serving, caller-coordinated retained voters. The caller must fence
 //! duplicate instances and preserve initialized membership across restarts.
-use std::path::PathBuf;
+use std::{net::SocketAddr, path::PathBuf};
 
 use auth::{policy_admin::transport::PreparedForwardClientTls, workload::PreparedWorkloadTls};
 use tokio::time::Instant;
@@ -25,7 +25,9 @@ pub struct VoterInput<'a> {
     pub server: PreparedWorkloadTls,
     pub client: PreparedForwardClientTls,
     #[cfg(test)]
-    pub(super) reserved: &'a std::net::TcpListener,
+    pub(super) reserved: Option<&'a std::net::TcpListener>,
+    #[cfg(test)]
+    pub(super) pause_after_raft: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 struct Group {
@@ -172,17 +174,133 @@ async fn start<const N: usize>(
     intent: Intent<'_>,
     attempt: &mut ReopenEvidence,
 ) -> Result<[Owner; N], DriverError> {
-    Ok(start_selected(group, voters, intent, attempt, None)
+    let selected = voters.map(|voter| Selected {
+        voter,
+        forwarding: None,
+    });
+    Ok(start_selected(group, selected, intent, attempt, None)
         .await?
         .0)
 }
 
+struct Selected<'a> {
+    voter: VoterInput<'a>,
+    forwarding: Option<(PreparedWorkloadTls, PreparedForwardClientTls)>,
+}
+
+struct LocalVoter<'a> {
+    id: u64,
+    store: RotatingProviderVoterStore<'a>,
+    raft: (SocketAddr, RaftTls),
+    forwarding: Option<(SocketAddr, RaftTls)>,
+    #[cfg(test)]
+    reserved: Option<&'a std::net::TcpListener>,
+    #[cfg(test)]
+    pause_after_raft: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+struct Reserved<'a> {
+    id: u64,
+    store: RotatingProviderVoterStore<'a>,
+    raft: (TcpListener, RaftTls),
+    forwarding: Option<(TcpListener, RaftTls)>,
+}
+
+impl<'a> LocalVoter<'a> {
+    async fn prepare(
+        placement: &VoterPlacement,
+        selected: Selected<'a>,
+        plan: Option<&forward::Plan<'_>>,
+        options: &DriverOptions,
+        limits: ApplicationLimits,
+    ) -> Result<Self, DriverError> {
+        limits.validate(options)?;
+        let identity = placement.identity();
+        let voter = selected.voter;
+        let id = voter.id;
+        let address = identity
+            .voters()
+            .iter()
+            .find(|v| v.id == id)
+            .map(|v| v.endpoint)
+            .filter(|addr| addr.ip().is_loopback())
+            .ok_or(TransportError::Identity)?;
+        #[cfg(test)]
+        if let Some(socket) = voter.reserved
+            && socket.local_addr().map_err(TransportError::Io)? != address
+        {
+            return Err(TransportError::Identity.into());
+        }
+        let codec = options.validate(identity, id)?;
+        let raft = RaftTls::new(placement.clone(), voter.server, voter.client)?;
+        protected_tls::validate(&raft, &codec).await?;
+        let forwarding = match (plan, selected.forwarding) {
+            (None, None) => None,
+            (Some(plan), Some((server, client))) => {
+                let endpoint = plan.address(placement, id)?;
+                if endpoint == address || !endpoint.ip().is_loopback() {
+                    return Err(TransportError::Identity.into());
+                }
+                let tls = RaftTls::new(placement.clone(), server, client)?;
+                tls.validate_local(
+                    id,
+                    forward::ALPN,
+                    Instant::now() + options.transport.io_timeout,
+                )
+                .await?;
+                Some((endpoint, tls))
+            }
+            _ => return Err(DriverError::Options),
+        };
+        Ok(Self {
+            id,
+            store: voter.store,
+            raft: (address, raft),
+            forwarding,
+            #[cfg(test)]
+            reserved: voter.reserved,
+            #[cfg(test)]
+            pause_after_raft: voter.pause_after_raft,
+        })
+    }
+
+    async fn reserve(self) -> Result<Reserved<'a>, TransportError> {
+        let (address, tls) = self.raft;
+        #[cfg(not(test))]
+        let listener = TcpListener::bind(address).await?;
+        #[cfg(test)]
+        let listener = match self.reserved {
+            Some(reserved) => {
+                // Discard connections queued while this fixture voter was offline.
+                while reserved.accept().is_ok() {}
+                TcpListener::from_std(reserved.try_clone()?)?
+            }
+            None => TcpListener::bind(address).await?,
+        };
+        #[cfg(test)]
+        if let Some(pause) = self.pause_after_raft {
+            pause.send(()).unwrap();
+            std::future::pending::<()>().await;
+        }
+        let forwarding = match self.forwarding {
+            Some((addr, tls)) => Some((TcpListener::bind(addr).await?, tls)),
+            None => None,
+        };
+        Ok(Reserved {
+            id: self.id,
+            store: self.store,
+            raft: (listener, tls),
+            forwarding,
+        })
+    }
+}
+
 async fn start_selected<const N: usize>(
     group: Arc<Group>,
-    voters: [VoterInput<'_>; N],
+    voters: [Selected<'_>; N],
     intent: Intent<'_>,
     attempt: &mut ReopenEvidence,
-    forwarding: Option<forward::Plan<'_, N>>,
+    forwarding: Option<forward::Plan<'_>>,
 ) -> Result<([Owner; N], Vec<forward::Bound>), DriverError> {
     let identity = group.placement.identity();
     let mut options = options();
@@ -190,7 +308,6 @@ async fn start_selected<const N: usize>(
         options.tick_interval = DriverOptions::default().tick_interval;
     }
     let limits = ApplicationLimits::default();
-    limits.validate(&options)?;
     if identity
         .voters()
         .iter()
@@ -205,8 +322,8 @@ async fn start_selected<const N: usize>(
             if N == 1
                 && Arc::ptr_eq(&a.group, &b.group)
                 && a.id() != b.id()
-                && a.id() != voters[0].id
-                && b.id() != voters[0].id =>
+                && a.id() != voters[0].voter.id
+                && b.id() != voters[0].voter.id =>
         {
             live([a, b])?
         }
@@ -214,20 +331,42 @@ async fn start_selected<const N: usize>(
     }
     let fresh = matches!(intent, Intent::Bootstrap);
     let mut roots: Vec<PathBuf> = Vec::with_capacity(N);
-    for (i, voter) in voters.iter().enumerate() {
+    for (i, selected) in voters.iter().enumerate() {
+        let voter = &selected.voter;
         let path = voter.store.path;
-        let root = path.canonicalize().map_err(TransportError::Io)?;
         if !identity.contains(voter.id)
-            || voters[..i].iter().any(|other| voter.id == other.id)
-            || !root.is_dir()
-            || root != path
-            || roots.iter().any(|other| overlap(&root, other))
-            || matches!(intent, Intent::Rejoin(pair) if pair.iter().any(|p| overlap(&root, &p.root)))
+            || voters[..i].iter().any(|other| voter.id == other.voter.id)
+            || roots.iter().any(|other| overlap(path, other))
+            || matches!(intent, Intent::Rejoin(pair) if pair.iter().any(|p| overlap(path, &p.root)))
         {
             return Err(TransportError::Identity.into());
         }
-        if voter.store.active == 0 || voter.store.active != voters[0].store.active {
+        if voter.store.active == 0 || voter.store.active != voters[0].voter.store.active {
             return Err(TransportError::ProtectedPeer.into());
+        }
+        roots.push(path.to_owned());
+    }
+    let mut checked = Vec::with_capacity(N);
+    for voter in voters {
+        checked.push(
+            LocalVoter::prepare(
+                &group.placement,
+                voter,
+                forwarding.as_ref(),
+                &options,
+                limits,
+            )
+            .await?,
+        );
+    }
+    // Keep every earlier pair owned by this future until the entire set binds.
+    let mut reserved = Vec::with_capacity(N);
+    for local in checked {
+        reserved.push(local.reserve().await?);
+    }
+    for root in &roots {
+        if root.canonicalize().map_err(TransportError::Io)? != *root || !root.is_dir() {
+            return Err(TransportError::Identity.into());
         }
         if fresh
             && root
@@ -238,56 +377,15 @@ async fn start_selected<const N: usize>(
         {
             return Err(DriverError::Options);
         }
-        roots.push(root);
-    }
-    // One placement for every endpoint, including absent voter slots. Check
-    // every local key/chain before opening any listener or storage.
-    let mut checked = Vec::with_capacity(N);
-    for voter in voters {
-        let tls = RaftTls::new(
-            group.placement.clone(),
-            voter.server.clone(),
-            voter.client.clone(),
-        )?;
-        let codec = options.validate(identity, voter.id)?;
-        protected_tls::validate(&tls, &codec).await?;
-        checked.push((voter, tls));
-    }
-    let forwarding = match forwarding {
-        Some(plan) => Some(
-            plan.prepare(&group.placement, &checked, options.transport.io_timeout)
-                .await?,
-        ),
-        None => None,
-    };
-    let mut sockets = Vec::with_capacity(N);
-    for (voter, _) in &checked {
-        let local = identity
-            .voters()
-            .iter()
-            .find(|v| v.id == voter.id)
-            .ok_or(TransportError::Identity)?;
-        #[cfg(not(test))]
-        let socket = TcpListener::bind(local.endpoint)
-            .await
-            .map_err(TransportError::Io)?;
-        #[cfg(test)]
-        let socket = {
-            let reserved = voter.reserved;
-            if reserved.local_addr().map_err(TransportError::Io)? != local.endpoint {
-                return Err(TransportError::Identity.into());
-            }
-            // The test keeps the original socket through owner shutdown. Clear
-            // connections queued while that voter was offline before reuse.
-            while reserved.accept().is_ok() {}
-            TcpListener::from_std(reserved.try_clone().map_err(TransportError::Io)?)
-                .map_err(TransportError::Io)?
-        };
-        sockets.push(socket);
     }
     let mut prepared = Vec::with_capacity(N);
     let mut listeners = Vec::with_capacity(N);
-    for ((voter, tls), socket) in checked.into_iter().zip(sockets) {
+    let mut sockets = Vec::with_capacity(N);
+    for voter in reserved {
+        let (socket, tls) = voter.raft;
+        if let Some(pair) = voter.forwarding {
+            sockets.push(pair);
+        }
         let opened = Prepared::open(
             identity,
             &group.entity,
@@ -326,7 +424,7 @@ async fn start_selected<const N: usize>(
     };
     let admitted = admitted.try_into().map_err(|_| DriverError::Options)?;
     let bound = match forwarding {
-        Some(plan) => plan.admit(&prepared, deadline).await?,
+        Some(plan) => plan.admit(sockets, &prepared, deadline).await?,
         None => Vec::new(),
     };
     if let Intent::Rejoin(pair) = intent {

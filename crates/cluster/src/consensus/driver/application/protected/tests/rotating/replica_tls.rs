@@ -20,7 +20,7 @@ const DOMAIN: &str = "replica.internal";
 const SCOPE: &str = "amqps://tenant.servicebus.windows.net";
 
 struct Keys {
-    sockets: [std::net::TcpListener; 3],
+    sockets: Option<[std::net::TcpListener; 3]>,
     placement: VoterPlacement,
     server: [PreparedWorkloadTls; 3],
     client: [PreparedForwardClientTls; 3],
@@ -103,7 +103,7 @@ impl Keys {
         let alternatives = alternatives.map(|alpn| prepare(&leaves[0], alpn));
         (
             Self {
-                sockets,
+                sockets: Some(sockets),
                 placement: VoterPlacement::new(f.identity.clone(), trust).unwrap(),
                 server,
                 client,
@@ -119,7 +119,8 @@ impl Keys {
         ops: &'a (dyn RotationOperations + Sync),
     ) -> VoterInput<'a> {
         VoterInput {
-            reserved: &self.sockets[i],
+            reserved: self.sockets.as_ref().map(|s| &s[i]),
+            pause_after_raft: None,
             id: f.identity.voters()[i].id,
             store: RotatingProviderVoterStore {
                 path: &f.paths[i],
@@ -334,7 +335,14 @@ async fn invalid_suffix_and_late_wrapping_refusal_precede_publication_and_replay
     );
     let reopen = |inputs| restart(tls.placement.clone(), f.entity.clone(), inputs);
     assert!(reopen([0, 0].map(input)).await.is_err());
-    let foreign = Keys::new(&f, tls.sockets.each_ref().map(|s| s.try_clone().unwrap()));
+    let foreign = Keys::new(
+        &f,
+        tls.sockets
+            .as_ref()
+            .unwrap()
+            .each_ref()
+            .map(|s| s.try_clone().unwrap()),
+    );
     assert!(
         reopen([input(0), foreign.input(&f, 1, &ops[1])])
             .await
@@ -559,7 +567,7 @@ async fn incompatible_reconnect_gets_no_raft_header_or_original() {
         let voter = input(i);
         let endpoint = RaftTls::new(tls.placement.clone(), voter.server, voter.client).unwrap();
         protected_tls::Listener::new(
-            TcpListener::from_std(tls.sockets[i].try_clone().unwrap()).unwrap(),
+            TcpListener::from_std(tls.sockets.as_ref().unwrap()[i].try_clone().unwrap()).unwrap(),
             endpoint,
             &f.identity,
             &f.entity,
@@ -590,7 +598,8 @@ async fn incompatible_reconnect_gets_no_raft_header_or_original() {
         PeerTransport::attach_protected(codec, admitted.remove(0), |_: Message| async {
             Err(TransportError::Unsupported)
         });
-    let listener = TcpListener::from_std(tls.sockets[2].try_clone().unwrap()).unwrap();
+    let listener =
+        TcpListener::from_std(tls.sockets.as_ref().unwrap()[2].try_clone().unwrap()).unwrap();
     enum Reply {
         Compatible,
         Incompatible,
