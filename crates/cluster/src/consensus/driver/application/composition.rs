@@ -382,6 +382,12 @@ impl Hub {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        // Scan the whole tag so ConsensusStore can reject foreign and malformed F2 keys.
+        let prefix = match (f2, prefix) {
+            (true, []) => &[0xf2][..],
+            (true, [0xf2, ..]) | (false, _) => prefix,
+            (true, _) => return Ok(Vec::new()),
+        };
         let mut result = Vec::new();
         let mut cursor = start.max(prefix).to_vec();
         let mut previous = None;
@@ -426,11 +432,9 @@ impl Hub {
                 cursor = k.clone();
                 cursor.push(0);
                 previous = Some(k.clone());
-                if !f2 || k.first() == Some(&0xf2) {
-                    result.push((k, v));
-                    if result.len() == limit {
-                        return Ok(result);
-                    }
+                result.push((k, v));
+                if result.len() == limit {
+                    return Ok(result);
                 }
             }
         }

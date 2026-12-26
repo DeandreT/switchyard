@@ -599,6 +599,26 @@ fn timer_frontiers_stop_before_a_second_physical_page_and_limit_index_reads() {
     assert!(view.apply(WriteBatch::default()).is_err());
 }
 
+struct ScanProbe {
+    inner: Box<dyn ConsensusBackend>,
+    prefixes: Arc<std::sync::Mutex<Vec<Key>>>,
+}
+
+impl ConsensusBackend for ScanProbe {
+    fn get(&self, key: &[u8]) -> Result<Option<Value>, StorageError> {
+        self.inner.get(key)
+    }
+
+    fn scan_from(&self, p: &[u8], s: &[u8], n: usize) -> Result<Vec<(Key, Value)>, StorageError> {
+        self.prefixes.lock().unwrap().push(p.to_vec());
+        self.inner.scan_from(p, s, n)
+    }
+
+    fn apply(&mut self, batch: WriteBatch) -> Result<(), StorageError> {
+        self.inner.apply(batch)
+    }
+}
+
 #[test]
 fn logical_scan_exclusive_cursors_and_filtered_page_progress_do_not_clip() {
     for durable in [false, true] {
@@ -608,9 +628,15 @@ fn logical_scan_exclusive_cursors_and_filtered_page_progress_do_not_clip() {
             batch.push_put([vec![0x01], i.to_be_bytes().to_vec()].concat(), vec![1]);
             batch.push_put([vec![0xf2], i.to_be_bytes().to_vec()].concat(), vec![2]);
         }
+        batch.push_put(vec![0xf3], vec![3]);
         b.apply(batch).unwrap();
-        let hub = Hub::new(b, limits());
-        hub.image().unwrap();
+        let prefixes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let probe = ScanProbe {
+            inner: b,
+            prefixes: prefixes.clone(),
+        };
+        let hub = Hub::new(Box::new(probe), limits());
+        assert_eq!(hub.image().unwrap().len(), 601);
         let view = hub.readonly();
         assert!(view.snapshot().is_err());
         assert!(view.apply(WriteBatch::default()).is_err());
@@ -621,13 +647,66 @@ fn logical_scan_exclusive_cursors_and_filtered_page_progress_do_not_clip() {
         let rest = view.scan_from(&[1], &after, 256).unwrap();
         assert_eq!(rest.len(), 44);
         assert!(rest[0].0 > first[255].0);
+        prefixes.lock().unwrap().clear();
+        let f2 = hub.f2();
+        assert!(f2.scan_from(&[1], b"", 1).unwrap().is_empty());
+        assert!(f2.scan_from(b"", b"", 0).unwrap().is_empty());
+        assert!(prefixes.lock().unwrap().is_empty());
+        let all = f2.scan_from(b"", b"", 301).unwrap();
+        assert_eq!(all.len(), 300);
+        assert!(prefixes.lock().unwrap().len() > 1);
+        assert_eq!(f2.scan_from(&[0xf2], b"", 300).unwrap(), all);
         assert_eq!(
-            hub.f2().scan_from(b"", b"", 300).unwrap().len(),
-            300,
-            "filtered rows must advance the physical cursor across multiple pages"
+            f2.scan_from(b"", &[0xf2, 0, 63], 130).unwrap(),
+            all[63..193]
         );
-        assert_eq!(hub.f2().scan_from(b"", b"", 301).unwrap().len(), 300);
+        assert!(f2.scan_from(b"", &[0xf3], 1).unwrap().is_empty());
+        {
+            let mut calls = prefixes.lock().unwrap();
+            assert!(calls.iter().all(|p| p.as_slice() == [0xf2]));
+            calls.clear();
+        }
+        assert_eq!(f2.scan_from(&[0xf2, 1], b"", 64).unwrap(), all[256..]);
+        let calls = prefixes.lock().unwrap();
+        assert!(!calls.is_empty());
+        assert!(calls.iter().all(|p| p.as_slice() == [0xf2, 1]));
     }
+}
+
+#[test]
+fn f2_reopen_rejects_foreign_keys_and_holes_without_hiding_unowned_rows() {
+    let entries: Vec<_> = (1..=70).map(|i| entry(i, None)).collect();
+    let corrupt = |batch| {
+        let (hub, store, projection) = seeded(fixture(false).0, &entries);
+        drop((store, projection));
+        let mut backend = hub.into_backend().unwrap();
+        backend.apply(batch).unwrap();
+        Hub::new(backend, limits())
+    };
+    let mut extended = crate::consensus::entry_key(70);
+    extended.push(0);
+    for bad in [
+        WriteBatch::default().put(vec![0xf2, 0xff], vec![1]),
+        WriteBatch::default().put(extended, vec![1]),
+        WriteBatch::default().delete(crate::consensus::entry_key(65)),
+    ] {
+        let hub = corrupt(bad);
+        assert!(matches!(
+            validation::open(&hub, identity(), 1, retained(), false),
+            Err(ApplicationError::Consensus(
+                crate::consensus::ConsensusError::Corrupt(_)
+            ))
+        ));
+    }
+
+    let hub = corrupt(WriteBatch::default().put(vec![0xf3], vec![1]));
+    ConsensusStore::open(hub.f2(), identity(), 1, retained()).unwrap();
+    assert!(matches!(
+        validation::open(&hub, identity(), 1, retained(), false),
+        Err(ApplicationError::Corrupt(
+            "unowned physical row or closed capacity fence"
+        ))
+    ));
 }
 
 #[test]
