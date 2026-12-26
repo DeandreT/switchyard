@@ -194,6 +194,32 @@ pub struct ClosedPrimaryOwner {
 }
 
 impl PrimaryOwner {
+    /// Bind the retained primary to mutual TLS Raft transport. The closed
+    /// owner retains this trust and checks it again before reopening storage.
+    #[expect(clippy::too_many_arguments)]
+    pub async fn bind_tls<B: ConsensusBackend>(
+        identity: ConsensusIdentity,
+        local: u64,
+        options: DriverOptions,
+        limits: ApplicationLimits,
+        clock: PrimaryClock,
+        fresh: bool,
+        tls: crate::transport::RaftTls,
+        factory: impl FnOnce() -> Result<B, storage::StorageError>,
+    ) -> Result<(Self, PrimaryReplica), DriverError> {
+        let (owner, handle) = ApplicationOwner::bind_with_transport(
+            identity,
+            local,
+            options,
+            limits,
+            fresh,
+            Some(tls),
+            factory,
+        )
+        .await?;
+        Ok(Self::with_clock(owner, handle, clock))
+    }
+
     pub async fn bind<B: ConsensusBackend>(
         identity: ConsensusIdentity,
         local: u64,

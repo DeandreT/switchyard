@@ -301,6 +301,7 @@ async fn application_light_ready_second_commit_ambiguity_fences_all_views_then_c
             );
             drop((store, projection));
             let closed = ClosedApplicationOwner {
+                tls: None,
                 hub: fresh_hub,
                 pool: shared.pool.clone(),
                 identity,

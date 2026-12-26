@@ -36,6 +36,7 @@ type DriverPeer = super::testing::Handler;
 
 enum Binding {
     Ordinary,
+    Tls(crate::transport::RaftTls),
     #[cfg(any(test, feature = "protected-peer-fixture"))]
     Protected(crate::transport::protected::AdmittedListener),
 }
@@ -96,7 +97,7 @@ impl<B: ConsensusBackend> ConsensusDriver<B> {
     ) -> Result<(Self, DriverHandle), DriverError> {
         let expected = identity.clone();
         let retained = options.retained;
-        Self::bind_with_store(identity, local, options, || {
+        Self::bind_with_store(identity, local, options, None, || {
             let backend = factory()?;
             let store = if fresh {
                 ConsensusStore::bootstrap(backend, expected, local, retained)?
@@ -111,9 +112,11 @@ impl<B: ConsensusBackend> ConsensusDriver<B> {
         identity: ConsensusIdentity,
         local: u64,
         options: DriverOptions,
+        tls: Option<crate::transport::RaftTls>,
         factory: impl FnOnce() -> Result<(ConsensusStore<B>, super::application::Policy), DriverError>,
     ) -> Result<(Self, DriverHandle), DriverError> {
-        Self::bind_driver(identity, local, options, Binding::Ordinary, factory).await
+        let binding = tls.map_or(Binding::Ordinary, Binding::Tls);
+        Self::bind_driver(identity, local, options, binding, factory).await
     }
 
     #[cfg(any(test, feature = "protected-peer-fixture"))]
@@ -159,6 +162,10 @@ impl<B: ConsensusBackend> ConsensusDriver<B> {
             Binding::Ordinary => {
                 PeerTransport::bind(identity, local, options.transport.clone(), handler).await?
             }
+            Binding::Tls(tls) => {
+                PeerTransport::bind_tls(identity, local, options.transport.clone(), tls, handler)
+                    .await?
+            }
             #[cfg(any(test, feature = "protected-peer-fixture"))]
             Binding::Protected(listener) => {
                 PeerTransport::attach_protected(codec.clone(), listener, handler)
@@ -201,6 +208,10 @@ impl<B: ConsensusBackend> ConsensusDriver<B> {
     pub(super) fn observed_store(&self) -> &ConsensusStore<B> {
         self.engine.core.store()
     }
+    pub(super) fn raft_tls(&self) -> Option<crate::transport::RaftTls> {
+        self.transport.raft_tls()
+    }
+
     pub fn transport_status(&self) -> crate::transport::TransportStatus {
         self.transport.status()
     }
