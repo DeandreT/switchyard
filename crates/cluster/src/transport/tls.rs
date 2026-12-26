@@ -106,7 +106,7 @@ impl RaftTls {
         })))
     }
 
-    pub(super) async fn validate(&self, codec: &FrameCodec) -> Result<(), TransportError> {
+    pub(crate) async fn validate(&self, codec: &FrameCodec) -> Result<(), TransportError> {
         if self.0.placement.identity() != codec.identity() {
             return Err(TransportError::Identity);
         }

@@ -10,6 +10,106 @@ use tokio::sync::oneshot;
 
 use super::*;
 
+#[path = "../../src/consensus/driver/application/protected/tests/endpoints.rs"]
+mod leases;
+
+#[tokio::test]
+async fn joint_voter_rejects_before_either_bind_or_store_factory() {
+    use OrdinaryVoterError::{Driver, Forward};
+    use cluster::consensus::driver::{
+        DriverError,
+        primary::{OrdinaryVoterError, PreparedOrdinaryVoter},
+    };
+
+    // Occupied sockets turn an early bind into an observable I/O error.
+    let raft = leases::reserve();
+    let forward = leases::reserve();
+    let addresses = forward.each_ref().map(leases::address);
+    let _raft_guard = std::net::TcpListener::bind(leases::address(&raft[0])).unwrap();
+    let forward_guard = std::net::TcpListener::bind(addresses[0]).unwrap();
+    let identity = ConsensusIdentity::new(
+        "joint".into(),
+        "fixed".into(),
+        NamespaceName::new("tenant").unwrap(),
+        std::array::from_fn(|i| Voter {
+            id: i as u64 + 1,
+            endpoint: leases::address(&raft[i]),
+        }),
+    )
+    .unwrap();
+    let ca = Authority::new();
+    let attempt = async |raft_id, forward_id, protocol: &[u8], endpoints, options, limits| {
+        PreparedOrdinaryVoter::prepare(
+            1,
+            ca.tls(&identity, raft_id),
+            endpoints,
+            ca.server(
+                forward_id,
+                voter(forward_id).server_dns,
+                vec![protocol.to_vec()],
+            ),
+            ca.client(&ca, forward_id, false, vec![protocol.to_vec()]),
+            options,
+            limits,
+        )
+        .await?
+        .bind::<ConsensusFjallStore>(clock(), true, || panic!("store factory ran"))
+        .await
+    };
+    let options = DriverOptions::default();
+    let limits = ApplicationLimits::default();
+    let alpn = ORDINARY_FORWARD_ALPN;
+    assert!(matches!(
+        attempt(2, 1, alpn, addresses, options.clone(), limits).await,
+        Err(Driver(DriverError::Transport(TransportError::Tls)))
+    ));
+    for (id, protocol) in [(2, alpn), (1, RAFT_ALPN)] {
+        assert!(matches!(
+            attempt(1, id, protocol, addresses, options.clone(), limits).await,
+            Err(Forward(ForwardError::Tls))
+        ));
+    }
+    let mut overlap = addresses;
+    overlap[2] = identity.voters()[1].endpoint;
+    assert!(matches!(
+        attempt(1, 1, alpn, overlap, options.clone(), limits).await,
+        Err(Forward(ForwardError::Placement))
+    ));
+    let invalid = DriverOptions {
+        max_events: 0,
+        ..options.clone()
+    };
+    assert!(matches!(
+        attempt(1, 1, alpn, addresses, invalid, limits).await,
+        Err(Driver(DriverError::Options))
+    ));
+    let mut invalid = options.clone();
+    invalid.transport.per_peer_bytes = 0;
+    assert!(matches!(
+        attempt(1, 1, alpn, addresses, invalid, limits).await,
+        Err(Driver(DriverError::Transport(TransportError::Limit(_))))
+    ));
+    let invalid = ApplicationLimits {
+        max_originals: 0,
+        ..limits
+    };
+    assert!(matches!(
+        attempt(1, 1, alpn, addresses, options.clone(), invalid).await,
+        Err(Driver(DriverError::Application(_)))
+    ));
+    assert!(matches!(
+        attempt(1, 1, alpn, addresses, options.clone(), limits).await,
+        Err(Forward(ForwardError::Io(e))) if e.kind() == std::io::ErrorKind::AddrInUse
+    ));
+    drop(forward_guard);
+    assert!(matches!(
+        attempt(1, 1, alpn, addresses, options, limits).await,
+        Err(Driver(DriverError::Transport(TransportError::Io(e)))) if e.kind() == std::io::ErrorKind::AddrInUse
+    ));
+    // A failed second bind releases the first reservation.
+    std::net::TcpListener::bind(addresses[0]).unwrap();
+}
+
 fn endpoints() -> [SocketAddr; 3] {
     let sockets: [_; 3] =
         std::array::from_fn(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());

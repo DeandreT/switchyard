@@ -16,7 +16,7 @@ pub use super::application::{
 };
 pub use loopback::{
     ForwardError, ForwardListener, ForwardOwner, ForwardPlacement, ForwardReport, Ingress,
-    IngressToken, ORDINARY_FORWARD_ALPN,
+    IngressToken, ORDINARY_FORWARD_ALPN, OrdinaryVoterError, PreparedOrdinaryVoter,
 };
 pub use managed_forward::{
     MANAGED_FORWARD_ALPN, ManagedForwardError, ManagedForwardHandle, ManagedForwardListener,

@@ -8,6 +8,8 @@
 //! - adverse error classification boundaries and orderly replicated shutdown.
 
 mod admin_tls;
+#[path = "routing_owner_fence/ordinary_tls.rs"]
+mod ordinary_tls;
 #[cfg(feature = "local-partition-test-support")]
 #[path = "routing_owner_fence/readiness.rs"]
 mod readiness;
@@ -151,7 +153,7 @@ impl RunningForward {
 struct ReplicatedCluster {
     #[cfg(feature = "local-partition-test-support")]
     controls: Vec<cluster::consensus::driver::testing::NetworkControl>,
-    _directory: TempDir,
+    _directory: Arc<TempDir>,
     placement: ConsensusIdentity,
     clocks: [CountingClock; 3],
     replicas: [PrimaryReplica; 3],
@@ -200,16 +202,10 @@ impl ReplicatedCluster {
         };
         limits.original_bytes = limits.original_charge().unwrap() * limits.max_originals;
 
-        #[cfg(feature = "local-partition-test-support")]
-        let mut controls = Vec::with_capacity(3);
-        let mut replicas = Vec::with_capacity(3);
-        let mut owners = Vec::with_capacity(3);
-        let mut forwards = Vec::with_capacity(3);
-        let mut forward_routers = Vec::with_capacity(3);
-
+        let mut bound = Vec::with_capacity(3);
         for (slot, voter) in placement.voters().iter().enumerate() {
             let store = directory.path().join(format!("store-{}", voter.id));
-            let (mut owner, replica) = PrimaryOwner::bind(
+            let (owner, replica) = PrimaryOwner::bind(
                 placement.clone(),
                 voter.id,
                 options.clone(),
@@ -223,7 +219,6 @@ impl ReplicatedCluster {
             #[cfg(feature = "local-partition-test-support")]
             let (forward_owner, router) = {
                 let links = owner.network_control();
-                controls.push(links.clone());
                 forward_placement
                     .clone()
                     .bind(voter.id)
@@ -237,6 +232,26 @@ impl ReplicatedCluster {
                 ForwardOwner::bind(forward_placement.clone(), replica.clone())
                     .await
                     .unwrap();
+            bound.push((owner, replica, forward_owner, router));
+        }
+        Self::run(Arc::new(directory), placement, clocks, bound)
+    }
+
+    fn run(
+        directory: Arc<TempDir>,
+        placement: ConsensusIdentity,
+        clocks: [CountingClock; 3],
+        bound: Vec<(PrimaryOwner, PrimaryReplica, ForwardOwner, PrimaryRouter)>,
+    ) -> Self {
+        #[cfg(feature = "local-partition-test-support")]
+        let mut controls = Vec::with_capacity(3);
+        let mut replicas = Vec::with_capacity(3);
+        let mut owners = Vec::with_capacity(3);
+        let mut forwards = Vec::with_capacity(3);
+        let mut forward_routers = Vec::with_capacity(3);
+        for (mut owner, replica, forward_owner, router) in bound {
+            #[cfg(feature = "local-partition-test-support")]
+            controls.push(owner.network_control());
             let owner_task = tokio::spawn(async move {
                 let report = owner.run().await;
                 assert!(owner.error().is_none(), "owner failed: {:?}", owner.error());

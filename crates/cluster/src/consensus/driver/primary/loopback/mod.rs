@@ -1,7 +1,10 @@
 //! One-hop ordinary requests over development loopback or voter mTLS.
 
 mod link;
+mod voter;
 mod wire;
+
+pub use voter::{OrdinaryVoterError, PreparedOrdinaryVoter};
 
 use std::{
     collections::BTreeSet,
@@ -158,6 +161,12 @@ impl ForwardPlacement {
     ) -> Result<Self, ForwardError> {
         let identity = placement.identity().clone();
         let mut distinct = BTreeSet::new();
+        for voter in identity.voters() {
+            let ip = voter.endpoint.ip();
+            if ip != ip.to_canonical() || !distinct.insert((ip, voter.endpoint.port())) {
+                return Err(ForwardError::Placement);
+            }
+        }
         let mut hash = Sha256::new();
         hash.update(TLS_MAGIC);
         hash.update(identity.fingerprint());
@@ -170,10 +179,6 @@ impl ForwardPlacement {
                 || ip != address.ip()
                 || matches!(address, SocketAddr::V6(v6) if v6.flowinfo() != 0)
                 || !distinct.insert(key)
-                || identity
-                    .voters()
-                    .iter()
-                    .any(|v| (v.endpoint.ip().to_canonical(), v.endpoint.port()) == key)
             {
                 return Err(ForwardError::Placement);
             }
@@ -198,6 +203,16 @@ impl ForwardPlacement {
     /// Reserve the actual forwarding socket before opening a fresh replica
     /// store. The same socket is transferred to the owner by `attach`.
     pub async fn bind(self, local: u64) -> Result<ForwardListener, ForwardError> {
+        let address = self.validate_local(local).await?;
+        let listener = TcpListener::bind(address).await?;
+        Ok(ForwardListener {
+            placement: self,
+            listener,
+            local,
+        })
+    }
+
+    async fn validate_local(&self, local: u64) -> Result<SocketAddr, ForwardError> {
         let slot = self
             .identity
             .voters()
@@ -209,12 +224,7 @@ impl ForwardPlacement {
                 .await
                 .map_err(|_| ForwardError::Tls)?;
         }
-        let listener = TcpListener::bind(self.addresses[slot]).await?;
-        Ok(ForwardListener {
-            placement: self,
-            listener,
-            local,
-        })
+        Ok(self.addresses[slot])
     }
 
     fn hello(&self, source: u64, target: u64) -> [u8; HELLO_BYTES] {
