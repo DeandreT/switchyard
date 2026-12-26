@@ -9,6 +9,46 @@ use crate::{
 };
 
 impl FjallStore {
+    #[cfg(test)]
+    pub(crate) fn namespace_control(&self, address: &[u8]) -> Result<fjall::UserValue, Error> {
+        // Recovery already checked the marker. Require exactly one other
+        // entry, without going through the legacy epoch enumeration limit.
+        let mut entries = self.meta.iter().map(|guard| {
+            guard
+                .into_inner()
+                .map_err(|err| StorageError::backend("read namespace metadata", &err))
+        });
+        let (marker, _) = entries.next().transpose()?.ok_or(Error::Corrupt)?;
+        let (key, value) = entries.next().transpose()?.ok_or(Error::Corrupt)?;
+        if &marker[..] != FORMAT_VERSION_KEY
+            || &key[..] != address
+            || entries.next().transpose()?.is_some()
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(value)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn namespace_catalog(&self, key: &[u8]) -> Result<Option<fjall::UserValue>, Error> {
+        self.records
+            .get(key)
+            .map_err(|err| StorageError::backend("read namespace owner", &err).into())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn namespace_page(
+        &self,
+        start: Key,
+        limit: usize,
+    ) -> impl Iterator<Item = Result<fjall::KvPair, Error>> {
+        self.records.range(start..).take(limit).map(|guard| {
+            guard
+                .into_inner()
+                .map_err(|err| StorageError::backend("read namespace record", &err).into())
+        })
+    }
+
     pub(crate) fn require_empty_fixture(&self) -> Result<(), Error> {
         if !self.fixture_inventory()?.is_empty() || self.records.iter().next().is_some() {
             return Err(Error::NotFresh);

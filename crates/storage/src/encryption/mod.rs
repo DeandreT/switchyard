@@ -5,6 +5,9 @@
 //! No raw writer, plaintext snapshot or peer/server integration is exposed.
 
 mod codec;
+// Keep the physical seam private until the domain supplies its catalog policy.
+#[cfg(test)]
+mod namespace;
 mod provider;
 mod rotation;
 
