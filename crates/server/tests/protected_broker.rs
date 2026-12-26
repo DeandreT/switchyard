@@ -1,5 +1,5 @@
-//! The protected router can select the leader in process even with follower
-//! ingress. Wire forwarding and lost replies remain outside this fixture.
+//! Exercise the same broker effects with in-process selection and authenticated
+//! follower forwarding. Per-request handoffs and lost replies stay in cluster.
 
 #![recursion_limit = "256"]
 
@@ -10,6 +10,8 @@ mod authority;
 mod endpoints;
 #[path = "../src/test_deadline.rs"]
 mod test_deadline;
+#[path = "protected_broker/wire.rs"]
+mod wire;
 
 use std::{
     collections::BTreeMap,
@@ -24,11 +26,13 @@ use cluster::{
     consensus::{
         ConsensusIdentity, Voter,
         driver::{
-            DriverOptions, Role,
+            DriverOptions, DriverStatus, Role,
+            application::ApplicationStatus,
             application::protected::{
-                RotatingProviderVoterStore,
+                ProtectedRaftPeer, RotatingProviderVoterStore,
                 replica::{
                     VoterInput,
+                    forward::{self, dispatch},
                     primary::{self, Control},
                 },
             },
@@ -137,9 +141,16 @@ impl LeaderHeartbeats {
     }
 }
 
+enum Route {
+    Local {
+        heartbeats: LeaderHeartbeats,
+        voters: Box<[Control; 3]>,
+    },
+    Wire(Box<wire::Wire>),
+}
+
 struct Group {
-    heartbeats: LeaderHeartbeats,
-    voters: [Control; 3],
+    route: Route,
     tasks: JoinSet<()>,
     leader: usize,
     stamps: [Arc<AtomicU64>; 3],
@@ -147,22 +158,26 @@ struct Group {
 }
 
 impl Group {
-    async fn start(
+    fn run(tasks: &mut JoinSet<()>, mut peer: ProtectedRaftPeer) {
+        tasks.spawn(async move {
+            let report = peer.run().await;
+            assert_eq!(
+                (report.panics, report.cancelled, report.listener_errors),
+                (0, 0, 0)
+            );
+            peer.finish().await;
+            assert!(peer.error().is_none(), "{:?}", peer.error());
+        });
+    }
+
+    async fn local(
         owners: [primary::Owner; 3],
         leader: usize,
         stamps: [Arc<AtomicU64>; 3],
     ) -> Self {
         let mut tasks = JoinSet::new();
-        let voters = owners.map(|(mut peer, control)| {
-            tasks.spawn(async move {
-                let report = peer.run().await;
-                assert_eq!(
-                    (report.panics, report.cancelled, report.listener_errors),
-                    (0, 0, 0)
-                );
-                peer.finish().await;
-                assert!(peer.error().is_none(), "{:?}", peer.error());
-            });
+        let voters = owners.map(|(peer, control)| {
+            Self::run(&mut tasks, peer);
             control
         });
         let elected = &voters[leader];
@@ -182,8 +197,10 @@ impl Group {
         let router = primary::router([&voters[2], &voters[0], &voters[1]]).unwrap();
         let broker = Broker::spawn_replicated(router, Handle::current());
         Self {
-            heartbeats: LeaderHeartbeats::start(elected),
-            voters,
+            route: Route::Local {
+                heartbeats: LeaderHeartbeats::start(elected),
+                voters: Box::new(voters),
+            },
             tasks,
             leader,
             stamps,
@@ -197,14 +214,35 @@ impl Group {
     }
 
     async fn frontier(&self) -> (u64, u64) {
-        let leader = &self.voters[self.leader];
-        self.heartbeats.next_tick().await;
-        let driver = leader.driver_status();
+        let (driver, app) = match &self.route {
+            Route::Local { voters, heartbeats } => {
+                let leader = &voters[self.leader];
+                heartbeats.next_tick().await;
+                (leader.driver_status(), leader.status())
+            }
+            Route::Wire(wire) => {
+                // Let the driver publish its diagnostics after the broker reply.
+                wire.heartbeat_round().await;
+                let leader = &wire.voters[self.leader];
+                (leader.driver_status(), leader.status())
+            }
+        };
         assert_eq!(driver.role, Role::Leader);
         assert_eq!(driver.observed_last, driver.observed_commit);
-        let app = leader.status();
         assert_eq!(app.applied_raft, driver.observed_last);
         (app.applied_raft, app.applied_ordinal)
+    }
+
+    fn snapshot(&self) -> [(u64, ApplicationStatus, DriverStatus); 3] {
+        match &self.route {
+            Route::Local { voters, .. } => voters
+                .each_ref()
+                .map(|v| (v.id(), v.status(), v.driver_status())),
+            Route::Wire(wire) => wire
+                .voters
+                .each_ref()
+                .map(|v| (v.id(), v.status(), v.driver_status())),
+        }
     }
 
     async fn indexed_refusal(
@@ -248,10 +286,7 @@ impl Group {
                 },
                 Err(SubmitError::Propose(_)) => "other proposal error".to_owned(),
             };
-            let voters = self
-                .voters
-                .each_ref()
-                .map(|v| (v.id(), v.status(), v.driver_status()));
+            let voters = self.snapshot();
             let stamps = self.stamps.each_ref().map(|s| s.load(Ordering::Relaxed));
             panic!(
                 "{phase} {command} sequence={sequence:?} expected Broker({error:?}), got {result}; \
@@ -261,7 +296,13 @@ impl Group {
         assert_eq!(self.frontier().await, (index + 1, ordinal + 1));
     }
 
-    async fn finish(mut self, initial: u64, mutations: u64) -> u64 {
+    async fn join(mut tasks: JoinSet<()>) {
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+    }
+
+    async fn finish(self, initial: u64, mutations: u64, reads: usize) -> u64 {
         let (index, ordinal) = self.frontier().await;
         assert_eq!(ordinal, initial + mutations);
         for (slot, stamps) in self.stamps.iter().enumerate() {
@@ -270,20 +311,30 @@ impl Group {
                 if slot == self.leader { mutations } else { 0 }
             );
         }
-        while self.voters.iter().any(|v| v.status().applied_raft < index) {
-            self.heartbeats.next_tick().await;
+        if let Route::Local { voters, heartbeats } = &self.route {
+            while voters.iter().any(|v| v.status().applied_raft < index) {
+                heartbeats.next_tick().await;
+            }
         }
         let broker = self.broker;
         spawn_blocking(move || drop(broker)).await.unwrap();
-        self.heartbeats.finish().await;
-        for voter in &self.voters {
-            assert_eq!(voter.status().applied_ordinal, ordinal);
-            voter.retire();
+        match self.route {
+            Route::Local { voters, heartbeats } => {
+                heartbeats.finish().await;
+                for voter in voters.iter() {
+                    assert_eq!(voter.status().applied_ordinal, ordinal);
+                    voter.retire();
+                }
+                Self::join(self.tasks).await;
+                assert!(voters.iter().all(|v| v.driver_status().finished));
+            }
+            Route::Wire(mut wire) => {
+                wire.finish(index, ordinal, mutations as usize + reads)
+                    .await;
+                Self::join(self.tasks).await;
+                assert!(wire.voters.iter().all(|v| v.driver_status().finished));
+            }
         }
-        while let Some(result) = self.tasks.join_next().await {
-            result.unwrap();
-        }
-        assert!(self.voters.iter().all(|v| v.driver_status().finished));
         ordinal
     }
 }
@@ -365,21 +416,16 @@ async fn peek(
     binding: &EntityBinding,
     sequence: SequenceNumber,
     bytes: &[u8],
+    enqueued_at: Timestamp,
 ) -> LockToken {
     // Passive samples only: frontier() would tick the owner before admission.
-    let snapshot = || {
-        group
-            .voters
-            .each_ref()
-            .map(|voter| (voter.id(), voter.status(), voter.driver_status()))
-    };
     let stamps = || {
         group
             .stamps
             .each_ref()
             .map(|count| count.load(Ordering::Relaxed))
     };
-    let before = snapshot();
+    let before = group.snapshot();
     let stamps_before = stamps();
     let CommandOutcome::Received(Some(delivery)) = handle
         .submit_bound(
@@ -395,7 +441,7 @@ async fn peek(
         ))
         .await
         .unwrap_or_else(|error| {
-            let after = snapshot();
+            let after = group.snapshot();
             let stamps_after = stamps();
             panic!(
                 "{phase} PeekLock expected {sequence:?}: {error:?}; \
@@ -407,7 +453,7 @@ async fn peek(
         panic!("{phase} PeekLock expected a locked delivery for {sequence:?}");
     };
     assert_eq!(delivery.sequence, sequence);
-    assert_eq!(delivery.enqueued_at, Timestamp::from_millis(100));
+    assert_eq!(delivery.enqueued_at, enqueued_at);
     assert_eq!(delivery.session_id, None);
     assert_eq!(delivery.envelope.unwrap().as_bytes(), bytes);
     delivery.lock.unwrap().token
@@ -415,12 +461,33 @@ async fn peek(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn protected_broker_preserves_settlement_and_grouped_content_across_restart() {
-    timeout(test_deadline::WAIT, exercise())
+    timeout(test_deadline::WAIT, exercise(Mode::Local))
         .await
         .expect("protected broker deadline");
 }
 
-async fn exercise() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn protected_follower_forwards_broker_requests_across_restart() {
+    timeout(test_deadline::WAIT, exercise(Mode::Forward))
+        .await
+        .expect("protected forwarding deadline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn protected_follower_cannot_bypass_stopped_leader_forwarding() {
+    timeout(test_deadline::WAIT, exercise(Mode::Disconnect))
+        .await
+        .expect("protected disconnect deadline");
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Local,
+    Forward,
+    Disconnect,
+}
+
+async fn exercise(mode: Mode) {
     let leases = endpoints::reserve();
     let ids = [1, 2, 3];
     let ns = NamespaceName::new("tenant").unwrap();
@@ -459,22 +526,49 @@ async fn exercise() {
         ),
         client: ca.client(&ca, ids[i], false, vec![RAFT_ALPN.to_vec()]),
     };
-    let clocks = |stamps: &[Arc<AtomicU64>; 3]| {
-        std::array::from_fn(|i| {
-            PrimaryClock::new(move || Timestamp::from_millis(100 + i as u64), 0)
+    let links = (mode != Mode::Local).then(|| (endpoints::reserve(), authority::Authority::new()));
+    let start = async |restart: bool| {
+        let stamps: [Arc<AtomicU64>; 3] = Default::default();
+        // Any voter can win on reopen. Keep all clocks above the old floor.
+        let base = if restart && links.is_some() { 103 } else { 100 };
+        let clocks = std::array::from_fn(|i| {
+            PrimaryClock::new(move || Timestamp::from_millis(base + i as u64), 0)
                 .with_stamp_counter(stamps[i].clone())
-        })
+        });
+        let voters = [0, 1, 2].map(input);
+        let placement = placement.clone();
+        let queue = queue.clone();
+        if let Some((leases, ca)) = &links {
+            let addresses = leases.each_ref().map(endpoints::address);
+            let inputs = voters.map(|voter| {
+                let id = voter.id;
+                forward::Input {
+                    voter,
+                    server: ca.server(
+                        id,
+                        authority::voter(id).server_dns,
+                        vec![forward::ALPN.to_vec()],
+                    ),
+                    client: ca.client(ca, id, false, vec![forward::ALPN.to_vec()]),
+                }
+            });
+            let owners = if restart {
+                dispatch::restart(placement, queue, addresses, inputs, clocks).await
+            } else {
+                dispatch::bootstrap(placement, queue, addresses, inputs, clocks).await
+            };
+            wire::Wire::start(owners.unwrap(), stamps).await
+        } else {
+            let owners = if restart {
+                primary::restart(placement, queue, voters, clocks).await
+            } else {
+                primary::bootstrap(placement, queue, voters, clocks).await
+            };
+            Group::local(owners.unwrap(), usize::from(restart), stamps).await
+        }
     };
-    let stamps = Default::default();
-    let owners = primary::bootstrap(
-        placement.clone(),
-        queue.clone(),
-        [0, 1, 2].map(input),
-        clocks(&stamps),
-    )
-    .await
-    .unwrap();
-    let group = Group::start(owners, 0, stamps).await;
+    let mut group = start(false).await;
+    let enqueued_at = Timestamp::from_millis(100 + group.leader as u64);
     let handle = group.broker.handle();
     assert_eq!(
         handle
@@ -493,6 +587,12 @@ async fn exercise() {
     assert_eq!(binding.kind(), EntityBindingKind::Queue);
     assert_eq!(binding.generation(), 1);
     assert_eq!(binding.target(), &queue);
+    if mode == Mode::Disconnect {
+        drop(handle);
+        group.disconnect(&binding).await;
+        group.finish(0, 1, 1).await;
+        return;
+    }
     rejected_before_append(&group, &binding).await;
     let plain = transfer("settled", None);
     let grouped = transfer("retained", Some("north"));
@@ -525,7 +625,16 @@ async fn exercise() {
             .unwrap(),
         [one, two]
     );
-    let token = peek(&group, "before restart", &handle, &binding, one, &plain).await;
+    let token = peek(
+        &group,
+        "before restart",
+        &handle,
+        &binding,
+        one,
+        &plain,
+        enqueued_at,
+    )
+    .await;
     let complete = |lock_token| CommandKind::Complete {
         sequence: one,
         lock_token,
@@ -546,18 +655,9 @@ async fn exercise() {
         CommandOutcome::Completed
     );
     drop(handle);
-    let retained_ordinal = group.finish(0, 7).await;
+    let retained_ordinal = group.finish(0, 7, 2).await;
 
-    let stamps = Default::default();
-    let owners = primary::restart(
-        placement,
-        queue.clone(),
-        [0, 1, 2].map(input),
-        clocks(&stamps),
-    )
-    .await
-    .unwrap();
-    let reopened = Group::start(owners, 1, stamps).await;
+    let reopened = start(true).await;
     assert_eq!(reopened.frontier().await.1, retained_ordinal);
     let handle = reopened.broker.handle();
     let live = handle.bind_entity(ns.clone(), queue.clone()).await.unwrap();
@@ -578,7 +678,16 @@ async fn exercise() {
             BrokerError::MessageNotFound { sequence: one },
         )
         .await;
-    let lock_token = peek(&reopened, "after restart", &handle, &live, two, &grouped).await;
+    let lock_token = peek(
+        &reopened,
+        "after restart",
+        &handle,
+        &live,
+        two,
+        &grouped,
+        enqueued_at,
+    )
+    .await;
     assert_eq!(
         handle
             .submit_bound(
@@ -600,5 +709,5 @@ async fn exercise() {
             .is_empty()
     );
     drop(handle);
-    reopened.finish(retained_ordinal, 3).await;
+    reopened.finish(retained_ordinal, 3, 3).await;
 }
