@@ -4,7 +4,8 @@ use storage::{Key, Mutation, StateStore, StorageError, StoreSnapshot, Value, Wri
 
 use crate::{
     BrokerError, CommandKind, DurableProposal, DurableProposalAuthority, EntityBinding,
-    EntityBindingKind, EntityPath, IndexedWriter, NamespaceName, ReceiveMode, StateMachine, keys,
+    EntityBindingKind, EntityPath, IndexedWriter, MessageContent, NamespaceName, ReceiveMode,
+    StateMachine, keys,
 };
 
 use super::{
@@ -30,7 +31,33 @@ impl<'a> OrdinaryQueueOriginal<'a> {
         {
             return None;
         }
-        let scheduling = match original.command().kind {
+        let scheduling = match &original.command().kind {
+            CommandKind::SendContent {
+                content:
+                    content @ (MessageContent::AmqpTextIds(_) | MessageContent::AmqpQueueGroupId(_)),
+            } => {
+                // Derivation failures are deterministic indexed refusals. Never
+                // reinterpret a V9 group-id as a V21 ordinary transfer.
+                if let Ok(input) = content.derive() {
+                    let envelope = input.envelope?;
+                    if input.scheduled_enqueue_at.is_some()
+                        || (matches!(content, MessageContent::AmqpQueueGroupId(_))
+                            && input.session_id.is_none())
+                    {
+                        return None;
+                    }
+                    // V3 frames FilterProperties as the same postcard fields
+                    // and map pairs. Include names and expanded binary IDs,
+                    // which the domain's property-value budget doesn't charge.
+                    let projection =
+                        postcard::experimental::serialized_size(envelope.filter_properties())
+                            .ok()?;
+                    if projection > 2 * envelope.len() + 128 * 1024 {
+                        return None;
+                    }
+                }
+                false
+            }
             CommandKind::Send {
                 scheduled_enqueue_at: Some(_),
                 time_to_live_millis: None,
