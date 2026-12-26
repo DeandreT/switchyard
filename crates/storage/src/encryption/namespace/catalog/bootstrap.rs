@@ -1,6 +1,6 @@
 //! Fresh-only group bootstrap. No queue identity participates in either singleton.
 
-use std::{num::NonZeroU64, path::Path};
+use std::{collections::BTreeMap, num::NonZeroU64, path::Path};
 
 use domain_scalars::{
     EntityPath, NamespaceName, Timestamp, codec,
@@ -12,7 +12,10 @@ use super::{
     Binding, Error, Facts, Group, Intent, Queue, QueueCatalog, RotationOperations, Store,
     WriteBatch, resolve,
 };
-use crate::encryption::{Record, Scope};
+use crate::encryption::{
+    Record, Scope,
+    namespace::{Staged, Validated},
+};
 
 pub(super) const PROFILE: u32 = 0x5359_4602;
 
@@ -67,6 +70,26 @@ fn group(namespace: &NamespaceName, id: [u8; 32]) -> Result<Group, Error> {
 pub struct NamespaceCatalog {
     catalog: QueueCatalog,
     clock: Timestamp,
+}
+
+struct NamespaceFacts {
+    namespace: NamespaceName,
+    queues: BTreeMap<EntityPath, Queue>,
+    clock: Timestamp,
+}
+
+impl Staged<NamespaceFacts> {
+    fn publish_catalog(self) -> Result<NamespaceCatalog, Error> {
+        let (store, facts) = self.publish()?;
+        Ok(NamespaceCatalog {
+            catalog: QueueCatalog {
+                namespace: facts.namespace,
+                store,
+                queues: facts.queues,
+            },
+            clock: facts.clock,
+        })
+    }
 }
 
 impl NamespaceCatalog {
@@ -156,46 +179,54 @@ impl NamespaceCatalog {
         intent: Intent,
         index: &GroupIndexSecret,
     ) -> Result<Self, Error> {
-        let (store, (clock, queues)) =
-            Store::recover(path, group(&namespace, id)?, operations, intent, |reader| {
-                let mut facts = Facts::default();
-                let mut clock = None;
-                let mut confirmed = false;
-                reader.visit(
-                    |reader, key| match key {
-                        CLOCK => Ok(Binding::Clock),
-                        INDEX_EPOCH => Ok(Binding::Catalog),
-                        _ => resolve(reader, key),
-                    },
-                    |key, raw| match key {
-                        CLOCK => {
-                            let time: Timestamp = codec::decode(raw).map_err(|_| Error::Corrupt)?;
-                            if codec::encode(&time).map_err(|_| Error::Corrupt)? != raw {
-                                return Err(Error::Corrupt);
-                            }
-                            clock = Some(time);
-                            Ok(())
+        Self::validate(path, namespace, id, operations, intent, index)?
+            .stage()?
+            .publish_catalog()
+    }
+
+    fn validate<'a>(
+        path: &Path,
+        namespace: NamespaceName,
+        id: [u8; 32],
+        operations: &'a dyn RotationOperations,
+        intent: Intent,
+        index: &GroupIndexSecret,
+    ) -> Result<Validated<'a, NamespaceFacts>, Error> {
+        Store::validate(path, group(&namespace, id)?, operations, intent, |reader| {
+            let mut facts = Facts::default();
+            let mut clock = None;
+            let mut confirmed = false;
+            reader.visit(
+                |reader, key| match key {
+                    CLOCK => Ok(Binding::Clock),
+                    INDEX_EPOCH => Ok(Binding::Catalog),
+                    _ => resolve(reader, key),
+                },
+                |key, raw| match key {
+                    CLOCK => {
+                        let time: Timestamp = codec::decode(raw).map_err(|_| Error::Corrupt)?;
+                        if codec::encode(&time).map_err(|_| Error::Corrupt)? != raw {
+                            return Err(Error::Corrupt);
                         }
-                        INDEX_EPOCH => {
-                            index.verify(&reader.scope, raw)?;
-                            confirmed = true;
-                            Ok(())
-                        }
-                        _ => facts.observe(key, raw),
-                    },
-                )?;
-                if !confirmed {
-                    return Err(Error::Corrupt);
-                }
-                Ok((clock.ok_or(Error::Corrupt)?, facts.finish()?))
-            })?;
-        Ok(Self {
-            catalog: QueueCatalog {
+                        clock = Some(time);
+                        Ok(())
+                    }
+                    INDEX_EPOCH => {
+                        index.verify(&reader.scope, raw)?;
+                        confirmed = true;
+                        Ok(())
+                    }
+                    _ => facts.observe(key, raw),
+                },
+            )?;
+            if !confirmed {
+                return Err(Error::Corrupt);
+            }
+            Ok(NamespaceFacts {
                 namespace,
-                store,
-                queues,
-            },
-            clock,
+                clock: clock.ok_or(Error::Corrupt)?,
+                queues: facts.finish()?,
+            })
         })
     }
 
