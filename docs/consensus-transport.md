@@ -37,9 +37,28 @@ responsibility. Read-index entry/context data is still opaque core data.
 
 These are **untrusted protocol identity checks, not peer authentication**.
 Plain TCP, socket addresses, fingerprints and loopback tests do not establish
-production peer trust. Production mutual authentication, secure activation and
-release/hardware gates remain separate. There is no mixed-version or automatic
+production peer trust. Secure activation and release/hardware gates remain
+separate. There is no mixed-version or automatic
 capability negotiation; callers configure compatible explicit bounds.
+
+## Mutual TLS
+
+`PrimaryOwner::bind_tls` and `PeerTransport::bind_tls` require a `RaftTls`
+endpoint. The three voter IDs must exactly cover the persisted identity. Each
+has a distinct server DNS name and SPIFFE principal. Configure mandatory client
+authentication and bind all three principals in the workload policy. The local
+client leaf carries only its SPIFFE URI; the server leaf carries its DNS name
+and the same SPIFFE URI. Before listening or opening storage, an in-memory
+handshake verifies both local chains and keys against the local placement.
+The closed primary retains this configuration for reopen.
+
+Both ends require negotiated ALPN `switchyard-raft/1`. The dialer checks the
+destination DNS name and principal. The receiver matches the verified client
+to the frame source before allocating a body and rechecks the lease before
+dispatch. The encrypted payload is the unchanged version 1 frame. TLS never
+falls back to plain TCP or fixture authentication. Each operation reserves
+an additional 256 KiB of logical TLS budget; the same absolute I/O deadline
+covers the handshake, frame and outbound flush.
 
 ## Bounds And Backpressure
 

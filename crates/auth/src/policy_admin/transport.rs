@@ -50,6 +50,13 @@ impl fmt::Debug for PreparedForwardClientTls {
 }
 
 impl PreparedForwardClientTls {
+    /// Check a configured destination against the same trust domain as a dial.
+    pub fn valid_destination(&self, dns: &str, principal: &str) -> bool {
+        valid_domain(dns)
+            && matches!(ServerName::try_from(dns), Ok(ServerName::DnsName(_)))
+            && valid_principal(principal, &self.trust_domain)
+    }
+
     /// Builds a ring/rustls mTLS client endpoint requiring a client certificate
     /// and explicit root CA bundle. Never consults OS trust stores or session
     /// caches.
@@ -185,6 +192,10 @@ pub struct AdmittedForwardClientStream<Io> {
 }
 
 impl<Io> AdmittedForwardClientStream<Io> {
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        self.stream.get_ref().1.alpn_protocol()
+    }
+
     pub fn peer_principal(&self) -> &str {
         &self.peer_principal
     }

@@ -7,10 +7,12 @@ mod frame;
 #[cfg(any(test, feature = "protected-peer-fixture"))]
 pub(crate) mod protected;
 mod tcp;
+mod tls;
 
 pub use budget::{TransportStatus, Usage};
 pub use frame::{FRAME_HEADER_BYTES, FRAME_VERSION, FrameCodec, MIN_FRAME_BYTES};
 pub use tcp::{PeerHandler, PeerSender, PeerTransport, SendReceipt, TransportReport};
+pub use tls::{RAFT_ALPN, RaftTls, VoterPlacement, VoterTrust};
 
 use std::time::Duration;
 
@@ -86,6 +88,8 @@ pub enum TransportError {
     Limit(&'static str),
     #[error("invalid peer protocol identity")]
     Identity,
+    #[error("Raft TLS trust or peer authentication failed")]
+    Tls,
     #[cfg(any(test, feature = "protected-peer-fixture"))]
     #[error("protected peer authentication or compatibility failed")]
     ProtectedPeer,

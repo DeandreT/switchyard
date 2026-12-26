@@ -311,6 +311,7 @@ async fn scenario(durable: bool, tag: u8, skip: usize, fault: u8, retire_held: b
         (0, 0, 0)
     );
     let ClosedApplicationOwner {
+        tls,
         hub,
         pool,
         identity,
@@ -403,6 +404,7 @@ async fn scenario(durable: bool, tag: u8, skip: usize, fault: u8, retire_held: b
     );
     drop((store, projection));
     let closed = ClosedApplicationOwner {
+        tls,
         hub,
         pool,
         identity,

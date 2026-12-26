@@ -409,6 +409,7 @@ pub struct ApplicationOwner {
 /// Opaque original backend custody after actual finish. Consuming reopen fully
 /// validates it again and preserves credits held by old unobserved receipts.
 pub struct ClosedApplicationOwner {
+    tls: Option<crate::transport::RaftTls>,
     hub: Hub,
     pool: Arc<original::Pool>,
     identity: ConsensusIdentity,
@@ -469,6 +470,18 @@ impl ApplicationOwner {
         fresh: bool,
         factory: impl FnOnce() -> Result<B, storage::StorageError>,
     ) -> Result<(Self, ApplicationHandle), DriverError> {
+        Self::bind_with_transport(identity, local, options, limits, fresh, None, factory).await
+    }
+
+    pub(super) async fn bind_with_transport<B: ConsensusBackend>(
+        identity: ConsensusIdentity,
+        local: u64,
+        options: DriverOptions,
+        limits: ApplicationLimits,
+        fresh: bool,
+        tls: Option<crate::transport::RaftTls>,
+        factory: impl FnOnce() -> Result<B, storage::StorageError>,
+    ) -> Result<(Self, ApplicationHandle), DriverError> {
         Self::bind_boxed(
             identity,
             local,
@@ -478,6 +491,7 @@ impl ApplicationOwner {
             || Ok(Box::new(factory()?) as Box<dyn ConsensusBackend>),
             None,
             None,
+            tls,
         )
         .await
     }
@@ -511,6 +525,7 @@ impl ApplicationOwner {
             || Ok(Box::new(factory()?) as Box<dyn ConsensusBackend>),
             None,
             Some(profile),
+            None,
         )
         .await
     }
@@ -529,6 +544,7 @@ impl ApplicationOwner {
         factory: impl FnOnce() -> Result<Box<dyn ConsensusBackend>, storage::StorageError>,
         pool: Option<Arc<original::Pool>>,
         managed: Option<ManagedPolicyProfile>,
+        tls: Option<crate::transport::RaftTls>,
     ) -> Result<(Self, ApplicationHandle), DriverError> {
         limits.validate(&options)?;
         let pool = pool
@@ -544,7 +560,7 @@ impl ApplicationOwner {
         let retention = options.retained;
         let managed_for_factory = managed.clone();
         let (driver, handle) =
-            ConsensusDriver::bind_with_store(identity.clone(), local, options.clone(), || {
+            ConsensusDriver::bind_with_store(identity.clone(), local, options.clone(), tls, || {
                 let backend = factory()?;
                 #[cfg(feature = "consensus-publication-observation")]
                 if fresh && super::publication_observation::record() {
@@ -622,8 +638,10 @@ impl ApplicationOwner {
             options,
             managed,
         } = self;
+        let tls = driver.raft_tls();
         drop(driver);
         Ok(ClosedApplicationOwner {
+            tls,
             hub,
             pool: handle.shared.pool.clone(),
             identity,
@@ -645,6 +663,7 @@ impl ApplicationOwner {
 impl ClosedApplicationOwner {
     pub async fn reopen(self) -> Result<(ApplicationOwner, ApplicationHandle), DriverError> {
         let Self {
+            tls,
             hub,
             pool,
             identity,
@@ -663,6 +682,7 @@ impl ClosedApplicationOwner {
             || Ok(backend),
             Some(pool),
             managed,
+            tls,
         )
         .await
     }

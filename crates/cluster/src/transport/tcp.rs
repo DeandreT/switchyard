@@ -1,10 +1,8 @@
 use std::{collections::HashMap, future::Future, sync::Arc};
 
 use raft::eraftpb::Message;
-#[cfg(any(test, feature = "protected-peer-fixture"))]
-use tokio::io::AsyncWriteExt;
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot, watch},
     task::{Id, JoinSet},
@@ -15,7 +13,7 @@ use crate::consensus::ConsensusIdentity;
 
 pub use super::budget::TransportReport;
 use super::{
-    FRAME_HEADER_BYTES, FrameCodec, TransportError, TransportLimits,
+    FRAME_HEADER_BYTES, FrameCodec, RaftTls, TransportError, TransportLimits,
     budget::{LeaseRef, Shared, TransportStatus},
     frame::allocation_charge,
 };
@@ -23,6 +21,7 @@ use super::{
 #[derive(Clone)]
 enum Protection {
     Ordinary,
+    Tls(RaftTls),
     #[cfg(any(test, feature = "protected-peer-fixture"))]
     Fixture(Arc<super::protected::Endpoint>),
 }
@@ -31,6 +30,7 @@ impl Protection {
     fn charge(&self) -> usize {
         match self {
             Self::Ordinary => 0,
+            Self::Tls(_) => super::tls::IO_BYTES,
             #[cfg(any(test, feature = "protected-peer-fixture"))]
             Self::Fixture(_) => super::protected::IO_BYTES,
         }
@@ -163,6 +163,15 @@ pub struct PeerTransport<H> {
 }
 
 impl<H: PeerHandler> PeerTransport<H> {
+    pub(crate) fn raft_tls(&self) -> Option<RaftTls> {
+        match &self.protection {
+            Protection::Tls(tls) => Some(tls.clone()),
+            Protection::Ordinary => None,
+            #[cfg(any(test, feature = "protected-peer-fixture"))]
+            Protection::Fixture(_) => None,
+        }
+    }
+
     pub async fn bind(
         identity: ConsensusIdentity,
         local: u64,
@@ -170,20 +179,35 @@ impl<H: PeerHandler> PeerTransport<H> {
         handler: H,
     ) -> Result<(Self, PeerSender), TransportError> {
         let codec = FrameCodec::new(identity, local, limits)?;
+        Self::listen(codec, handler, Protection::Ordinary).await
+    }
+
+    pub async fn bind_tls(
+        identity: ConsensusIdentity,
+        local: u64,
+        limits: TransportLimits,
+        tls: RaftTls,
+        handler: H,
+    ) -> Result<(Self, PeerSender), TransportError> {
+        let codec = FrameCodec::new(identity, local, limits)?;
+        tls.validate(&codec).await?;
+        Self::listen(codec, handler, Protection::Tls(tls)).await
+    }
+
+    async fn listen(
+        codec: FrameCodec,
+        handler: H,
+        protection: Protection,
+    ) -> Result<(Self, PeerSender), TransportError> {
         let address = codec
             .identity()
             .voters()
             .iter()
-            .find(|v| v.id == local)
+            .find(|v| v.id == codec.local_id())
             .ok_or(TransportError::Identity)?
             .endpoint;
         let listener = TcpListener::bind(address).await?;
-        Ok(Self::from_listener(
-            codec,
-            listener,
-            handler,
-            Protection::Ordinary,
-        ))
+        Ok(Self::from_listener(codec, listener, handler, protection))
     }
 
     #[cfg(any(test, feature = "protected-peer-fixture"))]
@@ -324,7 +348,6 @@ impl<H: PeerHandler> PeerTransport<H> {
         let retained = job.lease.clone();
         let shared = self.shared.clone();
         let stop = self.shared.stop_receiver();
-        #[cfg(any(test, feature = "protected-peer-fixture"))]
         let protection = self.protection.clone();
         let id = self
             .tasks
@@ -336,7 +359,6 @@ impl<H: PeerHandler> PeerTransport<H> {
                     shared,
                     stop,
                     job.deadline,
-                    #[cfg(any(test, feature = "protected-peer-fixture"))]
                     (protection, job.peer),
                 )
                 .await
@@ -421,7 +443,7 @@ async fn until<T>(
 }
 
 async fn receive<H: PeerHandler>(
-    mut stream: TcpStream,
+    stream: TcpStream,
     codec: FrameCodec,
     handler: Arc<H>,
     lease: LeaseRef,
@@ -429,44 +451,69 @@ async fn receive<H: PeerHandler>(
     deadline: Instant,
     protection: Protection,
 ) -> Result<(), TransportError> {
-    #[cfg(any(test, feature = "protected-peer-fixture"))]
-    let auth = match &protection {
-        Protection::Ordinary => None,
-        Protection::Fixture(endpoint) => {
-            Some(until(&mut stop, deadline, endpoint.accept(&mut stream)).await?)
+    // Drop the entire socket before dispatch, including the TLS session.
+    let message = {
+        #[cfg(any(test, feature = "protected-peer-fixture"))]
+        let mut auth = None;
+        let mut tls;
+        let mut stream = stream;
+        let mut verified = None;
+        let reader: &mut (dyn AsyncRead + Unpin + Send) = match &protection {
+            Protection::Ordinary => &mut stream,
+            Protection::Tls(endpoint) => {
+                let (admitted, source) =
+                    until(&mut stop, deadline, endpoint.accept(stream, deadline)).await?;
+                verified = Some((source, admitted.peer().ok_or(TransportError::Tls)?.clone()));
+                tls = admitted;
+                &mut tls
+            }
+            #[cfg(any(test, feature = "protected-peer-fixture"))]
+            Protection::Fixture(endpoint) => {
+                auth = Some(until(&mut stop, deadline, endpoint.accept(&mut stream)).await?);
+                &mut stream
+            }
+        };
+        let mut header = [0; FRAME_HEADER_BYTES];
+        io_until(&mut stop, deadline, reader.read_exact(&mut header)).await?;
+        let parsed = codec.header(&header)?;
+        if Instant::now() >= deadline {
+            return Err(TransportError::Deadline);
         }
+        if let Some((source, peer)) = &verified
+            && (*source != parsed.source || peer.ensure_live().is_err())
+        {
+            return Err(TransportError::Tls);
+        }
+        #[cfg(any(test, feature = "protected-peer-fixture"))]
+        if auth
+            .as_ref()
+            .is_some_and(|auth| auth.source != parsed.source)
+        {
+            return Err(TransportError::ProtectedPeer);
+        }
+        let charge = allocation_charge(
+            FRAME_HEADER_BYTES + parsed.body_bytes,
+            codec.limits().max_entries,
+        )? + protection.charge();
+        lease
+            .lock()
+            .expect("lease lock")
+            .identify(parsed.source, charge)?;
+        let mut body = vec![0; parsed.body_bytes];
+        io_until(&mut stop, deadline, reader.read_exact(&mut body)).await?;
+        #[cfg(any(test, feature = "protected-peer-fixture"))]
+        if let Some(auth) = auth {
+            let mut tag = [0; super::protected::TAG_BYTES];
+            io_until(&mut stop, deadline, reader.read_exact(&mut tag)).await?;
+            auth.verify_frame(&header, &body, &tag)?;
+        }
+        let message = codec.body(parsed, &body)?;
+        drop(body);
+        if let Some((_, peer)) = verified {
+            peer.ensure_live().map_err(|_| TransportError::Tls)?;
+        }
+        message
     };
-    let mut header = [0; FRAME_HEADER_BYTES];
-    io_until(&mut stop, deadline, stream.read_exact(&mut header)).await?;
-    let parsed = codec.header(&header)?;
-    #[cfg(any(test, feature = "protected-peer-fixture"))]
-    if auth
-        .as_ref()
-        .is_some_and(|auth| auth.source != parsed.source)
-    {
-        return Err(TransportError::ProtectedPeer);
-    }
-    let charge = allocation_charge(
-        FRAME_HEADER_BYTES + parsed.body_bytes,
-        codec.limits().max_entries,
-    )? + protection.charge();
-    lease
-        .lock()
-        .expect("lease lock")
-        .identify(parsed.source, charge)?;
-    let mut body = vec![0; parsed.body_bytes];
-    io_until(&mut stop, deadline, stream.read_exact(&mut body)).await?;
-    #[cfg(any(test, feature = "protected-peer-fixture"))]
-    if let Some(auth) = auth {
-        let mut tag = [0; super::protected::TAG_BYTES];
-        io_until(&mut stop, deadline, stream.read_exact(&mut tag)).await?;
-        auth.verify_frame(&header, &body, &tag)?;
-    }
-    let message = codec.body(parsed, &body)?;
-    drop(body);
-    // One frame per full socket. Never split/detach a reader: dropping this
-    // entire stream closes both directions even when the remote stays idle.
-    drop(stream);
     if Instant::now() >= deadline {
         return Err(TransportError::Deadline);
     }
@@ -480,14 +527,26 @@ async fn send(
     shared: Arc<Shared>,
     mut stop: watch::Receiver<bool>,
     deadline: Instant,
-    #[cfg(any(test, feature = "protected-peer-fixture"))] protection: (Protection, u64),
+    protection: (Protection, u64),
 ) -> Result<(), TransportError> {
     let stream = io_until(&mut stop, deadline, TcpStream::connect(address)).await?;
+    if let (Protection::Tls(tls), peer) = &protection {
+        let mut stream = until(&mut stop, deadline, tls.connect(stream, *peer, deadline)).await?;
+        io_until(&mut stop, deadline, stream.write_all(&frame)).await?;
+        io_until(&mut stop, deadline, stream.flush()).await?;
+        stream.ensure_live().map_err(|_| TransportError::Tls)?;
+        return if Instant::now() >= deadline {
+            Err(TransportError::Deadline)
+        } else {
+            Ok(())
+        };
+    }
     #[cfg(any(test, feature = "protected-peer-fixture"))]
     let (mut stream, tag) = {
         let mut stream = stream;
         let tag = match protection.0 {
             Protection::Ordinary => None,
+            Protection::Tls(_) => return Err(TransportError::Tls),
             Protection::Fixture(endpoint) => {
                 let auth = until(
                     &mut stop,

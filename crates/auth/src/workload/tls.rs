@@ -76,6 +76,12 @@ impl PreparedWorkloadTls {
         self.policy.requires_client_certificate()
     }
 
+    /// Configuration check only. Live admission still verifies the client
+    /// chain, principal, revocation status and lease on each connection.
+    pub fn has_principal_binding(&self, principal: &str) -> bool {
+        self.policy.0.bindings.contains_key(principal)
+    }
+
     /// Builds a ring/rustls endpoint with no sessions, tickets, early data or
     /// configurable verification bypass. ALPN has at most eight nonempty values
     /// of at most 255 bytes. Admission timeout is nonzero and at most 60 seconds.
