@@ -72,9 +72,13 @@ pub(super) enum ManagedAppliedOutcome {
     AuthorizedCommandRefused(PolicyAdminError),
 }
 
+// Move pending custody into the indexed result. Even a failed send owns the
+// charge until its payload drops. Take the sender out of Original first.
+type Delivery<T> = Result<(T, Arc<Original>), ApplicationError>;
+
 enum ReplyChannel {
-    Ordinary(oneshot::Sender<Result<ApplicationResult, ApplicationError>>),
-    Managed(oneshot::Sender<Result<ManagedCompletion, ApplicationError>>),
+    Ordinary(oneshot::Sender<Delivery<ApplicationResult>>),
+    Managed(oneshot::Sender<Delivery<ManagedCompletion>>),
 }
 
 pub(in crate::consensus::driver) struct Original {
@@ -137,91 +141,80 @@ impl Original {
         )
     }
 
-    pub fn finish(&self, result: Result<ApplicationResult, ApplicationError>) {
+    pub fn finish(self: &Arc<Self>, result: Result<ApplicationResult, ApplicationError>) {
         self.publish(result, "driver refusal");
     }
 
-    fn publish_managed(
-        &self,
-        result: Result<ManagedCompletion, ApplicationError>,
-        frontier: &'static str,
-    ) {
-        let Some(channel) = self
-            .reply
+    fn take_reply(&self) -> Option<ReplyChannel> {
+        self.reply
             .lock()
             .expect("original application reply")
             .take()
-        else {
-            return;
-        };
-        match channel {
-            ReplyChannel::Managed(reply) => {
-                let _ = reply.send(result);
-            }
-            ReplyChannel::Ordinary(reply) => {
-                let ordinary = match result {
-                    Ok(ManagedCompletion::Command(value)) => Ok(value),
-                    Ok(_) => Err(ApplicationError::Unknown),
-                    Err(error) => Err(error),
-                };
-                let _ = Self::send_result(reply, ordinary);
-            }
-        }
-        let _ = frontier;
     }
 
-    fn publish(&self, result: Result<ApplicationResult, ApplicationError>, frontier: &'static str) {
-        if let Some(channel) = self
-            .reply
-            .lock()
-            .expect("original application reply")
-            .take()
-        {
-            match channel {
-                ReplyChannel::Managed(reply) => {
-                    let mapped = result.map(ManagedCompletion::Command);
-                    let _ = reply.send(mapped);
+    fn publish(
+        self: &Arc<Self>,
+        result: Result<ApplicationResult, ApplicationError>,
+        frontier: &'static str,
+    ) {
+        if let Some(channel) = self.take_reply() {
+            self.clone().deliver(channel, result, frontier);
+        }
+    }
+
+    fn deliver(
+        self: Arc<Self>,
+        channel: ReplyChannel,
+        result: Result<ApplicationResult, ApplicationError>,
+        frontier: &'static str,
+    ) {
+        match channel {
+            ReplyChannel::Managed(reply) => {
+                let mapped = result.map(|value| (ManagedCompletion::Command(value), self));
+                let _ = reply.send(mapped);
+            }
+            ReplyChannel::Ordinary(reply) => {
+                if self.receipt_trace.is_disabled() {
+                    Self::send_result(reply, result.map(|value| (value, self)));
+                    return;
                 }
-                ReplyChannel::Ordinary(reply) => {
-                    if self.receipt_trace.is_disabled() {
-                        Self::send_result(reply, result);
-                        return;
-                    }
-                    let ordinal = result.as_ref().ok().map(|value| value.application_ordinal);
-                    let outcome = match &result {
-                        Ok(value) => match &value.outcome {
-                            domain::IndexedApplyOutcome::Applied(
-                                domain::CommandOutcome::Received(Some(_)),
-                            ) => "delivery granted",
-                            domain::IndexedApplyOutcome::Applied(
-                                domain::CommandOutcome::Received(None),
-                            ) => "empty",
-                            domain::IndexedApplyOutcome::Applied(
-                                domain::CommandOutcome::QueueCreated,
-                            ) => "queue created",
-                            domain::IndexedApplyOutcome::Applied(_) => "applied",
-                            domain::IndexedApplyOutcome::Refused(_) => "indexed refusal",
-                            domain::IndexedApplyOutcome::AlreadyApplied => "already applied",
-                        },
-                        Err(_) => "no receipt",
-                    };
-                    let delivered = Self::send_result(reply, result);
-                    self.receipt_trace.in_scope(|| {
-                        tracing::debug!(target: "switchyard_receipt", term = self.term,
-                            index = self.index.load(Ordering::Acquire), ?ordinal, outcome, frontier, delivered,
+                let ordinal = result.as_ref().ok().map(|value| value.application_ordinal);
+                let outcome = match &result {
+                    Ok(value) => match &value.outcome {
+                        domain::IndexedApplyOutcome::Applied(domain::CommandOutcome::Received(
+                            Some(_),
+                        )) => "delivery granted",
+                        domain::IndexedApplyOutcome::Applied(domain::CommandOutcome::Received(
+                            None,
+                        )) => "empty",
+                        domain::IndexedApplyOutcome::Applied(
+                            domain::CommandOutcome::QueueCreated,
+                        ) => "queue created",
+                        domain::IndexedApplyOutcome::Applied(_) => "applied",
+                        domain::IndexedApplyOutcome::Refused(_) => "indexed refusal",
+                        domain::IndexedApplyOutcome::AlreadyApplied => "already applied",
+                    },
+                    Err(_) => "no receipt",
+                };
+                let trace = self.receipt_trace.clone();
+                let term = self.term;
+                let index = self.index.load(Ordering::Acquire);
+                let delivered = Self::send_result(reply, result.map(|value| (value, self)));
+                trace.in_scope(|| {
+                    tracing::debug!(target: "switchyard_receipt", term,
+                            index, ?ordinal, outcome, frontier, delivered,
                             "original completion");
-                    });
-                }
+                });
             }
         }
     }
 
     fn send_result(
-        reply: oneshot::Sender<Result<ApplicationResult, ApplicationError>>,
-        result: Result<ApplicationResult, ApplicationError>,
+        reply: oneshot::Sender<Delivery<ApplicationResult>>,
+        result: Delivery<ApplicationResult>,
     ) -> bool {
         #[cfg(feature = "consensus-publication-observation")]
-        if let Ok(value) = &result
+        if let Ok((value, _)) = &result
             && matches!(
                 &value.outcome,
                 domain::IndexedApplyOutcome::Applied(domain::CommandOutcome::QueueCreated)
@@ -243,7 +236,7 @@ impl Original {
 /// Live original completion only. Dropping/canceling a borrower cannot cancel
 /// admitted work. Credit survives active work AND an unobserved completion.
 pub struct ApplicationReceipt {
-    receiver: Option<oneshot::Receiver<Result<ApplicationResult, ApplicationError>>>,
+    receiver: Option<oneshot::Receiver<Delivery<ApplicationResult>>>,
     original: Option<Arc<Original>>,
 }
 impl ApplicationReceipt {
@@ -255,12 +248,14 @@ impl ApplicationReceipt {
             .await;
         self.receiver = None;
         self.original = None;
-        value.map_err(|_| ApplicationError::Unknown)?
+        value
+            .map_err(|_| ApplicationError::Unknown)?
+            .map(|(result, _)| result)
     }
 }
 
 pub(in crate::consensus::driver) struct ManagedReceipt {
-    receiver: Option<oneshot::Receiver<Result<ManagedCompletion, ApplicationError>>>,
+    receiver: Option<oneshot::Receiver<Delivery<ManagedCompletion>>>,
     original: Option<Arc<Original>>,
 }
 impl ManagedReceipt {
@@ -272,7 +267,9 @@ impl ManagedReceipt {
             .await;
         self.receiver = None;
         self.original = None;
-        value.map_err(|_| ApplicationError::Unknown)?
+        value
+            .map_err(|_| ApplicationError::Unknown)?
+            .map(|(result, _)| result)
     }
 }
 pub(super) struct Shared {
@@ -285,6 +282,33 @@ pub(super) struct Shared {
 struct Publication {
     retired: bool,
     pending: Vec<Arc<Original>>,
+}
+impl Publication {
+    fn indexed_reply(
+        &mut self,
+        entry: &raft::eraftpb::Entry,
+        term: u64,
+        leader: bool,
+        reject: impl FnOnce(&Arc<Original>, &'static str),
+    ) -> Option<(usize, ReplyChannel)> {
+        let position = self
+            .pending
+            .iter()
+            .position(|o| o.index.load(Ordering::Acquire) == entry.index && o.term == entry.term)?;
+        let original = &self.pending[position];
+        if self.retired || !leader || original.term != term {
+            reject(original, "indexed completion fenced");
+            return None;
+        }
+        if original.data.as_slice() != entry.data.as_ref()
+            || original.context.as_slice() != entry.context.as_ref()
+        {
+            reject(original, "indexed completion did not match original");
+            return None;
+        }
+        // Already fenced originals stay charged through prefix advancement.
+        Some((position, original.take_reply()?))
+    }
 }
 impl Shared {
     pub fn new(pool: Arc<Pool>) -> Arc<Self> {
@@ -359,36 +383,22 @@ impl Shared {
         leader: bool,
         outcome: domain::IndexedApplyOutcome,
     ) {
-        let publication = self.publication.lock().expect("application originals");
-        if let Some(o) = publication
-            .pending
-            .iter()
-            .find(|o| o.index.load(Ordering::Acquire) == entry.index && o.term == entry.term)
-        {
-            if publication.retired
-                || !leader
-                || o.term != term
-                || o.term != entry.term
-                || o.data.as_slice() != entry.data.as_ref()
-                || o.context.as_slice() != entry.context.as_ref()
-            {
-                let frontier = if publication.retired || !leader || o.term != term {
-                    "indexed completion fenced"
-                } else {
-                    "indexed completion did not match original"
-                };
+        let mut publication = self.publication.lock().expect("application originals");
+        if let Some((position, channel)) =
+            publication.indexed_reply(entry, term, leader, |o, frontier| {
                 o.publish(Err(ApplicationError::Unknown), frontier);
-            } else {
-                o.publish(
-                    Ok(ApplicationResult {
-                        term,
-                        raft_index: entry.index,
-                        application_ordinal: ordinal,
-                        outcome,
-                    }),
-                    "indexed completion",
-                );
-            }
+            })
+        {
+            publication.pending.remove(position).deliver(
+                channel,
+                Ok(ApplicationResult {
+                    term,
+                    raft_index: entry.index,
+                    application_ordinal: ordinal,
+                    outcome,
+                }),
+                "indexed completion",
+            );
         }
     }
 
@@ -400,61 +410,66 @@ impl Shared {
         leader: bool,
         outcome: ManagedAppliedOutcome,
     ) {
-        let publication = self.publication.lock().expect("application originals");
-        if let Some(o) = publication
-            .pending
-            .iter()
-            .find(|o| o.index.load(Ordering::Acquire) == entry.index && o.term == entry.term)
+        let mut publication = self.publication.lock().expect("application originals");
+        if let Some((position, channel)) =
+            publication.indexed_reply(entry, term, leader, |o, _| match o.take_reply() {
+                Some(ReplyChannel::Managed(reply)) => {
+                    let _ = reply.send(Err(ApplicationError::Unknown));
+                }
+                Some(ReplyChannel::Ordinary(reply)) => {
+                    Original::send_result(reply, Err(ApplicationError::Unknown));
+                }
+                None => {}
+            })
         {
-            if publication.retired
-                || !leader
-                || o.term != term
-                || o.term != entry.term
-                || o.data.as_slice() != entry.data.as_ref()
-                || o.context.as_slice() != entry.context.as_ref()
-            {
-                let frontier = if publication.retired || !leader || o.term != term {
-                    "indexed completion fenced"
-                } else {
-                    "indexed completion did not match original"
-                };
-                o.publish_managed(Err(ApplicationError::Unknown), frontier);
-            } else {
-                let completion = match outcome {
-                    ManagedAppliedOutcome::Command(outcome) => {
-                        ManagedCompletion::Command(ApplicationResult {
-                            term,
-                            raft_index: entry.index,
-                            application_ordinal: ordinal,
-                            outcome,
-                        })
+            let completion = match outcome {
+                ManagedAppliedOutcome::Command(outcome) => {
+                    ManagedCompletion::Command(ApplicationResult {
+                        term,
+                        raft_index: entry.index,
+                        application_ordinal: ordinal,
+                        outcome,
+                    })
+                }
+                ManagedAppliedOutcome::PolicyApplied(receipt) => {
+                    ManagedCompletion::PolicyMutation(PolicyMutationResult {
+                        term,
+                        raft_index: entry.index,
+                        application_ordinal: ordinal,
+                        outcome: PolicyMutationOutcome::Applied(receipt),
+                    })
+                }
+                ManagedAppliedOutcome::PolicyMutationRefused(error) => {
+                    ManagedCompletion::PolicyMutation(PolicyMutationResult {
+                        term,
+                        raft_index: entry.index,
+                        application_ordinal: ordinal,
+                        outcome: PolicyMutationOutcome::Refused(error),
+                    })
+                }
+                ManagedAppliedOutcome::AuthorizedCommandRefused(error) => {
+                    ManagedCompletion::AuthorizedPolicyRefused {
+                        term,
+                        raft_index: entry.index,
+                        application_ordinal: ordinal,
+                        error,
                     }
-                    ManagedAppliedOutcome::PolicyApplied(receipt) => {
-                        ManagedCompletion::PolicyMutation(PolicyMutationResult {
-                            term,
-                            raft_index: entry.index,
-                            application_ordinal: ordinal,
-                            outcome: PolicyMutationOutcome::Applied(receipt),
-                        })
-                    }
-                    ManagedAppliedOutcome::PolicyMutationRefused(error) => {
-                        ManagedCompletion::PolicyMutation(PolicyMutationResult {
-                            term,
-                            raft_index: entry.index,
-                            application_ordinal: ordinal,
-                            outcome: PolicyMutationOutcome::Refused(error),
-                        })
-                    }
-                    ManagedAppliedOutcome::AuthorizedCommandRefused(error) => {
-                        ManagedCompletion::AuthorizedPolicyRefused {
-                            term,
-                            raft_index: entry.index,
-                            application_ordinal: ordinal,
-                            error,
+                }
+            };
+            match channel {
+                ReplyChannel::Managed(reply) => {
+                    let _ = reply.send(Ok((completion, publication.pending.remove(position))));
+                }
+                ReplyChannel::Ordinary(reply) => {
+                    let result = match completion {
+                        ManagedCompletion::Command(value) => {
+                            Ok((value, publication.pending.remove(position)))
                         }
-                    }
-                };
-                o.publish_managed(Ok(completion), "managed indexed completion");
+                        // Keep Unknown charged through advance or close.
+                        _ => Err(ApplicationError::Unknown),
+                    };
+                    Original::send_result(reply, result);
+                }
             }
         }
     }

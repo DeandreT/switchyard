@@ -1133,6 +1133,7 @@ fn committed_image_exhaustion_retires_whole_engine_not_a_business_refusal() {
 #[test]
 fn admitted_create_applies_once_after_its_observer_drops() {
     use super::projection::Policy;
+    use futures_util::FutureExt;
 
     let config = domain::QueueConfig {
         requires_session: true,
@@ -1144,13 +1145,14 @@ fn admitted_create_applies_once_after_its_observer_drops() {
     let shared = projection.shared.clone();
     let mut owner = Policy::Committed(Box::new(projection));
     let charge = limits().original_charge().unwrap();
-    let (original, receipt) = Original::new(
+    let (original, mut receipt) = Original::new(
         create.data.to_vec(),
         create.context.to_vec(),
         create.term,
         shared.pool.reserve(charge).unwrap(),
     );
     owner.track(original, create.index).unwrap();
+    assert!(receipt.wait().now_or_never().is_none());
     drop(receipt);
     assert_eq!(shared.pool.usage(), (1, charge));
 
