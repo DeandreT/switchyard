@@ -1,6 +1,6 @@
 //! Fixed-group routing to the real Raft/application owners. The default
 //! library constructor takes process-local handles; a separate explicit
-//! owner provides private loopback forwarding. Raft transport is independent.
+//! owner provides private loopback or authenticated voter forwarding.
 
 mod leases;
 mod loopback;
@@ -16,7 +16,7 @@ pub use super::application::{
 };
 pub use loopback::{
     ForwardError, ForwardListener, ForwardOwner, ForwardPlacement, ForwardReport, Ingress,
-    IngressToken,
+    IngressToken, ORDINARY_FORWARD_ALPN,
 };
 pub use managed_forward::{
     MANAGED_FORWARD_ALPN, ManagedForwardError, ManagedForwardHandle, ManagedForwardListener,
@@ -77,7 +77,7 @@ pub enum PrimaryError {
     #[error("invalid durable command: {0}")]
     InvalidCommand(#[from] domain::DurableProposalError),
     #[error(
-        "the loopback profile requires a staged peek-lock and completion for receive-and-delete"
+        "ordinary forwarding requires a staged peek-lock and completion for receive-and-delete"
     )]
     UnstagedReceiveDelete,
     #[error("consistent read exceeds its supported bounds")]
@@ -148,7 +148,10 @@ pub struct ReadResult {
 /// Cloneable replica endpoint for a local router. It exposes no raw stamped
 /// submissions, direct domain reads, or storage handles.
 #[derive(Clone)]
-pub struct PrimaryReplica(ApplicationHandle);
+pub struct PrimaryReplica(
+    ApplicationHandle,
+    Option<Arc<crate::transport::VoterPlacement>>,
+);
 
 impl PrimaryReplica {
     pub fn status(&self) -> ApplicationStatus {
@@ -186,11 +189,13 @@ impl PrimaryReplica {
 pub struct PrimaryOwner {
     owner: ApplicationOwner,
     clock: PrimaryClock,
+    trust: Option<Arc<crate::transport::VoterPlacement>>,
 }
 
 pub struct ClosedPrimaryOwner {
     owner: ClosedApplicationOwner,
     clock: PrimaryClock,
+    trust: Option<Arc<crate::transport::VoterPlacement>>,
 }
 
 impl PrimaryOwner {
@@ -207,6 +212,7 @@ impl PrimaryOwner {
         tls: crate::transport::RaftTls,
         factory: impl FnOnce() -> Result<B, storage::StorageError>,
     ) -> Result<(Self, PrimaryReplica), DriverError> {
+        let trust = Arc::new(tls.placement().clone());
         let (owner, handle) = ApplicationOwner::bind_with_transport(
             identity,
             local,
@@ -217,7 +223,7 @@ impl PrimaryOwner {
             factory,
         )
         .await?;
-        Ok(Self::with_clock(owner, handle, clock))
+        Ok(Self::with_clock(owner, handle, clock, Some(trust)))
     }
 
     pub async fn bind<B: ConsensusBackend>(
@@ -231,7 +237,7 @@ impl PrimaryOwner {
     ) -> Result<(Self, PrimaryReplica), DriverError> {
         let (owner, handle) =
             ApplicationOwner::bind(identity, local, options, limits, fresh, factory).await?;
-        let primary = Self::with_clock(owner, handle, clock);
+        let primary = Self::with_clock(owner, handle, clock, None);
         #[cfg(feature = "consensus-publication-observation")]
         if fresh && super::publication_observation::record() {
             tracing::debug!(target: "switchyard_publication", event = "startup_primary_bound", voter = local);
@@ -256,16 +262,25 @@ impl PrimaryOwner {
             identity, local, options, limits, fresh, profile, factory,
         )
         .await?;
-        Ok(Self::with_clock(owner, handle, clock))
+        Ok(Self::with_clock(owner, handle, clock, None))
     }
 
     fn with_clock(
         mut owner: ApplicationOwner,
         handle: ApplicationHandle,
         clock: PrimaryClock,
+        trust: Option<Arc<crate::transport::VoterPlacement>>,
     ) -> (Self, PrimaryReplica) {
         owner.set_primary_clock(clock.clone());
-        (Self { owner, clock }, PrimaryReplica(handle))
+        let replica = PrimaryReplica(handle, trust.clone());
+        (
+            Self {
+                owner,
+                clock,
+                trust,
+            },
+            replica,
+        )
     }
 
     pub async fn run(&mut self) -> TransportReport {
@@ -285,12 +300,21 @@ impl PrimaryOwner {
     }
 
     pub fn into_closed(self) -> Result<ClosedPrimaryOwner, Box<Self>> {
-        let Self { owner, clock } = self;
+        let Self {
+            owner,
+            clock,
+            trust,
+        } = self;
         match owner.into_closed() {
-            Ok(owner) => Ok(ClosedPrimaryOwner { owner, clock }),
+            Ok(owner) => Ok(ClosedPrimaryOwner {
+                owner,
+                clock,
+                trust,
+            }),
             Err(owner) => Err(Box::new(Self {
                 owner: *owner,
                 clock,
+                trust,
             })),
         }
     }
@@ -304,7 +328,9 @@ impl PrimaryOwner {
 impl ClosedPrimaryOwner {
     pub async fn reopen(self) -> Result<(PrimaryOwner, PrimaryReplica), DriverError> {
         let (owner, handle) = self.owner.reopen().await?;
-        Ok(PrimaryOwner::with_clock(owner, handle, self.clock))
+        Ok(PrimaryOwner::with_clock(
+            owner, handle, self.clock, self.trust,
+        ))
     }
 }
 
@@ -772,8 +798,7 @@ impl PrimaryRouter {
             return Err(PrimaryError::Unavailable);
         }
         match &self.target {
-            // Unauthenticated SWLOCAL1 loopback forwarding is strictly disabled
-            // for the managed namespace-policy profile.
+            // Ordinary voter authentication grants no managed policy authority.
             Target::Loopback(_) => Err(PrimaryError::Unavailable),
             Target::ManagedForward(router) => router.route_managed(wire, deadline).await,
             Target::InProcess { replicas, ingress } => {
