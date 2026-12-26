@@ -14,12 +14,15 @@
 
 #[allow(dead_code)]
 mod admin_tls;
+#[cfg(target_os = "linux")]
+#[path = "local_replicated_server/endpoints.rs"]
+mod endpoints;
 #[path = "../src/test_deadline.rs"]
 mod test_deadline;
 
 use std::{
     error::Error,
-    net::{SocketAddr, TcpListener as StdTcpListener},
+    net::SocketAddr,
     num::NonZeroU64,
     sync::{
         Arc, Mutex,
@@ -256,8 +259,40 @@ impl RunningForward {
     }
 }
 
+struct ClusterPorts {
+    #[cfg(target_os = "linux")]
+    _lease: endpoints::EndpointLease,
+    raft: [SocketAddr; 3],
+    forward: [SocketAddr; 3],
+}
+
+impl ClusterPorts {
+    fn reserve() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            let lease = endpoints::EndpointLease::reserve().expect("reserve loopback endpoints");
+            let addrs = *lease.addresses();
+            Self {
+                _lease: lease,
+                raft: [addrs[0], addrs[1], addrs[2]],
+                forward: [addrs[3], addrs[4], addrs[5]],
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let probes: [_; 6] =
+                std::array::from_fn(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+            Self {
+                raft: std::array::from_fn(|i| probes[i].local_addr().unwrap()),
+                forward: std::array::from_fn(|i| probes[i + 3].local_addr().unwrap()),
+            }
+        }
+    }
+}
+
 struct ReplicatedCluster {
     _directory: TempDir,
+    ports: ClusterPorts,
     replicas: [PrimaryReplica; 3],
     owners: [Option<JoinHandle<()>>; 3],
     forwards: [Option<RunningForward>; 3],
@@ -275,25 +310,18 @@ impl ReplicatedCluster {
         observe: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         let directory = TempDir::new().unwrap();
-        let raft_sockets: [_; 3] =
-            std::array::from_fn(|_| StdTcpListener::bind("127.0.0.1:0").unwrap());
-        let forward_sockets: [_; 3] =
-            std::array::from_fn(|_| StdTcpListener::bind("127.0.0.1:0").unwrap());
+        let ports = ClusterPorts::reserve();
         let placement = ConsensusIdentity::new(
             "routing-admin-capacity-fixture".into(),
             "fixed-group".into(),
             namespace,
             std::array::from_fn(|i| Voter {
                 id: i as u64 + 1,
-                endpoint: raft_sockets[i].local_addr().unwrap(),
+                endpoint: ports.raft[i],
             }),
         )
         .unwrap();
-        let forward_addrs = std::array::from_fn(|i| forward_sockets[i].local_addr().unwrap());
-        drop(raft_sockets);
-        drop(forward_sockets);
-
-        let forward_placement = ForwardPlacement::new(placement.clone(), forward_addrs).unwrap();
+        let forward_placement = ForwardPlacement::new(placement.clone(), ports.forward).unwrap();
         let clocks: [_; 3] = std::array::from_fn(|_| CountingClock::new(initial_time));
         let options = DriverOptions {
             tick_interval: Some(Duration::from_millis(30)),
@@ -342,6 +370,7 @@ impl ReplicatedCluster {
 
         Self {
             _directory: directory,
+            ports,
             replicas: replicas.try_into().ok().unwrap(),
             owners: owners.try_into().ok().unwrap(),
             forwards: forwards.try_into().ok().unwrap(),
@@ -1083,6 +1112,18 @@ async fn namespace_rate_weighted_broker_bounds_waiters_and_serves_quiet_tenant()
         clusters.push(cluster);
         routes.push(router);
         leases.push(escrow);
+    }
+    let mut live = std::collections::BTreeSet::new();
+    for cluster in &clusters {
+        for address in cluster.ports.raft.into_iter().chain(cluster.ports.forward) {
+            assert!(live.insert(address), "overlapping live endpoint {address}");
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                std::net::UdpSocket::bind(address).unwrap_err().kind(),
+                std::io::ErrorKind::AddrInUse,
+                "missing endpoint lease at {address}"
+            );
+        }
     }
     let spawn = || {
         FairBroker::spawn(
