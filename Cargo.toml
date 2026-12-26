@@ -7,6 +7,7 @@ members = [
     "crates/cluster",
     "crates/conformance",
     "crates/domain",
+    "crates/domain-scalars",
     "crates/message-content",
     "crates/protocol-amqp",
     "crates/server",
@@ -28,6 +29,7 @@ amqp = { path = "crates/amqp" }
 auth = { path = "crates/auth" }
 cluster = { path = "crates/cluster" }
 domain = { path = "crates/domain" }
+domain-scalars = { path = "crates/domain-scalars" }
 message-content = { path = "crates/message-content" }
 protocol-amqp = { path = "crates/protocol-amqp" }
 server = { path = "crates/server" }

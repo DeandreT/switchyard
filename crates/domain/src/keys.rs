@@ -28,9 +28,10 @@ use crate::{
     EntityPath, NamespaceName, RuleName, SequenceNumber, SessionId, SubscriptionName, Timestamp,
 };
 
+use domain_scalars::keys::{SEPARATOR, TAG_QUEUE_CONFIG, TAG_TOPIC_CONFIG, catalog_scope_parts};
+pub(crate) use domain_scalars::keys::{catalog_entity_parts, entity_scope};
+pub use domain_scalars::keys::{entity_metadata, queue_config, queue_counters};
 const TAG_CLOCK: u8 = 0x00;
-const TAG_QUEUE_CONFIG: u8 = 0x01;
-const TAG_QUEUE_COUNTERS: u8 = 0x02;
 pub(crate) const TAG_MESSAGE: u8 = 0x03;
 const TAG_READY: u8 = 0x04;
 const TAG_LOCK: u8 = 0x05;
@@ -42,10 +43,8 @@ const TAG_SESSION_LOCK: u8 = 0x0A;
 const TAG_SCHEDULED: u8 = 0x0B;
 const TAG_DUPLICATE_ID: u8 = 0x0C;
 const TAG_DUPLICATE_EXPIRY: u8 = 0x0D;
-const TAG_TOPIC_CONFIG: u8 = 0x0E;
 const TAG_TOPIC_SUBSCRIPTION: u8 = 0x0F;
 const TAG_SUBSCRIPTION_RULE: u8 = 0x10;
-const TAG_ENTITY_METADATA: u8 = 0x11;
 pub(crate) const TAG_ENTITY_RETIREMENT: u8 = 0x14;
 /// Reserved namespace RBAC policy metadata record (#534).
 pub const TAG_NAMESPACE_POLICY: u8 = 0x17;
@@ -64,20 +63,6 @@ pub const FORWARDING_DESTINATION_TAGS: [u8; 2] = [
     TAG_FORWARDING_DESTINATION_LEDGER,
     TAG_FORWARDING_DESTINATION_RECEIPT,
 ];
-
-const SEPARATOR: u8 = 0x00;
-
-pub(crate) fn entity_scope(tag: u8, namespace: &NamespaceName, entity: &EntityPath) -> Vec<u8> {
-    let namespace = namespace.as_str().as_bytes();
-    let entity = entity.as_str().as_bytes();
-    let mut key = Vec::with_capacity(namespace.len() + entity.len() + 3);
-    key.push(tag);
-    key.extend_from_slice(namespace);
-    key.push(SEPARATOR);
-    key.extend_from_slice(entity);
-    key.push(SEPARATOR);
-    key
-}
 
 fn session_scope(
     tag: u8,
@@ -213,15 +198,6 @@ fn parse_primary_owner_scope(body: &[u8]) -> Option<(NamespaceName, EntityPath)>
         return None;
     }
     Some((namespace, owner))
-}
-
-pub fn queue_config(namespace: &NamespaceName, entity: &EntityPath) -> Vec<u8> {
-    entity_scope(TAG_QUEUE_CONFIG, namespace, entity)
-}
-
-/// Private owner metadata. Dead-letter queues use their parent's owner key.
-pub fn entity_metadata(namespace: &NamespaceName, owner: &EntityPath) -> Vec<u8> {
-    entity_scope(TAG_ENTITY_METADATA, namespace, owner)
 }
 
 pub(crate) fn entity_retirement(namespace: &NamespaceName, owner: &EntityPath) -> Vec<u8> {
@@ -365,10 +341,6 @@ pub fn entity_scope_parts(key: &[u8]) -> Option<(&str, &str)> {
     let entity_end = tail.iter().position(|byte| *byte == SEPARATOR)?;
     let entity = std::str::from_utf8(tail.get(..entity_end)?).ok()?;
     Some((namespace, entity))
-}
-
-pub fn queue_counters(namespace: &NamespaceName, entity: &EntityPath) -> Vec<u8> {
-    entity_scope(TAG_QUEUE_COUNTERS, namespace, entity)
 }
 
 pub fn message(
@@ -589,30 +561,6 @@ pub fn trailing_deadline(key: &[u8]) -> Option<(Timestamp, SequenceNumber)> {
     let start = key.len().checked_sub(16)?;
     let bytes: [u8; 8] = key.get(start..start + 8)?.try_into().ok()?;
     Some((Timestamp::from_millis(u64::from_be_bytes(bytes)), sequence))
-}
-
-fn catalog_scope_parts(key: &[u8]) -> Option<(NamespaceName, EntityPath, &[u8])> {
-    let rest = key.get(1..)?;
-    let namespace_end = rest.iter().position(|byte| *byte == SEPARATOR)?;
-    let namespace = NamespaceName::new(std::str::from_utf8(&rest[..namespace_end]).ok()?).ok()?;
-    let tail = rest.get(namespace_end + 1..)?;
-    let entity_end = tail.iter().position(|byte| *byte == SEPARATOR)?;
-    let entity = EntityPath::from_internal(std::str::from_utf8(&tail[..entity_end]).ok()?).ok()?;
-    Some((namespace, entity, tail.get(entity_end + 1..)?))
-}
-
-/// Strict whole-key parsing for the scalar catalog records only.
-pub(crate) fn catalog_entity_parts(key: &[u8]) -> Option<(NamespaceName, EntityPath)> {
-    let tag = *key.first()?;
-    if !matches!(
-        tag,
-        TAG_QUEUE_CONFIG | TAG_QUEUE_COUNTERS | TAG_TOPIC_CONFIG | TAG_ENTITY_METADATA
-    ) {
-        return None;
-    }
-    let (namespace, entity, suffix) = catalog_scope_parts(key)?;
-    (suffix.is_empty() && entity_scope(tag, &namespace, &entity) == key)
-        .then_some((namespace, entity))
 }
 
 pub(crate) fn catalog_subscription_parts(

@@ -1,6 +1,7 @@
 //! Row bytes can select a location within independently supplied authority.
 //! They never supply the owner, namespace or generation used to open it.
 
+use domain_scalars::identifier::primary;
 use storage::{
     Mutation,
     encryption::{Entity, EntityKind, Error, FixtureStore, Record},
@@ -159,10 +160,6 @@ impl<'a> ExpectedOwner<'a> {
             generation: self.generation,
         }))
     }
-}
-
-fn primary(path: &EntityPath) -> bool {
-    !path.is_subscription() && !path.is_dead_letter_queue() && !path.is_management()
 }
 
 fn subscription(path: &EntityPath) -> bool {

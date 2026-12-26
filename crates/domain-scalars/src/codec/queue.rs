@@ -14,7 +14,7 @@ pub const VALUE_FORMAT_V3: u8 = 3;
 const SESSION_SUBSCRIPTION_PROFILE: u8 = 5;
 
 #[derive(Debug)]
-pub(crate) enum EndpointProfileError {
+pub enum EndpointProfileError {
     Codec(CodecError),
     WrongEndpoint,
 }
@@ -23,10 +23,7 @@ fn session_subscription(entity: &EntityPath, config: &QueueConfig) -> bool {
     entity.is_subscription() && !entity.is_dead_letter_queue() && config.requires_session
 }
 
-pub(crate) fn encode_endpoint(
-    entity: &EntityPath,
-    config: &QueueConfig,
-) -> Result<Vec<u8>, CodecError> {
+pub fn encode_endpoint(entity: &EntityPath, config: &QueueConfig) -> Result<Vec<u8>, CodecError> {
     let inner = encode(config)?;
     if session_subscription(entity, config) {
         let mut bytes = vec![SESSION_SUBSCRIPTION_PROFILE];
@@ -39,7 +36,7 @@ pub(crate) fn encode_endpoint(
 
 /// A session subscription cannot be mistaken for a legacy subscription, even
 /// by a reader that selects a backing queue directly instead of its topic.
-pub(crate) fn decode_endpoint(
+pub fn decode_endpoint(
     entity: &EntityPath,
     bytes: &[u8],
 ) -> Result<QueueConfig, EndpointProfileError> {
@@ -153,7 +150,7 @@ pub fn decode(bytes: &[u8]) -> Result<QueueConfig, CodecError> {
 
 /// Whether a record that [`decode`] refuses still parses as a known version,
 /// so that validators can keep distinguishing undecodable from noncanonical.
-pub(crate) fn is_noncanonical(bytes: &[u8]) -> bool {
+pub fn is_noncanonical(bytes: &[u8]) -> bool {
     parse(bytes).is_ok() && decode(bytes).is_err()
 }
 

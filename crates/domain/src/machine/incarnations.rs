@@ -1,6 +1,5 @@
 //! Creation-time owner identity and retained endpoint authority.
 
-use serde::{Deserialize, Serialize};
 use storage::{StateStore, WriteBatch};
 
 use crate::{
@@ -11,14 +10,9 @@ use crate::{
 
 use super::{PreparationFailure, StateMachine};
 
-const MAX_HEAD_BYTES: usize = 32;
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) enum Kind {
-    Queue,
-    Topic,
-    Subscription,
-}
+#[cfg(test)]
+use domain_scalars::head::MAX_HEAD_BYTES;
+pub(super) use domain_scalars::head::{Kind, Record};
 
 impl From<Kind> for EntityBindingKind {
     fn from(kind: Kind) -> Self {
@@ -40,32 +34,12 @@ impl From<EntityBindingKind> for Kind {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) struct Record {
-    pub(super) generation: u64,
-    pub(super) kind: Kind,
-    pub(super) retired: bool,
-}
-
 fn decode_head(raw: &[u8]) -> Result<Record, BrokerError> {
-    if raw.len() > MAX_HEAD_BYTES {
-        return Err(BrokerError::EntityMetadataCorrupt);
-    }
-    let record: Record = codec::decode(raw).map_err(|_| BrokerError::EntityMetadataCorrupt)?;
-    if record.generation == 0
-        || codec::encode(&record).map_err(|_| BrokerError::EntityMetadataCorrupt)? != raw
-    {
-        return Err(BrokerError::EntityMetadataCorrupt);
-    }
-    Ok(record)
+    domain_scalars::head::decode_head(raw).map_err(|_| BrokerError::EntityMetadataCorrupt)
 }
 
 fn decode_live(raw: &[u8], expected: Kind) -> Result<Record, BrokerError> {
-    let record = decode_head(raw)?;
-    if record.kind != expected || record.retired {
-        return Err(BrokerError::EntityMetadataCorrupt);
-    }
-    Ok(record)
+    domain_scalars::head::decode_live(raw, expected).map_err(|_| BrokerError::EntityMetadataCorrupt)
 }
 
 pub(crate) fn decode_catalog_head(
@@ -84,8 +58,7 @@ pub(crate) fn decode_catalog_owner(
 
 pub(super) fn primary_path(value: &str) -> Option<EntityPath> {
     let path = EntityPath::new(value).ok()?;
-    (!path.is_dead_letter_queue() && !path.is_subscription() && !path.is_management())
-        .then_some(path)
+    domain_scalars::identifier::primary(&path).then_some(path)
 }
 
 pub(super) fn queue_owner(entity: &EntityPath) -> Result<(EntityPath, Kind, bool), BrokerError> {
