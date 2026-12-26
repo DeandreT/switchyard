@@ -17,7 +17,7 @@ pub const RAFT_ALPN: &[u8] = b"switchyard-raft/1";
 // frame accounting. Connection limits also apply before authentication.
 pub(super) const IO_BYTES: usize = 256 * 1024;
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct VoterTrust {
     pub id: u64,
     pub server_dns: String,
@@ -25,7 +25,7 @@ pub struct VoterTrust {
 }
 
 /// Placement is pinned to the whole persisted identity, including endpoints.
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct VoterPlacement {
     identity: ConsensusIdentity,
     voters: [VoterTrust; 3],
@@ -34,7 +34,7 @@ pub struct VoterPlacement {
 impl VoterPlacement {
     pub fn new(
         identity: ConsensusIdentity,
-        voters: [VoterTrust; 3],
+        mut voters: [VoterTrust; 3],
     ) -> Result<Self, TransportError> {
         for (i, voter) in voters.iter().enumerate() {
             if !identity.voters().iter().any(|v| v.id == voter.id)
@@ -47,6 +47,7 @@ impl VoterPlacement {
                 return Err(TransportError::Identity);
             }
         }
+        voters.sort_by_key(|v| v.id);
         Ok(Self { identity, voters })
     }
 
@@ -79,6 +80,10 @@ fn rejected(error: WorkloadError) -> TransportError {
 }
 
 impl RaftTls {
+    pub(crate) fn placement(&self) -> &VoterPlacement {
+        &self.0.placement
+    }
+
     /// Both local leaves must identify the same voter. Configure all three
     /// principals (including self) in the mandatory workload policy.
     pub fn new(
@@ -112,13 +117,26 @@ impl RaftTls {
         }
         // Exercise both configured keys and chains before binding or opening
         // storage, including on reopen. No peer network or task is needed.
-        let deadline = Instant::now() + limits.io_timeout;
+        self.validate_local(
+            codec.local_id(),
+            RAFT_ALPN,
+            Instant::now() + limits.io_timeout,
+        )
+        .await
+    }
+
+    pub(crate) async fn validate_local(
+        &self,
+        local: u64,
+        alpn: &[u8],
+        deadline: Instant,
+    ) -> Result<(), TransportError> {
         let (a, b) = duplex(64 * 1024);
         let ((_, source), _) = tokio::try_join!(
-            self.accept(a, deadline),
-            self.connect(b, codec.local_id(), deadline)
+            self.accept_protocol(a, alpn, deadline),
+            self.connect_protocol(b, local, alpn, deadline)
         )?;
-        if source != codec.local_id() {
+        if source != local {
             return Err(TransportError::Tls);
         }
         Ok(())
@@ -129,13 +147,22 @@ impl RaftTls {
         io: I,
         deadline: Instant,
     ) -> Result<(AdmittedWorkloadStream<I>, u64), TransportError> {
+        self.accept_protocol(io, RAFT_ALPN, deadline).await
+    }
+
+    pub(crate) async fn accept_protocol<I: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        &self,
+        io: I,
+        alpn: &[u8],
+        deadline: Instant,
+    ) -> Result<(AdmittedWorkloadStream<I>, u64), TransportError> {
         let stream = self
             .0
             .server
             .accept_before(io, deadline)
             .await
             .map_err(rejected)?;
-        if stream.alpn_protocol() != Some(RAFT_ALPN) {
+        if stream.alpn_protocol() != Some(alpn) {
             return Err(TransportError::Tls);
         }
         let peer = stream.peer().ok_or(TransportError::Tls)?;
@@ -156,6 +183,17 @@ impl RaftTls {
         destination: u64,
         deadline: Instant,
     ) -> Result<AdmittedForwardClientStream<I>, TransportError> {
+        self.connect_protocol(io, destination, RAFT_ALPN, deadline)
+            .await
+    }
+
+    pub(crate) async fn connect_protocol<I: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        &self,
+        io: I,
+        destination: u64,
+        alpn: &[u8],
+        deadline: Instant,
+    ) -> Result<AdmittedForwardClientStream<I>, TransportError> {
         let voter = self.0.placement.voter(destination)?;
         let stream = self
             .0
@@ -163,7 +201,7 @@ impl RaftTls {
             .connect_before(io, &voter.server_dns, &voter.principal, deadline)
             .await
             .map_err(rejected)?;
-        if stream.alpn_protocol() != Some(RAFT_ALPN) {
+        if stream.alpn_protocol() != Some(alpn) {
             return Err(TransportError::Tls);
         }
         stream.ensure_live().map_err(rejected)?;

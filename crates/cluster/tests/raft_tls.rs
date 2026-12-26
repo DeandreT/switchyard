@@ -3,6 +3,9 @@
 
 #![recursion_limit = "256"]
 
+#[path = "raft_tls/ordinary_forward.rs"]
+mod ordinary_forward;
+
 use std::{sync::Arc, time::Duration};
 
 use auth::{

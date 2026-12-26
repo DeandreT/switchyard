@@ -1,6 +1,6 @@
-//! Private, same-host request forwarding. Raft TCP and the primary's applied
-//! owner remain independent of this typed, loopback-only transport.
+//! One-hop ordinary requests over development loopback or voter mTLS.
 
+mod link;
 mod wire;
 
 use std::{
@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::Semaphore,
+    sync::{Semaphore, watch},
     task::JoinSet,
     time::{Instant, timeout_at},
 };
@@ -32,8 +32,11 @@ use super::{
 use crate::consensus::ConsensusIdentity;
 #[cfg(feature = "consensus-driver-testkit")]
 use crate::consensus::driver::testing::NetworkControl;
+use crate::transport::{RaftTls, VoterPlacement};
 
 const MAGIC: &[u8; 8] = b"SWLOCAL1";
+const TLS_MAGIC: &[u8; 8] = b"SWVOTER1";
+pub const ORDINARY_FORWARD_ALPN: &[u8] = b"switchyard-ordinary-forward/1";
 const MAX_EXCHANGES: usize = 4;
 const MAX_BUDGET: Duration = Duration::from_secs(5);
 const READY: u8 = 1;
@@ -74,38 +77,35 @@ pub(super) fn trace(voter: u64, event: &str, detail: impl std::fmt::Display) {
 }
 
 #[cfg(feature = "consensus-driver-testkit")]
-fn trace_link(voter: u64, stream: &TcpStream, event: &str, detail: impl std::fmt::Display) {
+fn trace_link(voter: u64, stream: &link::Link, event: &str, detail: impl std::fmt::Display) {
     if std::env::var_os("SWITCHYARD_TRACE_FORWARDING").is_some() {
         trace(
             voter,
             event,
-            format_args!(
-                "{:?} -> {:?}; {detail}",
-                stream.local_addr(),
-                stream.peer_addr()
-            ),
+            format_args!("{:?} -> {:?}; {detail}", stream.local, stream.peer),
         );
     }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ForwardError {
-    #[error(
-        "forwarding requires the same fixed placement and three distinct IPv4 loopback endpoints"
-    )]
+    #[error("forwarding placement, profile or endpoints do not match")]
     Placement,
+    #[error("ordinary forwarding requires valid voter TLS credentials and ALPN")]
+    Tls,
     #[error(transparent)]
     Io(#[from] io::Error),
 }
 
 /// The addresses are in the immutable placement's sorted voter-ID order.
 /// They are separate from the Raft endpoints and bound to the request fingerprint.
-/// This is a local fixture trust boundary, without peer authentication.
+/// `new` is strictly local; `new_tls` requires a matching TLS Raft owner.
 #[derive(Clone)]
 pub struct ForwardPlacement {
     identity: ConsensusIdentity,
     addresses: [SocketAddr; 3],
     fingerprint: [u8; 32],
+    tls: Option<RaftTls>,
 }
 
 impl ForwardPlacement {
@@ -144,6 +144,54 @@ impl ForwardPlacement {
             identity,
             addresses,
             fingerprint: hash.finalize().into(),
+            tls: None,
+        })
+    }
+
+    /// Use the Raft voter's identity map with independently prepared forwarding
+    /// credentials. The same sorted voter order applies to both endpoint sets.
+    pub fn new_tls(
+        placement: VoterPlacement,
+        addresses: [SocketAddr; 3],
+        server: auth::workload::PreparedWorkloadTls,
+        client: auth::policy_admin::transport::PreparedForwardClientTls,
+    ) -> Result<Self, ForwardError> {
+        let identity = placement.identity().clone();
+        let mut distinct = BTreeSet::new();
+        let mut hash = Sha256::new();
+        hash.update(TLS_MAGIC);
+        hash.update(identity.fingerprint());
+        for (voter, address) in identity.voters().iter().zip(addresses) {
+            let ip = address.ip().to_canonical();
+            let key = (ip, address.port());
+            if address.port() == 0
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip != address.ip()
+                || matches!(address, SocketAddr::V6(v6) if v6.flowinfo() != 0)
+                || !distinct.insert(key)
+                || identity
+                    .voters()
+                    .iter()
+                    .any(|v| (v.endpoint.ip().to_canonical(), v.endpoint.port()) == key)
+            {
+                return Err(ForwardError::Placement);
+            }
+            let trust = placement
+                .voter(voter.id)
+                .map_err(|_| ForwardError::Placement)?;
+            let endpoint = address.to_string();
+            for field in [&endpoint, &trust.server_dns, &trust.principal] {
+                hash.update((field.len() as u64).to_be_bytes());
+                hash.update(field.as_bytes());
+            }
+        }
+        let tls = RaftTls::new(placement, server, client).map_err(|_| ForwardError::Tls)?;
+        Ok(Self {
+            identity,
+            addresses,
+            fingerprint: hash.finalize().into(),
+            tls: Some(tls),
         })
     }
 
@@ -156,6 +204,11 @@ impl ForwardPlacement {
             .iter()
             .position(|voter| voter.id == local)
             .ok_or(ForwardError::Placement)?;
+        if let Some(tls) = &self.tls {
+            tls.validate_local(local, ORDINARY_FORWARD_ALPN, Instant::now() + MAX_BUDGET)
+                .await
+                .map_err(|_| ForwardError::Tls)?;
+        }
         let listener = TcpListener::bind(self.addresses[slot]).await?;
         Ok(ForwardListener {
             placement: self,
@@ -166,18 +219,19 @@ impl ForwardPlacement {
 
     fn hello(&self, source: u64, target: u64) -> [u8; HELLO_BYTES] {
         let mut hello = [0; HELLO_BYTES];
-        hello[..8].copy_from_slice(MAGIC);
+        hello[..8].copy_from_slice(if self.tls.is_some() { TLS_MAGIC } else { MAGIC });
         hello[8..40].copy_from_slice(&self.fingerprint);
         hello[40..48].copy_from_slice(&source.to_be_bytes());
         hello[48..].copy_from_slice(&target.to_be_bytes());
         hello
     }
 
-    fn accepts(&self, hello: &[u8; HELLO_BYTES], target: u64) -> bool {
-        self.identity
-            .voters()
-            .iter()
-            .any(|source| source.id != target && self.hello(source.id, target) == *hello)
+    fn accepts(&self, hello: &[u8; HELLO_BYTES], target: u64, authenticated: Option<u64>) -> bool {
+        self.identity.voters().iter().any(|source| {
+            source.id != target
+                && authenticated == self.tls.as_ref().map(|_| source.id)
+                && self.hello(source.id, target) == *hello
+        })
     }
 }
 
@@ -187,6 +241,9 @@ fn loopback(address: &SocketAddr) -> bool {
 
 pub(super) fn check_command(kind: &CommandKind) -> Result<(), PrimaryError> {
     match kind {
+        CommandKind::BeginEntityRetirement | CommandKind::ContinueEntityRetirement { .. } => {
+            Err(domain::DurableProposalError::InvalidAuthority.into())
+        }
         // A delivery response can exceed the bounded reply frame. Direct
         // deletion would then lose the messages even on a healthy connection.
         CommandKind::Receive {
@@ -217,6 +274,7 @@ pub struct ForwardOwner {
     placement: ForwardPlacement,
     tasks: JoinSet<io::Result<()>>,
     outbound: Arc<Semaphore>,
+    stop: watch::Sender<()>,
     report: ForwardReport,
     #[cfg(feature = "consensus-driver-testkit")]
     lose_mutation_reply: Arc<std::sync::atomic::AtomicBool>,
@@ -265,10 +323,14 @@ impl ForwardListener {
             listener,
             local,
         } = self;
-        if replica.0.local() != local || replica.0.identity() != &placement.identity {
+        if replica.0.local() != local
+            || replica.0.identity() != &placement.identity
+            || replica.1.as_deref() != placement.tls.as_ref().map(RaftTls::placement)
+        {
             return Err(ForwardError::Placement);
         }
         let outbound = Arc::new(Semaphore::new(MAX_EXCHANGES));
+        let (stop, stopped) = watch::channel(());
         #[cfg(feature = "consensus-driver-testkit")]
         let mutation_forwards = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let router = PrimaryRouter {
@@ -277,6 +339,7 @@ impl ForwardListener {
                 placement: Arc::new(placement.clone()),
                 replica: replica.clone(),
                 slots: outbound.clone(),
+                stopped,
                 losses: Arc::default(),
                 clock_refusals: Arc::default(),
                 refused: Arc::default(),
@@ -293,6 +356,7 @@ impl ForwardListener {
                 placement,
                 tasks: JoinSet::new(),
                 outbound,
+                stop,
                 report: ForwardReport::default(),
                 #[cfg(feature = "consensus-driver-testkit")]
                 lose_mutation_reply: Arc::default(),
@@ -342,21 +406,28 @@ impl ForwardOwner {
                 }
                 accepted = listener.accept(), if self.tasks.len() < MAX_EXCHANGES => {
                     let (stream, peer) = accepted?;
-                    if loopback(&peer) {
+                    if self.placement.tls.is_some() || loopback(&peer) {
                         let placement = self.placement.clone();
+                        let mut stopped = self.stop.subscribe();
                         let replica = self.replica.clone();
                         #[cfg(feature = "consensus-driver-testkit")]
                         let lose_mutation_reply = self.lose_mutation_reply.clone();
                         #[cfg(feature = "consensus-driver-testkit")]
                         let partition = self.partition.clone();
                         self.tasks.spawn(async move {
-                            incoming(
+                            let authenticated = placement.tls.is_some();
+                            let exchange = incoming(
                                 stream, placement, replica,
                                 #[cfg(feature = "consensus-driver-testkit")]
                                 lose_mutation_reply,
                                 #[cfg(feature = "consensus-driver-testkit")]
                                 partition,
-                            ).await
+                            );
+                            tokio::select! {
+                                biased;
+                                _ = stopped.changed(), if authenticated => Ok(()),
+                                result = exchange => result,
+                            }
                         });
                     }
                 }
@@ -368,6 +439,7 @@ impl ForwardOwner {
     pub async fn finish(&mut self) -> ForwardReport {
         self.listener.take();
         self.outbound.close();
+        self.stop.send_replace(());
         while let Some(joined) = self.tasks.join_next().await {
             self.joined(joined);
         }
@@ -384,11 +456,18 @@ impl ForwardOwner {
     }
 }
 
+impl Drop for ForwardOwner {
+    fn drop(&mut self) {
+        self.outbound.close();
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ForwardRouter {
     placement: Arc<ForwardPlacement>,
     replica: PrimaryReplica,
     slots: Arc<Semaphore>,
+    stopped: watch::Receiver<()>,
     losses: Arc<AtomicU64>,
     clock_refusals: Arc<AtomicU64>,
     refused: Arc<AtomicU64>,
@@ -517,6 +596,18 @@ impl ForwardRouter {
         }
         let ingress = self.replica.0.local();
         let status = self.replica.driver_status();
+        if self.placement.tls.is_some() {
+            let application = self.replica.status();
+            if status.retired
+                || status.finished
+                || status.storage_uncertain
+                || status.failure.is_some()
+                || application.retired
+                || application.uncertain
+            {
+                return Err(PrimaryError::Unavailable);
+            }
+        }
         if trace {
             debug!(target: "switchyard_receipt", voter = ingress, role = ?status.role,
                 term = status.term, leader = status.leader_id, commit = status.observed_commit,
@@ -596,15 +687,21 @@ impl ForwardRouter {
         }
         let hello = self.placement.hello(self.replica.0.local(), target);
         let receipt = crate::consensus::driver::receipt_span();
-        let mut stream = timeout_at(deadline, async {
-            let mut stream = TcpStream::connect(self.placement.addresses[slot]).await?;
-            stream.write_all(&hello).await?;
-            match stream.read_u8().await? {
-                READY => Ok(stream),
+        let mut stopped = self.stopped.clone();
+        let handshake = async {
+            let mut stream = self.placement.connect(slot, deadline).await?;
+            stream.io.write_all(&hello).await?;
+            stream.io.flush().await?;
+            match stream.io.read_u8().await? {
+                READY if stream.io.live() => Ok(stream),
                 _ => Err(io::Error::from(io::ErrorKind::ConnectionRefused)),
             }
-        })
-        .await
+        };
+        let mut stream = tokio::select! {
+            biased;
+            _ = stopped.changed(), if self.placement.tls.is_some() => return Err(AttemptError::Terminal(PrimaryError::Unavailable)),
+            result = timeout_at(deadline, handshake) => result,
+        }
         .map_err(|_| {
             if !receipt.is_disabled() {
                 debug!(target: "switchyard_receipt", target, "forwarding deadline before READY");
@@ -633,8 +730,8 @@ impl ForwardRouter {
             return Err(AttemptError::Terminal(PrimaryError::Unavailable));
         }
         if !receipt.is_disabled() {
-            debug!(target: "switchyard_receipt", target, ingress = ?stream.local_addr(),
-                owner = ?stream.peer_addr(), remaining_ns = remaining, "forwarding handoff");
+            debug!(target: "switchyard_receipt", target, ingress = ?stream.local,
+                owner = ?stream.peer, remaining_ns = remaining, "forwarding handoff");
         }
         #[cfg(feature = "consensus-driver-testkit")]
         trace_link(
@@ -660,7 +757,7 @@ impl ForwardRouter {
             .partition
             .as_ref()
             .and_then(|_| native_fixture_create(work));
-        let response: wire::Response = timeout_at(deadline, async {
+        let exchange = async {
             #[cfg(feature = "consensus-driver-testkit")]
             if matches!(work, Work::Mutate(_)) {
                 self.mutation_forwards
@@ -675,8 +772,8 @@ impl ForwardRouter {
                 debug!(target: "switchyard_native_boundary", event = "forwarded_request",
                     fixture, ingress = self.replica.0.local(), owner = target);
             }
-            stream.write_u64(remaining).await?;
-            wire::send(&mut stream, bytes).await?;
+            stream.io.write_u64(remaining).await?;
+            wire::send(&mut stream.io, bytes).await?;
             if !receipt.is_disabled() {
                 debug!(target: "switchyard_receipt", target, "forwarded request written");
             }
@@ -687,7 +784,7 @@ impl ForwardRouter {
                 "request frame written",
                 bytes.len(),
             );
-            let reply = wire::receive(&mut stream, wire::REPLY_BYTES).await;
+            let reply = wire::receive(&mut stream.io, wire::REPLY_BYTES).await;
             #[cfg(all(
                 feature = "consensus-driver-testkit",
                 target_os = "linux",
@@ -704,8 +801,12 @@ impl ForwardRouter {
                     ingress = self.replica.0.local(), owner = target, kind = ?error.kind());
             }
             reply
-        })
-        .await
+        };
+        let response: wire::Response = tokio::select! {
+            biased;
+            _ = stopped.changed(), if self.placement.tls.is_some() => return Err(ambiguous()),
+            result = timeout_at(deadline, exchange) => result,
+        }
         .map_err(|_error| {
             if !receipt.is_disabled() {
                 debug!(target: "switchyard_receipt", "ingress reply deadline");
@@ -728,6 +829,9 @@ impl ForwardRouter {
             );
             ambiguous()
         })?;
+        if !stream.io.live() || Instant::now() >= deadline {
+            return Err(ambiguous());
+        }
         #[cfg(feature = "consensus-driver-testkit")]
         trace_link(
             self.replica.0.local(),
@@ -762,7 +866,7 @@ impl ForwardRouter {
 }
 
 async fn incoming(
-    mut stream: TcpStream,
+    tcp: TcpStream,
     placement: ForwardPlacement,
     replica: PrimaryReplica,
     #[cfg(feature = "consensus-driver-testkit")] lose_mutation_reply: Arc<
@@ -772,6 +876,8 @@ async fn incoming(
 ) -> io::Result<()> {
     let arrival = Instant::now();
     let read_deadline = arrival + MAX_BUDGET;
+    let (mut stream, authenticated) =
+        bounded(read_deadline, placement.accept(tcp, read_deadline)).await?;
     #[cfg(all(
         feature = "consensus-driver-testkit",
         target_os = "linux",
@@ -780,16 +886,18 @@ async fn incoming(
     let mut fixture_peer = None;
     let Some((request, deadline)) = bounded(read_deadline, async {
         let mut hello = [0; HELLO_BYTES];
-        stream.read_exact(&mut hello).await?;
-        if !placement.accepts(&hello, replica.0.local()) {
-            stream.write_u8(REFUSE).await?;
+        stream.io.read_exact(&mut hello).await?;
+        if !stream.io.live() || !placement.accepts(&hello, replica.0.local(), authenticated) {
+            stream.io.write_u8(REFUSE).await?;
+            stream.io.flush().await?;
             return Ok(None);
         }
         #[cfg(feature = "consensus-driver-testkit")]
         if let Some(links) = &partition {
             let peer = u64::from_be_bytes(hello[40..48].try_into().expect("hello source"));
             if links.blocked(peer) {
-                stream.write_u8(REFUSE).await?;
+                stream.io.write_u8(REFUSE).await?;
+                stream.io.flush().await?;
                 return Ok(None);
             }
             #[cfg(all(target_os = "linux", debug_assertions))]
@@ -801,10 +909,11 @@ async fn incoming(
         // sample what remains. Adding that budget here can only shorten the
         // original deadline, never reset it or require cross-process clock epochs.
         let sent = Instant::now();
-        stream.write_u8(READY).await?;
+        stream.io.write_u8(READY).await?;
+        stream.io.flush().await?;
         #[cfg(feature = "consensus-driver-testkit")]
         trace_link(replica.0.local(), &stream, "READY written", "");
-        let budget = Duration::from_nanos(stream.read_u64().await?);
+        let budget = Duration::from_nanos(stream.io.read_u64().await?);
         if budget.is_zero() || budget > MAX_BUDGET {
             return Err(io::Error::from(io::ErrorKind::InvalidData));
         }
@@ -812,7 +921,7 @@ async fn incoming(
         if Instant::now() >= deadline {
             return Err(io::Error::from(io::ErrorKind::TimedOut));
         }
-        let request = bounded(deadline, wire::receive(&mut stream, wire::REQUEST_BYTES)).await?;
+        let request = bounded(deadline, wire::receive(&mut stream.io, wire::REQUEST_BYTES)).await?;
         #[cfg(feature = "consensus-driver-testkit")]
         trace_link(
             replica.0.local(),
@@ -858,13 +967,13 @@ async fn incoming(
                 wire::ReceiptTrace::None => Span::none(),
                 wire::ReceiptTrace::Receive => tracing::debug_span!(
                     target: "switchyard_receipt", "forwarded_receive",
-                    voter = replica.0.local(), ingress = ?stream.peer_addr(),
-                    owner = ?stream.local_addr()
+                    voter = replica.0.local(), ingress = ?stream.peer,
+                    owner = ?stream.local
                 ),
                 wire::ReceiptTrace::QueueCreate(QueueCreateTrace::Session) => tracing::debug_span!(
                     target: "switchyard_receipt", "forwarded_session_queue_create",
-                    voter = replica.0.local(), ingress = ?stream.peer_addr(),
-                    owner = ?stream.local_addr()
+                    voter = replica.0.local(), ingress = ?stream.peer,
+                    owner = ?stream.local
                 ),
                 #[cfg(feature = "consensus-publication-observation")]
                 wire::ReceiptTrace::QueueCreate(QueueCreateTrace::Publication) => {
@@ -875,7 +984,7 @@ async fn incoming(
                 Work::Read(_) | Work::Observe => PrimaryError::Unavailable,
                 Work::Mutate(_) => PrimaryError::Unknown,
             };
-            let result = if Instant::now() >= deadline {
+            let result = if Instant::now() >= deadline || !stream.io.live() {
                 if !receipt.is_disabled() {
                     receipt.in_scope(|| {
                         debug!(
@@ -890,7 +999,7 @@ async fn incoming(
                     biased;
                     // FIN/extra bytes cancel the borrower, never an original
                     // already protected by the primary's admission gate.
-                    _ = stream.read_u8() => {
+                    _ = stream.io.read_u8() => {
                         if !receipt.is_disabled() {
                             receipt.in_scope(|| debug!(target: "switchyard_receipt", "forwarding borrower closed before reply"));
                         }
@@ -970,7 +1079,7 @@ async fn incoming(
             wire::encode(&wire::Response::Error(failed), wire::REPLY_BYTES)?
         }
     };
-    let sent = bounded(deadline, wire::send(&mut stream, &bytes))
+    let sent = bounded(deadline, wire::send(&mut stream.io, &bytes))
         .await
         .inspect(|()| {
             #[cfg(feature = "consensus-driver-testkit")]

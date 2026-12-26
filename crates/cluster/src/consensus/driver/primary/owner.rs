@@ -26,7 +26,7 @@ impl super::PrimaryReplica {
     pub(in crate::consensus::driver) fn for_protected_test(
         handle: super::ApplicationHandle,
     ) -> Self {
-        Self(handle)
+        Self(handle, None)
     }
 }
 

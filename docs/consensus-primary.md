@@ -250,7 +250,7 @@ its replica. The loopback fingerprint checks shape and placement; it does not
 authenticate peers. The exchange is for isolated same-build fixtures: no
 mixing versions, production activation, external listener or proxy.
 
-The loopback profile refuses direct receive-and-delete, both ordinary and
+Both ordinary forwarding profiles refuse direct receive-and-delete, both ordinary and
 by sequence, before admission. A delivery or batch can exceed the reply
 bound, so deleting it before that reply is measured would lose the payload
 even on a healthy connection. Use the existing bounded peek-lock, measure,
@@ -258,6 +258,26 @@ and complete path where the listener has a peer size limit. A server consumer
 that would submit direct delete (for example without a peer size limit) needs
 that staged path before this profile can claim its receive-and-delete mode.
 Ordinary standalone and process-local routing retain their existing behavior.
+
+### Authenticated ordinary forwarding
+
+For a `PrimaryOwner::bind_tls` voter, use `ForwardPlacement::new_tls` with
+the same `VoterPlacement`, three distinct concrete forwarding addresses in
+sorted voter order, and separate server and client configurations offering
+`switchyard-ordinary-forward/1`. Keep these endpoints separate from Raft.
+`bind` checks both local leaves against the selected voter in memory before
+listening. `attach` checks the replica's retained placement, including every
+DNS name and principal. Rebind and attach a new forwarding owner on reopen.
+
+The caller verifies the target DNS name and principal. The receiver matches
+the authenticated source to the `SWVOTER1` hello, its own voter ID and the
+fingerprint of the placement, trust map and forwarding addresses before
+READY. There is no plaintext fallback. The same ordinary request limits,
+canonical proposals, local admission and single-hop rules apply. Connection,
+TLS negotiation and frame flushes consume the caller's budget. Finishing the
+owner cancels TLS exchanges; a lost mutation reply after handoff remains
+`Unknown`. This library profile grants no managed namespace authority and
+does not enable production startup.
 
 ## Private server profile
 

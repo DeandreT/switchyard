@@ -1,4 +1,4 @@
-//! Same-build loopback frames. Persistence still uses the existing codecs.
+//! Same-build ordinary forwarding frames. Persistence uses the existing codecs.
 
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -10,6 +10,7 @@ use domain::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(test)]
 use tokio::net::TcpStream;
 
 use super::super::{
@@ -64,13 +65,7 @@ impl Request {
                         return Err(PrimaryError::WrongNamespace);
                     }
                     super::check_command(&proposal.command().kind)?;
-                    if proposal.command().issued_at != Timestamp::UNIX_EPOCH
-                        || matches!(
-                            proposal.command().kind,
-                            CommandKind::BeginEntityRetirement
-                                | CommandKind::ContinueEntityRetirement { .. }
-                        )
-                    {
+                    if proposal.command().issued_at != Timestamp::UNIX_EPOCH {
                         return Err(domain::DurableProposalError::InvalidAuthority.into());
                     }
                     // Do not reconstruct authority or send different bytes to the
@@ -366,7 +361,7 @@ pub(super) fn encode(value: &impl Serialize, limit: usize) -> io::Result<Vec<u8>
 }
 
 pub(super) async fn receive<T: DeserializeOwned>(
-    stream: &mut TcpStream,
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
     limit: usize,
 ) -> io::Result<T> {
     let size = stream.read_u32().await? as usize;
@@ -383,9 +378,13 @@ pub(super) async fn receive<T: DeserializeOwned>(
     Ok(value)
 }
 
-pub(super) async fn send(stream: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
+pub(super) async fn send(
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    bytes: &[u8],
+) -> io::Result<()> {
     stream.write_u32(bytes.len() as u32).await?;
-    stream.write_all(bytes).await
+    stream.write_all(bytes).await?;
+    stream.flush().await
 }
 
 #[cfg(test)]
