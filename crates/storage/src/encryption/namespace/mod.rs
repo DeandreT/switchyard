@@ -215,6 +215,49 @@ struct Store {
     retired: bool,
 }
 
+// Move the same exclusive reader and checked facts through both transitions.
+// Neither the requested version nor its operations can be switched at staging.
+struct Validated<'a, T> {
+    reader: Reader,
+    operations: &'a dyn RotationOperations,
+    version: u64,
+    facts: T,
+}
+
+impl<T> Validated<'_, T> {
+    fn stage(mut self) -> Result<Staged<T>, Error> {
+        let (writer, metadata) =
+            self.reader
+                .inventory
+                .prepare(&self.reader.scope, self.operations, self.version)?;
+        Ok(Staged {
+            reader: self.reader,
+            writer,
+            metadata,
+            facts: self.facts,
+        })
+    }
+}
+
+struct Staged<T> {
+    reader: Reader,
+    writer: Epoch,
+    metadata: WriteBatch,
+    facts: T,
+}
+
+impl<T> Staged<T> {
+    fn publish(self) -> Result<(Store, T), Error> {
+        let store = Store::publish(
+            self.reader,
+            self.writer,
+            self.metadata,
+            WriteBatch::default(),
+        )?;
+        Ok((store, self.facts))
+    }
+}
+
 impl Store {
     fn create(
         path: &Path,
@@ -272,28 +315,39 @@ impl Store {
 
     fn recover<T>(
         path: &Path,
-        Group(scope): Group,
+        group: Group,
         operations: &dyn RotationOperations,
         intent: Intent,
         validate: impl FnOnce(&Reader) -> Result<T, Error>,
     ) -> Result<(Self, T), Error> {
+        Self::validate(path, group, operations, intent, validate)?
+            .stage()?
+            .publish()
+    }
+
+    fn validate<'a, T>(
+        path: &Path,
+        Group(scope): Group,
+        operations: &'a dyn RotationOperations,
+        intent: Intent,
+        validate: impl FnOnce(&Reader) -> Result<T, Error>,
+    ) -> Result<Validated<'a, T>, Error> {
         let native = FjallStore::recover_envelope_fixture(path, scope.profile)?;
         let control = native.namespace_control(CONTROL)?;
         let (inventory, version) = Inventory::recover(&scope, operations, &control, intent)?;
-        let mut reader = Reader {
+        let reader = Reader {
             native,
             scope,
             inventory,
             writer: None,
         };
         let facts = validate(&reader)?;
-        let (writer, metadata) = reader
-            .inventory
-            .prepare(&reader.scope, operations, version)?;
-        Ok((
-            Self::publish(reader, writer, metadata, WriteBatch::default())?,
+        Ok(Validated {
+            reader,
+            operations,
+            version,
             facts,
-        ))
+        })
     }
 
     fn publish(
