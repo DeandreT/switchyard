@@ -24,6 +24,7 @@ use tokio::{
 
 #[cfg(unix)]
 mod cold_reopen;
+mod content;
 mod endpoints;
 mod primary;
 mod provider;

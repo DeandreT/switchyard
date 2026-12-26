@@ -681,3 +681,158 @@ fn assert_checkpoint(peer: &ProtectedRaftPeer, original: &[u8]) {
         .verify_latest_applied(&DurableProposal::decode(original).unwrap())
         .unwrap();
 }
+
+#[tokio::test]
+async fn rotating_content_rejects_previous_reader_with_matching_wrapping_version() {
+    let fixture = Fixture::new();
+    let keys = array::from_fn(|_| BTreeMap::from([(1, WrappingKey::generate(1).unwrap())]));
+    let prepared = prepare_group(
+        &fixture.identity,
+        &fixture.entity,
+        stores(&fixture, &keys, [1; 3]).map(StoreInput::from),
+        &options(),
+        ApplicationLimits::default(),
+        true,
+    )
+    .unwrap();
+    let mut claims = array::from_fn(|i| prepared[i].claim);
+    let authority = LocalApplicationIndex::new(
+        fixture.identity.namespace().clone(),
+        fixture.entity.clone(),
+        fixture.index.clone(),
+    )
+    .unwrap();
+    let index = authority
+        .attach(prepared[2].physical.clone(), false)
+        .unwrap();
+    let (profile, epoch) = index
+        .local_peer_profile(&fixture.identity.fingerprint())
+        .unwrap();
+    assert_eq!(profile, ROTATING_APPLICATION_PROFILE);
+    // Reproduce the previous retained reader's compatibility field.
+    let mut previous = Sha256::new();
+    previous.update(b"switchyard rotating raft compatibility v1\0");
+    previous.update(epoch);
+    previous.update(1u64.to_be_bytes());
+    claims[2].epoch = previous.finalize().into();
+    assert_ne!(claims[2].epoch, prepared[2].claim.epoch);
+    super::content::reject_previous_reader(&fixture, claims, StoreProfile::Rotating).await;
+}
+
+#[tokio::test]
+async fn rotating_v21_content_reopens_and_settles_near_the_retained_limit() {
+    use domain::{MessageContent, MessageRecordFormat, MessageState, ReceiveMode, StateMachine};
+
+    let fixture = Fixture::new();
+    let ns = fixture.identity.namespace();
+    let q = &fixture.entity;
+    let keys = array::from_fn(|_| BTreeMap::from([(1, WrappingKey::generate(1).unwrap())]));
+    let create = CommandKind::CreateQueue {
+        config: QueueConfig::default(),
+    };
+    let authority = StateMachine::new(storage::MemoryStore::default());
+    authority
+        .apply(&fixture.command(1, create.clone()))
+        .unwrap();
+    let binding = authority.bind_entity(ns, q).unwrap();
+    let (tasks, handles) = launch(group(&fixture, &keys, [1; 3], true).await.unwrap());
+    elect(&handles[0]).await;
+    replicate(&handles, &fixture.proposal(1, create), b"").await;
+    let mut sent = Vec::new();
+    for i in 1..=16u8 {
+        // Append a second data section (binary32). Each transfer still fits
+        // the default 256 KiB queue, with distinct payload and Raft context.
+        let mut bytes = super::content::transfer(true, None);
+        let size = 248 * 1024u32;
+        bytes.extend([0, 0x53, 0x75, 0xb0]);
+        bytes.extend(size.to_be_bytes());
+        bytes.resize(bytes.len() + size as usize, i);
+        let original = bound(
+            &fixture,
+            &binding,
+            u64::from(i) + 1,
+            CommandKind::SendContent {
+                content: MessageContent::AmqpQueueGroupId(bytes.clone()),
+            },
+        );
+        let result = replicate(&handles, &original, &[i]).await;
+        let sequence = SequenceNumber::new(i.into());
+        assert_eq!(
+            result.outcome,
+            IndexedApplyOutcome::Applied(CommandOutcome::Sent { sequence })
+        );
+        sent.push((i, sequence, bytes, original, result));
+    }
+    drop(finish(tasks, &handles).await);
+
+    let reopened = group(&fixture, &keys, [1; 3], false).await.unwrap();
+    for (peer, _) in &reopened {
+        let store = open_f2(&fixture, peer);
+        assert!(store.retained_bytes().unwrap() > options().retained.max_bytes * 96 / 100);
+        let machine = StateMachine::new(peer.0.hub.readonly());
+        for (i, sequence, bytes, original, result) in &sent {
+            assert_original(peer, &store, result, original, &[*i]);
+            let record = machine.message(ns, q, *sequence).unwrap().unwrap();
+            assert_eq!(record.format, MessageRecordFormat::V3);
+            assert_eq!(record.state, MessageState::Ready);
+            assert_eq!(record.session_id, None);
+            let envelope = record.envelope.unwrap();
+            assert_eq!(envelope.as_bytes(), bytes.as_slice());
+            let projection = envelope.filter_properties();
+            assert_eq!(projection.message_id.as_deref(), Some("ABCD"));
+            assert_eq!(projection.session_id.as_deref(), Some("north"));
+        }
+    }
+
+    let (tasks, handles) = launch(reopened);
+    elect(&handles[0]).await;
+    let receive = bound(
+        &fixture,
+        &binding,
+        18,
+        CommandKind::Receive {
+            mode: ReceiveMode::PeekLock,
+            lock_duration_millis: Some(30_000),
+            session: None,
+        },
+    );
+    let received = replicate(&handles, &receive, b"lock").await;
+    let IndexedApplyOutcome::Applied(CommandOutcome::Received(Some(delivery))) = received.outcome
+    else {
+        panic!("expected the first large V21 transfer");
+    };
+    assert_eq!(delivery.sequence, sent[0].1);
+    assert_eq!(delivery.envelope.unwrap().as_bytes(), sent[0].2.as_slice());
+    let lock = delivery.lock.unwrap();
+    let complete = bound(
+        &fixture,
+        &binding,
+        19,
+        CommandKind::Complete {
+            sequence: delivery.sequence,
+            lock_token: lock.token,
+        },
+    );
+    let completed = replicate(&handles, &complete, b"complete").await;
+    assert_eq!(
+        completed.outcome,
+        IndexedApplyOutcome::Applied(CommandOutcome::Completed)
+    );
+    drop(finish(tasks, &handles).await);
+    for (mut peer, _) in group(&fixture, &keys, [1; 3], false).await.unwrap() {
+        assert_checkpoint(&peer, &complete);
+        let view = peer.0.hub.readonly();
+        assert!(
+            view.get(&keys::message(ns, q, delivery.sequence))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            view.get(&keys::lock(ns, q, lock.locked_until, delivery.sequence))
+                .unwrap()
+                .is_none()
+        );
+        assert!(view.get(&keys::ready(ns, q, sent[1].1)).unwrap().is_some());
+        peer.finish().await;
+    }
+}

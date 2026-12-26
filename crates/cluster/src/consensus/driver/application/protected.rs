@@ -324,8 +324,9 @@ fn activate_rotating_group(
 fn options() -> DriverOptions {
     DriverOptions {
         // No compaction: the total protected log bounds all projected data.
-        // Allow three copies of up to 4 MiB and 48 * 256 KiB of per-original
-        // projection overhead inside the fixture's 32 MiB/4096-row envelope.
+        // F2 + F0 + message plus at most two copies for the V3 projection.
+        // 5 * 4 MiB + 48 * 128 KiB leaves 6 MiB for indexes, framing and
+        // metadata. A single 1 MiB original stays below the 4 MiB value cap.
         retained: RetainedLogLimits {
             max_entries: 48,
             max_bytes: 4 * 1024 * 1024,
@@ -470,17 +471,16 @@ impl<'a> Prepared<'a> {
         };
         let physical = Arc::new(Mutex::new(physical));
         let index = authority.attach(physical.clone(), fresh)?;
-        let (profile, mut epoch) = index.local_peer_profile(&group)?;
+        let (profile, epoch) = index.local_peer_profile(&group)?;
+        // Version the retained reader set on both profiles. A peer that
+        // refuses V9/V21 in Ready must fail before it can exchange entries.
+        let mut digest = Sha256::new();
+        digest.update(b"switchyard retained raft compatibility v2\0");
+        digest.update(epoch);
         if let Some(active) = active {
-            // The same fixed-width authenticated field binds both compatibility
-            // facts under the separate rotating profile. Fixed peers keep the
-            // original index-epoch field and cannot negotiate this profile.
-            let mut digest = Sha256::new();
-            digest.update(b"switchyard rotating raft compatibility v1\0");
-            digest.update(epoch);
             digest.update(active.to_be_bytes());
-            epoch = digest.finalize().into();
         }
+        let epoch = digest.finalize().into();
         let hub = Hub::protected(index, limits);
         let validated = validation::open(&hub, identity.clone(), local, options.retained, fresh)?;
         let store = validated.store();

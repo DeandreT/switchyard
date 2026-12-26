@@ -174,6 +174,22 @@ missing queue authority and unsupported session delivery operations are
 refused before proposal. A wrong token or expired lock on an otherwise
 valid completion is an indexed refusal.
 
+The retained group accepts a single bound, immediate AMQP `SendContent`
+on that ordinary queue. V9 (`AmqpTextIds`) and V21 (`AmqpQueueGroupId`)
+retain the original envelope and derive the V3 filter projection. Only V21
+treats a group-id as ordinary queue metadata; V9 with a group-id still
+produces an indexed session refusal. Malformed content also produces an
+indexed refusal. A derived schedule, a V21 transfer without a group-id,
+legacy or raw content and batches fall outside this admission path.
+The group checks the live queue at proposal and apply. Ready checks the
+original without assuming earlier entries have already created the queue.
+
+The encoded filter projection may occupy up to twice the original AMQP
+length plus 128 KiB. The 4 MiB retained log and 48-entry ceiling therefore
+allow 20 MiB for F2, F0, original message bytes and proportional projection
+space, plus 6 MiB for projection slack. The remaining 6 MiB covers framing,
+metadata and bounded indexes. Finite queue capacity remains unsupported.
+
 The retained group also admits bound raw-body scheduled sends, cancellation
 by placeholder sequence, and explicit activation on that ordinary queue
 when duplicate detection and finite TTL are disabled. Activation uses the
@@ -206,9 +222,11 @@ leave authenticated records under both wrapping versions; each voter must
 reopen with every required key, validate its logical state, and have room
 for a new epoch before the group can activate writers or replay. The
 authenticated peer compatibility field binds the index epoch and the
-persisted active wrapping version for this profile. Unequal versions or
-profiles refuse admission. Existing nonrotating peers and stores keep
-their original profile and compatibility field.
+persisted active wrapping version for this profile. Both fixed and rotating
+retained peers use compatibility version 2 so older readers cannot join
+before or after a content send. Upgrade the whole group together. Storage
+profiles and the separate in-process peer fixture stay unchanged. An older
+retained reader rejects a log containing these originals on reopen.
 
 The [rotating fixture][rotating-reopen] accepts per-voter rotation operations
 for creation, stopped maintenance and reopen without taking custody of a
