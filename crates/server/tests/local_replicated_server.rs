@@ -2,10 +2,14 @@
 #![cfg(target_os = "linux")]
 
 mod admin_tls;
+#[path = "local_replicated_server/create_evidence.rs"]
+mod create_evidence;
 #[path = "local_replicated_server/custody.rs"]
 mod custody;
 #[path = "local_replicated_server/endpoints.rs"]
 mod endpoints;
+#[path = "local_replicated_server/group.rs"]
+mod group;
 #[path = "local_replicated_server/native_publication.rs"]
 mod native_publication;
 mod operator;
@@ -58,8 +62,10 @@ use tokio::{
 };
 use tonic::{Code, transport::Channel};
 
+use create_evidence::{Create, observe_create};
 use custody::{REPLICA_JOINED, SHUTDOWN_COMPLETE, inspection_copy};
 use endpoints::EndpointLease;
+use group::Group;
 #[path = "local_replicated_server/restart_setup.rs"]
 mod restart_setup;
 use restart_setup::{
@@ -893,11 +899,13 @@ fn assert_persisted(
 
 #[tokio::test]
 async fn follower_serves_real_consumers_and_joins_three_stores() -> Result {
+    let _group = Group::Follower.acquire().await?;
     timeout(Duration::from_secs(75), qualify()).await?
 }
 
 #[tokio::test]
 async fn voter_and_group_restart_keep_the_original_native_message() -> Result {
+    let _group = Group::Restart.acquire().await?;
     timeout(Duration::from_secs(75), qualify_reopen()).await?
 }
 
@@ -1190,6 +1198,7 @@ async fn receive_restarted_message(amqp: SocketAddr) -> Result {
 
 #[tokio::test]
 async fn reopen_refuses_another_voters_store_before_logical_writes() -> Result {
+    let _group = Group::WrongVoter.acquire().await?;
     timeout(Duration::from_secs(75), async {
         let mut fixture = replica_fixture("switchyard-replicated-reopen-refusal-")?;
         let root = fixture.path();
@@ -1347,12 +1356,18 @@ async fn qualify() -> Result {
     );
     let mut admin = admin_tls::client(ingress.admin, &cert, "localhost").await?;
     let mut catalog = Vec::new();
-    for queue in ["orders", TTL_QUEUE] {
+    for (queue, operation) in [
+        ("orders", Create::FollowerOrders),
+        (TTL_QUEUE, Create::FollowerTtl),
+    ] {
         catalog.push(
-            admin
-                .create_entity(admin_tls::request(create(queue), &token))
-                .await?
-                .into_inner(),
+            observe_create(
+                operation,
+                [&first, &second, &ingress],
+                admin.create_entity(admin_tls::request(create(queue), &token)),
+            )
+            .await?
+            .into_inner(),
         );
     }
     eprintln!("follower phase: scheduled delivery and TTL expiry");
@@ -1386,9 +1401,12 @@ async fn qualify() -> Result {
         ingress.admin
     );
     let began = Instant::now();
-    let sessions = admin
-        .create_entity(admin_tls::request(create("sessions"), &token))
-        .await;
+    let sessions = observe_create(
+        Create::FollowerSessions,
+        [&first, &second, &ingress],
+        admin.create_entity(admin_tls::request(create("sessions"), &token)),
+    )
+    .await;
     eprintln!(
         "follower phase: voter 3 CreateEntity tenant/sessions returned {:?} after {:?}",
         sessions

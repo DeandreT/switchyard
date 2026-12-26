@@ -726,6 +726,7 @@ fn verify_retained(nodes: &[Process], identity: &ConsensusIdentity, position: Po
 
 #[tokio::test]
 async fn native_create_publishes_after_observed_durable_majority_and_apply() -> Result {
+    let _group = Group::Publication.acquire().await?;
     // Preserve evidence on failure, even if a child could not be joined.
     let root = tempfile::Builder::new()
         .prefix("switchyard-native-publication-")
@@ -779,9 +780,12 @@ async fn native_create_publishes_after_observed_durable_majority_and_apply() -> 
         let token = admin_tls::sign(admin_tls::claims("operator"));
         let reply = timeout(WAIT, async {
             let mut admin = admin_tls::client(address, &cert, "localhost").await?;
-            let response = admin
-                .create_entity(admin_tls::request(create(QUEUE), &token))
-                .await?;
+            let response = observe_create(
+                Create::Publication(ingress),
+                [&nodes[0], &nodes[1], &nodes[2]],
+                admin.create_entity(admin_tls::request(create(QUEUE), &token)),
+            )
+            .await?;
             Ok::<_, Box<dyn Error>>(response)
         })
         .await??

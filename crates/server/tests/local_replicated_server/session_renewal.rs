@@ -11,6 +11,7 @@ const SESSION: &str = "cart";
 
 #[tokio::test]
 async fn follower_renews_and_completes_original_session_delivery_on_three_stores() -> Result {
+    let _group = Group::Renewal.acquire().await?;
     // Preserve the original closed stores and all phase/server logs when a
     // wire operation, deadline, or offline assertion fails.
     let fixture = tempfile::Builder::new()
@@ -59,7 +60,11 @@ async fn qualify_session(root: &Path) -> Result {
     let mut admin = admin_tls::client(ingress.admin, &cert, "localhost").await?;
     timeout(
         WAIT,
-        admin.create_entity(admin_tls::request(create("sessions"), &auth)),
+        observe_create(
+            Create::Renewal,
+            [&first, &second, &ingress],
+            admin.create_entity(admin_tls::request(create("sessions"), &auth)),
+        ),
     )
     .await??;
     let (sequence, token, deadline) = timeout(WAIT, renew_and_complete(ingress.amqp)).await??;
