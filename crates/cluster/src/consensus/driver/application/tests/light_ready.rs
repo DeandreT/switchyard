@@ -79,6 +79,49 @@ fn step(e: &mut Engine<F2View>, m: Message) {
     .unwrap();
 }
 
+impl ApplicationHandle {
+    /// Drive one real primary event at a time, without a background task.
+    pub(in crate::consensus::driver) fn primary_fixture() -> (Self, u64, impl FnMut()) {
+        use crate::consensus::driver::{input, tests::settle};
+
+        let shared = Shared::with_observation(Pool::new(1, limits().original_bytes), 1);
+        let mut nodes = std::array::from_fn(|i| {
+            let hub = Hub::new(fixture(false).0, limits());
+            let state = if i == 0 {
+                shared.clone()
+            } else {
+                self::shared()
+            };
+            app_engine(&hub, &identity(), i as u64 + 1, state)
+        });
+        nodes[0].primary.clock = Some(PrimaryClock::new(|| Timestamp::UNIX_EPOCH, 0));
+        nodes[0].core.campaign().unwrap();
+        nodes[0].persist_ready().unwrap();
+        settle(&mut nodes);
+        nodes[0].application_turn();
+        assert_eq!(nodes[0].status.role, Role::Leader);
+        assert_eq!(nodes[0].status.applied, 1);
+        let term = nodes[0].status.term;
+        let (queue, mut input) = tokio::sync::mpsc::channel(options().max_events);
+        let handle = Self {
+            driver: DriverHandle {
+                shared: input::Shared::new(identity(), 1, &options()),
+                queue,
+            },
+            shared,
+            limits: limits(),
+        };
+        (handle, term, move || {
+            nodes[0].process(input.try_recv().unwrap());
+            settle(&mut nodes);
+            if nodes[0].primary_work() {
+                nodes[0].primary_turn();
+            }
+            assert!(!nodes[0].status.retired);
+        })
+    }
+}
+
 #[tokio::test]
 async fn application_light_ready_second_commit_ambiguity_fences_all_views_then_consuming_reopen() {
     for durable in [false, true] {

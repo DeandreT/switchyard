@@ -10,7 +10,7 @@ use tokio::time::Instant;
 
 use super::{
     PrimaryClock, PrimaryError, ReadResult,
-    request::{Answer, AttemptError, Request, RequestWork},
+    request::{AttemptError, Reply, Request, RequestWork},
 };
 use crate::consensus::driver::{
     DriverError,
@@ -264,7 +264,7 @@ impl<B: ConsensusBackend> Engine<B> {
                         } else {
                             [super::TimerFrontier::Unknown; 7]
                         };
-                        let _ = request.reply.send(Ok(Answer::Observation(super::Barrier {
+                        let sample = super::Barrier {
                             owner: e.core.raft.id,
                             term,
                             read_index,
@@ -272,7 +272,10 @@ impl<B: ConsensusBackend> Engine<B> {
                             committed,
                             clock,
                             frontiers,
-                        })));
+                        };
+                        let _ = request
+                            .reply
+                            .send(Reply::Observation(sample, request.credit));
                     }
                     Ok(())
                 }
@@ -300,13 +303,11 @@ impl<B: ConsensusBackend> Engine<B> {
                                     request.maintenance,
                                     owner_time.as_millis(),
                                 )?
-                                .map(|value| {
-                                    Answer::Read(ReadResult {
-                                        term,
-                                        read_index,
-                                        applied_index: applied,
-                                        value,
-                                    })
+                                .map(|value| ReadResult {
+                                    term,
+                                    read_index,
+                                    applied_index: applied,
+                                    value,
                                 })
                                 .map_err(AttemptError::Terminal),
                             Err(error) => Err(AttemptError::Terminal(error)),
@@ -314,17 +315,15 @@ impl<B: ConsensusBackend> Engine<B> {
                     } else {
                         e.application
                             .read(&namespace, query)?
-                            .map(|value| {
-                                Answer::Read(ReadResult {
-                                    term,
-                                    read_index,
-                                    applied_index: applied,
-                                    value,
-                                })
+                            .map(|value| ReadResult {
+                                term,
+                                read_index,
+                                applied_index: applied,
+                                value,
                             })
                             .map_err(AttemptError::Terminal)
                     };
-                    let _ = request.reply.send(result);
+                    let _ = request.reply.send(Reply::Read(result, request.credit));
                     Ok(())
                 }
                 RequestWork::Mutate(ref bytes) => {
@@ -468,7 +467,7 @@ impl<B: ConsensusBackend> Engine<B> {
         self.persist_ready()?;
         #[cfg(feature = "consensus-driver-testkit")]
         super::loopback::trace(self.core.raft.id, "mutation Raft entry persisted", index);
-        let delivered = request.reply.send(Ok(Answer::Admitted(receipt))).is_ok();
+        let delivered = request.reply.send(Reply::Admitted(receipt)).is_ok();
         if !receipt_trace.is_disabled() {
             receipt_trace.in_scope(|| {
                 tracing::debug!(target: "switchyard_receipt", term, index, delivered,
@@ -641,7 +640,7 @@ impl<B: ConsensusBackend> Engine<B> {
             .in_scope(|| Original::new_managed(encoded, Vec::new(), term, request.credit));
         self.application.track(original, index)?;
         self.persist_ready()?;
-        let _ = request.reply.send(Ok(Answer::ManagedAdmitted(receipt)));
+        let _ = request.reply.send(Reply::ManagedAdmitted(receipt));
         Ok(())
     }
 }
