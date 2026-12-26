@@ -12,6 +12,7 @@ local-primary-replies = ["message-content/local-primary-replies", "domain-scalar
 protected-index-fixture = ["dep:ring", "storage/namespace-envelope-fixture"]
 namespace-catalog-fixture = ["storage/namespace-catalog-fixture"]
 namespace-bootstrap-fixture = ["namespace-catalog-fixture", "storage/namespace-bootstrap-fixture"]
+namespace-queue-commands-fixture = ["namespace-bootstrap-fixture", "storage/namespace-queue-commands-fixture"]
 
 [dependencies]
 domain-scalars.workspace = true

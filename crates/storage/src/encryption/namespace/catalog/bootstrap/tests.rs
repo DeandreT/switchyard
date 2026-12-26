@@ -270,3 +270,133 @@ fn rejected_scalar_seed_never_advances_clock() {
     drop(reopened);
     assert_eq!(reopen(dir.path()).unwrap().clock(), time);
 }
+
+#[cfg(feature = "namespace-queue-commands-fixture")]
+#[test]
+fn replacement_checks_live_generation_and_preserves_all_other_frames() {
+    use crate::{StateStore, encryption::namespace::CONTROL};
+    use domain_scalars::{QueueConfig, QueueCounters, keys};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut catalog = create(dir.path());
+    let owner = EntityPath::new("orders").unwrap();
+    let shadow = owner.dead_letter_queue().unwrap();
+    let spare = EntityPath::new("spare").unwrap();
+    let queue = Queue {
+        generation: 8,
+        config: QueueConfig::default(),
+        counters: QueueCounters {
+            next_sequence: 23,
+            next_lock_token: 12,
+        },
+        shadow_counters: QueueCounters {
+            next_sequence: 1,
+            next_lock_token: 5,
+        },
+    };
+    let time = Timestamp::from_millis(20);
+    let later = Timestamp::from_millis(30);
+    catalog.insert(owner.clone(), queue, time).unwrap();
+    catalog.insert(spare.clone(), queue, time).unwrap();
+    let retained = |catalog: &NamespaceCatalog| {
+        let native = &catalog.catalog.store.reader.native;
+        (
+            native.namespace_control(CONTROL).unwrap(),
+            native.snapshot().unwrap(),
+        )
+    };
+    let before = retained(&catalog);
+    let parent = QueueConfig {
+        max_delivery_count: 17,
+        ..queue.config
+    };
+    catalog
+        .replace_config(&owner, 8, queue.config, later)
+        .unwrap();
+    for (target, generation, clock) in [
+        (&owner, 7, later),
+        (&owner, 9, later),
+        (&owner, 8, Timestamp::from_millis(19)),
+        (&shadow, 8, later),
+        (&EntityPath::new("missing").unwrap(), 8, later),
+    ] {
+        assert!(matches!(
+            catalog.replace_config(target, generation, parent, clock),
+            Err(Error::Address)
+        ));
+    }
+    let invalid = QueueConfig {
+        requires_session: true,
+        ..parent
+    };
+    assert!(matches!(
+        catalog.replace_config(&owner, 8, invalid, later),
+        Err(Error::Corrupt)
+    ));
+    assert_eq!(catalog.clock(), time);
+    assert_eq!(catalog.queue(&owner), Some(&queue));
+    assert!(retained(&catalog) == before);
+
+    let changed = |old: &crate::StoreSnapshot, new: &crate::StoreSnapshot| {
+        assert_eq!(old.entries().len(), new.entries().len());
+        old.entries()
+            .iter()
+            .zip(new.entries())
+            .filter_map(|((key, value), (next_key, next_value))| {
+                assert_eq!(key, next_key);
+                (value != next_value).then(|| key.clone())
+            })
+            .collect::<Vec<_>>()
+    };
+    catalog.replace_config(&owner, 8, parent, time).unwrap();
+    let after = retained(&catalog);
+    assert!(before.0 == after.0);
+    assert_eq!(
+        changed(&before.1, &after.1),
+        [CLOCK.to_vec(), keys::queue_config(&ns(), &owner)]
+    );
+    let pair = QueueConfig {
+        lock_duration_millis: 4500,
+        ..parent
+    };
+    catalog.replace_config(&owner, 8, pair, later).unwrap();
+    let paired = retained(&catalog);
+    assert!(after.0 == paired.0);
+    assert_eq!(
+        changed(&after.1, &paired.1),
+        [
+            CLOCK.to_vec(),
+            keys::queue_config(&ns(), &owner),
+            keys::queue_config(&ns(), &shadow),
+        ]
+    );
+    // Reopen so the head is readable from the historical inventory even
+    // without a writer. A sealing failure must not change cached facts.
+    drop(catalog);
+    let mut catalog = reopen(dir.path()).unwrap();
+    let resumed = retained(&catalog);
+    catalog.catalog.store.reader.writer = None;
+    assert!(matches!(
+        catalog.replace_config(&owner, 8, parent, Timestamp::from_millis(40)),
+        Err(Error::Retired)
+    ));
+    // A retired handle must also refuse an otherwise successful no-op.
+    catalog.catalog.store.retired = true;
+    assert!(matches!(catalog.writable_namespace(), Err(Error::Retired)));
+    assert!(matches!(
+        catalog.replace_config(&owner, 8, pair, later),
+        Err(Error::Retired)
+    ));
+    assert!(retained(&catalog) == resumed);
+    let expected = Queue {
+        config: pair,
+        ..queue
+    };
+    assert_eq!(catalog.queue(&owner), Some(&expected));
+    assert_eq!(catalog.clock(), later);
+    drop(catalog);
+    let reopened = reopen(dir.path()).unwrap();
+    assert_eq!(reopened.clock(), later);
+    assert_eq!(reopened.queue(&owner), Some(&expected));
+    assert_eq!(reopened.queue(&spare), Some(&queue));
+}
