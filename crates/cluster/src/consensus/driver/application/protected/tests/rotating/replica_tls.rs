@@ -13,6 +13,7 @@ use replica::{VoterInput, bootstrap, rejoin, restart};
 use serde_json::json;
 use tokio::time::Instant;
 
+mod forwarding;
 mod route;
 
 const DOMAIN: &str = "replica.internal";
@@ -27,6 +28,15 @@ struct Keys {
 
 impl Keys {
     fn new(f: &Fixture, sockets: [std::net::TcpListener; 3]) -> Self {
+        Self::with_protocol(f, sockets, RAFT_ALPN, []).0
+    }
+
+    fn with_protocol<const N: usize>(
+        f: &Fixture,
+        sockets: [std::net::TcpListener; 3],
+        protocol: &[u8],
+        alternatives: [&[u8]; N],
+    ) -> (Self, [PreparedForwardClientTls; N]) {
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
@@ -72,29 +82,34 @@ impl Keys {
                 policy,
                 cert.as_bytes(),
                 key.as_bytes(),
-                vec![RAFT_ALPN.to_vec()],
+                vec![protocol.to_vec()],
                 WAIT,
             )
             .unwrap()
         });
-        let client = trust.each_ref().map(|v| {
-            let (cert, key) = leaf(v, false);
+        let leaves = trust.each_ref().map(|v| leaf(v, false));
+        let prepare = |(cert, key): &(String, String), alpn: &[u8]| {
             PreparedForwardClientTls::new(
                 DOMAIN,
                 &[ca.pem().as_bytes()],
                 cert.as_bytes(),
                 key.as_bytes(),
-                vec![RAFT_ALPN.to_vec()],
+                vec![alpn.to_vec()],
                 WAIT,
             )
             .unwrap()
-        });
-        Self {
-            sockets,
-            placement: VoterPlacement::new(f.identity.clone(), trust).unwrap(),
-            server,
-            client,
-        }
+        };
+        let client = leaves.each_ref().map(|leaf| prepare(leaf, protocol));
+        let alternatives = alternatives.map(|alpn| prepare(&leaves[0], alpn));
+        (
+            Self {
+                sockets,
+                placement: VoterPlacement::new(f.identity.clone(), trust).unwrap(),
+                server,
+                client,
+            },
+            alternatives,
+        )
     }
 
     fn input<'a>(

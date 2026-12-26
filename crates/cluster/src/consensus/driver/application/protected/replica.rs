@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use auth::{policy_admin::transport::PreparedForwardClientTls, workload::PreparedWorkloadTls};
 use tokio::time::Instant;
 
+pub mod forward;
 pub mod primary;
 
 use super::*;
@@ -171,6 +172,18 @@ async fn start<const N: usize>(
     intent: Intent<'_>,
     attempt: &mut ReopenEvidence,
 ) -> Result<[Owner; N], DriverError> {
+    Ok(start_selected(group, voters, intent, attempt, None)
+        .await?
+        .0)
+}
+
+async fn start_selected<const N: usize>(
+    group: Arc<Group>,
+    voters: [VoterInput<'_>; N],
+    intent: Intent<'_>,
+    attempt: &mut ReopenEvidence,
+    forwarding: Option<forward::Plan<'_, N>>,
+) -> Result<([Owner; N], Vec<forward::Bound>), DriverError> {
     let identity = group.placement.identity();
     let options = options();
     let limits = ApplicationLimits::default();
@@ -237,6 +250,13 @@ async fn start<const N: usize>(
         protected_tls::validate(&tls, &codec).await?;
         checked.push((voter, tls));
     }
+    let forwarding = match forwarding {
+        Some(plan) => Some(
+            plan.prepare(&group.placement, &checked, options.transport.io_timeout)
+                .await?,
+        ),
+        None => None,
+    };
     let mut sockets = Vec::with_capacity(N);
     for (voter, _) in &checked {
         let local = identity
@@ -302,13 +322,20 @@ async fn start<const N: usize>(
         protected_tls::admit(listeners, deadline).await?
     };
     let admitted = admitted.try_into().map_err(|_| DriverError::Options)?;
+    let bound = match forwarding {
+        Some(plan) => plan.admit(&prepared, deadline).await?,
+        None => Vec::new(),
+    };
+    if let Intent::Rejoin(pair) = intent {
+        live(pair)?;
+    }
     if !fresh {
         activate_rotating_group(&prepared, attempt)?;
     }
     let owners =
         recover_owners::<N>(identity, &group.entity, prepared, admitted, fresh, attempt).await?;
     let mut roots = roots.into_iter();
-    Ok(owners.map(|(peer, handle)| {
+    let owners = owners.map(|(peer, handle)| {
         (
             peer,
             Replica {
@@ -317,5 +344,6 @@ async fn start<const N: usize>(
                 handle,
             },
         )
-    }))
+    });
+    Ok((owners, bound))
 }
