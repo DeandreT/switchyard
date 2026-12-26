@@ -91,6 +91,19 @@ pub enum ReadValue {
 }
 
 impl ReadQuery {
+    #[cfg(any(test, feature = "protected-peer-fixture"))]
+    pub(in crate::consensus::driver) fn check_protected(
+        &self,
+        queue: &EntityPath,
+    ) -> Result<(), PrimaryError> {
+        match self {
+            Self::BindEntity(entity) | Self::ReadySequences { entity, .. } if entity == queue => {
+                self.validate()
+            }
+            _ => Err(PrimaryError::InvalidRead),
+        }
+    }
+
     pub(super) fn forwarding_authority(&self) -> Option<&PlacementBoundAuthority> {
         match self {
             Self::ForwardingPending { source, .. }

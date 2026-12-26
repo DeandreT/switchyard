@@ -1,6 +1,6 @@
 use super::*;
 use crate::consensus::driver::primary::{
-    PrimaryClock, PrimaryError, PrimaryReplica, PrimaryRouter,
+    PrimaryClock, PrimaryError, PrimaryReplica, PrimaryRouter, ReadQuery,
 };
 use domain::{DurableProposalError, ReceiveMode, StateMachine};
 use storage::MemoryStore;
@@ -88,6 +88,15 @@ async fn protected_primary_refuses_before_append_and_reopens_exact_settlement() 
     .unwrap();
     elect(&handles[0]).await;
     catch_up(&handles, handles[0].status().applied_raft).await;
+    // This test-only router has no ingress scope. The protected application
+    // must still reject reads outside the profile before accessing the view.
+    assert_eq!(
+        router
+            .read(namespace, ReadQuery::LastAppliedTime, Instant::now() + WAIT)
+            .await
+            .unwrap_err(),
+        PrimaryError::InvalidRead
+    );
     refuse(&router, &handles, &binding, receive.clone()).await;
 
     let created = router

@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use auth::{policy_admin::transport::PreparedForwardClientTls, workload::PreparedWorkloadTls};
 use tokio::time::Instant;
 
+pub mod primary;
+
 use super::*;
 use crate::{
     consensus::driver::{
@@ -132,7 +134,7 @@ enum Intent<'a> {
     Rejoin([&'a Replica; 2]),
 }
 
-fn live(pair: [&Replica; 2]) -> Result<(), DriverError> {
+fn live<const N: usize>(pair: [&Replica; N]) -> Result<(), DriverError> {
     for replica in pair {
         let status = replica.driver_status();
         if status.retired || status.finished || status.storage_uncertain || status.failure.is_some()

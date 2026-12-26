@@ -382,6 +382,14 @@ impl Policy {
         }
     }
 
+    #[cfg(any(test, feature = "protected-peer-fixture"))]
+    pub fn protected_entity(&self) -> Option<&domain::EntityPath> {
+        match self {
+            Self::Committed(p) => p.protected_entity.as_ref(),
+            Self::NoApplication => None,
+        }
+    }
+
     pub fn read(
         &self,
         namespace: &NamespaceName,
@@ -390,6 +398,12 @@ impl Policy {
         let Self::Committed(p) = self else {
             return Err(ApplicationError::Corrupt("read without application owner"));
         };
+        #[cfg(any(test, feature = "protected-peer-fixture"))]
+        if let Some(queue) = &p.protected_entity
+            && let Err(error) = query.check_protected(queue)
+        {
+            return Ok(Err(error));
+        }
         let machine = StateMachine::new(p.hub.readonly());
         match query.execute(&machine, namespace, &p.placement) {
             Err(

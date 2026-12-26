@@ -347,6 +347,8 @@ enum Target {
     InProcess {
         replicas: [PrimaryReplica; 3],
         ingress: usize,
+        #[cfg(any(test, feature = "protected-peer-fixture"))]
+        protected_entity: Option<EntityPath>,
     },
     Loopback(loopback::ForwardRouter),
     ManagedForward(Box<managed_forward::ManagedForwardRouter>),
@@ -414,8 +416,38 @@ pub(super) enum ManagedReply {
 impl PrimaryRouter {
     pub fn new(
         placement: ConsensusIdentity,
+        replicas: [PrimaryReplica; 3],
+        ingress: u64,
+    ) -> Result<Self, PrimaryError> {
+        Self::in_process(
+            placement,
+            replicas,
+            ingress,
+            #[cfg(any(test, feature = "protected-peer-fixture"))]
+            None,
+        )
+    }
+
+    #[cfg(any(test, feature = "protected-peer-fixture"))]
+    pub(super) fn protected(
+        placement: ConsensusIdentity,
+        handles: [ApplicationHandle; 3],
+        ingress: u64,
+        entity: EntityPath,
+    ) -> Result<Self, PrimaryError> {
+        Self::in_process(
+            placement,
+            handles.map(|handle| PrimaryReplica(handle, None)),
+            ingress,
+            Some(entity),
+        )
+    }
+
+    fn in_process(
+        placement: ConsensusIdentity,
         mut replicas: [PrimaryReplica; 3],
         ingress: u64,
+        #[cfg(any(test, feature = "protected-peer-fixture"))] protected_entity: Option<EntityPath>,
     ) -> Result<Self, PrimaryError> {
         replicas.sort_by_key(|replica| replica.0.local());
         if !placement
@@ -434,7 +466,12 @@ impl PrimaryRouter {
             .ok_or(PrimaryError::PlacementMismatch)?;
         Ok(Self {
             placement,
-            target: Target::InProcess { replicas, ingress },
+            target: Target::InProcess {
+                replicas,
+                ingress,
+                #[cfg(any(test, feature = "protected-peer-fixture"))]
+                protected_entity,
+            },
         })
     }
 
@@ -580,7 +617,14 @@ impl PrimaryRouter {
         &self,
         placement: &TransactionPlacement,
     ) -> Result<(), PrimaryError> {
-        if !matches!(self.target, Target::InProcess { .. }) {
+        if !matches!(
+            self.target,
+            Target::InProcess {
+                #[cfg(any(test, feature = "protected-peer-fixture"))]
+                protected_entity: None,
+                ..
+            }
+        ) {
             return Err(PrimaryError::Unavailable);
         }
         self.check_namespace(placement.namespace())?;
@@ -801,7 +845,14 @@ impl PrimaryRouter {
             // Ordinary voter authentication grants no managed policy authority.
             Target::Loopback(_) => Err(PrimaryError::Unavailable),
             Target::ManagedForward(router) => router.route_managed(wire, deadline).await,
-            Target::InProcess { replicas, ingress } => {
+            #[cfg(any(test, feature = "protected-peer-fixture"))]
+            Target::InProcess {
+                protected_entity: Some(_),
+                ..
+            } => Err(PrimaryError::Unavailable),
+            Target::InProcess {
+                replicas, ingress, ..
+            } => {
                 let (work, actor, maintenance) =
                     wire.into_owner_work(self.placement.namespace())?;
                 let ingress_status = replicas[*ingress].driver_status();
@@ -870,14 +921,56 @@ impl PrimaryRouter {
         }
     }
 
+    #[cfg(test)]
+    pub(in crate::consensus::driver) async fn assert_observe_rejected_at_ingress(
+        &self,
+        deadline: Instant,
+    ) {
+        assert!(matches!(
+            self.route(Work::Observe, deadline).await,
+            Err(PrimaryError::Unavailable)
+        ));
+    }
+
     async fn route(&self, work: Work, deadline: Instant) -> Result<Reply, PrimaryError> {
         let (replicas, ingress) = match &self.target {
-            Target::InProcess { replicas, ingress } => (replicas, *ingress),
+            Target::InProcess {
+                replicas,
+                ingress,
+                #[cfg(any(test, feature = "protected-peer-fixture"))]
+                protected_entity,
+            } => {
+                #[cfg(any(test, feature = "protected-peer-fixture"))]
+                if let Some(entity) = protected_entity {
+                    // Check the intent before any owner dispatch. The elected
+                    // owner rechecks the stamped original against live state.
+                    match &work {
+                        Work::Observe => return Err(PrimaryError::Unavailable),
+                        Work::Read(query) => query.check_protected(entity)?,
+                        Work::Mutate(bytes) => {
+                            super::application::protected::checked_original(
+                                self.namespace(),
+                                entity,
+                                bytes,
+                            )
+                            .map_err(|_| domain::DurableProposalError::InvalidAuthority)?;
+                        }
+                    }
+                }
+                (replicas, *ingress)
+            }
             Target::Loopback(router) => return router.route(work, deadline).await,
             Target::ManagedForward(_) => {
                 return Err(PrimaryError::Policy(PolicyAdminError::Unauthenticated));
             }
         };
+        // A protected replica has zero observation credits. Falling through
+        // to that later refusal would otherwise return the same error.
+        #[cfg(test)]
+        assert!(
+            !matches!(work, Work::Observe),
+            "observation reached local dispatch"
+        );
         let ingress_status = replicas[ingress].driver_status();
         let mut route = [0, 1, 2];
         route.sort_by_cached_key(|&i| {

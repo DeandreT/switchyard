@@ -10,9 +10,6 @@ use tokio::sync::oneshot;
 
 use super::*;
 
-#[path = "../../src/consensus/driver/application/protected/tests/endpoints.rs"]
-mod leases;
-
 #[tokio::test]
 async fn joint_voter_rejects_before_either_bind_or_store_factory() {
     use OrdinaryVoterError::{Driver, Forward};

@@ -521,7 +521,7 @@ fn scope_id(group: &[u8; 32], local: u64) -> [u8; 32] {
     hash.finalize().into()
 }
 
-pub(super) fn checked_original(
+pub(in crate::consensus::driver) fn checked_original(
     namespace: &NamespaceName,
     entity: &EntityPath,
     data: &[u8],
