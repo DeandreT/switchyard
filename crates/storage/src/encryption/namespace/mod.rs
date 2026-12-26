@@ -1,5 +1,8 @@
-//! Physical qualification only. The domain owns address parsing and catalog
-//! policy; neither an ordinary backend nor a snapshot escapes this module.
+//! Private physical owner. Only the checked queue catalog can publish an
+//! experimental namespace writer outside storage tests.
+
+#[cfg(feature = "namespace-catalog-fixture")]
+pub mod catalog;
 
 use std::{collections::BTreeMap, path::Path};
 
@@ -22,13 +25,18 @@ struct Group(Scope);
 #[derive(Clone, Copy)]
 enum Intent {
     Resume(u64),
-    Rotate { active: u64, next: u64 },
+    #[cfg(test)]
+    Rotate {
+        active: u64,
+        next: u64,
+    },
 }
 
 impl Intent {
     fn writer_version(self, retained: u64) -> Result<u64, Error> {
         match self {
             Self::Resume(active) if active == retained => Ok(active),
+            #[cfg(test)]
             Self::Rotate { active, next } if active == retained && next > active => Ok(next),
             _ => Err(Error::KeyUnavailable),
         }
@@ -229,14 +237,28 @@ impl Store {
         )
     }
 
+    #[cfg(test)]
     fn reopen(
         path: &Path,
-        Group(scope): Group,
+        group: Group,
         operations: &dyn RotationOperations,
         intent: Intent,
         resolve: impl Fn(&Reader, &[u8]) -> Result<Binding, Error>,
         check: impl FnMut(&[u8], &[u8]) -> Result<(), Error>,
     ) -> Result<Self, Error> {
+        Self::recover(path, group, operations, intent, |reader| {
+            reader.visit(resolve, check)
+        })
+        .map(|(store, ())| store)
+    }
+
+    fn recover<T>(
+        path: &Path,
+        Group(scope): Group,
+        operations: &dyn RotationOperations,
+        intent: Intent,
+        validate: impl FnOnce(&Reader) -> Result<T, Error>,
+    ) -> Result<(Self, T), Error> {
         let native = FjallStore::recover_envelope_fixture(path, PROFILE)?;
         let control = native.namespace_control(CONTROL)?;
         let (inventory, version) = Inventory::recover(&scope, operations, &control, intent)?;
@@ -246,11 +268,11 @@ impl Store {
             inventory,
             writer: None,
         };
-        reader.visit(resolve, check)?;
+        let facts = validate(&reader)?;
         let (writer, metadata) = reader
             .inventory
             .prepare(&reader.scope, operations, version)?;
-        Self::publish(reader, writer, metadata)
+        Ok((Self::publish(reader, writer, metadata)?, facts))
     }
 
     fn publish(mut reader: Reader, writer: Epoch, metadata: WriteBatch) -> Result<Self, Error> {
@@ -311,4 +333,5 @@ impl Store {
     }
 }
 
+#[cfg(test)]
 mod tests;

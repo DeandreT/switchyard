@@ -4,6 +4,8 @@
 mod authority;
 mod codec;
 mod composition;
+#[cfg(feature = "namespace-catalog-fixture")]
+pub mod namespace;
 mod store;
 
 use std::{path::Path, sync::Arc};

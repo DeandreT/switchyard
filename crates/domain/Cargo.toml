@@ -10,6 +10,7 @@ repository.workspace = true
 capacity-conservation-test-support = []
 local-primary-replies = ["message-content/local-primary-replies", "domain-scalars/local-primary-replies"]
 protected-index-fixture = ["dep:ring", "storage/namespace-envelope-fixture"]
+namespace-catalog-fixture = ["storage/namespace-catalog-fixture"]
 
 [dependencies]
 domain-scalars.workspace = true
@@ -26,6 +27,8 @@ thiserror.workspace = true
 
 [dev-dependencies]
 ring.workspace = true
-storage = { workspace = true, features = ["namespace-envelope-fixture"] }
+serde_json.workspace = true
+storage = { workspace = true, features = ["namespace-envelope-fixture-test-support"] }
 tempfile.workspace = true
 testkit.workspace = true
+tokio = { workspace = true, features = ["process"] }

@@ -544,12 +544,14 @@ dependencies = [
  "regex-automata",
  "ring",
  "serde",
+ "serde_json",
  "sha2",
  "sqlparser",
  "storage",
  "tempfile",
  "testkit",
  "thiserror 2.0.19",
+ "tokio",
 ]
 
 [[package]]
@@ -2116,6 +2118,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 name = "storage"
 version = "0.1.0"
 dependencies = [
+ "domain-scalars",
  "fjall",
  "ring",
  "tempfile",

@@ -158,7 +158,7 @@ fn oracle(ledger: &TopicLedger) -> Result<BTreeMap<(String, u64), u64>> {
     }
     assert_eq!(raw_groups, charges);
     assert_eq!(ledger.usage()?.charges(), u64::try_from(raw_groups.len())?);
-    assert_eq!(ledger.usage()?.bytes(), raw_groups.values().sum());
+    assert_eq!(ledger.usage()?.bytes(), raw_groups.values().sum::<u64>());
     Ok(raw_groups)
 }
 

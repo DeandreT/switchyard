@@ -275,12 +275,12 @@ caller-held path; external custody and serving startup remain separate.
 
 ## Experimental namespace Fjall owner
 
-The private storage tests under `namespace-envelope-fixture` reserve
+The physical storage fixture and opt-in `namespace-catalog-fixture` use
 `0x5359_4601` for fresh, non-serving directories. This is an experiment,
 with no release format, migration or profile detection. The caller supplies
 the namespace and nonzero 32-byte group independently. The profile enters
-the existing v1 record, wrapping and rotation contexts. Only the private
-test consumer understands its synthetic catalog and queue addresses.
+the existing v1 record, wrapping and rotation contexts. The synthetic
+addresses used by storage tests are excluded from the domain catalog.
 
 `meta` contains exactly the four-byte big-endian `format_version` and
 `switchyard/fixture/key/namespace/v1`. The latter stores 1–256 append-ordered
@@ -292,8 +292,8 @@ empty store requires the complete authenticated inventory. A marker alone
 after interrupted creation cannot be reopened or adopted.
 
 Before publishing a writer, recover every exact historical key, authenticate
-all `records` in pages of eight, and check logical bindings. The test consumer
-looks up authenticated owner rows directly because runtime rows can sort
+all `records` in pages of eight, and check logical bindings. Both consumers
+look up authenticated owner rows directly because runtime rows can sort
 first. The owner checks lengths on Fjall's returned buffers before making
 owned copies and processes one row at a time within each page. These limits
 do not bound Fjall's internal reads. Ordinary reopen requires the exact
@@ -308,6 +308,40 @@ owner tracks no per-row size map or whole-image total. Existing v1 key,
 value and epoch limits apply. Failed staging burns allocated nonces;
 ambiguous publication retires the writer. Existing fixtures retain their
 own limits. This experiment supplies no domain command or export interface.
+
+### Queue catalog recovery
+
+The domain feature `namespace-catalog-fixture` exposes
+[`QueueCatalog`](../crates/storage/src/encryption/namespace/catalog.rs) for
+inserting a trusted queue pair and looking up its confirmed scalar facts by
+primary path. The caller supplies the namespace, group, exact active wrapping
+version and key operations. Reopen also works for an authenticated empty group.
+The adapter accepts up to 2,048 primaries, with at most five scalars per pair
+and 128 clear bytes per scalar. The physical fixture's budgets still apply.
+Storage uses the same `domain-scalars` types and codecs as domain. Both
+crates expose the same typed catalog. Callers cannot supply a validator,
+receive a plaintext row stream or insert encoded records.
+
+Each insert atomically stores the live primary head (`0x11`), both canonical
+queue configurations (`0x01`) and optional allocation counters (`0x02`).
+The supplied generation can reflect a recreated queue. This adapter cannot
+replace a retained owner. Routing paths remain visible. During recovery the
+exact primary head authenticates under its catalog address before the adapter
+uses its generation to open either target. A DLQ has its own target and shares
+its parent's authority. Recovery retains bounded decoded facts across pages
+and checks every owner and exact shadow before preparing the writer epoch.
+
+Absent counters default to `(1, 1)`. Completing the last delivery can leave
+advanced frontiers. This ordinary-queue subset requires an advanced sequence
+frontier if either endpoint has allocated a lock. DLQ messages keep their
+parent's sequence, so only the shadow's lock-token counter advances locally.
+Scalars cannot establish past delivery history or prove that a complete
+image was drained. A populated domain snapshot requires Clock, which this
+projection excludes. It also
+excludes finite capacity, duplicate detection, sessions, topics, retirement,
+messages, logs and every other row family. Identifier indexes and replicated
+content require separate index-secret confirmation before admission. The
+fixed generation-one index fixture keeps its own profile and limits.
 
 ## Threat Model
 

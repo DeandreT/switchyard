@@ -5,9 +5,10 @@
 //! No raw writer, plaintext snapshot or peer/server integration is exposed.
 
 mod codec;
-// Keep the physical seam private until the domain supplies its catalog policy.
-#[cfg(test)]
+#[cfg(any(test, feature = "namespace-catalog-fixture"))]
 mod namespace;
+#[cfg(feature = "namespace-catalog-fixture")]
+pub use namespace::catalog;
 mod provider;
 mod rotation;
 
