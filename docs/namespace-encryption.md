@@ -273,6 +273,42 @@ caller-held path; external custody and serving startup remain separate.
 [#529]: https://github.com/DeandreT/switchyard/issues/529
 [#530]: https://github.com/DeandreT/switchyard/issues/530
 
+## Experimental namespace Fjall owner
+
+The private storage tests under `namespace-envelope-fixture` reserve
+`0x5359_4601` for fresh, non-serving directories. This is an experiment,
+with no release format, migration or profile detection. The caller supplies
+the namespace and nonzero 32-byte group independently. The profile enters
+the existing v1 record, wrapping and rotation contexts. Only the private
+test consumer understands its synthetic catalog and queue addresses.
+
+`meta` contains exactly the four-byte big-endian `format_version` and
+`switchyard/fixture/key/namespace/v1`. The latter stores 1–256 append-ordered
+entries followed by the existing 32-byte rotation tag over all entries.
+Each entry holds the v1 40-byte key reference (big-endian nonzero u64 version,
+32-byte ID) and 48-byte wrapped key. References are unique and versions
+never decrease. The last version selects the scoped tag operation. Even an
+empty store requires the complete authenticated inventory. A marker alone
+after interrupted creation cannot be reopened or adopted.
+
+Before publishing a writer, recover every exact historical key, authenticate
+all `records` in pages of eight, and check logical bindings. The test consumer
+looks up authenticated owner rows directly because runtime rows can sort
+first. The owner checks lengths on Fjall's returned buffers before making
+owned copies and processes one row at a time within each page. These limits
+do not bound Fjall's internal reads. Ordinary reopen requires the exact
+active version. Only an explicit rotation on a stopped store can select
+a higher version, and must also name the current version. Both append one
+fresh epoch and synchronously replace the signed inventory.
+Full inventories refuse writable reopen. There is no pruning or restore.
+
+Each synchronous record batch admits at most 256 mutations and 8 MiB of
+physical keys and framed values, counting repeated keys and deletes. The
+owner tracks no per-row size map or whole-image total. Existing v1 key,
+value and epoch limits apply. Failed staging burns allocated nonces;
+ambiguous publication retires the writer. Existing fixtures retain their
+own limits. This experiment supplies no domain command or export interface.
+
 ## Threat Model
 
 The protected profile protects retained bytes from a reader or modifier of the
