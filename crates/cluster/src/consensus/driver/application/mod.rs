@@ -7,6 +7,8 @@ mod projection;
 #[cfg(any(test, feature = "protected-peer-fixture"))]
 pub mod protected;
 #[cfg(test)]
+mod stopped_queue;
+#[cfg(test)]
 mod tests;
 mod validation;
 

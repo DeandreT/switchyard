@@ -369,6 +369,7 @@ dependencies = [
  "auth",
  "base64",
  "domain",
+ "domain-scalars",
  "fjall",
  "futures-util",
  "postcard",
