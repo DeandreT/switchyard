@@ -5,6 +5,7 @@
 //! Ordinary workspace test runs ignore these gates; invoke explicitly with
 //! `-- --ignored --nocapture --test-threads=1`.
 #![cfg(target_os = "linux")]
+#![cfg_attr(test, recursion_limit = "256")]
 
 #[path = "local_replicated_server/endpoints.rs"]
 mod endpoints;

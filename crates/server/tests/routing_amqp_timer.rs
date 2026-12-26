@@ -16,6 +16,8 @@
 //!   expiry, renewed-grant survival past stale lock-check discovery, no DLQ
 //!   activation, and capacity-deferred topic timer rediscovery.
 
+#![cfg_attr(test, recursion_limit = "256")]
+
 #[cfg(target_os = "linux")]
 #[path = "local_replicated_server/endpoints.rs"]
 mod endpoints;

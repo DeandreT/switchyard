@@ -1,6 +1,8 @@
 //! Actual Broker handles, administration and timer against the quorum owner.
 //! The separate-process runtime and protocol lifecycle have their own fixture.
 
+#![cfg_attr(test, recursion_limit = "256")]
+
 use std::{net::TcpListener, time::Duration};
 
 use admin_api::{

@@ -11,6 +11,11 @@ default = []
 workload-tls = ["auth/workload-tls", "protocol-amqp/workload-tls", "admin-api/workload-tls"]
 capacity-conservation-test-support = ["domain/capacity-conservation-test-support", "cluster/capacity-conservation-test-support"]
 local-partition-test-support = ["cluster/consensus-driver-testkit"]
+protected-broker-test-support = ["cluster/protected-peer-fixture"]
+
+[[test]]
+name = "protected_broker"
+required-features = ["protected-broker-test-support"]
 
 [[bin]]
 name = "switchyard"

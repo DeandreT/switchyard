@@ -44,7 +44,7 @@ slog = "2.8"
 storage = { workspace = true, features = ["namespace-envelope-fixture-test-support"] }
 tempfile.workspace = true
 time = "0.3"
-tokio = { workspace = true, features = ["io-std", "process"] }
+tokio = { workspace = true, features = ["io-std", "process", "test-util"] }
 tokio-rustls.workspace = true
 tracing-subscriber.workspace = true
 zeroize = "=1.9.0"
