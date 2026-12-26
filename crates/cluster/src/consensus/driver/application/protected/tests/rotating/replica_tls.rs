@@ -13,6 +13,8 @@ use replica::{VoterInput, bootstrap, rejoin, restart};
 use serde_json::json;
 use tokio::time::Instant;
 
+mod route;
+
 const DOMAIN: &str = "replica.internal";
 const SCOPE: &str = "amqps://tenant.servicebus.windows.net";
 

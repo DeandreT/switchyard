@@ -1,5 +1,5 @@
 //! Exercise the library's own listener binds, without the unit-test sockets.
-use super::*;
+use super::{leases as endpoints, *};
 use cluster::consensus::driver::application::protected::{
     RotatingProviderVoterStore,
     replica::{Owner, VoterInput, bootstrap, restart},
@@ -7,9 +7,6 @@ use cluster::consensus::driver::application::protected::{
 use domain::index_encoding::IndexSecret;
 use std::collections::BTreeMap;
 use storage::encryption::{FixtureKeyOperations, WrappingKey};
-
-#[path = "../../src/consensus/driver/application/protected/tests/endpoints.rs"]
-mod endpoints;
 
 async fn drain<const N: usize>(owners: [Owner; N]) {
     for (mut owner, replica) in owners {

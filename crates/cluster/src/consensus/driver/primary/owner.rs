@@ -175,6 +175,11 @@ impl<B: ConsensusBackend> Engine<B> {
         // A timed-out borrower can leave its context in Raft. Never pile
         // periodic observations behind it or an outstanding caller barrier.
         let observing = matches!(request.work, RequestWork::Observe);
+        #[cfg(any(test, feature = "protected-peer-fixture"))]
+        if observing && self.application.protected_entity().is_some() {
+            request.reject(AttemptError::Terminal(PrimaryError::Unavailable));
+            return Ok(());
+        }
         if !current_term_committed
             || (observing && self.core.raft.pending_read_count() != 0)
             || self.core.raft.pending_read_count() >= self.primary_read_limit()

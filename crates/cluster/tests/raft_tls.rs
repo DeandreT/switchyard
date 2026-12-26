@@ -3,6 +3,9 @@
 
 #![recursion_limit = "256"]
 
+#[path = "../src/consensus/driver/application/protected/tests/endpoints.rs"]
+mod leases;
+
 #[path = "raft_tls/ordinary_forward.rs"]
 mod ordinary_forward;
 
