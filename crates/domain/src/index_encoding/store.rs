@@ -89,12 +89,11 @@ impl Authority {
         mut inspect: impl FnMut(Key, Value),
     ) -> Result<(), Error> {
         self.verify_epoch(store)?;
-        for physical in store.scan_keys(b"", 4096)? {
-            let (key, value) = self.checked_row(store, &physical)?.ok_or(Error::Corrupt)?;
+        self.visit_physical_rows(store, b"", |key, value| {
             self.validate_companion(store, &key, &value)?;
             inspect(key, value);
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     #[cfg(test)]
@@ -375,6 +374,8 @@ fn storage_error(error: Error) -> StorageError {
     }
 }
 
+mod pages;
+
 impl StateStore for IndexStore {
     fn get(&self, key: &[u8]) -> Result<Option<Value>, StorageError> {
         self.with_store(|store| {
@@ -464,30 +465,8 @@ impl StateStore for ApplicationRead {
         if !prefix.is_empty() && Family::from_key(prefix).is_none() {
             return self.0.scan_from(prefix, start, limit);
         }
-        // HMAC token order is not logical key order. The bounded image and
-        // token-family scans must sort before applying the logical cursor.
-        let physical_prefix = prefix.first().map_or(&[][..], std::slice::from_ref);
         self.0
-            .with_store(|store| {
-                let mut rows = Vec::new();
-                for physical in store.scan_keys(physical_prefix, 4096)? {
-                    if physical == CHECK {
-                        continue;
-                    }
-                    let (key, value) = self
-                        .0
-                        .authority
-                        .checked_row(store, &physical)?
-                        .ok_or(Error::Corrupt)?;
-                    if key.starts_with(prefix) && key.as_slice() >= start {
-                        self.0.authority.validate_companion(store, &key, &value)?;
-                        rows.push((key, value));
-                    }
-                }
-                rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                rows.truncate(limit);
-                Ok(rows)
-            })
+            .with_store(|store| self.0.authority.logical_page(store, prefix, start, limit))
             .map_err(storage_error)
     }
 
