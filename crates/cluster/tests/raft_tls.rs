@@ -6,6 +6,10 @@
 #[path = "raft_tls/ordinary_forward.rs"]
 mod ordinary_forward;
 
+#[cfg(feature = "protected-peer-fixture")]
+#[path = "raft_tls/protected_replica.rs"]
+mod protected_replica;
+
 use std::{sync::Arc, time::Duration};
 
 use auth::{

@@ -6,6 +6,8 @@ use storage::encryption::{
     RotationOperations, RotationTag, WrappedDataKey, WrappingContext, WrappingFailure,
 };
 
+mod replica_tls;
+
 fn stores<'a>(
     fixture: &'a Fixture,
     keys: &'a [BTreeMap<u64, WrappingKey>; 3],
