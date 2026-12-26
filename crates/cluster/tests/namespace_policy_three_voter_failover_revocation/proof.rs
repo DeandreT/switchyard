@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use tracing::{Event, Metadata, Subscriber, field};
 use tracing_subscriber::{Layer, layer::Context, prelude::*};
 
-use super::{Control, Process, Result};
+use super::{Control, PrimaryError, Process, Result};
 
 #[derive(Clone, Default)]
 pub(super) struct Capture(Arc<Mutex<Option<Vec<Value>>>>);
@@ -81,6 +81,78 @@ pub(super) fn route(id: u64, status: DriverStatus) -> Value {
     })
 }
 
+pub(super) fn snapshot(id: u64, status: DriverStatus) -> Value {
+    let (last, commit, applied) = (status.observed_last, status.observed_commit, status.applied);
+    let mut view = route(id, status);
+    view["last"] = json!(last);
+    view["commit"] = json!(commit);
+    view["applied"] = json!(applied);
+    view
+}
+
+// The driver observes the leader after persisting Ready, including Raft's
+// election blank. No application writes run in either election window, so
+// draining that leader's entire tail beyond the known prefix covers its blank
+// even after intervening elections. This sequences the fixture only: every
+// operation still needs the real router and fresh quorum.
+pub(super) fn elected(
+    id: u64,
+    leader: &Value,
+    follower: &Value,
+    previous_term: u64,
+    prefix: u64,
+) -> Option<u64> {
+    let term = leader["term"].as_u64()?;
+    let last = leader["last"].as_u64()?;
+    (term > previous_term
+        && leader["id"] == id
+        && leader["role"] == "Leader"
+        && leader["leader"] == id
+        && follower["role"] == "Follower"
+        && follower["leader"] == id
+        && follower["term"] == term
+        && last > prefix
+        && leader["commit"] == last
+        && leader["applied"] == last)
+        .then_some(term)
+}
+
+#[derive(serde::Serialize)]
+pub(super) enum Operation {
+    Bootstrap,
+    EnrollAdmin,
+    EnrollFirstOperational,
+    EnrollSecondOperational,
+    CreateQueue,
+    FirstRetainedSend,
+    Revoke,
+}
+
+pub(super) fn refusal(
+    operation: Operation,
+    error: &PrimaryError,
+    before: Value,
+    after: Value,
+    delta: u64,
+    events: Option<Vec<Value>>,
+) -> Value {
+    let status = match error {
+        PrimaryError::PlacementMismatch => "PlacementMismatch",
+        PrimaryError::WrongNamespace => "WrongNamespace",
+        PrimaryError::Unavailable => "Unavailable",
+        PrimaryError::Unknown => "Unknown",
+        PrimaryError::ClockRegression { .. } => "ClockRegression",
+        PrimaryError::InvalidCommand(_) => "InvalidCommand",
+        PrimaryError::UnstagedReceiveDelete => "UnstagedReceiveDelete",
+        PrimaryError::InvalidRead => "InvalidRead",
+        PrimaryError::Read(_) => "Read",
+        PrimaryError::Catalog(_) => "Catalog",
+        PrimaryError::Policy(_) => "Policy",
+    };
+    json!({"operation": operation, "status": status, "before": before, "after": after,
+           "forward_delta": delta, "events": events})
+}
+
 pub(super) async fn regrant(
     owner: &mut Process,
     caller: &mut Process,
@@ -134,4 +206,101 @@ pub(super) async fn regrant(
         .call(&Control::VerifyRegrant { revision, alice_id })
         .await
         .map_err(|_| format!("regrant verification failed: {}", evidence()).into())
+}
+
+#[test]
+fn election_requires_applied_term_opening_entry() {
+    let mut leader = snapshot(
+        3,
+        DriverStatus {
+            role: super::Role::Leader,
+            leader_id: 3,
+            term: 5,
+            observed_last: 8,
+            observed_commit: 8,
+            applied: 8,
+            ..Default::default()
+        },
+    );
+    let follower = snapshot(
+        2,
+        DriverStatus {
+            role: super::Role::Follower,
+            leader_id: 3,
+            term: 5,
+            ..Default::default()
+        },
+    );
+    let ready = |l: &Value, f: &Value| elected(3, l, f, 4, 8);
+    assert_eq!(ready(&leader, &follower), None);
+    leader["last"] = json!(9);
+    assert_eq!(ready(&leader, &follower), None);
+    leader["commit"] = json!(9);
+    assert_eq!(ready(&leader, &follower), None);
+    leader["applied"] = json!(9);
+    assert_eq!(ready(&leader, &follower), Some(5));
+    assert_eq!(elected(3, &leader, &follower, 5, 8), None);
+    leader["last"] = json!(10);
+    assert_eq!(ready(&leader, &follower), None);
+    leader["last"] = json!(9);
+    for (key, value) in [
+        ("term", json!(4)),
+        ("leader", json!(1)),
+        ("role", json!("Candidate")),
+    ] {
+        let mut stale = follower.clone();
+        stale[key] = value.clone();
+        assert_eq!(ready(&leader, &stale), None);
+        let mut stale = leader.clone();
+        stale[key] = value;
+        assert_eq!(ready(&stale, &follower), None);
+    }
+    let mut initial = leader;
+    let mut peer = follower;
+    initial["term"] = json!(0);
+    peer["term"] = json!(0);
+    assert_eq!(elected(3, &initial, &peer, 0, 0), None);
+}
+
+#[test]
+fn refusal_identifies_only_the_failed_mutation() {
+    use Operation::*;
+    let before = snapshot(2, DriverStatus::default());
+    let after = snapshot(
+        2,
+        DriverStatus {
+            term: 3,
+            ..Default::default()
+        },
+    );
+    let events = vec![json!({"stage":"route","peer":1})];
+    for (op, label) in [
+        (Bootstrap, "Bootstrap"),
+        (EnrollAdmin, "EnrollAdmin"),
+        (EnrollFirstOperational, "EnrollFirstOperational"),
+        (EnrollSecondOperational, "EnrollSecondOperational"),
+        (CreateQueue, "CreateQueue"),
+        (FirstRetainedSend, "FirstRetainedSend"),
+        (Revoke, "Revoke"),
+    ] {
+        let report = refusal(
+            op,
+            &PrimaryError::Unavailable,
+            before.clone(),
+            after.clone(),
+            1,
+            Some(events.clone()),
+        );
+        assert_eq!(
+            report,
+            json!({
+                "operation": label, "status": "Unavailable", "before": before,
+                "after": after, "forward_delta": 1, "events": events,
+            })
+        );
+    }
+    let error = PrimaryError::Policy(super::PolicyAdminError::Unauthenticated);
+    let report = refusal(Revoke, &error, before, after, 0, None);
+    assert_eq!(report["status"], "Policy");
+    assert!(!report.to_string().contains("Unauthenticated"));
 }
