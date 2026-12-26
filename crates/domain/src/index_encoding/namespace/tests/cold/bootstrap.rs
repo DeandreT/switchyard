@@ -2,6 +2,9 @@ use super::*;
 use domain_scalars::keys::{CLOCK, INDEX_EPOCH};
 use std::path::PathBuf;
 
+#[cfg(feature = "namespace-queue-commands-fixture")]
+mod commands;
+
 fn root() -> PathBuf {
     PathBuf::from(std::env::var_os(CHILD_ROOT).unwrap())
 }

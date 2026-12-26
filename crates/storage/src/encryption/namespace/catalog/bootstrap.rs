@@ -227,5 +227,69 @@ impl NamespaceCatalog {
     }
 }
 
+#[cfg(feature = "namespace-queue-commands-fixture")]
+impl NamespaceCatalog {
+    /// Check writer authority even for commands that ultimately stage no writes.
+    pub fn writable_namespace(&self) -> Result<&NamespaceName, Error> {
+        if self.catalog.store.retired {
+            return Err(Error::Retired);
+        }
+        Ok(&self.catalog.namespace)
+    }
+
+    /// Replace one live configuration and its derived shadow, retaining both
+    /// allocation frontiers and the authenticated head.
+    pub fn replace_config(
+        &mut self,
+        owner: &EntityPath,
+        generation: u64,
+        config: domain_scalars::QueueConfig,
+        clock: Timestamp,
+    ) -> Result<(), Error> {
+        use domain_scalars::keys;
+
+        self.writable_namespace()?;
+        let current = self.catalog.queues.get_mut(owner).ok_or(Error::Address)?;
+        if generation != current.generation || clock < self.clock {
+            return Err(Error::Address);
+        }
+        if config == current.config {
+            return Ok(());
+        }
+        let next = Queue { config, ..*current };
+        next.validate()?;
+        let shadow = owner.dead_letter_queue().map_err(|_| Error::Address)?;
+        let mut batch = WriteBatch::default();
+        for (endpoint, old, new) in [
+            (owner, current.config, next.config),
+            (&shadow, current.shadow_config(), next.shadow_config()),
+        ] {
+            if old != new {
+                let value =
+                    codec::queue::encode_endpoint(endpoint, &new).map_err(|_| Error::Corrupt)?;
+                if value.len() > super::MAX_SCALAR {
+                    return Err(Error::Limit);
+                }
+                batch.push_put(keys::queue_config(&self.catalog.namespace, endpoint), value);
+            }
+        }
+        batch.push_put(CLOCK, codec::encode(&clock).map_err(|_| Error::Corrupt)?);
+        self.catalog.store.apply(batch, |reader, key| {
+            if key == CLOCK {
+                return Ok(Binding::Clock);
+            }
+            match resolve(reader, key)? {
+                binding @ Binding::Queue {
+                    generation: live, ..
+                } if live == generation => Ok(binding),
+                _ => Err(Error::Corrupt),
+            }
+        })?;
+        *current = next;
+        self.clock = clock;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests;

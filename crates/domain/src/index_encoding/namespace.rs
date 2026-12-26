@@ -1,4 +1,8 @@
-//! Non-serving, typed namespace fixtures. Neither admits commands.
+//! Non-serving, typed namespace fixtures.
+#[cfg(feature = "namespace-queue-commands-fixture")]
+mod commands;
+#[cfg(feature = "namespace-queue-commands-fixture")]
+pub use commands::{QueueCommandError, create_queue, update_queue};
 #[cfg(feature = "namespace-bootstrap-fixture")]
 pub use storage::encryption::catalog::{GroupIndexSecret, NamespaceCatalog};
 pub use storage::encryption::catalog::{Queue, QueueCatalog};
