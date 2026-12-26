@@ -30,10 +30,13 @@
 //!   failing closed under ordinary unmanaged `validate_complete_state`, and
 //!   zero persisted JWT/private-key material.
 
+#[path = "namespace_policy_three_voter_failover_revocation/proof.rs"]
+mod proof;
+
 use std::{
     net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{ExitStatus, Stdio},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -386,6 +389,7 @@ enum Control {
     VerifyPostFailover { alice_id: u64, expected_leader: u64 },
     LoseNextReply,
     RegrantWithLostReply { revision: u64, alice_id: u64 },
+    VerifyRegrant { revision: u64, alice_id: u64 },
     VerifyMinorityRefusal,
     VerifyLoopbackRefusal,
     Stop,
@@ -419,6 +423,7 @@ async fn emit(id: u64, value: Value) -> Result<()> {
 }
 
 async fn child(config: Config, id: u64, fresh: bool) -> Result<()> {
+    let capture = proof::Capture::install();
     let identity = config.identity();
     let ns = namespace();
     let verify_profile = build_verify_profile();
@@ -503,6 +508,8 @@ async fn child(config: Config, id: u64, fresh: bool) -> Result<()> {
                         "forwards": fwd_handle.forwards(),
                         "rejected_unauthenticated": fwd_handle.rejected_unauthenticated(),
                         "rejected_mismatched_voter": fwd_handle.rejected_mismatched_voter(),
+                        "route": proof::route(id, ds),
+                        "events": capture.events(),
                     })
                 }
                 Control::Campaign => {
@@ -835,12 +842,15 @@ async fn child(config: Config, id: u64, fresh: bool) -> Result<()> {
                     json!({ "term": bob_sent.term, "ordinal": bob_sent.application_ordinal })
                 }
                 Control::LoseNextReply => {
+                    capture.begin();
                     fwd_handle.lose_next_mutation_reply();
-                    json!("armed")
+                    json!({"armed": true, "route": proof::route(id, replica.driver_status())})
                 }
                 Control::RegrantWithLostReply { revision, alice_id } => {
+                    capture.begin();
+                    let before = proof::route(id, replica.driver_status());
                     let before_forwards = fwd_handle.forwards();
-                    let err = router
+                    let result = router
                         .mutate_namespace_policy(
                             &ns,
                             steward_actor.clone(),
@@ -864,18 +874,20 @@ async fn child(config: Config, id: u64, fresh: bool) -> Result<()> {
                             },
                             deadline(),
                         )
-                        .await
-                        .unwrap_err();
-                    assert_eq!(
-                        err,
-                        PrimaryError::Unknown,
-                        "lost post-admission reply must surface Unknown without retry"
-                    );
-                    assert_eq!(
-                        fwd_handle.forwards() - before_forwards,
-                        1,
-                        "must NOT transparently resubmit after frame write"
-                    );
+                        .await;
+                    let outcome = match result {
+                        Err(PrimaryError::Unknown) => "Unknown",
+                        Err(PrimaryError::Unavailable) => "Unavailable",
+                        Err(_) => "other error",
+                        Ok(_) => "reply",
+                    };
+                    json!({
+                        "before": before, "after": proof::route(id, replica.driver_status()),
+                        "delta": fwd_handle.forwards().checked_sub(before_forwards),
+                        "outcome": outcome, "events": capture.events(),
+                    })
+                }
+                Control::VerifyRegrant { revision, alice_id } => {
                     // Authoritative GetPolicy readback confirms the regrant committed at epoch 3!
                     let ReadValue::NamespacePolicy(view) = router
                         .read_authorized(
@@ -1001,6 +1013,8 @@ async fn managed_failover_child() {
 struct Process {
     id: u64,
     pid: u32,
+    fresh: bool,
+    reaped: bool,
     child: Child,
     input: ChildStdin,
     output: ChildStdout,
@@ -1024,13 +1038,41 @@ impl Process {
         let pid = child.id().expect("child pid");
         let input = child.stdin.take().expect("child stdin");
         let output = child.stdout.take().expect("child stdout");
-        Ok(Self {
+        let process = Self {
             id,
             pid,
+            fresh,
+            reaped: false,
             child,
             input,
             output,
-        })
+        };
+        process.receipt(None);
+        Ok(process)
+    }
+
+    fn receipt(&self, status: Option<ExitStatus>) {
+        use std::io::Write;
+
+        #[cfg(unix)]
+        let signal = status.and_then(|s| std::os::unix::process::ExitStatusExt::signal(&s));
+        #[cfg(not(unix))]
+        let signal: Option<i32> = None;
+        let receipt = json!({
+            "event": if status.is_some() { "reap" } else { "start" },
+            "voter": self.id, "pid": self.pid, "fresh": self.fresh,
+            "utc_ms": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
+            "exit": status.and_then(|s| s.code()), "signal": signal,
+        });
+        // Bypass libtest capture even on success; never panic during unwinding.
+        let _ = writeln!(std::io::stderr().lock(), "VOTER_RECEIPT {receipt}");
+    }
+
+    async fn wait(&mut self) -> Result<ExitStatus> {
+        let status = timeout(CONTROL_TIMEOUT, self.child.wait()).await??;
+        self.reaped = true;
+        self.receipt(Some(status));
+        Ok(status)
     }
 
     async fn read_event(&mut self) -> Result<Value> {
@@ -1062,9 +1104,26 @@ impl Process {
     async fn stop(mut self) -> Result<()> {
         let ack = self.call(&Control::Stop).await?;
         assert_eq!(ack["stopped"], json!(true));
-        let status = timeout(CONTROL_TIMEOUT, self.child.wait()).await??;
+        let status = self.wait().await?;
         assert!(status.success(), "voter {} exited with {status}", self.id);
         Ok(())
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        // Only the multi-thread parent owns Processes. Finish the actual wait
+        // on early returns and assertion unwinds before removing the stores.
+        let _ = self.child.start_kill();
+        let result =
+            tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(self.wait()));
+        if result.is_err() {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr().lock(), "voter {} wait failed", self.id);
+        }
     }
 }
 
@@ -1289,16 +1348,21 @@ async fn namespace_policy_three_voter_failover_revocation() -> Result<()> {
 
     // 8. Lost post-admission reply on NEW leader -> follower sees Unknown with zero
     //    blind retry, then authoritative GetPolicy readback confirms epoch-3 regrant!
-    assert_eq!(
-        leader_proc.call(&Control::LoseNextReply).await?,
-        json!("armed")
-    );
-    let regrant_checked = follower_proc
-        .call(&Control::RegrantWithLostReply {
-            revision: rev_after_revoke,
-            alice_id,
-        })
-        .await?;
+    let regrant_checked = match proof::regrant(
+        leader_proc,
+        follower_proc,
+        term2,
+        rev_after_revoke,
+        alice_id,
+    )
+    .await
+    {
+        Ok(checked) => checked,
+        Err(error) => {
+            eprintln!("{error}");
+            return Err(error);
+        }
+    };
     let final_revision = regrant_checked["revision"].as_u64().unwrap();
     assert_eq!(regrant_checked["alice_epoch"].as_u64().unwrap(), 3);
 

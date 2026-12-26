@@ -39,6 +39,14 @@ use super::{
     attempt_managed_local,
 };
 use crate::consensus::ConsensusIdentity;
+use crate::consensus::driver::application::PolicyMutationOutcome;
+
+// Only fixed stage names and placement IDs. Never format a request or error.
+fn policy_stage(request: &WireRequest, peer: u64, stage: &'static str) {
+    if matches!(request, WireRequest::PolicyMutation { .. }) {
+        tracing::debug!(target: "switchyard_policy_forward", stage, peer);
+    }
+}
 
 pub const MANAGED_FORWARD_ALPN: &[u8] = b"switchyard-managed-forward-v1";
 const MAGIC: &[u8; 8] = b"SWMFWD1\0";
@@ -451,6 +459,7 @@ impl ManagedForwardRouter {
             if Instant::now() >= deadline {
                 break;
             }
+            policy_stage(&request, target, "route");
             if target == self.local {
                 let (work, actor, maintenance) = request.clone().into_owner_work(namespace)?;
                 match attempt_managed_local(&self.replica, work, actor, maintenance, deadline).await
@@ -521,6 +530,7 @@ impl ManagedForwardRouter {
             return Err(AttemptError::Reroute);
         }
 
+        policy_stage(request, target, "ready");
         self.counters.forwards.fetch_add(1, Ordering::AcqRel);
         let post_send_error = if request.is_mutation() {
             PrimaryError::Unknown
@@ -530,9 +540,11 @@ impl ManagedForwardRouter {
 
         // Once the mutation frame write begins, any subsequent transport loss
         // MUST surface `Unknown` with zero transparent resubmit.
+        policy_stage(request, target, "write_start");
         bounded(deadline, wire::send(&mut stream, &encoded_request))
             .await
             .map_err(|_| AttemptError::Terminal(post_send_error.clone()))?;
+        policy_stage(request, target, "write_complete");
 
         let reply_limit = if request.is_policy_operation() {
             wire::POLICY_REPLY_BYTES
@@ -542,7 +554,16 @@ impl ManagedForwardRouter {
         let response: wire::WireResponse =
             bounded(deadline, wire::receive(&mut stream, reply_limit))
                 .await
-                .map_err(|_| AttemptError::Terminal(post_send_error))?;
+                .map_err(|error| {
+                    let stage = match error.kind() {
+                        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => "closed",
+                        io::ErrorKind::TimedOut => "timeout",
+                        _ => "receive_failed",
+                    };
+                    policy_stage(request, target, stage);
+                    AttemptError::Terminal(post_send_error)
+                })?;
+        policy_stage(request, target, "received_reply");
         response.into_result(request, self.placement.identity.namespace())
     }
 }
@@ -608,6 +629,8 @@ async fn serve_exchange(
 
     let request: WireRequest =
         bounded(deadline, wire::receive(&mut stream, wire::REQUEST_BYTES)).await?;
+    policy_stage(&request, sender_id, "received_request");
+    let policy_mutation = matches!(request, WireRequest::PolicyMutation { .. });
     if peer.ensure_live().is_err() {
         counters
             .rejected_unauthenticated
@@ -627,7 +650,12 @@ async fn serve_exchange(
             };
             let result = tokio::select! {
                 biased;
-                _ = stream.read_u8() => return Ok(()),
+                _ = stream.read_u8() => {
+                    if policy_mutation {
+                        tracing::debug!(target: "switchyard_policy_forward", stage = "caller_interrupted", peer = sender_id);
+                    }
+                    return Ok(());
+                },
                 result = attempt_managed_local(&replica, work, actor, maintenance, deadline) => result,
             };
             (result, fallback)
@@ -654,7 +682,24 @@ async fn serve_exchange(
             | ManagedReply::PolicyMutation(_)
             | ManagedReply::Authorized(_))
     );
-    if is_applied_mutation && lose_next_mutation_reply.swap(false, Ordering::AcqRel) {
+    let consumed = is_applied_mutation && lose_next_mutation_reply.swap(false, Ordering::AcqRel);
+    if policy_mutation {
+        // A completed mutation can carry a refusal. Observe the actual result
+        // and the same exchange's fault decision before dropping the stream.
+        let (stage, term) = match &result {
+            Ok(ManagedReply::PolicyMutation(reply)) => match &reply.outcome {
+                PolicyMutationOutcome::Applied(_) => ("applied", reply.term),
+                PolicyMutationOutcome::Refused(_) => ("refused", reply.term),
+            },
+            Err(AttemptError::Reroute) => ("reroute", 0),
+            Err(AttemptError::Terminal(PrimaryError::Unavailable)) => ("unavailable", 0),
+            Err(AttemptError::Terminal(PrimaryError::Unknown)) => ("unknown", 0),
+            Err(AttemptError::Terminal(_)) => ("rejected", 0),
+            Ok(_) => ("unexpected", 0),
+        };
+        tracing::debug!(target: "switchyard_policy_forward", stage, peer = sender_id, term, consumed);
+    }
+    if consumed {
         return Ok(());
     }
 
