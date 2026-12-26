@@ -493,6 +493,33 @@ async fn child(config: Config, id: u64, fresh: bool) -> Result<()> {
     println!();
     emit(id, json!("ready")).await?;
 
+    // One caller window per mutation. Drain it even on success, before any
+    // later lost-reply capture. Only policy mutations emit stage events.
+    macro_rules! mutation {
+        ($operation:ident, $call:expr) => {{
+            let before = proof::snapshot(id, replica.driver_status());
+            let forwards = fwd_handle.forwards();
+            capture.begin();
+            let result = $call.await;
+            let events = capture.events();
+            match result {
+                Ok(reply) => reply,
+                Err(error) => {
+                    let refusal = proof::refusal(
+                        proof::Operation::$operation,
+                        &error,
+                        before,
+                        proof::snapshot(id, replica.driver_status()),
+                        fwd_handle.forwards() - forwards,
+                        events,
+                    );
+                    emit(id, json!({"refusal": refusal})).await?;
+                    return Err("managed mutation failed".into());
+                }
+            }
+        }};
+    }
+
     let stop = async {
         loop {
             let cmd: Control = serde_json::from_str(&read_line(&mut input).await?)?;
@@ -500,9 +527,12 @@ async fn child(config: Config, id: u64, fresh: bool) -> Result<()> {
                 Control::Status => {
                     let ds = replica.driver_status();
                     json!({
+                        "id": id,
                         "leader": ds.leader_id,
                         "role": format!("{:?}", ds.role),
                         "term": ds.term,
+                        "last": ds.observed_last,
+                        "commit": ds.observed_commit,
                         "applied": ds.applied,
                         "ordinal": replica.status().applied_ordinal,
                         "forwards": fwd_handle.forwards(),
@@ -579,21 +609,23 @@ async fn child(config: Config, id: u64, fresh: bool) -> Result<()> {
                 }
                 Control::BootstrapAndSetup => {
                     assert_eq!(replica.driver_status().role, Role::Follower);
-                    let boot = router
-                        .bootstrap_namespace_policy(
+                    let boot = mutation!(
+                        Bootstrap,
+                        router.bootstrap_namespace_policy(
                             &ns,
                             authority.clone(),
                             vec![verify_profile.principal_for_subject("steward").unwrap()],
                             deadline(),
                         )
-                        .await?;
+                    );
                     assert!(matches!(
                         boot.outcome,
                         PolicyMutationOutcome::Applied(r) if r.revision == PolicyRevision::INITIAL
                     ));
 
-                    let enroll_admin = router
-                        .mutate_namespace_policy(
+                    let enroll_admin = mutation!(
+                        EnrollAdmin,
+                        router.mutate_namespace_policy(
                             &ns,
                             steward_actor.clone(),
                             StewardCommand::EnrollBinding {
@@ -610,12 +642,13 @@ async fn child(config: Config, id: u64, fresh: bool) -> Result<()> {
                             },
                             deadline(),
                         )
-                        .await?;
+                    );
                     let PolicyMutationOutcome::Applied(r_admin) = enroll_admin.outcome else {
                         panic!("admin enroll failed");
                     };
-                    let enroll_alice = router
-                        .mutate_namespace_policy(
+                    let enroll_alice = mutation!(
+                        EnrollFirstOperational,
+                        router.mutate_namespace_policy(
                             &ns,
                             steward_actor.clone(),
                             StewardCommand::EnrollBinding {
@@ -638,13 +671,14 @@ async fn child(config: Config, id: u64, fresh: bool) -> Result<()> {
                             },
                             deadline(),
                         )
-                        .await?;
+                    );
                     let PolicyMutationOutcome::Applied(r_alice) = enroll_alice.outcome else {
                         panic!("alice enroll failed");
                     };
                     let alice_id = r_alice.binding_id.unwrap();
-                    let enroll_bob = router
-                        .mutate_namespace_policy(
+                    let enroll_bob = mutation!(
+                        EnrollSecondOperational,
+                        router.mutate_namespace_policy(
                             &ns,
                             steward_actor.clone(),
                             StewardCommand::EnrollBinding {
@@ -667,14 +701,15 @@ async fn child(config: Config, id: u64, fresh: bool) -> Result<()> {
                             },
                             deadline(),
                         )
-                        .await?;
+                    );
                     let PolicyMutationOutcome::Applied(r_bob) = enroll_bob.outcome else {
                         panic!("bob enroll failed");
                     };
 
                     // Create queue `orders` through Follower 2 -> mTLS -> Leader 1.
-                    let created = router
-                        .propose_authorized(
+                    let created = mutation!(
+                        CreateQueue,
+                        router.propose_authorized(
                             &ns,
                             EntityPath::new("orders").unwrap(),
                             CommandKind::CreateQueue {
@@ -683,7 +718,7 @@ async fn child(config: Config, id: u64, fresh: bool) -> Result<()> {
                             admin_actor.clone(),
                             deadline(),
                         )
-                        .await?;
+                    );
                     assert_eq!(
                         created.outcome,
                         AuthorizedMutationOutcome::Applied(IndexedApplyOutcome::Applied(
@@ -694,8 +729,9 @@ async fn child(config: Config, id: u64, fresh: bool) -> Result<()> {
                     // Pin alice's live retained actor at (alice_id, epoch 1) and send m1 through Follower 2!
                     let alice_pinned =
                         alice_base_actor.with_pinned_binding(alice_id, BindingEpoch::INITIAL);
-                    let sent = router
-                        .propose_authorized(
+                    let sent = mutation!(
+                        FirstRetainedSend,
+                        router.propose_authorized(
                             &ns,
                             EntityPath::new("orders").unwrap(),
                             CommandKind::Send {
@@ -709,7 +745,7 @@ async fn child(config: Config, id: u64, fresh: bool) -> Result<()> {
                             alice_pinned.clone(),
                             deadline(),
                         )
-                        .await?;
+                    );
                     assert!(matches!(
                         sent.outcome,
                         AuthorizedMutationOutcome::Applied(IndexedApplyOutcome::Applied(
@@ -754,8 +790,9 @@ async fn child(config: Config, id: u64, fresh: bool) -> Result<()> {
                     })
                 }
                 Control::RevokeAlice { revision, alice_id } => {
-                    let res = router
-                        .mutate_namespace_policy(
+                    let res = mutation!(
+                        Revoke,
+                        router.mutate_namespace_policy(
                             &ns,
                             steward_actor.clone(),
                             StewardCommand::RevokeBinding {
@@ -764,12 +801,12 @@ async fn child(config: Config, id: u64, fresh: bool) -> Result<()> {
                             },
                             deadline(),
                         )
-                        .await?;
+                    );
                     let PolicyMutationOutcome::Applied(receipt) = res.outcome else {
-                        panic!("expected revocation to apply: {:?}", res.outcome);
+                        panic!("expected revocation to apply");
                     };
                     assert_eq!(receipt.binding_epoch, Some(BindingEpoch::new(2).unwrap()));
-                    json!({ "revision": receipt.revision.get() })
+                    json!({ "revision": receipt.revision.get(), "term": res.term, "index": res.raft_index })
                 }
                 Control::VerifyPostFailover {
                     alice_id,
@@ -1098,7 +1135,14 @@ impl Process {
             Ok::<_, std::io::Error>(())
         })
         .await??;
-        self.read_event().await
+        let reply = self.read_event().await?;
+        if let Some(refusal) = reply.get("refusal") {
+            eprintln!("managed mutation failed: {refusal}");
+            // Let libtest report the actual failure instead of racing Drop's kill.
+            let status = self.wait().await?;
+            return Err(format!("voter {} exited with {status}: {refusal}", self.id).into());
+        }
+        Ok(reply)
     }
 
     async fn stop(mut self) -> Result<()> {
@@ -1243,13 +1287,8 @@ async fn namespace_policy_three_voter_failover_revocation() -> Result<()> {
         loop {
             let s1 = p1.call(&Control::Status).await?;
             let s2 = p2.call(&Control::Status).await?;
-            if s1["role"] == "Leader"
-                && s1["applied"].as_u64().unwrap_or(0) >= 1
-                && s2["leader"] == 1
-            {
-                break Ok::<u64, Box<dyn std::error::Error + Send + Sync>>(
-                    s1["term"].as_u64().unwrap(),
-                );
+            if let Some(term) = proof::elected(1, &s1, &s2, 0, 0) {
+                break Ok::<u64, Box<dyn std::error::Error + Send + Sync>>(term);
             }
             sleep(Duration::from_millis(20)).await;
         }
@@ -1304,6 +1343,9 @@ async fn namespace_policy_three_voter_failover_revocation() -> Result<()> {
         })
         .await?;
     let rev_after_revoke = revoked["revision"].as_u64().unwrap();
+    let revoke_term = revoked["term"].as_u64().unwrap();
+    let prefix = revoked["index"].as_u64().unwrap();
+    assert!(revoke_term >= term1 && prefix > 0);
 
     p1.stop().await?;
     // Allow Voter 1's check_quorum lease to lapse; elect a new leader in {2, 3}
@@ -1313,12 +1355,10 @@ async fn namespace_policy_three_voter_failover_revocation() -> Result<()> {
         loop {
             let s2 = p2.call(&Control::Status).await?;
             let s3 = p3.call(&Control::Status).await?;
-            let t2 = s2["term"].as_u64().unwrap_or(0);
-            let t3 = s3["term"].as_u64().unwrap_or(0);
-            if s3["role"] == "Leader" && t3 > term1 && s2["leader"] == 3 {
+            if let Some(t3) = proof::elected(3, &s3, &s2, revoke_term, prefix) {
                 break Ok::<(u64, u64), Box<dyn std::error::Error + Send + Sync>>((3, t3));
             }
-            if s2["role"] == "Leader" && t2 > term1 && s3["leader"] == 2 {
+            if let Some(t2) = proof::elected(2, &s2, &s3, revoke_term, prefix) {
                 break Ok::<(u64, u64), Box<dyn std::error::Error + Send + Sync>>((2, t2));
             }
             if s3["role"] == "Follower" && s2["role"] == "Follower" {
