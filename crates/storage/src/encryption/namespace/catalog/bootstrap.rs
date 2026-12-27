@@ -13,7 +13,7 @@ use super::{
     WriteBatch, resolve,
 };
 use crate::encryption::{
-    Record, Scope,
+    Epoch, Record, Scope,
     namespace::{Staged, Validated},
 };
 
@@ -66,6 +66,41 @@ fn group(namespace: &NamespaceName, id: [u8; 32]) -> Result<Group, Error> {
     Ok(group)
 }
 
+#[cfg_attr(test, derive(Clone, Debug, Eq, PartialEq))]
+struct Controls {
+    clock: Vec<u8>,
+    index: Vec<u8>,
+}
+
+impl Controls {
+    fn seal(
+        writer: &mut Epoch,
+        physical: &Scope,
+        common: &Scope,
+        clock: Timestamp,
+        index: &GroupIndexSecret,
+    ) -> Result<Self, Error> {
+        let time = codec::encode(&clock).map_err(|_| Error::Corrupt)?;
+        Ok(Self {
+            clock: writer.seal(physical, Record::Clock, CLOCK, &time)?,
+            index: writer.seal(
+                physical,
+                Record::Owner,
+                INDEX_EPOCH,
+                &index.confirmation(common),
+            )?,
+        })
+    }
+}
+
+fn canonical_clock(raw: &[u8]) -> Result<Timestamp, Error> {
+    let time: Timestamp = codec::decode(raw).map_err(|_| Error::Corrupt)?;
+    if codec::encode(&time).map_err(|_| Error::Corrupt)? != raw {
+        return Err(Error::Corrupt);
+    }
+    Ok(time)
+}
+
 /// Checked scalar facts plus a persistent domain Clock. No plaintext row API.
 pub struct NamespaceCatalog {
     catalog: QueueCatalog,
@@ -108,18 +143,10 @@ impl NamespaceCatalog {
             operations,
             active,
             |scope, writer| {
-                let time = codec::encode(&clock).map_err(|_| Error::Corrupt)?;
+                let controls = Controls::seal(writer, scope, scope, clock, index)?;
                 Ok(WriteBatch::default()
-                    .put(CLOCK, writer.seal(scope, Record::Clock, CLOCK, &time)?)
-                    .put(
-                        INDEX_EPOCH,
-                        writer.seal(
-                            scope,
-                            Record::Owner,
-                            INDEX_EPOCH,
-                            &index.confirmation(scope),
-                        )?,
-                    ))
+                    .put(CLOCK, controls.clock)
+                    .put(INDEX_EPOCH, controls.index))
             },
         )?;
         Ok(Self {
@@ -204,11 +231,7 @@ impl NamespaceCatalog {
                 },
                 |key, raw| match key {
                     CLOCK => {
-                        let time: Timestamp = codec::decode(raw).map_err(|_| Error::Corrupt)?;
-                        if codec::encode(&time).map_err(|_| Error::Corrupt)? != raw {
-                            return Err(Error::Corrupt);
-                        }
-                        clock = Some(time);
+                        clock = Some(canonical_clock(raw)?);
                         Ok(())
                     }
                     INDEX_EPOCH => {

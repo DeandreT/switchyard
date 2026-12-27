@@ -1,16 +1,46 @@
 mod recovery;
+mod voters;
 
 use super::*;
 use crate::{
     FjallStore,
     durable::FORMAT_VERSION_KEY,
     encryption::{
-        FixtureKeyOperations,
+        FixtureKeyOperations, FixtureKeyProvider, WrappingKey,
         namespace::tests::{image, keys},
     },
 };
+use std::cell::RefCell;
 
 const GROUP: [u8; 32] = [9; 32];
+const ROTATE: Intent = Intent::Rotate { active: 1, next: 2 };
+
+// The fixture adapter requests one exact key per operation: verify and
+// unwrap during validation, then wrap and sign during staging.
+struct Provider {
+    keys: BTreeMap<u64, WrappingKey>,
+    requests: RefCell<Vec<u64>>,
+    refuse: Option<usize>,
+}
+
+impl FixtureKeyProvider for Provider {
+    fn key(&self, version: u64) -> Option<&WrappingKey> {
+        let mut requests = self.requests.borrow_mut();
+        requests.push(version);
+        if self.refuse == Some(requests.len()) {
+            return None;
+        }
+        self.keys.get(&version)
+    }
+}
+
+fn providers() -> [Provider; 3] {
+    std::array::from_fn(|_| Provider {
+        keys: keys(),
+        requests: RefCell::default(),
+        refuse: None,
+    })
+}
 
 fn ns() -> NamespaceName {
     NamespaceName::new("warehouse").unwrap()
