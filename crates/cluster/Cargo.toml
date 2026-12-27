@@ -42,7 +42,7 @@ ring.workspace = true
 rustls.workspace = true
 serde_json.workspace = true
 slog = "2.8"
-storage = { workspace = true, features = ["namespace-envelope-fixture-test-support"] }
+storage = { workspace = true, features = ["namespace-envelope-fixture-test-support", "namespace-voter-catalog-fixture"] }
 tempfile.workspace = true
 time = "0.3"
 tokio = { workspace = true, features = ["io-std", "process", "test-util"] }

@@ -33,6 +33,9 @@ use crate::{
 
 pub mod replica;
 mod rotating;
+// No runtime caller until a complete stopped reader owns the log families.
+#[cfg(test)]
+mod voter_catalog;
 pub use crate::transport::protected::GroupKeys;
 pub use rotating::{
     RotatingProviderVoterStore, RotatingVoterStore, StoppedRotatingVoter, bind_rotating_group,

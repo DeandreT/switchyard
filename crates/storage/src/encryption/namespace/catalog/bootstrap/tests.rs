@@ -1,4 +1,6 @@
 mod recovery;
+#[cfg(feature = "namespace-voter-catalog-fixture")]
+mod stopped;
 mod voters;
 
 use super::*;

@@ -6,7 +6,7 @@ use crate::encryption::{
     namespace::{self, ENTRY, EPOCHS, Inventory},
 };
 
-const PROPOSED: u32 = 0x5359_4603;
+use super::VOTER_PROFILE as PROPOSED;
 // Fixed outputs of cluster consensus/driver/application/protected.rs
 // scope_id(&GROUP, local) for local = 1, 2, 3, respectively.
 const VOTERS: [[u8; 32]; 3] = [
