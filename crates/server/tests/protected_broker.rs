@@ -8,6 +8,8 @@
 mod authority;
 #[path = "../../cluster/src/consensus/driver/application/protected/tests/endpoints.rs"]
 mod endpoints;
+#[path = "protected_broker/settlement.rs"]
+mod settlement;
 #[path = "../src/test_deadline.rs"]
 mod test_deadline;
 #[path = "protected_broker/wire.rs"]
@@ -485,6 +487,7 @@ enum Mode {
     Local,
     Forward,
     Disconnect,
+    Amqp,
 }
 
 async fn exercise(mode: Mode) {
@@ -587,6 +590,15 @@ async fn exercise(mode: Mode) {
     assert_eq!(binding.kind(), EntityBindingKind::Queue);
     assert_eq!(binding.generation(), 1);
     assert_eq!(binding.target(), &queue);
+    if mode == Mode::Amqp {
+        drop(handle);
+        let receipts = settlement::exchange(&group, &binding).await;
+        // Create, two sends, two locks and two completes; one explicit
+        // binding plus one binding per AMQP link.
+        let retained = group.finish(0, 7, 3).await;
+        settlement::verify_restart(start(true).await, retained, binding, receipts).await;
+        return;
+    }
     if mode == Mode::Disconnect {
         drop(handle);
         group.disconnect(&binding).await;
