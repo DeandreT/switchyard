@@ -8,6 +8,10 @@ use sha2::{Digest, Sha256};
 use storage::{StateStore, StorageError, WriteBatch};
 use thiserror::Error;
 
+#[cfg(feature = "namespace-queue-commands-fixture")]
+#[cfg_attr(not(test), allow(dead_code))] // Awaiting the complete-image owner.
+mod queue;
+
 use crate::machine::forwarding::{
     delivery::validate_destination_state,
     outbox::{ForwardingOutboxFailure, validate_forwarding_outbox},
@@ -123,6 +127,49 @@ struct Checkpoint {
     proposal_hash: [u8; 32],
 }
 
+struct StagedCheckpoint {
+    next: Checkpoint,
+    owner: Option<(storage::Key, storage::Value)>,
+    checkpoint: (storage::Key, storage::Value),
+}
+
+impl Checkpoint {
+    fn stage(self, previous: Option<Self>, owner_version: u32) -> StagedCheckpoint {
+        StagedCheckpoint {
+            next: self,
+            owner: previous
+                .is_none()
+                .then(|| (key(OWNER_TAG), encode_owner_version(owner_version))),
+            checkpoint: (key(CHECKPOINT_TAG), encode_checkpoint(self)),
+        }
+    }
+}
+
+fn ownership_pair(
+    entries: &[(storage::Key, storage::Value)],
+) -> Result<(u32, &[u8]), IndexedApplyError> {
+    if entries.len() != 2 || entries[0].0 != key(OWNER_TAG) || entries[1].0 != key(CHECKPOINT_TAG) {
+        return Err(corrupt("ownership keys are incomplete or noncanonical"));
+    }
+    Ok((decode_owner(&entries[0].1)?, &entries[1].1))
+}
+
+fn proposal_digest(proposal: &DurableProposal) -> Result<[u8; 32], IndexedApplyError> {
+    Ok(checksum(PROPOSAL_HASH_SCOPE, &proposal.encode()?))
+}
+
+pub(crate) fn prepare_durable<S: StateStore>(
+    machine: &StateMachine<S>,
+    proposal: &DurableProposal,
+) -> Result<(CommandOutcome, WriteBatch), PreparationFailure> {
+    match proposal.authority() {
+        DurableProposalAuthority::Unbound => machine.prepare(proposal.command()),
+        DurableProposalAuthority::Bound(binding) => {
+            machine.prepare_bound(proposal.command(), binding)
+        }
+    }
+}
+
 impl<S: StateStore> IndexedWriter<S> {
     /// Checks reserved ownership without writing or adopting existing effects.
     /// Only two fixed-size records are valid anywhere beneath the `0xF1` tag.
@@ -176,17 +223,12 @@ impl<S: StateStore> IndexedWriter<S> {
             Self::require_empty(&store)?;
             None
         } else {
-            if entries.len() != 2
-                || entries[0].0 != key(OWNER_TAG)
-                || entries[1].0 != key(CHECKPOINT_TAG)
-            {
-                return Err(corrupt("ownership keys are incomplete or noncanonical"));
-            }
-            owner_version = decode_owner(&entries[0].1)?;
+            let (version, raw_checkpoint) = ownership_pair(&entries)?;
+            owner_version = version;
             if owner_version == LEASED_OWNER_VERSION {
                 crate::admission::validate(&store, None)?;
             }
-            let checkpoint = decode_checkpoint(&entries[1].1)?;
+            let checkpoint = decode_checkpoint(raw_checkpoint)?;
             match &policy {
                 OpenPolicy::Ordinary => crate::capacity_fence::check_recovery(&store)
                     .map_err(IndexedApplyError::Domain)?,
@@ -258,7 +300,7 @@ impl<S: StateStore> IndexedWriter<S> {
 
     /// The domain-owned proposal identity, distinct from journal/frame hashes.
     pub fn proposal_digest(proposal: &DurableProposal) -> Result<[u8; 32], IndexedApplyError> {
-        Ok(checksum(PROPOSAL_HASH_SCOPE, &proposal.encode()?))
+        proposal_digest(proposal)
     }
 
     /// Standalone V12 proposal identity in the same indexed checkpoint space.
@@ -406,12 +448,7 @@ impl<S: StateStore> IndexedWriter<S> {
             index,
             Self::proposal_digest(proposal)?,
             proposal.command(),
-            |machine| match proposal.authority() {
-                DurableProposalAuthority::Unbound => machine.prepare(proposal.command()),
-                DurableProposalAuthority::Bound(binding) => {
-                    machine.prepare_bound(proposal.command(), binding)
-                }
-            },
+            |machine| prepare_durable(machine, proposal),
         )
     }
 
@@ -483,7 +520,7 @@ impl<S: StateStore> IndexedWriter<S> {
             });
         }
 
-        let (result, mut batch) = match proposal.kind() {
+        let (result, batch) = match proposal.kind() {
             ManagedProposalKind::PolicyMutation {
                 namespace,
                 issued_at,
@@ -601,16 +638,7 @@ impl<S: StateStore> IndexedWriter<S> {
             index,
             proposal_hash,
         };
-        if self.checkpoint.is_none() {
-            batch.push_put(key(OWNER_TAG), encode_owner_version(self.owner_version));
-        }
-        batch.push_put(key(CHECKPOINT_TAG), encode_checkpoint(checkpoint));
-        self.usable = false;
-        if let Err(error) = self.machine.store().apply(batch) {
-            return Err(IndexedApplyError::Storage(error));
-        }
-        self.checkpoint = Some(checkpoint);
-        self.usable = true;
+        self.publish(batch, checkpoint.stage(self.checkpoint, self.owner_version))?;
         Ok(result)
     }
 
@@ -769,31 +797,40 @@ impl<S: StateStore> IndexedWriter<S> {
         index: u64,
         proposal_hash: [u8; 32],
     ) -> Result<Option<IndexedApplyOutcome>, IndexedApplyError> {
-        if index == 0 {
-            return Err(IndexedApplyError::ZeroIndex);
-        }
-        if let Some(latest) = self.checkpoint
-            && index == latest.index
-        {
-            return if proposal_hash == latest.proposal_hash {
-                Ok(Some(IndexedApplyOutcome::AlreadyApplied))
-            } else {
-                Err(IndexedApplyError::ConflictingProposal { index })
-            };
-        }
-        let expected = self
-            .checkpoint
-            .map_or(Some(1), |checkpoint| checkpoint.index.checked_add(1))
-            .ok_or(IndexedApplyError::IndexExhausted)?;
-        if index != expected {
-            return Err(IndexedApplyError::UnexpectedIndex {
-                requested: index,
-                expected,
-            });
-        }
-        Ok(None)
+        check_next_index(self.checkpoint, index, proposal_hash)
     }
+}
 
+fn check_next_index(
+    previous: Option<Checkpoint>,
+    index: u64,
+    proposal_hash: [u8; 32],
+) -> Result<Option<IndexedApplyOutcome>, IndexedApplyError> {
+    if index == 0 {
+        return Err(IndexedApplyError::ZeroIndex);
+    }
+    if let Some(latest) = previous
+        && index == latest.index
+    {
+        return if proposal_hash == latest.proposal_hash {
+            Ok(Some(IndexedApplyOutcome::AlreadyApplied))
+        } else {
+            Err(IndexedApplyError::ConflictingProposal { index })
+        };
+    }
+    let expected = previous
+        .map_or(Some(1), |checkpoint| checkpoint.index.checked_add(1))
+        .ok_or(IndexedApplyError::IndexExhausted)?;
+    if index != expected {
+        return Err(IndexedApplyError::UnexpectedIndex {
+            requested: index,
+            expected,
+        });
+    }
+    Ok(None)
+}
+
+impl<S: StateStore> IndexedWriter<S> {
     fn commit_indexed_batch(
         &mut self,
         index: u64,
@@ -817,17 +854,26 @@ impl<S: StateStore> IndexedWriter<S> {
             index,
             proposal_hash,
         };
-        if self.checkpoint.is_none() {
-            batch.push_put(key(OWNER_TAG), encode_owner_version(self.owner_version));
+        self.publish(batch, checkpoint.stage(self.checkpoint, self.owner_version))?;
+        Ok(result)
+    }
+
+    fn publish(
+        &mut self,
+        mut batch: WriteBatch,
+        staged: StagedCheckpoint,
+    ) -> Result<(), IndexedApplyError> {
+        if let Some((key, value)) = staged.owner {
+            batch.push_put(key, value);
         }
-        batch.push_put(key(CHECKPOINT_TAG), encode_checkpoint(checkpoint));
+        batch.push_put(staged.checkpoint.0, staged.checkpoint.1);
         self.usable = false;
         if let Err(error) = self.machine.store().apply(batch) {
             return Err(IndexedApplyError::Storage(error));
         }
-        self.checkpoint = Some(checkpoint);
+        self.checkpoint = Some(staged.next);
         self.usable = true;
-        Ok(result)
+        Ok(())
     }
 
     // Private shared commit/duplicate/refusal core, not a caller-injected writer.
@@ -845,15 +891,7 @@ impl<S: StateStore> IndexedWriter<S> {
             return Ok(outcome);
         }
 
-        let prepared = prepare(&self.machine);
-        let (result, batch) = match prepared {
-            Ok((outcome, batch)) => (IndexedApplyOutcome::Applied(outcome), batch),
-            Err(error) if deterministic_refusal(&command.kind, &error) => (
-                IndexedApplyOutcome::Refused(error.into_broker()),
-                WriteBatch::default(),
-            ),
-            Err(error) => return Err(IndexedApplyError::Domain(error.into_broker())),
-        };
+        let (result, batch) = decide(&command.kind, prepare(&self.machine))?;
         self.commit_indexed_batch(index, proposal_hash, batch, result, command.issued_at)
     }
 
@@ -863,6 +901,20 @@ impl<S: StateStore> IndexedWriter<S> {
         } else {
             Err(IndexedApplyError::Unusable)
         }
+    }
+}
+
+pub(crate) fn decide(
+    kind: &CommandKind,
+    prepared: Result<(CommandOutcome, WriteBatch), PreparationFailure>,
+) -> Result<(IndexedApplyOutcome, WriteBatch), IndexedApplyError> {
+    match prepared {
+        Ok((outcome, batch)) => Ok((IndexedApplyOutcome::Applied(outcome), batch)),
+        Err(error) if deterministic_refusal(kind, &error) => Ok((
+            IndexedApplyOutcome::Refused(error.into_broker()),
+            WriteBatch::default(),
+        )),
+        Err(error) => Err(IndexedApplyError::Domain(error.into_broker())),
     }
 }
 

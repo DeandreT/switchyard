@@ -1,0 +1,386 @@
+use super::*;
+use crate::{
+    BoundCommand, EntityBinding, EntityBindingKind, EntityPath, QueueCapacity, QueueConfig,
+    QueueConfigUpdate,
+    index_encoding::namespace::{GroupIndexSecret, Queue, create_queue, update_queue},
+};
+use domain_scalars::head::{Kind, Record};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+use storage::{
+    Key, MemoryStore, StoreSnapshot, Value,
+    encryption::{FixtureKeyOperations, WrappingKey},
+};
+
+fn ns() -> NamespaceName {
+    NamespaceName::new("warehouse").unwrap()
+}
+
+fn owner() -> EntityPath {
+    EntityPath::new("orders").unwrap()
+}
+
+fn catalog(dir: &tempfile::TempDir) -> NamespaceCatalog {
+    let keys = BTreeMap::from([(1, WrappingKey::test_key(1, &[7; 32]).unwrap())]);
+    NamespaceCatalog::create(
+        dir.path(),
+        ns(),
+        [9; 32],
+        &FixtureKeyOperations(&keys),
+        1,
+        &GroupIndexSecret::from_key_material(11, &[42; 32]).unwrap(),
+    )
+    .unwrap()
+}
+
+fn proposal(at: u64, kind: CommandKind) -> DurableProposal {
+    DurableProposal::unbound(Command::new(
+        ns(),
+        owner(),
+        Timestamp::from_millis(at),
+        kind,
+    ))
+}
+
+fn bound(at: u64, binding: EntityBinding) -> DurableProposal {
+    let command = Command::new(
+        ns(),
+        binding.target().clone(),
+        Timestamp::from_millis(at),
+        CommandKind::UpdateQueue {
+            update: QueueConfigUpdate {
+                lock_duration_millis: Some(4500),
+                ..Default::default()
+            },
+        },
+    );
+    DurableProposal::bound(BoundCommand::new(binding, command)).unwrap()
+}
+
+// Capture the actual atomic write, including redundant puts that comparing
+// final images would miss.
+#[derive(Clone, Default)]
+struct Recording {
+    store: MemoryStore,
+    write: Arc<Mutex<Option<WriteBatch>>>,
+}
+
+impl StateStore for Recording {
+    fn get(&self, key: &[u8]) -> Result<Option<Value>, StorageError> {
+        self.store.get(key)
+    }
+    fn scan_from(
+        &self,
+        prefix: &[u8],
+        start: &[u8],
+        limit: usize,
+    ) -> Result<Vec<(Key, Value)>, StorageError> {
+        self.store.scan_from(prefix, start, limit)
+    }
+    fn snapshot(&self) -> Result<StoreSnapshot, StorageError> {
+        self.store.snapshot()
+    }
+    fn apply(&self, batch: WriteBatch) -> Result<(), StorageError> {
+        assert!(self.write.lock().unwrap().replace(batch.clone()).is_none());
+        self.store.apply(batch)
+    }
+}
+
+fn compare(
+    catalog: &NamespaceCatalog,
+    writer: &mut IndexedWriter<Recording>,
+    proposal: &DurableProposal,
+) -> Prepared {
+    let store = writer.machine.store().clone();
+    let rows = store.scan_prefix(&[0xf1], 3).unwrap();
+    let index = writer.applied_index().unwrap() + 1;
+    let before = (catalog.queue(&owner()).copied(), catalog.clock());
+    let prepared = prepare(catalog, &rows, index, proposal).unwrap().unwrap();
+    assert_eq!(before, (catalog.queue(&owner()).copied(), catalog.clock()));
+    let staged = &prepared.checkpoint;
+    assert_eq!(staged.next.index, index);
+    assert_eq!(
+        staged.next.proposal_hash,
+        checksum(PROPOSAL_HASH_SCOPE, &proposal.encode().unwrap())
+    );
+    assert_eq!(staged.owner.is_some(), index == 1);
+    let mut expected = WriteBatch::default();
+    if let Some(effect) = &prepared.effect {
+        assert_eq!(effect.owner, owner());
+        assert_eq!(effect.clock, proposal.command().issued_at);
+        assert_eq!(effect.generation, before.0.map_or(1, |q| q.generation));
+        if before.0.is_none() {
+            expected.push_put(
+                keys::entity_metadata(&ns(), &owner()),
+                codec::encode(&Record {
+                    generation: effect.generation,
+                    kind: Kind::Queue,
+                    retired: false,
+                })
+                .unwrap(),
+            );
+        }
+        expected.push_put(
+            keys::queue_config(&ns(), &owner()),
+            codec::queue::encode(&effect.parent).unwrap(),
+        );
+        if let Some(shadow) = effect.shadow {
+            assert_eq!(shadow, effect.parent.dead_letter_shadow());
+            expected.push_put(
+                keys::queue_config(&ns(), &owner().dead_letter_queue().unwrap()),
+                codec::queue::encode(&shadow).unwrap(),
+            );
+        }
+        expected.push_put(keys::clock(), codec::encode(&effect.clock).unwrap());
+    }
+    if let Some((key, value)) = staged.owner.clone() {
+        expected.push_put(key, value);
+    }
+    expected.push_put(staged.checkpoint.0.clone(), staged.checkpoint.1.clone());
+    assert_eq!(writer.apply(index, proposal).unwrap(), prepared.outcome);
+    assert_eq!(store.write.lock().unwrap().take(), Some(expected));
+    assert_eq!(writer.applied_index(), Ok(index));
+    assert_eq!(
+        writer.latest_applied_digest(),
+        Ok(Some(staged.next.proposal_hash))
+    );
+    let latest = store.scan_prefix(&[0xf1], 3).unwrap();
+    assert!(
+        prepare(catalog, &latest, index, proposal)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        writer.apply(index, proposal),
+        Ok(IndexedApplyOutcome::AlreadyApplied)
+    );
+    assert!(store.write.lock().unwrap().is_none());
+    prepared
+}
+
+#[test]
+fn checkpoint_only_refusals_and_noops_interleave_with_exact_queue_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut catalog = catalog(&dir);
+    let mut writer = IndexedWriter::open(Recording::default()).unwrap();
+    let create = CommandKind::CreateQueue {
+        config: QueueConfig::default(),
+    };
+    let patch = |update| CommandKind::UpdateQueue { update };
+    let parent = QueueConfigUpdate {
+        max_delivery_count: Some(17),
+        ..Default::default()
+    };
+    let pair = QueueConfigUpdate {
+        lock_duration_millis: Some(4500),
+        ..Default::default()
+    };
+    for (at, kind, changed) in [
+        (20, patch(parent), false),
+        (1, create.clone(), true),
+        (20, create, false),
+        (2, patch(parent), true),
+        (3, patch(pair), true),
+        (20, patch(pair), false),
+        (20, patch(Default::default()), false),
+        (
+            20,
+            patch(QueueConfigUpdate {
+                max_delivery_count: Some(0),
+                ..Default::default()
+            }),
+            false,
+        ),
+        (
+            20,
+            patch(QueueConfigUpdate {
+                requires_session: Some(true),
+                ..Default::default()
+            }),
+            false,
+        ),
+        (
+            20,
+            patch(QueueConfigUpdate {
+                capacity: Some(QueueCapacity::Finite {
+                    max_size_bytes: 1 << 20,
+                }),
+                ..Default::default()
+            }),
+            false,
+        ),
+        (2, patch(parent), false),
+    ] {
+        let original = proposal(at, kind.clone());
+        let staged = compare(&catalog, &mut writer, &original);
+        assert_eq!(staged.effect.is_some(), changed);
+        if changed {
+            let time = original.command().issued_at;
+            match kind {
+                CommandKind::CreateQueue { config } => {
+                    create_queue(&mut catalog, owner(), time, config)
+                }
+                CommandKind::UpdateQueue { update } => {
+                    update_queue(&mut catalog, owner(), time, update)
+                }
+                _ => unreachable!(),
+            }
+            .unwrap();
+        }
+        assert_eq!(writer.machine.last_applied_time().unwrap(), catalog.clock());
+    }
+}
+
+#[test]
+fn later_generation_and_stale_original_keep_distinct_authority_before_clock() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut catalog = catalog(&dir);
+    let store = Recording::default();
+    let mut writer = IndexedWriter::open(store.clone()).unwrap();
+    let config = QueueConfig::default();
+    writer
+        .apply(1, &proposal(10, CommandKind::CreateQueue { config }))
+        .unwrap();
+    assert!(store.write.lock().unwrap().take().is_some());
+    let stale = writer.machine.bind_entity(&ns(), &owner()).unwrap();
+    drop(writer);
+    // Seed equivalent later-generation images before reopening the ordinary owner.
+    store
+        .store
+        .apply(
+            WriteBatch::default().put(
+                keys::entity_metadata(&ns(), &owner()),
+                codec::encode(&Record {
+                    generation: 9,
+                    kind: Kind::Queue,
+                    retired: false,
+                })
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+    let mut writer = IndexedWriter::open(store).unwrap();
+    catalog
+        .insert(
+            owner(),
+            Queue {
+                generation: 9,
+                config,
+                counters: Default::default(),
+                shadow_counters: Default::default(),
+            },
+            Timestamp::from_millis(10),
+        )
+        .unwrap();
+    let live = writer.machine.bind_entity(&ns(), &owner()).unwrap();
+    let old = bound(1, stale);
+    let rebound = bound(1, live.clone());
+    let refusal = compare(&catalog, &mut writer, &old);
+    assert_eq!(
+        refusal.outcome,
+        IndexedApplyOutcome::Refused(BrokerError::StaleEntityBinding)
+    );
+    assert!(refusal.effect.is_none());
+    let rows = writer.machine.store().scan_prefix(&[0xf1], 3).unwrap();
+    assert!(matches!(
+        prepare(&catalog, &rows, 2, &rebound),
+        Err(IndexedApplyError::ConflictingProposal { index: 2 })
+    ));
+    assert_eq!(
+        writer.apply(2, &rebound),
+        Err(IndexedApplyError::ConflictingProposal { index: 2 })
+    );
+    let effect = compare(&catalog, &mut writer, &bound(11, live))
+        .effect
+        .unwrap();
+    assert_eq!(effect.generation, 9);
+    assert_eq!(effect.parent.lock_duration_millis, 4500);
+    assert!(effect.shadow.is_some());
+}
+
+#[test]
+fn invalid_ownership_gaps_and_hard_domain_failures_return_no_stage() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = catalog(&dir);
+    let mut writer = IndexedWriter::open(Recording::default()).unwrap();
+    let missing = bound(
+        1,
+        EntityBinding::new(ns(), owner(), owner(), EntityBindingKind::Queue, 8),
+    );
+    for index in [0, 2, 1] {
+        let error = writer.apply(index, &missing).unwrap_err();
+        assert!(matches!(prepare(&catalog, &[], index, &missing), Err(e) if e == error));
+    }
+    assert_eq!(writer.applied_index(), Ok(0));
+    assert!(writer.machine.store().write.lock().unwrap().is_none());
+    let path = EntityPath::new("topic/subscriptions/sub").unwrap();
+    let unexpected = bound(
+        1,
+        EntityBinding::new(ns(), path.clone(), path, EntityBindingKind::Subscription, 1),
+    );
+    assert!(matches!(
+        prepare(&catalog, &[], 1, &unexpected),
+        Err(IndexedApplyError::Domain(BrokerError::Storage(_)))
+    ));
+    // This projection cannot satisfy the read. An exact retry must stop at F1.
+    let checkpoint = Checkpoint {
+        index: 1,
+        proposal_hash: proposal_digest(&unexpected).unwrap(),
+    };
+    let latest = [
+        (key(OWNER_TAG), encode_owner_version(VERSION)),
+        (key(CHECKPOINT_TAG), encode_checkpoint(checkpoint)),
+    ];
+    assert!(
+        prepare(&catalog, &latest, 1, &unexpected)
+            .unwrap()
+            .is_none()
+    );
+    let original = proposal(
+        1,
+        CommandKind::CreateQueue {
+            config: Default::default(),
+        },
+    );
+    compare(&catalog, &mut writer, &original);
+    let rows = writer.machine.store().scan_prefix(&[0xf1], 3).unwrap();
+    for mut malformed in [
+        rows[..1].to_vec(),
+        rows[1..].to_vec(),
+        vec![rows[1].clone(), rows[0].clone()],
+        rows.clone(),
+    ] {
+        if malformed == rows {
+            malformed[1].1[0] ^= 1;
+        }
+        assert!(prepare(&catalog, &malformed, 1, &original).is_err());
+    }
+    for version in [ANCHORED_OWNER_VERSION, LEASED_OWNER_VERSION] {
+        let mut unsupported = rows.clone();
+        unsupported[0].1 = encode_owner_version(version);
+        assert!(prepare(&catalog, &unsupported, 1, &original).is_err());
+    }
+    for config in [
+        QueueConfig {
+            requires_session: true,
+            ..Default::default()
+        },
+        QueueConfig {
+            requires_duplicate_detection: true,
+            ..Default::default()
+        },
+        QueueConfig {
+            capacity: QueueCapacity::Finite {
+                max_size_bytes: 1 << 20,
+            },
+            ..Default::default()
+        },
+    ] {
+        let unsupported = proposal(1, CommandKind::CreateQueue { config });
+        assert!(prepare(&catalog, &[], 1, &unsupported).is_err());
+    }
+    assert!(catalog.queue(&owner()).is_none());
+    assert_eq!(catalog.clock(), Timestamp::UNIX_EPOCH);
+}
