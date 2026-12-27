@@ -1,5 +1,6 @@
 use super::*;
 mod decisions;
+pub(super) mod stopped;
 use crate::consensus::Voter;
 use domain::{EntityPath, NamespaceName, QueueCounters, Timestamp, keys};
 use std::{cell::RefCell, collections::BTreeMap, io::Read};
@@ -167,6 +168,45 @@ fn seed_with_layout(image: &Logical, separated: bool) -> tempfile::TempDir {
 }
 
 #[test]
+fn separated_control_and_head_sizes_gate_fetch_in_both_modes() {
+    // Fixed V1 header and tag. These are native fetch boundaries only;
+    // the dummy frames cannot establish authenticated contents.
+    const OVERHEAD: usize = 57 + 16;
+    let ns = NamespaceName::new("warehouse").unwrap();
+    let head = keys::entity_metadata(&ns, &EntityPath::new("orders").unwrap());
+    for (key, min, max) in [
+        (head, 4, 32),
+        (INDEX.to_vec(), 40, 40),
+        (keys::clock(), 2, 11),
+    ] {
+        for size in [min - 1, min, max + 1]
+            .into_iter()
+            .chain((max != min).then_some(max))
+        {
+            let meta = Rows::from([
+                (FORMAT.to_vec(), PROFILE.to_vec()),
+                (CONTROL.to_vec(), vec![0; 120]),
+            ]);
+            let records = Rows::from([(key.clone(), vec![0; OVERHEAD + size])]);
+            let image = Logical::from([("meta".into(), meta), ("records".into(), records)]);
+            let dir = seed_with_layout(&image, true);
+            for mode in [Inspection::CatalogOnly, Inspection::Stopped] {
+                FETCHES.set(0);
+                let result = enumerate(dir.path(), mode);
+                if (min..=max).contains(&size) {
+                    assert!(result.is_ok());
+                    assert_eq!(FETCHES.get(), 3);
+                } else {
+                    assert!(matches!(result, Err(Error::Limit)));
+                    assert_eq!(FETCHES.get(), 2);
+                }
+            }
+            assert!(snapshot(dir.path()) == image);
+        }
+    }
+}
+
+#[test]
 fn separated_values_are_refused_before_fetch_on_both_scans() {
     let expected = Expected::new(1);
     for (marker, inventory_len, fetches) in [
@@ -290,18 +330,23 @@ fn noncreating_recovery_refuses_missing_or_extra_keyspaces() {
 
 // Fixed positions only. No input-controlled key, directory, count or write
 // destination. Both the whole transfer and each slice are bounded.
-fn fixtures() -> [Logical; 2] {
+fn transfer(name: &str, limit: u64) -> Vec<u8> {
     let dir = std::path::PathBuf::from(std::env::var_os("SWITCHYARD_CATALOG_HANDOFF").unwrap());
     assert!(dir.is_absolute() && dir.symlink_metadata().unwrap().is_dir());
-    let path = dir.join("voter-catalog.ciphertext");
+    let path = dir.join(name);
     assert!(path.symlink_metadata().unwrap().is_file());
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .unwrap()
-        .take(4097)
+        .take(limit + 1)
         .read_to_end(&mut bytes)
         .unwrap();
-    assert!(bytes.len() <= 4096);
+    assert!(bytes.len() as u64 <= limit);
+    bytes
+}
+
+fn fixtures() -> [Logical; 2] {
+    let bytes = transfer("voter-catalog.ciphertext", 4096);
     let mut rest = bytes.as_slice();
     let mut next = || {
         let len = u16::from_be_bytes(rest.split_off(..2).unwrap().try_into().unwrap());

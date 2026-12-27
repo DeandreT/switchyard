@@ -1,8 +1,6 @@
-//! Semantic checks only. The complete ordered logical image and the independent
-//! index confirmation fact must come from the stopped owner. No physical trust,
-//! writer, replay position or authority to serve is established here.
+//! Semantic checks only. Physical authentication belongs to the stopped owner.
 
-use std::{num::NonZeroU64, sync::Arc};
+use std::sync::Arc;
 
 use domain::{
     DurableProposal, IndexedWriter, NamespaceName, ReplicatedProposal, Timestamp,
@@ -28,39 +26,14 @@ mod tests;
 
 type Row = (Key, Value);
 
-// Opaque identity of the confirmed index, independent of the local voter.
-// These are fixture facts, never secret material or a confirmation codec.
-#[derive(Clone, PartialEq, Eq)]
-struct IndexIdentity {
-    version: NonZeroU64,
-    id: [u8; 32],
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct Confirmation {
-    namespace: NamespaceName,
-    group: [u8; 32],
-    index: IndexIdentity,
-}
-
-fn validate(
+pub(super) fn validate_rows(
     rows: &[Row],
-    confirmation: Option<&Confirmation>,
     identity: &ConsensusIdentity,
     local: u64,
-    index: &IndexIdentity,
     limits: ApplicationLimits,
     retained: RetainedLogLimits,
 ) -> Result<(), Error> {
     check_image(rows, identity.namespace(), limits)?;
-    let fact = confirmation.ok_or(Error::Corrupt("missing index confirmation"))?;
-    if &fact.namespace != identity.namespace()
-        || fact.group != identity.fingerprint()
-        || &fact.index != index
-    {
-        return Err(Error::Corrupt("foreign group or index confirmation"));
-    }
-
     let catalog = &rows[..rows.partition_point(|(k, _)| k[0] < 0xf0)];
     let clock = validate_complete_state(catalog)
         .map_err(|err| Error::Validation(err.to_string()))?

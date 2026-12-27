@@ -33,7 +33,7 @@ use crate::{
 
 pub mod replica;
 mod rotating;
-// No runtime caller until a complete stopped reader owns the log families.
+// Isolated catalog inspection and stopped validation have no runtime caller.
 #[cfg(test)]
 mod voter_catalog;
 pub use crate::transport::protected::GroupKeys;

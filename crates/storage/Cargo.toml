@@ -13,7 +13,7 @@ consensus-codec = ["dep:protobuf", "dep:raft-proto", "dep:sha2"]
 namespace-envelope-fixture = ["dep:ring", "dep:zeroize"]
 namespace-catalog-fixture = ["namespace-envelope-fixture", "dep:domain-scalars"]
 namespace-bootstrap-fixture = ["namespace-catalog-fixture"]
-namespace-voter-catalog-fixture = ["namespace-bootstrap-fixture"]
+namespace-voter-catalog-fixture = ["namespace-bootstrap-fixture", "domain-scalars/indexed-framing", "journal-codec", "consensus-codec"]
 namespace-queue-commands-fixture = ["namespace-bootstrap-fixture"]
 # Dev-only material for tests that exec a new fixture process.
 namespace-envelope-fixture-test-support = ["namespace-envelope-fixture"]

@@ -6,9 +6,24 @@ use domain::{
 };
 use domain_scalars::head::Record;
 use raft::eraftpb::{Entry, HardState};
+use std::num::NonZeroU64;
 use storage::{ConsensusMemoryStore, MemoryStore};
 
 use super::super::composition::Hub;
+
+// Synthetic controls are confined to the isolated logical fixture.
+#[derive(Clone, PartialEq, Eq)]
+struct IndexIdentity {
+    version: NonZeroU64,
+    id: [u8; 32],
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Confirmation {
+    namespace: NamespaceName,
+    group: [u8; 32],
+    index: IndexIdentity,
+}
 
 fn identity() -> ConsensusIdentity {
     ConsensusIdentity::new(
@@ -88,12 +103,21 @@ impl Image {
     fn check(&self) -> Result<(), Error> {
         let before = self.rows.clone();
         let fact = self.fact.clone();
-        let result = validate(
+        let identity = identity();
+        let confirmation = self
+            .fact
+            .as_ref()
+            .ok_or(Error::Corrupt("missing index confirmation"))?;
+        if &confirmation.namespace != identity.namespace()
+            || confirmation.group != identity.fingerprint()
+            || confirmation.index != index()
+        {
+            return Err(Error::Corrupt("foreign group or index confirmation"));
+        }
+        let result = validate_rows(
             &self.rows,
-            self.fact.as_ref(),
-            &identity(),
+            &identity,
             self.local,
-            &index(),
             self.limits,
             self.retained,
         );
