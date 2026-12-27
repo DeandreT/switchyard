@@ -339,22 +339,33 @@ fn invalid_ownership_gaps_and_hard_domain_failures_return_no_stage() {
     );
     assert!(matches!(
         prepare(&catalog, &[], 1, &unexpected),
-        Err(IndexedApplyError::Domain(BrokerError::Storage(_)))
+        Err(IndexedApplyError::Corrupt { .. })
     ));
-    // This projection cannot satisfy the read. An exact retry must stop at F1.
+    // The missing bound head above would fail preparation. An exact retry
+    // must stop at F1, but cannot admit an unsupported original.
     let checkpoint = Checkpoint {
         index: 1,
-        proposal_hash: proposal_digest(&unexpected).unwrap(),
+        proposal_hash: proposal_digest(&missing).unwrap(),
     };
     let latest = [
         (owner_key(), encode_owner_version(VERSION)),
         (checkpoint_key(), encode_checkpoint(checkpoint)),
     ];
-    assert!(
-        prepare(&catalog, &latest, 1, &unexpected)
-            .unwrap()
-            .is_none()
-    );
+    assert!(prepare(&catalog, &latest, 1, &missing).unwrap().is_none());
+    let invalid_latest = [
+        (owner_key(), encode_owner_version(VERSION)),
+        (
+            checkpoint_key(),
+            encode_checkpoint(Checkpoint {
+                index: 1,
+                proposal_hash: proposal_digest(&unexpected).unwrap(),
+            }),
+        ),
+    ];
+    assert!(matches!(
+        prepare(&catalog, &invalid_latest, 1, &unexpected),
+        Err(IndexedApplyError::Corrupt { .. })
+    ));
     let original = proposal(
         1,
         CommandKind::CreateQueue {

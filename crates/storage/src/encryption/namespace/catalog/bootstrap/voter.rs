@@ -31,6 +31,7 @@ pub struct Image {
 }
 
 pub struct Catalog {
+    namespace: NamespaceName,
     clock: Timestamp,
     queues: BTreeMap<EntityPath, QueuePair>,
 }
@@ -43,6 +44,10 @@ pub struct QueuePair {
 }
 
 impl Catalog {
+    pub fn namespace(&self) -> &NamespaceName {
+        &self.namespace
+    }
+
     pub fn clock(&self) -> Timestamp {
         self.clock
     }
@@ -180,6 +185,10 @@ impl Image {
                 ))
             })
             .collect::<Result<_, Error>>()?;
-        Ok(Catalog { clock, queues })
+        Ok(Catalog {
+            namespace: namespace.clone(),
+            clock,
+            queues,
+        })
     }
 }

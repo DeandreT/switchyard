@@ -32,7 +32,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
-domain = { workspace = true, features = ["protected-index-fixture"] }
+domain = { workspace = true, features = ["protected-index-fixture", "namespace-voter-decisions-fixture"] }
 domain-scalars.workspace = true
 testkit.workspace = true
 fjall.workspace = true
