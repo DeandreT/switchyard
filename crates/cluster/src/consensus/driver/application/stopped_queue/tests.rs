@@ -1,8 +1,8 @@
 use super::*;
 use crate::consensus::{self, Voter};
 use domain::{
-    BoundCommand, Command, EntityPath, IndexedApplyOutcome, QueueConfigUpdate, StateMachine, codec,
-    keys,
+    BoundCommand, Command, CommandKind, EntityPath, IndexedApplyOutcome, QueueConfigUpdate,
+    StateMachine, codec, keys,
 };
 use domain_scalars::head::Record;
 use raft::eraftpb::{Entry, HardState};
@@ -602,6 +602,61 @@ fn queue_rows_require_local_complete_live_owners() {
         bad.refuse(),
         Error::Corrupt("foreign queue namespace")
     ));
+}
+
+#[test]
+fn late_pending_profile_checks_leave_patch_policy_to_apply() {
+    use domain::{QueueCapacity, QueueConfig};
+    let finite = QueueCapacity::Finite {
+        max_size_bytes: 1 << 20,
+    };
+    let mut log = vec![None; consensus::MAX_CONSENSUS_PAGE_ENTRIES + 3];
+    log[0] = Some(create("q", 10));
+    for config in [
+        QueueConfig {
+            requires_session: true,
+            ..Default::default()
+        },
+        QueueConfig {
+            requires_duplicate_detection: true,
+            ..Default::default()
+        },
+        QueueConfig {
+            capacity: finite,
+            ..Default::default()
+        },
+    ] {
+        *log.last_mut().unwrap() = Some(DurableProposal::unbound(command(
+            "other",
+            11,
+            CommandKind::CreateQueue { config },
+        )));
+        assert!(matches!(
+            image(&log, 1, 1, 1, 1).refuse(),
+            Error::InvalidProposal
+        ));
+    }
+    for update in [
+        QueueConfigUpdate {
+            max_delivery_count: Some(0),
+            ..Default::default()
+        },
+        QueueConfigUpdate {
+            requires_session: Some(true),
+            ..Default::default()
+        },
+        QueueConfigUpdate {
+            capacity: Some(finite),
+            ..Default::default()
+        },
+    ] {
+        *log.last_mut().unwrap() = Some(DurableProposal::unbound(command(
+            "q",
+            11,
+            CommandKind::UpdateQueue { update },
+        )));
+        image(&log, 1, 1, 1, 1).check().unwrap();
+    }
 }
 
 #[test]

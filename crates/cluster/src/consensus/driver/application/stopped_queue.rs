@@ -5,12 +5,11 @@
 use std::{num::NonZeroU64, sync::Arc};
 
 use domain::{
-    CommandKind, DurableProposal, DurableProposalAuthority, EntityBindingKind, IndexedWriter,
-    NamespaceName, ReplicatedProposal, Timestamp, snapshot_validation::validate_complete_state,
+    DurableProposal, IndexedWriter, NamespaceName, ReplicatedProposal, Timestamp,
+    index_encoding::namespace::voter::classify, snapshot_validation::validate_complete_state,
 };
 use domain_scalars::{
     head::{Kind, decode_live},
-    identifier::primary,
     keys::{
         CLOCK, TAG_ENTITY_METADATA, TAG_QUEUE_CONFIG, TAG_QUEUE_COUNTERS, catalog_entity_parts,
     },
@@ -111,7 +110,7 @@ fn validate(
         if entry_kind(&entry) == EntryKind::Blank {
             continue;
         }
-        let proposal = queue_original(&entry.data)?;
+        let proposal = queue_original(identity.namespace(), &entry.data)?;
         if position > commit {
             continue;
         }
@@ -181,29 +180,11 @@ fn check_image(
     Ok(())
 }
 
-fn queue_original(bytes: &[u8]) -> Result<DurableProposal, Error> {
+fn queue_original(namespace: &NamespaceName, bytes: &[u8]) -> Result<DurableProposal, Error> {
     let ReplicatedProposal::Command(proposal) = ReplicatedProposal::decode(bytes)? else {
         return Err(Error::InvalidProposal);
     };
-    let command = proposal.command();
-    if !primary(&command.entity) {
-        return Err(Error::InvalidProposal);
-    }
-    match (&command.kind, proposal.authority()) {
-        (
-            CommandKind::CreateQueue { .. } | CommandKind::UpdateQueue { .. },
-            DurableProposalAuthority::Unbound,
-        ) => {}
-        // Never compare to or recapture the current generation. Stale originals
-        // must reach deterministic refusal at apply with their original digest.
-        (CommandKind::UpdateQueue { .. }, DurableProposalAuthority::Bound(binding))
-            if binding.kind() == EntityBindingKind::Queue
-                && binding.owner() == &command.entity
-                && binding.target() == &command.entity
-                && binding.namespace() == &command.namespace
-                && binding.generation() != 0 => {}
-        _ => return Err(Error::InvalidProposal),
-    }
+    classify(namespace, &proposal).map_err(|_| Error::InvalidProposal)?;
     Ok(proposal)
 }
 

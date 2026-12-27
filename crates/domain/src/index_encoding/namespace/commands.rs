@@ -1,4 +1,4 @@
-//! The catalog remains exclusively borrowed from projection through publication.
+//! Only standalone commands borrow the catalog mutably for publication.
 //! Only the closed scalar profile proves absence of all other row families.
 
 use std::collections::BTreeMap;
@@ -6,16 +6,20 @@ use std::collections::BTreeMap;
 use domain_scalars::head::{Kind, Record};
 use storage::{Key, Mutation, StateStore, StorageError, StoreSnapshot, Value, WriteBatch};
 
+#[cfg(feature = "namespace-queue-commands-fixture")]
 use super::{NamespaceCatalog, Queue};
+#[cfg(feature = "namespace-queue-commands-fixture")]
+use crate::QueueConfigUpdate;
 use crate::{
     BrokerError, Command, CommandKind, CommandOutcome, DEAD_LETTER_QUEUE_SUFFIX, EntityPath,
-    QueueConfig, QueueConfigUpdate, StateMachine, Timestamp, capacity_fence, codec, keys,
+    QueueConfig, StateMachine, Timestamp, capacity_fence, codec, keys,
     retained_accounting::{CapacityOwner, keys::usage},
 };
 use crate::{
     DurableProposal, DurableProposalAuthority, IndexedApplyError, IndexedApplyOutcome, indexed,
 };
 
+#[cfg(feature = "namespace-queue-commands-fixture")]
 #[derive(Debug, thiserror::Error)]
 pub enum QueueCommandError {
     #[error(transparent)]
@@ -24,6 +28,7 @@ pub enum QueueCommandError {
     Catalog(#[from] storage::encryption::Error),
 }
 
+#[cfg(feature = "namespace-queue-commands-fixture")]
 pub fn create_queue(
     catalog: &mut NamespaceCatalog,
     owner: EntityPath,
@@ -38,6 +43,7 @@ pub fn create_queue(
     )
 }
 
+#[cfg(feature = "namespace-queue-commands-fixture")]
 pub fn update_queue(
     catalog: &mut NamespaceCatalog,
     owner: EntityPath,
@@ -52,6 +58,7 @@ pub fn update_queue(
     )
 }
 
+#[cfg(feature = "namespace-queue-commands-fixture")]
 fn apply(
     catalog: &mut NamespaceCatalog,
     owner: EntityPath,
@@ -64,12 +71,13 @@ fn apply(
         issued_at,
         kind,
     );
-    let view = Projection::new(catalog, &command, None)?;
+    let source = Source::Standalone(catalog);
+    let view = Projection::new(&source, &command, None)?;
+    let current = view.current;
     let (outcome, batch) = StateMachine::new(view)
         .prepare(&command)
         .map_err(|failure| failure.into_broker())?;
-    let current = catalog.queue(&command.entity);
-    let Some(effect) = checked_effect(&command, current, &outcome, batch)? else {
+    let Some(effect) = checked_effect(&command, current.as_ref(), &outcome, batch)? else {
         return Ok(outcome);
     };
     if current.is_some() {
@@ -111,56 +119,84 @@ pub(crate) struct QueueEffect {
     pub(crate) clock: Timestamp,
 }
 
+// Config commands never read or rewrite counters. Leave both optional rows
+// in the source, including the distinction between absent and explicit defaults.
+#[derive(Clone, Copy)]
+struct Selected {
+    generation: u64,
+    config: QueueConfig,
+}
+
+pub(crate) enum Source<'a> {
+    #[cfg(feature = "namespace-queue-commands-fixture")]
+    Standalone(&'a NamespaceCatalog),
+    #[cfg(feature = "namespace-voter-decisions-fixture")]
+    Voter(&'a storage::encryption::catalog::voter::Catalog),
+}
+
+impl Source<'_> {
+    fn select(&self, owner: &EntityPath) -> Option<Selected> {
+        match self {
+            #[cfg(feature = "namespace-queue-commands-fixture")]
+            Self::Standalone(c) => c.queue(owner).map(|q| Selected {
+                generation: q.generation,
+                config: q.config,
+            }),
+            #[cfg(feature = "namespace-voter-decisions-fixture")]
+            Self::Voter(c) => c.queues().get(owner).map(|q| Selected {
+                generation: q.generation,
+                config: q.config,
+            }),
+        }
+    }
+
+    fn clock(&self) -> Timestamp {
+        match self {
+            #[cfg(feature = "namespace-queue-commands-fixture")]
+            Self::Standalone(c) => c.clock(),
+            #[cfg(feature = "namespace-voter-decisions-fixture")]
+            Self::Voter(c) => c.clock(),
+        }
+    }
+}
+
+pub(crate) fn supported(config: &QueueConfig) -> bool {
+    !config.requires_session && !config.requires_duplicate_detection && !config.capacity.is_finite()
+}
+
 // Keep the read projection and ordinary batch local. Projection and effect
 // validation failures must never enter the deterministic refusal classifier.
 pub(crate) fn prepare_indexed(
-    catalog: &NamespaceCatalog,
+    catalog: &Source<'_>,
     proposal: &DurableProposal,
 ) -> Result<(IndexedApplyOutcome, Option<QueueEffect>), IndexedApplyError> {
     let command = proposal.command();
-    if catalog
-        .writable_namespace()
-        .map_err(|_| IndexedApplyError::Unusable)?
-        != &command.namespace
-    {
-        return Err(IndexedApplyError::Corrupt {
-            detail: "proposal does not belong to this namespace",
-        });
-    }
-    match &command.kind {
-        CommandKind::CreateQueue { config }
-            if config.requires_session
-                || config.requires_duplicate_detection
-                || config.capacity.is_finite() =>
-        {
-            return Err(IndexedApplyError::Corrupt {
-                detail: "queue profile is outside the protected catalog",
-            });
-        }
-        CommandKind::CreateQueue { .. } | CommandKind::UpdateQueue { .. } => {}
-        _ => {
-            return Err(IndexedApplyError::Corrupt {
-                detail: "unsupported protected queue command",
-            });
-        }
-    }
     let binding = match proposal.authority() {
         DurableProposalAuthority::Unbound => None,
         DurableProposalAuthority::Bound(binding) => Some(binding),
     };
     let view = Projection::new(catalog, command, binding).map_err(IndexedApplyError::Domain)?;
+    let current = view.current;
     let (outcome, batch) = indexed::decide(
         &command.kind,
         indexed::prepare_durable(&StateMachine::new(view), proposal),
     )?;
     let effect = match &outcome {
         IndexedApplyOutcome::Applied(result) => {
-            checked_effect(command, catalog.queue(&command.entity), result, batch)
+            checked_effect(command, current.as_ref(), result, batch)
                 .map_err(IndexedApplyError::Domain)?
         }
         IndexedApplyOutcome::Refused(_) => None,
         IndexedApplyOutcome::AlreadyApplied => unreachable!("retry precedes preparation"),
     };
+    if effect
+        .as_ref()
+        .is_some_and(|e| !supported(&e.parent) || e.parent.validate().is_err())
+    {
+        return Err(IndexedApplyError::Corrupt {
+            detail: "unsupported resulting queue profile",
+        });
+    }
     Ok((outcome, effect))
 }
 
@@ -168,7 +204,7 @@ pub(crate) fn prepare_indexed(
 // to be representable by the typed writer, including exact order and Clock.
 fn checked_effect(
     command: &Command,
-    current: Option<&Queue>,
+    current: Option<&Selected>,
     outcome: &CommandOutcome,
     batch: WriteBatch,
 ) -> Result<Option<QueueEffect>, BrokerError> {
@@ -200,7 +236,7 @@ fn checked_effect(
         codec::queue::encode(&config)?,
     );
     let shadow = config.dead_letter_shadow();
-    let changed_shadow = current.is_none_or(|queue| queue.shadow_config() != shadow);
+    let changed_shadow = current.is_none_or(|queue| queue.config.dead_letter_shadow() != shadow);
     if changed_shadow {
         expected.push_put(
             keys::queue_config(ns, &owner.dead_letter_queue()?),
@@ -222,13 +258,14 @@ fn checked_effect(
 
 #[derive(Clone)]
 struct Projection {
+    current: Option<Selected>,
     points: BTreeMap<Key, Option<Value>>,
     endpoints: Option<[Key; 2]>,
 }
 
 impl Projection {
     fn new(
-        catalog: &NamespaceCatalog,
+        catalog: &Source<'_>,
         command: &Command,
         binding: Option<&crate::EntityBinding>,
     ) -> Result<Self, BrokerError> {
@@ -241,7 +278,8 @@ impl Projection {
             .strip_suffix(DEAD_LETTER_QUEUE_SUFFIX)
             .and_then(|path| EntityPath::new(path).ok())
             .unwrap_or_else(|| entity.clone());
-        let queue = catalog.queue(&owner);
+        let selected = catalog.select(&owner);
+        let queue = selected.as_ref();
         // Leave Clock inaccessible on a missing or mismatched head. prepare_bound
         // alone decides whether the retained authority is stale or corrupt.
         if binding.is_none_or(|b| queue.is_some_and(|q| q.generation == b.generation())) {
@@ -251,6 +289,7 @@ impl Projection {
         let Ok(probe) = CapacityOwner::new(ns.clone(), owner.clone(), generation) else {
             // Reserved shapes have no capacity owner. The handler rejects them.
             return Ok(Self {
+                current: selected,
                 points,
                 endpoints: None,
             });
@@ -265,7 +304,7 @@ impl Projection {
         points.insert(
             shadow_key.clone(),
             queue
-                .map(|q| codec::queue::encode(&q.shadow_config()))
+                .map(|q| codec::queue::encode(&q.config.dead_letter_shadow()))
                 .transpose()?,
         );
         points.insert(
@@ -282,6 +321,7 @@ impl Projection {
             points.insert(key, None);
         }
         Ok(Self {
+            current: selected,
             points,
             endpoints: Some([parent_key, shadow_key]),
         })
@@ -324,7 +364,7 @@ impl StateStore for Projection {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "namespace-queue-commands-fixture"))]
 mod tests {
     use super::*;
     use crate::NamespaceName;
@@ -365,7 +405,7 @@ mod tests {
                 update: Default::default(),
             },
         );
-        let view = Projection::new(&catalog, &command, None).unwrap();
+        let view = Projection::new(&Source::Standalone(&catalog), &command, None).unwrap();
         assert_eq!(
             view.get(&keys::clock()).unwrap(),
             Some(codec::encode(&time).unwrap())

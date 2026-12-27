@@ -12,9 +12,15 @@ use sha2::{Digest, Sha256};
 use storage::{StateStore, StorageError, WriteBatch};
 use thiserror::Error;
 
-#[cfg(feature = "namespace-queue-commands-fixture")]
-#[cfg_attr(not(test), allow(dead_code))] // Awaiting the complete-image owner.
-mod queue;
+#[cfg(any(
+    feature = "namespace-queue-commands-fixture",
+    feature = "namespace-voter-decisions-fixture"
+))]
+#[cfg_attr(
+    not(any(test, feature = "namespace-voter-decisions-fixture")),
+    allow(dead_code)
+)]
+pub(crate) mod queue;
 
 use crate::machine::forwarding::{
     delivery::validate_destination_state,
