@@ -18,6 +18,8 @@ use crate::{
     },
 };
 use domain_scalars::{QueueConfig, QueueCounters, keys::TAG_ENTITY_METADATA};
+mod log;
+pub use log::Log;
 
 use super::VOTER_PROFILE as PROFILE;
 const MAX_RECORDS: usize = 2 + MAX_QUEUES * 5;
@@ -25,6 +27,7 @@ const MAX_RECORDS: usize = 2 + MAX_QUEUES * 5;
 /// One ordered image, consumed on refusal. No key selection, plaintext
 /// access, or intermediate facts are available while collecting the rows.
 pub struct Image {
+    stopped: bool,
     control: Vec<u8>,
     records: Vec<(Vec<u8>, Vec<u8>)>,
     remaining: usize,
@@ -83,9 +86,18 @@ impl Image {
             return Err(Error::EnvelopeVersion);
         }
         Ok(Self {
+            stopped: false,
             control: control.to_vec(),
             records: Vec::new(),
             remaining: BATCH_BYTES - marker.len() - profile.len() - key.len() - control.len(),
+        })
+    }
+
+    /// The same physical budget, with exact log addresses admitted as well.
+    pub fn stopped(meta: [(&[u8], &[u8]); 2]) -> Result<Self, Error> {
+        Ok(Self {
+            stopped: true,
+            ..Self::new(meta)?
         })
     }
 
@@ -93,8 +105,14 @@ impl Image {
     pub fn preflight_record(&self, key: &[u8], frame_len: usize) -> Result<(), Error> {
         if self.records.len() >= MAX_RECORDS
             || !(1..=MAX_KEY).contains(&key.len())
-            || !(OVERHEAD..=OVERHEAD + MAX_SCALAR).contains(&frame_len)
-            || key.len() + frame_len > self.remaining
+            || frame_len > self.remaining.saturating_sub(key.len())
+        {
+            return Err(Error::Limit);
+        }
+        let range = log::sizes(key, self.stopped)?;
+        if !frame_len
+            .checked_sub(OVERHEAD)
+            .is_some_and(|len| range.contains(&len))
         {
             return Err(Error::Limit);
         }
@@ -124,6 +142,46 @@ impl Image {
         active: u64,
         index: &GroupIndexSecret,
     ) -> Result<Catalog, Error> {
+        if self.stopped {
+            return Err(Error::Address);
+        }
+        self.open_image(namespace, fingerprint, voter_id, operations, active, index)
+            .map(|(catalog, _)| catalog)
+    }
+
+    /// Physical evidence only. Cluster must still validate replica identity,
+    /// frontiers, ownership and every original before accepting this image.
+    pub fn authenticate(
+        self,
+        namespace: &NamespaceName,
+        fingerprint: [u8; 32],
+        voter_id: [u8; 32],
+        operations: &dyn RotationOperations,
+        active: u64,
+        index: &GroupIndexSecret,
+    ) -> Result<(Catalog, Vec<Log>), Error> {
+        if !self.stopped {
+            return Err(Error::Address);
+        }
+        let (catalog, logs) =
+            self.open_image(namespace, fingerprint, voter_id, operations, active, index)?;
+        if !logs.iter().any(|row| matches!(row, Log::Replica(_)))
+            || !logs.iter().any(|row| matches!(row, Log::HardState(_)))
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok((catalog, logs))
+    }
+
+    fn open_image(
+        self,
+        namespace: &NamespaceName,
+        fingerprint: [u8; 32],
+        voter_id: [u8; 32],
+        operations: &dyn RotationOperations,
+        active: u64,
+        index: &GroupIndexSecret,
+    ) -> Result<(Catalog, Vec<Log>), Error> {
         let common = group(namespace, fingerprint)?.0;
         let mut physical = Scope::new(namespace.as_str().into(), voter_id)?;
         physical.profile = PROFILE;
@@ -148,8 +206,13 @@ impl Image {
         // before deriving either endpoint's generation.
         let mut facts = Facts::default();
         let mut endpoints = Vec::new();
+        let mut logs = Vec::new();
         for (key, frame) in rows {
             match key.as_slice() {
+                [0xf0..=0xf2, ..] if self.stopped => {
+                    let value = open(log::record(&key)?, &key, frame)?;
+                    logs.push(log::decode(&key, &value)?);
+                }
                 [TAG_ENTITY_METADATA, ..] => {
                     location(namespace.as_str(), &key)?;
                     facts.observe(&key, &open(Record::Owner, &key, frame)?)?;
@@ -185,10 +248,13 @@ impl Image {
                 ))
             })
             .collect::<Result<_, Error>>()?;
-        Ok(Catalog {
-            namespace: namespace.clone(),
-            clock,
-            queues,
-        })
+        Ok((
+            Catalog {
+                namespace: namespace.clone(),
+                clock,
+                queues,
+            },
+            logs,
+        ))
     }
 }

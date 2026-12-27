@@ -10,8 +10,8 @@ pub const ROOT_TAG: u8 = 0;
 pub const FRONTIER_TAG: u8 = 1;
 pub const ENTRY_TAG: u8 = 2;
 pub const ANCHOR_TAG: u8 = 3;
-const ENTRY_HEADER_BYTES: usize = 48;
-const FRONTIER_BYTES: usize = 44;
+pub(crate) const ENTRY_HEADER_BYTES: usize = 48;
+pub(crate) const FRONTIER_BYTES: usize = 44;
 const ENTRY_HASH_SCOPE: &[u8] = b"switchyard journal entry v1\0";
 const FRONTIER_HASH_SCOPE: &[u8] = b"switchyard journal frontier v1\0";
 

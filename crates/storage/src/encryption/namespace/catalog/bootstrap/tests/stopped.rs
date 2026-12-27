@@ -1,4 +1,5 @@
 use super::*;
+mod logs;
 use crate::encryption::namespace::{
     CONTROL, Inventory,
     catalog::{binding, voter::Image},
@@ -33,6 +34,15 @@ struct Seed {
 
 impl Seed {
     fn new(id: [u8; 32], populated: bool) -> Self {
+        let mut seed = Self::at(id, Timestamp::from_millis(321));
+        if populated {
+            seed.pair("orders", 1, false);
+            seed.pair("returns", 17, true);
+        }
+        seed
+    }
+
+    fn at(id: [u8; 32], clock: Timestamp) -> Self {
         let mut scope = Scope::new(ns().as_str().into(), id).unwrap();
         scope.profile = VOTER_PROFILE;
         let operations = FixtureKeyOperations(&keys());
@@ -44,11 +54,11 @@ impl Seed {
             &mut plan.writer,
             &scope,
             &group(&ns(), GROUP_ID).unwrap().0,
-            Timestamp::from_millis(321),
+            clock,
             &index(),
         )
         .unwrap();
-        let mut seed = Self {
+        Self {
             inventory: plan.control,
             rows: BTreeMap::from([
                 (CLOCK.to_vec(), controls.clock),
@@ -56,12 +66,7 @@ impl Seed {
             ]),
             scope,
             writer: plan.writer,
-        };
-        if populated {
-            seed.pair("orders", 1, false);
-            seed.pair("returns", 17, true);
         }
-        seed
     }
 
     fn put(&mut self, key: Vec<u8>, record: Record<'_>, raw: &[u8]) {
