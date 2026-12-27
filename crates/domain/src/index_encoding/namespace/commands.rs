@@ -12,6 +12,9 @@ use crate::{
     QueueConfig, QueueConfigUpdate, StateMachine, Timestamp, capacity_fence, codec, keys,
     retained_accounting::{CapacityOwner, keys::usage},
 };
+use crate::{
+    DurableProposal, DurableProposalAuthority, IndexedApplyError, IndexedApplyOutcome, indexed,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum QueueCommandError {
@@ -61,26 +64,31 @@ fn apply(
         issued_at,
         kind,
     );
-    let view = Projection::new(catalog, &command)?;
+    let view = Projection::new(catalog, &command, None)?;
     let (outcome, batch) = StateMachine::new(view)
         .prepare(&command)
         .map_err(|failure| failure.into_broker())?;
     let current = catalog.queue(&command.entity);
-    let Some(config) = checked_effect(&command, current, &outcome, batch)? else {
+    let Some(effect) = checked_effect(&command, current, &outcome, batch)? else {
         return Ok(outcome);
     };
-    if let Some(queue) = current {
-        catalog.replace_config(&command.entity, queue.generation, config, issued_at)?;
+    if current.is_some() {
+        catalog.replace_config(
+            &effect.owner,
+            effect.generation,
+            effect.parent,
+            effect.clock,
+        )?;
     } else {
         catalog.insert(
-            command.entity,
+            effect.owner,
             Queue {
-                generation: 1,
-                config,
+                generation: effect.generation,
+                config: effect.parent,
                 counters: Default::default(),
                 shadow_counters: Default::default(),
             },
-            issued_at,
+            effect.clock,
         )?;
     }
     Ok(outcome)
@@ -94,6 +102,68 @@ fn head(generation: u64) -> Result<Value, BrokerError> {
     })?)
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct QueueEffect {
+    pub(crate) owner: EntityPath,
+    pub(crate) generation: u64,
+    pub(crate) parent: QueueConfig,
+    pub(crate) shadow: Option<QueueConfig>,
+    pub(crate) clock: Timestamp,
+}
+
+// Keep the read projection and ordinary batch local. Projection and effect
+// validation failures must never enter the deterministic refusal classifier.
+pub(crate) fn prepare_indexed(
+    catalog: &NamespaceCatalog,
+    proposal: &DurableProposal,
+) -> Result<(IndexedApplyOutcome, Option<QueueEffect>), IndexedApplyError> {
+    let command = proposal.command();
+    if catalog
+        .writable_namespace()
+        .map_err(|_| IndexedApplyError::Unusable)?
+        != &command.namespace
+    {
+        return Err(IndexedApplyError::Corrupt {
+            detail: "proposal does not belong to this namespace",
+        });
+    }
+    match &command.kind {
+        CommandKind::CreateQueue { config }
+            if config.requires_session
+                || config.requires_duplicate_detection
+                || config.capacity.is_finite() =>
+        {
+            return Err(IndexedApplyError::Corrupt {
+                detail: "queue profile is outside the protected catalog",
+            });
+        }
+        CommandKind::CreateQueue { .. } | CommandKind::UpdateQueue { .. } => {}
+        _ => {
+            return Err(IndexedApplyError::Corrupt {
+                detail: "unsupported protected queue command",
+            });
+        }
+    }
+    let binding = match proposal.authority() {
+        DurableProposalAuthority::Unbound => None,
+        DurableProposalAuthority::Bound(binding) => Some(binding),
+    };
+    let view = Projection::new(catalog, command, binding).map_err(IndexedApplyError::Domain)?;
+    let (outcome, batch) = indexed::decide(
+        &command.kind,
+        indexed::prepare_durable(&StateMachine::new(view), proposal),
+    )?;
+    let effect = match &outcome {
+        IndexedApplyOutcome::Applied(result) => {
+            checked_effect(command, catalog.queue(&command.entity), result, batch)
+                .map_err(IndexedApplyError::Domain)?
+        }
+        IndexedApplyOutcome::Refused(_) => None,
+        IndexedApplyOutcome::AlreadyApplied => unreachable!("retry precedes preparation"),
+    };
+    Ok((outcome, effect))
+}
+
 // Take the patched parent from ordinary preparation. Require the entire batch
 // to be representable by the typed writer, including exact order and Clock.
 fn checked_effect(
@@ -101,7 +171,7 @@ fn checked_effect(
     current: Option<&Queue>,
     outcome: &CommandOutcome,
     batch: WriteBatch,
-) -> Result<Option<QueueConfig>, BrokerError> {
+) -> Result<Option<QueueEffect>, BrokerError> {
     let ns = &command.namespace;
     let owner = &command.entity;
     let mut expected = WriteBatch::default();
@@ -130,7 +200,8 @@ fn checked_effect(
         codec::queue::encode(&config)?,
     );
     let shadow = config.dead_letter_shadow();
-    if current.is_none_or(|queue| queue.shadow_config() != shadow) {
+    let changed_shadow = current.is_none_or(|queue| queue.shadow_config() != shadow);
+    if changed_shadow {
         expected.push_put(
             keys::queue_config(ns, &owner.dead_letter_queue()?),
             codec::queue::encode(&shadow)?,
@@ -140,7 +211,13 @@ fn checked_effect(
     if batch != expected {
         return Err(BrokerError::EntityMetadataCorrupt);
     }
-    Ok(Some(config))
+    Ok(Some(QueueEffect {
+        owner: owner.clone(),
+        generation: current.map_or(1, |queue| queue.generation),
+        parent: config,
+        shadow: changed_shadow.then_some(shadow),
+        clock: command.issued_at,
+    }))
 }
 
 #[derive(Clone)]
@@ -150,9 +227,13 @@ struct Projection {
 }
 
 impl Projection {
-    fn new(catalog: &NamespaceCatalog, command: &Command) -> Result<Self, BrokerError> {
+    fn new(
+        catalog: &NamespaceCatalog,
+        command: &Command,
+        binding: Option<&crate::EntityBinding>,
+    ) -> Result<Self, BrokerError> {
         let ns = &command.namespace;
-        let mut points = BTreeMap::from([(keys::clock(), Some(codec::encode(&catalog.clock())?))]);
+        let mut points = BTreeMap::new();
         // A reserved DLQ command still preflights its parent before rejection.
         let entity = &command.entity;
         let owner = entity
@@ -161,6 +242,11 @@ impl Projection {
             .and_then(|path| EntityPath::new(path).ok())
             .unwrap_or_else(|| entity.clone());
         let queue = catalog.queue(&owner);
+        // Leave Clock inaccessible on a missing or mismatched head. prepare_bound
+        // alone decides whether the retained authority is stale or corrupt.
+        if binding.is_none_or(|b| queue.is_some_and(|q| q.generation == b.generation())) {
+            points.insert(keys::clock(), Some(codec::encode(&catalog.clock())?));
+        }
         let generation = queue.map_or(1, |q| q.generation);
         let Ok(probe) = CapacityOwner::new(ns.clone(), owner.clone(), generation) else {
             // Reserved shapes have no capacity owner. The handler rejects them.
@@ -279,7 +365,7 @@ mod tests {
                 update: Default::default(),
             },
         );
-        let view = Projection::new(&catalog, &command).unwrap();
+        let view = Projection::new(&catalog, &command, None).unwrap();
         assert_eq!(
             view.get(&keys::clock()).unwrap(),
             Some(codec::encode(&time).unwrap())
