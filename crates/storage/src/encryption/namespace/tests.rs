@@ -14,6 +14,31 @@ fn group() -> Group {
     Group::new("local".into(), [9; 32]).unwrap()
 }
 
+#[test]
+fn planned_inventory_matches_native_control_and_single_put() {
+    let scope = group().0;
+    let ops = FixtureKeyOperations(&keys());
+    let mut inventory = Inventory::default();
+    for version in [1, 1, 2] {
+        let mut expected = inventory.entries.clone();
+        let offset = expected.len() + REF_BYTES;
+        let plan = inventory.plan(&scope, &ops, version).unwrap();
+        // Use the very same randomized epoch and wrap in the original layout.
+        expected.extend_from_slice(&plan.writer.reference.encode());
+        expected.extend_from_slice(&plan.control[offset..offset + size_of::<WrappedDataKey>()]);
+        let tag = ops
+            .sign_rotation(&RotationContext::new(&scope, version), &expected)
+            .unwrap();
+        expected.extend_from_slice(&tag);
+        assert_eq!(plan.control, expected);
+        let (writer, batch) = plan.into_batch();
+        assert_eq!(batch, WriteBatch::default().put(CONTROL, expected.clone()));
+        (inventory, _) =
+            Inventory::recover(&scope, &ops, &expected, Intent::Resume(version)).unwrap();
+        assert!(inventory.keys[&writer.reference].same_key(&writer.key));
+    }
+}
+
 pub(super) fn keys() -> BTreeMap<u64, WrappingKey> {
     BTreeMap::from([
         (1, WrappingKey::test_key(1, &[7; 32]).unwrap()),

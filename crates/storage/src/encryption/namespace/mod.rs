@@ -84,6 +84,7 @@ impl Binding {
 
 // One authenticated append-order inventory. The last entry selects the
 // active version, including when there are no user records.
+#[derive(Default)]
 struct Inventory {
     entries: Value,
     keys: BTreeMap<KeyRef, DataKey>,
@@ -129,12 +130,12 @@ impl Inventory {
         ))
     }
 
-    fn prepare(
+    fn plan(
         &mut self,
         scope: &Scope,
         operations: &dyn RotationOperations,
         version: u64,
-    ) -> Result<(Epoch, WriteBatch), Error> {
+    ) -> Result<EpochPlan, Error> {
         if self.keys.len() >= EPOCHS {
             return Err(Error::Limit);
         }
@@ -144,10 +145,24 @@ impl Inventory {
         self.entries.extend_from_slice(&wrapped);
         let tag = operations.sign_rotation(&RotationContext::new(scope, version), &self.entries)?;
         self.entries.extend_from_slice(&tag);
-        Ok((
+        Ok(EpochPlan {
             writer,
-            WriteBatch::default().put(CONTROL, std::mem::take(&mut self.entries)),
-        ))
+            control: std::mem::take(&mut self.entries),
+        })
+    }
+}
+
+struct EpochPlan {
+    writer: Epoch,
+    control: Value,
+}
+
+impl EpochPlan {
+    fn into_batch(self) -> (Epoch, WriteBatch) {
+        (
+            self.writer,
+            WriteBatch::default().put(CONTROL, self.control),
+        )
     }
 }
 
@@ -226,10 +241,11 @@ struct Validated<'a, T> {
 
 impl<T> Validated<'_, T> {
     fn stage(mut self) -> Result<Staged<T>, Error> {
-        let (writer, metadata) =
-            self.reader
-                .inventory
-                .prepare(&self.reader.scope, self.operations, self.version)?;
+        let (writer, metadata) = self
+            .reader
+            .inventory
+            .plan(&self.reader.scope, self.operations, self.version)?
+            .into_batch();
         Ok(Staged {
             reader: self.reader,
             writer,
@@ -277,11 +293,8 @@ impl Store {
         version: u64,
         bootstrap: impl FnOnce(&Scope, &mut Epoch) -> Result<WriteBatch, Error>,
     ) -> Result<Self, Error> {
-        let mut inventory = Inventory {
-            entries: Vec::new(),
-            keys: BTreeMap::new(),
-        };
-        let (mut writer, metadata) = inventory.prepare(&scope, operations, version)?;
+        let mut inventory = Inventory::default();
+        let (mut writer, metadata) = inventory.plan(&scope, operations, version)?.into_batch();
         let records = bootstrap(&scope, &mut writer)?;
         let native = FjallStore::create_envelope_fixture(path, scope.profile)?;
         native.require_empty_fixture()?;
