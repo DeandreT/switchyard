@@ -7,9 +7,11 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+indexed-framing = ["dep:sha2"]
 local-primary-replies = []
 
 [dependencies]
 postcard.workspace = true
 serde.workspace = true
+sha2 = { workspace = true, optional = true }
 thiserror.workspace = true

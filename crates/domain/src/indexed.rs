@@ -4,6 +4,10 @@
 //! state machines and cloned/raw stores. `&mut self` is not a database CAS.
 //! The disjoint `0xF0` journal may share this database; no replay is activated.
 
+use domain_scalars::indexed::{
+    self, ANCHORED_OWNER_VERSION, Checkpoint, LEASED_OWNER_VERSION, OWNER_BYTES, VERSION,
+    checkpoint_key, encode_checkpoint, encode_owner_version, owner_key,
+};
 use sha2::{Digest, Sha256};
 use storage::{StateStore, StorageError, WriteBatch};
 use thiserror::Error;
@@ -25,17 +29,6 @@ use crate::{
     TransactionPlacement, TransactionProposal, codec, keys,
 };
 
-const PREFIX: &[u8] = b"\xF1switchyard/replay\0";
-const OWNER_TAG: u8 = 0;
-const CHECKPOINT_TAG: u8 = 1;
-const VERSION: u32 = 1;
-const ANCHORED_OWNER_VERSION: u32 = 2;
-const LEASED_OWNER_VERSION: u32 = 3;
-const OWNER_MAGIC: &[u8; 4] = b"SWIA";
-const OWNER_BYTES: usize = 40;
-const CHECKPOINT_BYTES: usize = 72;
-const OWNER_HASH_SCOPE: &[u8] = b"switchyard indexed owner v1\0";
-const CHECKPOINT_HASH_SCOPE: &[u8] = b"switchyard indexed checkpoint v1\0";
 const PROPOSAL_HASH_SCOPE: &[u8] = b"switchyard indexed proposal v1\0";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -121,26 +114,20 @@ pub struct IndexedWriter<S> {
     usable: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Checkpoint {
-    index: u64,
-    proposal_hash: [u8; 32],
-}
-
 struct StagedCheckpoint {
     next: Checkpoint,
     owner: Option<(storage::Key, storage::Value)>,
     checkpoint: (storage::Key, storage::Value),
 }
 
-impl Checkpoint {
-    fn stage(self, previous: Option<Self>, owner_version: u32) -> StagedCheckpoint {
-        StagedCheckpoint {
-            next: self,
+impl StagedCheckpoint {
+    fn new(next: Checkpoint, previous: Option<Checkpoint>, owner_version: u32) -> Self {
+        Self {
+            next,
             owner: previous
                 .is_none()
-                .then(|| (key(OWNER_TAG), encode_owner_version(owner_version))),
-            checkpoint: (key(CHECKPOINT_TAG), encode_checkpoint(self)),
+                .then(|| (owner_key(), encode_owner_version(owner_version))),
+            checkpoint: (checkpoint_key(), encode_checkpoint(next)),
         }
     }
 }
@@ -148,7 +135,7 @@ impl Checkpoint {
 fn ownership_pair(
     entries: &[(storage::Key, storage::Value)],
 ) -> Result<(u32, &[u8]), IndexedApplyError> {
-    if entries.len() != 2 || entries[0].0 != key(OWNER_TAG) || entries[1].0 != key(CHECKPOINT_TAG) {
+    if entries.len() != 2 || entries[0].0 != owner_key() || entries[1].0 != checkpoint_key() {
         return Err(corrupt("ownership keys are incomplete or noncanonical"));
     }
     Ok((decode_owner(&entries[0].1)?, &entries[1].1))
@@ -197,7 +184,7 @@ impl<S: StateStore> IndexedWriter<S> {
     }
 
     fn open_core(store: S, policy: OpenPolicy) -> Result<Self, IndexedApplyError> {
-        let entries = store.scan_prefix(&[0xF1], 3)?;
+        let entries = store.scan_prefix(indexed::FAMILY, 3)?;
         if entries.len() > 2 {
             return Err(corrupt("unexpected ownership rows"));
         }
@@ -327,7 +314,7 @@ impl<S: StateStore> IndexedWriter<S> {
     /// Full checkpoint/namespace validation remains the indexed opener's job.
     pub fn persisted_owner_version(store: &S) -> Result<Option<u32>, IndexedApplyError> {
         store
-            .get(&key(OWNER_TAG))?
+            .get(&owner_key())?
             .map(|bytes| decode_owner(&bytes))
             .transpose()
     }
@@ -335,14 +322,12 @@ impl<S: StateStore> IndexedWriter<S> {
     /// Read the exact V2 ownership/checkpoint pair for an anchored journal.
     /// No domain adoption, checkpoint advancement or outcome recovery occurs.
     pub fn snapshot_anchor_checkpoint(store: &S) -> Result<(u64, [u8; 32]), IndexedApplyError> {
-        let rows = store.scan_prefix(&[0xF1], 3)?;
-        if rows.len() != 2 || rows[0].0 != key(OWNER_TAG) || rows[1].0 != key(CHECKPOINT_TAG) {
-            return Err(corrupt("ownership keys are incomplete or noncanonical"));
-        }
-        if decode_owner(&rows[0].1)? != ANCHORED_OWNER_VERSION {
+        let rows = store.scan_prefix(indexed::FAMILY, 3)?;
+        let (version, raw_checkpoint) = ownership_pair(&rows)?;
+        if version != ANCHORED_OWNER_VERSION {
             return Err(corrupt("snapshot anchor requires owner version two"));
         }
-        let checkpoint = decode_checkpoint(&rows[1].1)?;
+        let checkpoint = decode_checkpoint(raw_checkpoint)?;
         Ok((checkpoint.index, checkpoint.proposal_hash))
     }
 
@@ -357,7 +342,7 @@ impl<S: StateStore> IndexedWriter<S> {
         if self.owner_version != VERSION {
             return Err(corrupt("snapshot owner is already anchored"));
         }
-        Ok((key(OWNER_TAG), OWNER_BYTES))
+        Ok((owner_key(), OWNER_BYTES))
     }
 
     /// Stage only the V2 owner fence for exact-image snapshot attachment.
@@ -638,7 +623,10 @@ impl<S: StateStore> IndexedWriter<S> {
             index,
             proposal_hash,
         };
-        self.publish(batch, checkpoint.stage(self.checkpoint, self.owner_version))?;
+        self.publish(
+            batch,
+            StagedCheckpoint::new(checkpoint, self.checkpoint, self.owner_version),
+        )?;
         Ok(result)
     }
 
@@ -854,7 +842,10 @@ impl<S: StateStore> IndexedWriter<S> {
             index,
             proposal_hash,
         };
-        self.publish(batch, checkpoint.stage(self.checkpoint, self.owner_version))?;
+        self.publish(
+            batch,
+            StagedCheckpoint::new(checkpoint, self.checkpoint, self.owner_version),
+        )?;
         Ok(result)
     }
 
@@ -1154,12 +1145,6 @@ fn ordinary_deterministic_refusal(kind: &CommandKind, error: &BrokerError) -> bo
     }
 }
 
-fn key(tag: u8) -> Vec<u8> {
-    let mut key = PREFIX.to_vec();
-    key.push(tag);
-    key
-}
-
 fn checksum(scope: &[u8], bytes: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(scope);
@@ -1167,55 +1152,22 @@ fn checksum(scope: &[u8], bytes: &[u8]) -> [u8; 32] {
     hash.finalize().into()
 }
 
-fn encode_owner_version(version: u32) -> Vec<u8> {
-    let mut bytes = OWNER_MAGIC.to_vec();
-    bytes.extend_from_slice(&version.to_be_bytes());
-    bytes.extend_from_slice(&checksum(OWNER_HASH_SCOPE, &bytes));
-    bytes
+fn frame_error(error: indexed::FrameError) -> IndexedApplyError {
+    match error {
+        indexed::FrameError::Corrupt(detail) => corrupt(detail),
+        indexed::FrameError::UnsupportedVersion(found) => IndexedApplyError::UnsupportedVersion {
+            found,
+            expected: VERSION,
+        },
+    }
 }
 
 fn decode_owner(bytes: &[u8]) -> Result<u32, IndexedApplyError> {
-    if bytes.len() != OWNER_BYTES || &bytes[..4] != OWNER_MAGIC {
-        return Err(corrupt("owner framing is malformed"));
-    }
-    if bytes[8..] != checksum(OWNER_HASH_SCOPE, &bytes[..8]) {
-        return Err(corrupt("owner checksum does not match"));
-    }
-    let version = u32::from_be_bytes(bytes[4..8].try_into().expect("four version bytes"));
-    if !matches!(
-        version,
-        VERSION | ANCHORED_OWNER_VERSION | LEASED_OWNER_VERSION
-    ) {
-        return Err(IndexedApplyError::UnsupportedVersion {
-            found: version,
-            expected: VERSION,
-        });
-    }
-    Ok(version)
-}
-
-fn encode_checkpoint(checkpoint: Checkpoint) -> Vec<u8> {
-    let mut bytes = checkpoint.index.to_be_bytes().to_vec();
-    bytes.extend_from_slice(&checkpoint.proposal_hash);
-    bytes.extend_from_slice(&checksum(CHECKPOINT_HASH_SCOPE, &bytes));
-    bytes
+    indexed::decode_owner(bytes).map_err(frame_error)
 }
 
 fn decode_checkpoint(bytes: &[u8]) -> Result<Checkpoint, IndexedApplyError> {
-    if bytes.len() != CHECKPOINT_BYTES {
-        return Err(corrupt("checkpoint framing is malformed"));
-    }
-    if bytes[40..] != checksum(CHECKPOINT_HASH_SCOPE, &bytes[..40]) {
-        return Err(corrupt("checkpoint checksum does not match"));
-    }
-    let index = u64::from_be_bytes(bytes[..8].try_into().expect("eight index bytes"));
-    if index == 0 {
-        return Err(corrupt("persisted checkpoint index is zero"));
-    }
-    Ok(Checkpoint {
-        index,
-        proposal_hash: bytes[8..40].try_into().expect("32 digest bytes"),
-    })
+    indexed::decode_checkpoint(bytes).map_err(frame_error)
 }
 
 fn corrupt(detail: &'static str) -> IndexedApplyError {
@@ -1359,8 +1311,8 @@ mod tests {
         let decoded = decode_checkpoint(&checkpoint_golden).unwrap();
         assert_eq!(decoded.index, 1);
         assert_eq!(decoded.proposal_hash, [0x42; 32]);
-        assert_eq!(key(OWNER_TAG), b"\xF1switchyard/replay\0\0");
-        assert_eq!(key(CHECKPOINT_TAG), b"\xF1switchyard/replay\0\x01");
+        assert_eq!(owner_key(), b"\xF1switchyard/replay\0\0");
+        assert_eq!(checkpoint_key(), b"\xF1switchyard/replay\0\x01");
     }
 
     #[test]
@@ -1377,10 +1329,11 @@ mod tests {
         assert!(writer.snapshot_anchor_owner_shape(&proposal).is_err());
         writer.apply(1, &proposal).unwrap();
         let before = store.snapshot().unwrap();
-        let checkpoint = store.get(&key(CHECKPOINT_TAG)).unwrap().unwrap();
+        let checkpoint = store.get(&checkpoint_key()).unwrap().unwrap();
         let staged = writer.prepare_snapshot_anchor_owner(&proposal).unwrap();
-        let (owner_key, owner_bytes) = writer.snapshot_anchor_owner_shape(&proposal).unwrap();
-        assert_eq!(owner_key, key(OWNER_TAG));
+        let (staged_owner_key, owner_bytes) =
+            writer.snapshot_anchor_owner_shape(&proposal).unwrap();
+        assert_eq!(staged_owner_key, owner_key());
         let storage::Mutation::Put {
             key: staged_key,
             value,
@@ -1388,7 +1341,7 @@ mod tests {
         else {
             panic!("owner fence must be a put")
         };
-        assert_eq!(staged_key, &owner_key);
+        assert_eq!(staged_key, &staged_owner_key);
         assert_eq!(value.len(), owner_bytes);
         assert_eq!(store.snapshot().unwrap(), before);
         assert_eq!(staged.mutations().len(), 1);
@@ -1400,23 +1353,23 @@ mod tests {
         assert_eq!(encode_owner_version(2), golden);
         assert_eq!(decode_owner(&golden), Ok(2));
         // The V1 decoder's checksum remains valid, but its version gate refuses.
-        assert_eq!(golden[8..], checksum(OWNER_HASH_SCOPE, &golden[..8]));
+        assert_eq!(
+            golden[8..],
+            checksum(b"switchyard indexed owner v1\0", &golden[..8])
+        );
         assert_ne!(
             u32::from_be_bytes(golden[4..8].try_into().unwrap()),
             VERSION
         );
         drop(writer);
         store.apply(staged).unwrap();
-        assert_eq!(
-            store.get(&key(CHECKPOINT_TAG)).unwrap().unwrap(),
-            checkpoint
-        );
+        assert_eq!(store.get(&checkpoint_key()).unwrap().unwrap(), checkpoint);
         let mut writer = IndexedWriter::open(store.clone()).unwrap();
         writer.verify_latest_applied(&proposal).unwrap();
         assert!(writer.prepare_snapshot_anchor_owner(&proposal).is_err());
         assert!(writer.snapshot_anchor_owner_shape(&proposal).is_err());
         writer.apply(2, &proposal).unwrap();
-        assert_eq!(store.get(&key(OWNER_TAG)).unwrap().unwrap(), golden);
+        assert_eq!(store.get(&owner_key()).unwrap().unwrap(), golden);
         assert_eq!(writer.applied_index(), Ok(2));
         assert_eq!(IndexedWriter::persisted_owner_version(&store), Ok(Some(2)));
         assert!(matches!(

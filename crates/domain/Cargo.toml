@@ -15,7 +15,7 @@ namespace-bootstrap-fixture = ["namespace-catalog-fixture", "storage/namespace-b
 namespace-queue-commands-fixture = ["namespace-bootstrap-fixture", "storage/namespace-queue-commands-fixture"]
 
 [dependencies]
-domain-scalars.workspace = true
+domain-scalars = { workspace = true, features = ["indexed-framing"] }
 fjall.workspace = true
 message-content.workspace = true
 postcard.workspace = true

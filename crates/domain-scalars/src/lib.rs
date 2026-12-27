@@ -3,6 +3,8 @@
 pub mod codec;
 pub mod head;
 pub mod identifier;
+#[cfg(feature = "indexed-framing")]
+pub mod indexed;
 pub mod keys;
 pub mod queue;
 mod time;

@@ -101,11 +101,28 @@ fn compare(
     assert_eq!(before, (catalog.queue(&owner()).copied(), catalog.clock()));
     let staged = &prepared.checkpoint;
     assert_eq!(staged.next.index, index);
-    assert_eq!(
-        staged.next.proposal_hash,
-        checksum(PROPOSAL_HASH_SCOPE, &proposal.encode().unwrap())
+    // Freeze the original scopes and framing independently of both write paths.
+    let digest = checksum(
+        b"switchyard indexed proposal v1\0",
+        &proposal.encode().unwrap(),
     );
-    assert_eq!(staged.owner.is_some(), index == 1);
+    assert_eq!(staged.next.proposal_hash, digest);
+    let mut checkpoint = index.to_be_bytes().to_vec();
+    checkpoint.extend_from_slice(&digest);
+    checkpoint.extend_from_slice(&checksum(
+        b"switchyard indexed checkpoint v1\0",
+        &checkpoint,
+    ));
+    assert_eq!(
+        staged.checkpoint,
+        (b"\xF1switchyard/replay\0\x01".to_vec(), checkpoint)
+    );
+    let mut owner_bytes = b"SWIA\0\0\0\x01".to_vec();
+    owner_bytes.extend_from_slice(&checksum(b"switchyard indexed owner v1\0", &owner_bytes));
+    assert_eq!(
+        staged.owner,
+        (index == 1).then(|| (b"\xF1switchyard/replay\0\0".to_vec(), owner_bytes))
+    );
     let mut expected = WriteBatch::default();
     if let Some(effect) = &prepared.effect {
         assert_eq!(effect.owner, owner());
@@ -330,8 +347,8 @@ fn invalid_ownership_gaps_and_hard_domain_failures_return_no_stage() {
         proposal_hash: proposal_digest(&unexpected).unwrap(),
     };
     let latest = [
-        (key(OWNER_TAG), encode_owner_version(VERSION)),
-        (key(CHECKPOINT_TAG), encode_checkpoint(checkpoint)),
+        (owner_key(), encode_owner_version(VERSION)),
+        (checkpoint_key(), encode_checkpoint(checkpoint)),
     ];
     assert!(
         prepare(&catalog, &latest, 1, &unexpected)
@@ -346,7 +363,18 @@ fn invalid_ownership_gaps_and_hard_domain_failures_return_no_stage() {
     );
     compare(&catalog, &mut writer, &original);
     let rows = writer.machine.store().scan_prefix(&[0xf1], 3).unwrap();
+    let mut foreign = rows.clone();
+    foreign[0].0 = b"\xF1other".to_vec();
+    let mut extra = rows.clone();
+    extra.push((b"\xF1switchyard/replay\0\x02".to_vec(), vec![]));
+    let mut zero = rows.clone();
+    let mut bytes = vec![0; 40];
+    bytes.extend_from_slice(&checksum(b"switchyard indexed checkpoint v1\0", &bytes));
+    zero[1].1 = bytes;
     for mut malformed in [
+        foreign,
+        extra,
+        zero,
         rows[..1].to_vec(),
         rows[1..].to_vec(),
         vec![rows[1].clone(), rows[0].clone()],
@@ -355,7 +383,10 @@ fn invalid_ownership_gaps_and_hard_domain_failures_return_no_stage() {
         if malformed == rows {
             malformed[1].1[0] ^= 1;
         }
-        assert!(prepare(&catalog, &malformed, 1, &original).is_err());
+        assert!(matches!(
+            prepare(&catalog, &malformed, 1, &original),
+            Err(IndexedApplyError::Corrupt { .. })
+        ));
     }
     for version in [ANCHORED_OWNER_VERSION, LEASED_OWNER_VERSION] {
         let mut unsupported = rows.clone();

@@ -241,6 +241,80 @@ fn checkpoint(index: u64, proposal_hash: [u8; 32]) -> Value {
     bytes.extend_from_slice(&hash(b"switchyard indexed checkpoint v1\0", &bytes));
     bytes
 }
+
+#[test]
+fn leased_owner_and_multibyte_checkpoint_match_frozen_frames() {
+    use domain_scalars::indexed;
+
+    // Cross-check both the independent original test encoders above and the
+    // shared framing against literals, including every byte of each checksum.
+    let leased = vec![
+        0x53, 0x57, 0x49, 0x41, 0, 0, 0, 3, 0xaf, 0x30, 0xdd, 0x8f, 0x9b, 0x1d, 0x52, 0xf0, 0xe8,
+        0xcc, 0x5a, 0x21, 0x5e, 0xef, 0xbd, 0x59, 0x22, 0xf2, 0x66, 0x3a, 0x6b, 0x9e, 0xf4, 0xdd,
+        0xdd, 0x9f, 0x92, 0xfb, 0x57, 0x22, 0xf7, 0x86,
+    ];
+    assert_eq!(owner(3), leased);
+    assert_eq!(
+        indexed::encode_owner_version(indexed::LEASED_OWNER_VERSION),
+        leased
+    );
+    assert_eq!(indexed::decode_owner(&leased), Ok(3));
+
+    let index = 0x0102_0304_0506_0708;
+    let proposal_hash = std::array::from_fn(|i| i as u8);
+    let frame = vec![
+        1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+        19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 0xd1, 0xc3, 0x80, 0x97, 0x81, 0x98,
+        0x99, 0xa8, 0xea, 0xf8, 0x31, 0x50, 0x9a, 0x3e, 0x2f, 0xf3, 0x93, 0xf4, 0xb5, 0x7c, 0x54,
+        0xdd, 0xca, 0x05, 0xc4, 0xab, 0xb8, 0xce, 0x1a, 0x65, 0xba, 0x6b,
+    ];
+    assert_eq!(checkpoint(index, proposal_hash), frame);
+    assert_eq!(
+        indexed::encode_checkpoint(indexed::Checkpoint {
+            index,
+            proposal_hash
+        }),
+        frame
+    );
+    let decoded = indexed::decode_checkpoint(&frame).unwrap();
+    assert_eq!(
+        (decoded.index, decoded.proposal_hash),
+        (index, proposal_hash)
+    );
+}
+
+#[test]
+fn owner_probe_and_anchor_reader_keep_distinct_pair_requirements() {
+    let store = storage::MemoryStore::default();
+    assert_eq!(IndexedWriter::persisted_owner_version(&store), Ok(None));
+    assert!(IndexedWriter::snapshot_anchor_checkpoint(&store).is_err());
+    store
+        .apply(WriteBatch::default().put(key(0), owner(2)))
+        .unwrap();
+    assert_eq!(IndexedWriter::persisted_owner_version(&store), Ok(Some(2)));
+    assert!(IndexedWriter::snapshot_anchor_checkpoint(&store).is_err());
+    store
+        .apply(WriteBatch::default().put(key(1), checkpoint(7, [8; 32])))
+        .unwrap();
+    assert_eq!(
+        IndexedWriter::snapshot_anchor_checkpoint(&store),
+        Ok((7, [8; 32]))
+    );
+    for version in [1, 3] {
+        store
+            .apply(WriteBatch::default().put(key(0), owner(version)))
+            .unwrap();
+        assert_eq!(
+            IndexedWriter::persisted_owner_version(&store),
+            Ok(Some(version))
+        );
+        assert!(IndexedWriter::snapshot_anchor_checkpoint(&store).is_err());
+    }
+    store.apply(WriteBatch::default().delete(key(0))).unwrap();
+    assert_eq!(IndexedWriter::persisted_owner_version(&store), Ok(None));
+    assert!(IndexedWriter::snapshot_anchor_checkpoint(&store).is_err());
+}
+
 fn domain_rows(rows: &[(Key, Value)]) -> Vec<(Key, Value)> {
     rows.iter()
         .filter(|(key, _)| key.first().is_some_and(|tag| *tag <= 0x11))
