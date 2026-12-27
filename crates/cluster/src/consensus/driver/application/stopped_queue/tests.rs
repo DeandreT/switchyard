@@ -392,7 +392,6 @@ fn holes_partial_owners_and_bad_hard_state_are_refused() {
         .retain(|(k, _)| k != &journal::entry_key(2) && k != &journal::entry_key(3));
     assert!(matches!(bad.refuse(), Error::Journal(_)));
     let mut bad = valid.clone();
-    use protobuf::Message;
     for (vote, commit) in [(9, 6), (1, 8)] {
         let hs = HardState {
             term: 2,
@@ -402,7 +401,7 @@ fn holes_partial_owners_and_bad_hard_state_are_refused() {
         };
         bad.replace(
             &consensus::key(consensus::HARD_STATE),
-            consensus::codec::frame(consensus::HARD_STATE, &hs.write_to_bytes().unwrap()),
+            consensus::codec::encode_hard_state(&hs).unwrap(),
         );
         assert!(matches!(bad.refuse(), Error::Consensus(_)));
     }

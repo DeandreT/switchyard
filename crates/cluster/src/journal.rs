@@ -10,27 +10,20 @@
 //! were applied, a quorum agreed, or a client was acknowledged. This journal
 //! does not activate replay, migrate the store format, or open another database.
 
-use sha2::{Digest, Sha256};
+pub(crate) use codec::entry_key;
+pub use codec::{JOURNAL_FORMAT_VERSION, MAX_JOURNAL_PAYLOAD_BYTES};
+use storage::journal_codec::{
+    self as codec, ANCHOR_TAG, ENTRY_TAG, FRONTIER_TAG, PREFIX, ROOT_TAG, decode_frontier,
+    encode_entry, encode_frontier, metadata_key,
+};
 use storage::{StateStore, StorageError, WriteBatch};
 use thiserror::Error;
 
 use crate::snapshot::anchor::SnapshotAnchor;
 
-pub const JOURNAL_FORMAT_VERSION: u32 = 1;
 pub const JOURNAL_ANCHORED_CONTAINER_VERSION: u32 = 2;
-pub const MAX_JOURNAL_PAYLOAD_BYTES: usize = 1024 * 1024;
 pub const MAX_JOURNAL_READ_ENTRIES: usize = 64;
 pub const JOURNAL_VALIDATION_PAGE_ENTRIES: usize = 32;
-
-const PREFIX: &[u8] = b"\xF0switchyard/journal\0";
-const ROOT_TAG: u8 = 0;
-const FRONTIER_TAG: u8 = 1;
-const ENTRY_TAG: u8 = 2;
-const ANCHOR_TAG: u8 = 3;
-const ENTRY_HEADER_BYTES: usize = 48;
-const FRONTIER_BYTES: usize = 44;
-const ENTRY_HASH_SCOPE: &[u8] = b"switchyard journal entry v1\0";
-const FRONTIER_HASH_SCOPE: &[u8] = b"switchyard journal frontier v1\0";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JournalEntry {
@@ -289,21 +282,14 @@ impl<S: StateStore> Journal<S> {
                 expected,
             });
         }
-        if payload.len() > MAX_JOURNAL_PAYLOAD_BYTES {
-            return Err(JournalError::PayloadTooLarge {
-                bytes: payload.len(),
-                maximum: MAX_JOURNAL_PAYLOAD_BYTES,
-            });
-        }
+        let entry = encode_entry(index, payload)?;
         let mut batch = WriteBatch::default();
         if !self.initialized {
-            batch.push_put(
-                metadata_key(ROOT_TAG),
-                JOURNAL_FORMAT_VERSION.to_be_bytes().to_vec(),
-            );
+            let (key, version) = codec::root(JOURNAL_FORMAT_VERSION);
+            batch.push_put(key, version);
             batch.push_put(metadata_key(FRONTIER_TAG), encode_frontier(0));
         }
-        batch.push_put(entry_key(index), encode_entry(index, payload));
+        batch.push_put(entry_key(index), entry);
         self.persist(batch)?;
         self.initialized = true;
         self.last_appended = index;
@@ -422,34 +408,16 @@ fn next_index(last: u64) -> Result<u64, JournalError> {
     last.checked_add(1).ok_or(JournalError::IndexExhausted)
 }
 
-fn metadata_key(tag: u8) -> Vec<u8> {
-    let mut key = PREFIX.to_vec();
-    key.push(tag);
-    key
-}
-
-pub(crate) fn entry_key(index: u64) -> Vec<u8> {
-    let mut key = metadata_key(ENTRY_TAG);
-    key.extend_from_slice(&index.to_be_bytes());
-    key
-}
-
 pub(crate) fn anchor_key() -> Vec<u8> {
     metadata_key(ANCHOR_TAG)
 }
 
 pub(crate) fn anchored_root() -> (Vec<u8>, [u8; 4]) {
-    (
-        metadata_key(ROOT_TAG),
-        JOURNAL_ANCHORED_CONTAINER_VERSION.to_be_bytes(),
-    )
+    codec::root(JOURNAL_ANCHORED_CONTAINER_VERSION)
 }
 
 fn container_version_of(bytes: &[u8]) -> Result<u32, JournalError> {
-    let bytes: [u8; 4] = bytes
-        .try_into()
-        .map_err(|_| corrupt("version has the wrong length"))?;
-    let found = u32::from_be_bytes(bytes);
+    let found = codec::root_version(bytes)?;
     if found != JOURNAL_FORMAT_VERSION && found != JOURNAL_ANCHORED_CONTAINER_VERSION {
         return Err(JournalError::UnsupportedVersion {
             found,
@@ -459,97 +427,28 @@ fn container_version_of(bytes: &[u8]) -> Result<u32, JournalError> {
     Ok(found)
 }
 
-fn require_version(bytes: &[u8]) -> Result<(), JournalError> {
-    let bytes: [u8; 4] = bytes
-        .try_into()
-        .map_err(|_| corrupt("version has the wrong length"))?;
-    let found = u32::from_be_bytes(bytes);
-    if found != JOURNAL_FORMAT_VERSION {
-        return Err(JournalError::UnsupportedVersion {
-            found,
-            expected: JOURNAL_FORMAT_VERSION,
-        });
+impl From<codec::Error> for JournalError {
+    fn from(error: codec::Error) -> Self {
+        match error {
+            codec::Error::Version(found) => Self::UnsupportedVersion {
+                found,
+                expected: JOURNAL_FORMAT_VERSION,
+            },
+            codec::Error::Corrupt(detail) => corrupt(detail),
+            codec::Error::PayloadTooLarge(bytes) => Self::PayloadTooLarge {
+                bytes,
+                maximum: MAX_JOURNAL_PAYLOAD_BYTES,
+            },
+        }
     }
-    Ok(())
-}
-
-fn hash(scope: &[u8], header: &[u8], payload: &[u8]) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    hash.update(scope);
-    hash.update(header);
-    hash.update(payload);
-    hash.finalize().into()
-}
-
-fn encode_entry(index: u64, payload: &[u8]) -> Vec<u8> {
-    let mut value = Vec::with_capacity(ENTRY_HEADER_BYTES + payload.len());
-    value.extend_from_slice(&JOURNAL_FORMAT_VERSION.to_be_bytes());
-    value.extend_from_slice(&index.to_be_bytes());
-    value.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    let checksum = hash(ENTRY_HASH_SCOPE, &value, payload);
-    value.extend_from_slice(&checksum);
-    value.extend_from_slice(payload);
-    value
 }
 
 pub(crate) fn decode_entry(key: &[u8], value: &[u8]) -> Result<JournalEntry, JournalError> {
-    let prefix = metadata_key(ENTRY_TAG);
-    let suffix = key
-        .strip_prefix(prefix.as_slice())
-        .ok_or_else(|| corrupt("entry has a foreign key"))?;
-    let suffix: [u8; 8] = suffix
-        .try_into()
-        .map_err(|_| corrupt("entry index key has the wrong length"))?;
-    let index = u64::from_be_bytes(suffix);
-    if index == 0 {
-        return Err(corrupt("entry index zero is reserved"));
-    }
-    if !(ENTRY_HEADER_BYTES..=ENTRY_HEADER_BYTES + MAX_JOURNAL_PAYLOAD_BYTES).contains(&value.len())
-    {
-        return Err(corrupt("entry encoded size is outside its bound"));
-    }
-    require_version(&value[..4])?;
-    let encoded_index = u64::from_be_bytes(value[4..12].try_into().expect("fixed header index"));
-    if encoded_index != index {
-        return Err(corrupt("entry key and envelope indices differ"));
-    }
-    let length =
-        u32::from_be_bytes(value[12..16].try_into().expect("fixed header length")) as usize;
-    if length > MAX_JOURNAL_PAYLOAD_BYTES
-        || ENTRY_HEADER_BYTES.checked_add(length) != Some(value.len())
-    {
-        return Err(corrupt("entry payload length is not canonical"));
-    }
-    let payload = &value[ENTRY_HEADER_BYTES..];
-    if value[16..ENTRY_HEADER_BYTES] != hash(ENTRY_HASH_SCOPE, &value[..16], payload) {
-        return Err(corrupt("entry checksum differs"));
-    }
+    let (index, payload) = codec::decode_entry(key, value)?;
     Ok(JournalEntry {
         index,
         payload: payload.to_vec(),
     })
-}
-
-fn encode_frontier(index: u64) -> Vec<u8> {
-    let mut value = Vec::with_capacity(FRONTIER_BYTES);
-    value.extend_from_slice(&JOURNAL_FORMAT_VERSION.to_be_bytes());
-    value.extend_from_slice(&index.to_be_bytes());
-    let checksum = hash(FRONTIER_HASH_SCOPE, &value, &[]);
-    value.extend_from_slice(&checksum);
-    value
-}
-
-fn decode_frontier(value: &[u8]) -> Result<u64, JournalError> {
-    if value.len() != FRONTIER_BYTES {
-        return Err(corrupt("frontier has the wrong length"));
-    }
-    require_version(&value[..4])?;
-    if value[12..] != hash(FRONTIER_HASH_SCOPE, &value[..12], &[]) {
-        return Err(corrupt("frontier checksum differs"));
-    }
-    Ok(u64::from_be_bytes(
-        value[4..12].try_into().expect("fixed frontier index"),
-    ))
 }
 
 #[cfg(test)]
@@ -586,7 +485,11 @@ mod tests {
         assert_eq!(next_index(u64::MAX - 1), Ok(u64::MAX));
         assert_eq!(next_index(u64::MAX), Err(JournalError::IndexExhausted));
         let payload = b"opaque maximum-index envelope";
-        let decoded = decode_entry(&entry_key(u64::MAX), &encode_entry(u64::MAX, payload)).unwrap();
+        let decoded = decode_entry(
+            &entry_key(u64::MAX),
+            &encode_entry(u64::MAX, payload).unwrap(),
+        )
+        .unwrap();
         assert_eq!(decoded.index(), u64::MAX);
         assert_eq!(decoded.payload(), payload);
     }
@@ -597,14 +500,16 @@ mod tests {
         assert_eq!(key, metadata_key(ROOT_TAG));
         assert_eq!(root, [0, 0, 0, 2]);
         assert_eq!(container_version_of(&root), Ok(2));
+        let mut invalid = encode_entry(1, b"opaque").unwrap();
+        invalid[..4].copy_from_slice(&root);
         assert_eq!(
-            require_version(&root),
+            decode_entry(&entry_key(1), &invalid),
             Err(JournalError::UnsupportedVersion {
                 found: 2,
                 expected: 1
             })
         );
-        assert_eq!(&encode_entry(1, b"opaque")[..4], &[0, 0, 0, 1]);
+        assert_eq!(&encode_entry(1, b"opaque").unwrap()[..4], &[0, 0, 0, 1]);
         assert_eq!(&encode_frontier(1)[..4], &[0, 0, 0, 1]);
     }
 }

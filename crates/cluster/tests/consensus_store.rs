@@ -839,6 +839,7 @@ fn full_journal_sized_proposal_and_bound_authority_stay_exact() {
     let mut entry = blank(1, 1);
     entry.data = bytes.clone().into();
     entry.context = vec![0; cluster::consensus::MAX_CONSENSUS_CONTEXT_BYTES].into();
+    entry.sync_log = true;
     assert!(entry.compute_size() as usize <= MAX_CONSENSUS_ENTRY_BYTES);
     for durable in [false, true] {
         let (backend, _control, _directory) = fixture(durable);
@@ -854,6 +855,7 @@ fn full_journal_sized_proposal_and_bound_authority_stay_exact() {
             .read_entries(1, 1)
             .unwrap()
             .remove(0);
+        assert_eq!(restored, entry);
         assert_eq!(restored.data.as_ref(), bytes);
         let original = DurableProposal::decode(&restored.data).unwrap();
         assert_eq!(original.encode().unwrap(), bytes);
@@ -886,6 +888,145 @@ fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
     hash.update(&bytes);
     bytes.extend_from_slice(&hash.finalize());
     bytes
+}
+
+#[test]
+fn fixed_v1_replica_and_blank_match_original_persistence_bytes() {
+    let identity = ConsensusIdentity::new(
+        "c".into(),
+        "g".into(),
+        NamespaceName::new("n").unwrap(),
+        [(3, "127.0.0.3:3"), (1, "127.0.0.1:1"), (2, "[::1]:2")].map(|(id, endpoint)| Voter {
+            id,
+            endpoint: endpoint.parse().unwrap(),
+        }),
+    )
+    .unwrap();
+    let group = b"\0\0\0\x01c\0\0\0\x01g\0\0\0\x01n\
+        \0\0\0\0\0\0\0\x01\0\0\0\x0b127.0.0.1:1\
+        \0\0\0\0\0\0\0\x02\0\0\0\x07[::1]:2\
+        \0\0\0\0\0\0\0\x03\0\0\0\x0b127.0.0.3:3";
+    let common = b"\x26\xcf\x06\xf4\x93\x82\x23\x5e\xe7\x96\x75\x35\x68\x39\x55\xa8\
+        \xf0\x59\x1a\x44\xbf\x3c\x1b\xeb\x25\xea\xc1\x5b\xf4\x13\xa3\x48";
+    assert_eq!(&identity.fingerprint(), common);
+    let (backend, control, _) = fixture(false);
+    let mut owner =
+        ConsensusStore::bootstrap(backend, identity.clone(), 2, RetainedLogLimits::default())
+            .unwrap();
+    let mut entry = blank(1, 3);
+    entry.context = vec![b'b'].into();
+    owner.persist(&[entry], Some(&hs(3, 2, 1))).unwrap();
+    let records = rows(&control);
+    let expected = [
+        b"\0\0\0\x01\0\0\0\x78".as_slice(),
+        group,
+        b"\0\0\0\0\0\0\0\x02",
+        common,
+        b"\xc2\xd4\x78\x4d\xbf\x77\x5f\x72\xd2\x11\x5b\xa9\x9e\x37\xfc\xe9\
+          \x21\x73\x5b\x10\x5d\x72\xaa\xb1\x67\x2f\x68\x9a\xe4\xb3\x4f\xfc",
+    ]
+    .concat();
+    assert_eq!(records[&private_key(0)], expected);
+    for id in [1, 3] {
+        let (backend, control, _) = fixture(false);
+        let replica =
+            ConsensusStore::bootstrap(backend, identity.clone(), id, RetainedLogLimits::default())
+                .unwrap();
+        let records = rows(&control);
+        let payload = storage::consensus_codec::decode_root(&records[&private_key(0)]).unwrap();
+        assert_eq!(
+            payload,
+            [group.as_slice(), &id.to_be_bytes(), common].concat()
+        );
+        assert_eq!(replica.identity().fingerprint(), *common);
+    }
+    assert_eq!(
+        records[&private_key(1)],
+        b"\0\0\0\x01\0\0\0\x06\x08\x03\x10\x02\x18\x01\
+        \x73\x5f\x06\xa8\x56\x34\xd0\x7f\x0a\xed\x6e\x13\x9b\x4d\xcf\x69\
+        \xe2\x7e\x60\x23\x93\x3b\x30\xdc\x9f\x5c\x37\x80\x27\x3b\xbe\xfc"
+            .as_slice()
+    );
+    assert_eq!(
+        records[&private_entry(1)],
+        b"\0\0\0\x01\0\0\0\x07\x10\x03\x18\x01\x32\x01b\
+        \x68\xc6\x77\x67\x6e\x56\xd7\x07\xe3\x7f\x8c\x72\xaf\xa0\xd0\xab\
+        \xa3\x34\x60\x98\xe7\x82\xc9\x45\x6e\xc6\xea\x34\xb3\xa3\xec\xf9"
+            .as_slice()
+    );
+    let (mut other, _, _) = fixture(false);
+    other
+        .apply(WriteBatch::default().put(private_key(0), expected))
+        .unwrap();
+    assert!(matches!(
+        ConsensusStore::open(other, identity, 1, RetainedLogLimits::default()),
+        Err(ConsensusError::ForeignIdentity)
+    ));
+}
+
+#[test]
+fn owner_preserves_typed_frame_and_protobuf_errors() {
+    let (backend, control, _) = fixture(false);
+    let owner =
+        ConsensusStore::bootstrap(backend, identity(), 1, RetainedLogLimits::default()).unwrap();
+    let root = rows(&control)[&private_key(0)].clone();
+    drop(owner);
+    let refuse = |hard_state: Vec<u8>| {
+        let (mut backend, _, _) = fixture(false);
+        backend
+            .apply(
+                WriteBatch::default()
+                    .put(private_key(0), root.clone())
+                    .put(private_key(1), hard_state),
+            )
+            .unwrap();
+        ConsensusStore::open(backend, identity(), 1, RetainedLogLimits::default())
+            .err()
+            .unwrap()
+    };
+    let mut version = frame(1, &[]);
+    version[3] = 9;
+    assert!(matches!(refuse(version), ConsensusError::Version(9)));
+    assert!(matches!(
+        refuse(frame(1, &[8])),
+        ConsensusError::Protobuf(_)
+    ));
+    assert!(matches!(
+        refuse(frame(1, &[8, 0])),
+        ConsensusError::Corrupt("noncanonical hard state")
+    ));
+    assert!(matches!(
+        refuse(frame(2, &[])),
+        ConsensusError::Corrupt("record digest")
+    ));
+
+    for term in [0, 1] {
+        let (mut backend, _, _) = fixture(false);
+        let mut entry = blank(1, term);
+        entry.data = vec![0; MAX_CONSENSUS_PROPOSAL_BYTES + 1].into();
+        backend
+            .apply(
+                WriteBatch::default()
+                    .put(private_key(0), root.clone())
+                    .put(private_key(1), frame(1, &[8, 1]))
+                    .put(private_entry(1), frame(2, &entry.write_to_bytes().unwrap())),
+            )
+            .unwrap();
+        let refusal = ConsensusStore::open(backend, identity(), 1, RetainedLogLimits::default());
+        if term == 0 {
+            assert!(matches!(
+                refusal,
+                Err(ConsensusError::InvalidUpdate(
+                    "entry index/term or unknown fields"
+                ))
+            ));
+        } else {
+            assert!(matches!(
+                refusal,
+                Err(ConsensusError::Limit("entry payload/context"))
+            ));
+        }
+    }
 }
 
 #[test]

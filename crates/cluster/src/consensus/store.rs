@@ -6,9 +6,8 @@ use raft::{
 use storage::{ConsensusBackend, WriteBatch};
 
 use super::{
-    ConsensusError, ConsensusIdentity, ENTRY, HARD_STATE, MAX_CONSENSUS_CONTEXT_BYTES,
-    MAX_CONSENSUS_ENTRY_BYTES, MAX_CONSENSUS_PAGE_ENTRIES, MAX_CONSENSUS_PROPOSAL_BYTES, PREFIX,
-    ROOT, codec, entry_key, key,
+    ConsensusError, ConsensusIdentity, ENTRY, HARD_STATE, MAX_CONSENSUS_ENTRY_BYTES,
+    MAX_CONSENSUS_PAGE_ENTRIES, PREFIX, ROOT, codec, entry_key, key,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,11 +118,8 @@ impl<B: ConsensusBackend> ConsensusStore<B> {
         // backend/directory to discover whether the bootstrap batch persisted.
         backend.apply(
             WriteBatch::default()
-                .put(key(ROOT), codec::frame(ROOT, &root))
-                .put(
-                    key(HARD_STATE),
-                    codec::frame(HARD_STATE, &hs.write_to_bytes()?),
-                ),
+                .put(key(ROOT), codec::encode_root(&root)?)
+                .put(key(HARD_STATE), codec::encode_hard_state(&hs)?),
         )?;
         Ok(Self {
             backend,
@@ -195,7 +191,7 @@ impl<B: ConsensusBackend> ConsensusStore<B> {
                 let suffix = &k[PREFIX.len()..];
                 match suffix {
                     [ROOT] => {
-                        if codec::unframe(ROOT, &value, 2048)? != expected {
+                        if codec::decode_root(&value)? != expected {
                             return Err(ConsensusError::ForeignIdentity);
                         }
                         root = true;
@@ -443,10 +439,7 @@ impl<B: ConsensusBackend> ConsensusStore<B> {
             }
         }
         if hs != self.hard_state {
-            batch.push_put(
-                key(HARD_STATE),
-                codec::frame(HARD_STATE, &hs.write_to_bytes()?),
-            );
+            batch.push_put(key(HARD_STATE), codec::encode_hard_state(&hs)?);
         }
         if batch.is_empty() {
             return Ok(());
@@ -463,27 +456,21 @@ impl<B: ConsensusBackend> ConsensusStore<B> {
     }
 }
 
+pub(super) fn reserved_position(index: u64, term: u64) -> bool {
+    matches!(index, 0 | u64::MAX) || matches!(term, 0 | u64::MAX)
+}
+
 fn validate_entry(
     entry: &Entry,
     identity: &ConsensusIdentity,
     managed_proposals: bool,
 ) -> Result<(), ConsensusError> {
-    if entry.index == 0
-        || entry.index == u64::MAX
-        || entry.term == 0
-        || entry.term == u64::MAX
-        || entry.unknown_fields.iter().next().is_some()
-    {
+    if reserved_position(entry.index, entry.term) || entry.unknown_fields.iter().next().is_some() {
         return Err(ConsensusError::InvalidUpdate(
             "entry index/term or unknown fields",
         ));
     }
-    if entry.data.len() > MAX_CONSENSUS_PROPOSAL_BYTES
-        || entry.context.len() > MAX_CONSENSUS_CONTEXT_BYTES
-        || entry.compute_size() as usize > MAX_CONSENSUS_ENTRY_BYTES
-    {
-        return Err(ConsensusError::Limit("entry payload/context"));
-    }
+    codec::check_entry_size(entry)?;
     match entry.get_entry_type() {
         EntryType::EntryNormal if !entry.data.is_empty() => {
             if managed_proposals {

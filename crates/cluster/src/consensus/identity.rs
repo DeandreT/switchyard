@@ -1,9 +1,7 @@
 use std::{collections::BTreeSet, net::SocketAddr};
 
+use super::{ConsensusError, codec};
 use domain::NamespaceName;
-use sha2::{Digest, Sha256};
-
-use super::ConsensusError;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Voter {
@@ -84,29 +82,16 @@ impl ConsensusIdentity {
     }
 
     pub fn fingerprint(&self) -> [u8; 32] {
-        let mut hash = Sha256::new();
-        hash.update(b"switchyard fixed consensus identity v1\0");
-        hash.update(self.encode());
-        hash.finalize().into()
+        codec::fingerprint(&self.encode())
     }
 
     pub(super) fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        for value in [
+        codec::group_bytes(
             &self.cluster,
             &self.group,
-            &self.namespace.as_str().to_owned(),
-        ] {
-            bytes.extend_from_slice(&(value.len() as u32).to_be_bytes());
-            bytes.extend_from_slice(value.as_bytes());
-        }
-        for voter in &self.voters {
-            bytes.extend_from_slice(&voter.id.to_be_bytes());
-            let endpoint = voter.endpoint.to_string();
-            bytes.extend_from_slice(&(endpoint.len() as u32).to_be_bytes());
-            bytes.extend_from_slice(endpoint.as_bytes());
-        }
-        bytes
+            self.namespace.as_str(),
+            self.voters.each_ref().map(|v| (v.id, v.endpoint)),
+        )
     }
 
     pub(super) fn replica_bytes(&self, local_id: u64) -> Result<Vec<u8>, ConsensusError> {
@@ -115,9 +100,6 @@ impl ConsensusIdentity {
                 "local ID is not a configured voter",
             ));
         }
-        let mut bytes = self.encode();
-        bytes.extend_from_slice(&local_id.to_be_bytes());
-        bytes.extend_from_slice(&self.fingerprint());
-        Ok(bytes)
+        Ok(codec::replica_bytes(self.encode(), local_id))
     }
 }
