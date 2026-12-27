@@ -1,5 +1,11 @@
 //! Fresh-only group bootstrap. No queue identity participates in either singleton.
 
+#[cfg(feature = "namespace-voter-catalog-fixture")]
+pub mod voter;
+
+#[cfg(any(test, feature = "namespace-voter-catalog-fixture"))]
+const VOTER_PROFILE: u32 = 0x5359_4603;
+
 use std::{collections::BTreeMap, num::NonZeroU64, path::Path};
 
 use domain_scalars::{

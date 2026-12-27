@@ -91,19 +91,23 @@ struct Inventory {
 }
 
 impl Inventory {
+    fn entries_len(control_len: usize) -> Result<usize, Error> {
+        let len = control_len
+            .checked_sub(size_of::<RotationTag>())
+            .ok_or(Error::Corrupt)?;
+        if !(ENTRY..=EPOCHS * ENTRY).contains(&len) || !len.is_multiple_of(ENTRY) {
+            return Err(Error::Corrupt);
+        }
+        Ok(len)
+    }
+
     fn recover(
         scope: &Scope,
         operations: &dyn RotationOperations,
         bytes: &[u8],
         intent: Intent,
     ) -> Result<(Self, u64), Error> {
-        let len = bytes
-            .len()
-            .checked_sub(size_of::<RotationTag>())
-            .ok_or(Error::Corrupt)?;
-        if !(ENTRY..=EPOCHS * ENTRY).contains(&len) || !len.is_multiple_of(ENTRY) {
-            return Err(Error::Corrupt);
-        }
+        let len = Self::entries_len(bytes.len())?;
         let last = KeyRef::decode(&bytes[len - ENTRY..len - ENTRY + REF_BYTES])?;
         let (bytes, tag) = bytes.split_at(len);
         let tag = tag.try_into().map_err(|_| Error::Corrupt)?;

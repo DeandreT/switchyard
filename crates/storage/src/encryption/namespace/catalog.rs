@@ -23,6 +23,8 @@
 
 #[cfg(feature = "namespace-bootstrap-fixture")]
 mod bootstrap;
+#[cfg(feature = "namespace-voter-catalog-fixture")]
+pub use bootstrap::voter;
 #[cfg(feature = "namespace-bootstrap-fixture")]
 pub use bootstrap::{GroupIndexSecret, NamespaceCatalog};
 
@@ -174,7 +176,7 @@ impl QueueCatalog {
             if key == keys::CLOCK && reader.scope.profile == bootstrap::PROFILE {
                 return Ok(Binding::Clock);
             }
-            let (owner, target) = location(reader, key)?;
+            let (owner, target) = location(&reader.scope.namespace, key)?;
             Ok(binding(key, owner, target, queue.generation))
         })?;
         self.queues.insert(owner, queue);
@@ -187,9 +189,9 @@ impl QueueCatalog {
     }
 }
 
-fn location(reader: &Reader, key: &[u8]) -> Result<(EntityPath, EntityPath), Error> {
+fn location(expected: &str, key: &[u8]) -> Result<(EntityPath, EntityPath), Error> {
     let (namespace, target) = keys::catalog_entity_parts(key).ok_or(Error::Address)?;
-    if namespace.as_str() != reader.scope.namespace
+    if namespace.as_str() != expected
         || !matches!(
             key[0],
             TAG_QUEUE_CONFIG | TAG_QUEUE_COUNTERS | TAG_ENTITY_METADATA
@@ -226,7 +228,7 @@ fn binding(key: &[u8], owner: EntityPath, target: EntityPath, generation: u64) -
 }
 
 fn resolve(reader: &Reader, key: &[u8]) -> Result<Binding, Error> {
-    let (owner, target) = location(reader, key)?;
+    let (owner, target) = location(&reader.scope.namespace, key)?;
     if key[0] == TAG_ENTITY_METADATA {
         return Ok(Binding::Catalog);
     }
@@ -243,8 +245,24 @@ struct Pending {
     generation: Option<u64>,
     config: Option<QueueConfig>,
     shadow: Option<QueueConfig>,
-    counters: QueueCounters,
-    shadow_counters: QueueCounters,
+    counters: Option<QueueCounters>,
+    shadow_counters: Option<QueueCounters>,
+}
+
+impl Pending {
+    fn checked(&self) -> Result<Queue, Error> {
+        let queue = Queue {
+            generation: self.generation.ok_or(Error::Corrupt)?,
+            config: self.config.ok_or(Error::Corrupt)?,
+            counters: self.counters.unwrap_or_default(),
+            shadow_counters: self.shadow_counters.unwrap_or_default(),
+        };
+        queue.validate()?;
+        if self.shadow != Some(queue.shadow_config()) {
+            return Err(Error::Corrupt);
+        }
+        Ok(queue)
+    }
 }
 
 #[derive(Default)]
@@ -282,9 +300,9 @@ impl Facts {
                     return Err(Error::Corrupt);
                 }
                 if shadow {
-                    pending.shadow_counters = counters;
+                    pending.shadow_counters = Some(counters);
                 } else {
-                    pending.counters = counters;
+                    pending.counters = Some(counters);
                 }
             }
             _ => return Err(Error::Address),
@@ -295,19 +313,7 @@ impl Facts {
     fn finish(self) -> Result<BTreeMap<EntityPath, Queue>, Error> {
         self.0
             .into_iter()
-            .map(|(owner, pending)| {
-                let queue = Queue {
-                    generation: pending.generation.ok_or(Error::Corrupt)?,
-                    config: pending.config.ok_or(Error::Corrupt)?,
-                    counters: pending.counters,
-                    shadow_counters: pending.shadow_counters,
-                };
-                queue.validate()?;
-                if pending.shadow != Some(queue.shadow_config()) {
-                    return Err(Error::Corrupt);
-                }
-                Ok((owner, queue))
-            })
+            .map(|(owner, pending)| Ok((owner, pending.checked()?)))
             .collect()
     }
 }
