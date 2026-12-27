@@ -41,11 +41,14 @@ fn prepare(
     Ok(Some(Prepared {
         outcome,
         effect,
-        checkpoint: Checkpoint {
-            index,
-            proposal_hash,
-        }
-        .stage(previous, VERSION),
+        checkpoint: StagedCheckpoint::new(
+            Checkpoint {
+                index,
+                proposal_hash,
+            },
+            previous,
+            VERSION,
+        ),
     }))
 }
 
