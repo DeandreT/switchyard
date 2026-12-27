@@ -12,11 +12,15 @@
 #![forbid(unsafe_code)]
 
 mod consensus;
+#[cfg(feature = "consensus-codec")]
+pub mod consensus_codec;
 mod durable;
 #[cfg(feature = "namespace-envelope-fixture")]
 pub mod encryption;
 mod format_upgrade;
 mod image_install;
+#[cfg(feature = "journal-codec")]
+pub mod journal_codec;
 mod memory;
 mod topic_charge;
 

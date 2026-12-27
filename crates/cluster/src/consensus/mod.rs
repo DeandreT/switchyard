@@ -2,7 +2,7 @@
 //! application projection or production activation. The storage API alone
 //! accepts trusted local metadata; only the driver runs elections/replication.
 
-mod codec;
+use storage::consensus_codec::{self as codec, ENTRY, HARD_STATE, PREFIX, ROOT, entry_key, key};
 pub mod driver;
 mod forwarding;
 mod forwarding_worker;
@@ -29,20 +29,13 @@ pub use store::{ConsensusStore, EntryKind, RetainedLogLimits, entry_kind};
 use storage::StorageError;
 use thiserror::Error;
 
-pub const CONSENSUS_FORMAT_VERSION: u32 = 1;
+pub use codec::{CONSENSUS_FORMAT_VERSION, MAX_CONSENSUS_CONTEXT_BYTES, MAX_CONSENSUS_ENTRY_BYTES};
 pub const MAX_CONSENSUS_PAGE_ENTRIES: usize = 64;
 pub const MAX_CONSENSUS_PROPOSAL_BYTES: usize = domain::MAX_DURABLE_PROPOSAL_BYTES;
 // Proposal data must fit the existing journal unchanged. Context is separate
 // Raft metadata; reserve a bounded context budget without reducing data capacity.
-pub const MAX_CONSENSUS_CONTEXT_BYTES: usize = crate::MAX_JOURNAL_PAYLOAD_BYTES;
-pub const MAX_CONSENSUS_ENTRY_BYTES: usize =
-    MAX_CONSENSUS_PROPOSAL_BYTES + MAX_CONSENSUS_CONTEXT_BYTES + 64;
-
+const _: () = assert!(MAX_CONSENSUS_PROPOSAL_BYTES == codec::MAX_DATA_BYTES);
 const _: () = assert!(MAX_CONSENSUS_PROPOSAL_BYTES <= crate::MAX_JOURNAL_PAYLOAD_BYTES);
-const PREFIX: &[u8] = b"\xF2switchyard/consensus\0";
-const ROOT: u8 = 0;
-const HARD_STATE: u8 = 1;
-const ENTRY: u8 = 2;
 
 #[derive(Debug, Error)]
 pub enum ConsensusError {
@@ -74,14 +67,18 @@ pub enum ConsensusError {
     Protobuf(#[from] protobuf::ProtobufError),
 }
 
-fn key(tag: u8) -> Vec<u8> {
-    let mut key = PREFIX.to_vec();
-    key.push(tag);
-    key
-}
-
-fn entry_key(index: u64) -> Vec<u8> {
-    let mut key = key(ENTRY);
-    key.extend_from_slice(&index.to_be_bytes());
-    key
+impl From<codec::Error> for ConsensusError {
+    fn from(error: codec::Error) -> Self {
+        match error {
+            codec::Error::Version(version) => Self::Version(version),
+            codec::Error::Corrupt(detail) => Self::Corrupt(detail),
+            // The owner historically rejects a reserved position before
+            // checking the individual data/context limits on decoded entries.
+            codec::Error::EntryLimit { index, term } if store::reserved_position(index, term) => {
+                Self::InvalidUpdate("entry index/term or unknown fields")
+            }
+            codec::Error::EntryLimit { .. } => Self::Limit("entry payload/context"),
+            codec::Error::Protobuf(error) => Self::Protobuf(error),
+        }
+    }
 }
