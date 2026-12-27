@@ -7,11 +7,13 @@ use std::{
     path::Path,
 };
 
-use auth::ResourceScope;
+use auth::{ResourceScope, policy_admin::transport::valid_destination_syntax};
 use cluster::{
     DeploymentMode,
-    consensus::{ConsensusIdentity, Voter},
+    consensus::{ConsensusIdentity, Voter, driver::primary::ForwardPlacement},
+    transport::{VoterPlacement, VoterTrust},
 };
+use domain::NamespaceName;
 use protocol_amqp::{ServerIdentity, SharedAccessAuthentication, namespace_from_hostname};
 use serde::Deserialize;
 use server::{
@@ -30,10 +32,19 @@ struct Placement {
     group: String,
     local: u64,
     startup: Intent,
-    voters: [Member; 3],
+    voters: Members,
 }
 
+// Decode the entire array as one format. Null, partial and mixed records
+// cannot be mistaken for a legacy placement.
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum Members {
+    Complete(Box<[Member; 3]>),
+    Legacy([LegacyMember; 3]),
+}
+
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Intent {
     Bootstrap,
@@ -42,9 +53,24 @@ enum Intent {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct LegacyMember {
+    id: u64,
+    raft: SocketAddr,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Member {
     id: u64,
     raft: SocketAddr,
+    forward: SocketAddr,
+    server_dns: String,
+    principal: String,
+}
+
+struct PreparedPeers {
+    placement: VoterPlacement,
+    forwarding: [SocketAddr; 3],
 }
 
 impl Placement {
@@ -70,6 +96,79 @@ impl Placement {
         }
         // Decode from the original bytes so duplicate fields remain errors.
         serde_json::from_slice(&bytes).map_err(|_| malformed)
+    }
+
+    fn prepare(
+        self,
+        namespace: NamespaceName,
+        listen: SocketAddr,
+        directory: &Path,
+    ) -> Result<PreparedPeers, StartupError> {
+        let (voters, complete) = match self.voters {
+            Members::Legacy(members) => (
+                members.map(|m| Voter {
+                    id: m.id,
+                    endpoint: m.raft,
+                }),
+                None,
+            ),
+            Members::Complete(mut members) => {
+                // Keep the whole record together until forwarding is in identity order.
+                members.sort_by_key(|m| m.id);
+                (
+                    members.each_ref().map(|m| Voter {
+                        id: m.id,
+                        endpoint: m.raft,
+                    }),
+                    Some(*members),
+                )
+            }
+        };
+        let check_peer = |address: SocketAddr| {
+            concrete(address)?;
+            if address.ip() == listen.ip() && address.port() == listen.port() {
+                return Err(invalid(
+                    "client address must be separate from peer endpoints",
+                ));
+            }
+            Ok(())
+        };
+        for voter in &voters {
+            check_peer(voter.endpoint)?;
+        }
+        let identity = ConsensusIdentity::new(self.cluster, self.group, namespace, voters)
+            .map_err(|_| invalid("invalid cluster, group, voter IDs or Raft endpoints"))?;
+        if !identity.contains(self.local) {
+            return Err(invalid("local voter is not in the placement"));
+        }
+        let Some(members) = complete else {
+            self.startup.check(directory)?;
+            return Err(StartupError::ProductionReplicationUnavailable);
+        };
+        let forwarding = members.each_ref().map(|m| m.forward);
+        for address in forwarding {
+            check_peer(address)?;
+        }
+        ForwardPlacement::validate_tls_endpoints(&identity, forwarding)
+            .map_err(|_| invalid("Raft and forwarding endpoints must be distinct"))?;
+        let trust = members.map(|m| VoterTrust {
+            id: m.id,
+            server_dns: m.server_dns,
+            principal: m.principal,
+        });
+        if trust
+            .iter()
+            .any(|v| !valid_destination_syntax(&v.server_dns, &v.principal))
+        {
+            return Err(invalid("invalid voter server_dns or principal"));
+        }
+        let placement = VoterPlacement::new(identity, trust)
+            .map_err(|_| invalid("voter DNS names and principals must be unique"))?;
+        self.startup.check(directory)?;
+        Ok(PreparedPeers {
+            placement,
+            forwarding,
+        })
     }
 }
 
@@ -189,27 +288,13 @@ pub(super) fn run(arguments: &Arguments, path: &Path) -> Result<(), StartupError
     let namespace = namespace_from_hostname(&arguments.namespace)?;
     let placement = Placement::read(path)?;
     let listen = concrete(listen_address(arguments.listen, arguments.transport, true))?;
-    for member in &placement.voters {
-        if concrete(member.raft)? == listen {
-            return Err(invalid(
-                "client address must be separate from peer endpoints",
-            ));
-        }
-    }
-    let voters = placement.voters.map(|member| Voter {
-        id: member.id,
-        endpoint: member.raft,
-    });
-    let identity = ConsensusIdentity::new(placement.cluster, placement.group, namespace, voters)
-        .map_err(|_| invalid("invalid cluster, group, voter IDs or Raft endpoints"))?;
-    if !identity.contains(placement.local) {
-        return Err(invalid("local voter is not in the placement"));
-    }
-    placement.startup.check(&directory)?;
+    let local = placement.local;
+    let intent = placement.startup;
+    let peers = placement.prepare(namespace, listen, &directory)?;
     start(
-        identity,
-        placement.local,
-        placement.startup,
+        peers,
+        local,
+        intent,
         &directory,
         listen,
         tls,
@@ -231,7 +316,10 @@ fn concrete(address: SocketAddr) -> Result<SocketAddr, StartupError> {
 }
 
 fn start(
-    _identity: ConsensusIdentity,
+    PreparedPeers {
+        placement: _placement,
+        forwarding: _forwarding,
+    }: PreparedPeers,
     _local: u64,
     _intent: Intent,
     _directory: &Path,
@@ -240,4 +328,51 @@ fn start(
     _authentication: SharedAccessAuthentication,
 ) -> Result<(), StartupError> {
     Err(StartupError::ProductionReplicationUnavailable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn preparation_keeps_every_endpoint_and_trust_record_in_voter_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("placement.json");
+        let directory = temp.path().join("absent");
+        for order in [[91, 7, 24], [24, 91, 7], [7, 24, 91]] {
+            let voters = order.map(|id| {
+                json!({
+                    "id":id, "raft":format!("192.0.2.{id}:7000"),
+                    "forward":format!("192.0.2.{}:8000", 100-id),
+                    "server_dns":format!("node{id}.example"),
+                    "principal":format!("spiffe://example/node/{id}")
+                })
+            });
+            let manifest = json!({
+                "cluster":"test", "group":"orders", "local":24, "startup":"bootstrap", "voters":voters
+            });
+            fs::write(&path, manifest.to_string()).unwrap();
+            let peers = Placement::read(&path)
+                .unwrap()
+                .prepare(
+                    namespace_from_hostname("tenant").unwrap(),
+                    "127.0.0.1:5671".parse().unwrap(),
+                    &directory,
+                )
+                .unwrap();
+            for (index, id) in [7, 24, 91].into_iter().enumerate() {
+                let voter = &peers.placement.identity().voters()[index];
+                assert_eq!(voter.id, id);
+                assert_eq!(voter.endpoint.to_string(), format!("192.0.2.{id}:7000"));
+                assert_eq!(
+                    peers.forwarding[index].to_string(),
+                    format!("192.0.2.{}:8000", 100 - id)
+                );
+                let trust = peers.placement.voter(id).unwrap();
+                assert_eq!(trust.server_dns, format!("node{id}.example"));
+                assert_eq!(trust.principal, format!("spiffe://example/node/{id}"));
+            }
+        }
+    }
 }

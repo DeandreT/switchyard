@@ -6,7 +6,7 @@ const UNAVAILABLE: &str = "production replication unavailable: protected storage
 
 struct Production {
     fixture: StartupFixture,
-    peers: [TcpListener; 3],
+    peers: [TcpListener; 6],
     placement: PathBuf,
     policy: PathBuf,
 }
@@ -23,6 +23,9 @@ impl Production {
             TcpListener::bind("127.0.0.1:0")?,
             TcpListener::bind("127.0.0.1:0")?,
             TcpListener::bind("127.0.0.1:0")?,
+            TcpListener::bind("127.0.0.1:0")?,
+            TcpListener::bind("127.0.0.1:0")?,
+            TcpListener::bind("127.0.0.1:0")?,
         ];
         let setup = Self {
             fixture,
@@ -35,6 +38,22 @@ impl Production {
     }
 
     fn manifest(&self) -> Value {
+        let mut manifest = self.legacy();
+        for (index, voter) in manifest["voters"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            let id = voter["id"].as_u64().unwrap();
+            voter["forward"] = json!(self.peers[3 + index].local_addr().unwrap());
+            voter["server_dns"] = json!(format!("node{id}.example"));
+            voter["principal"] = json!(format!("spiffe://example/node/{id}"));
+        }
+        manifest
+    }
+
+    fn legacy(&self) -> Value {
         let addresses = self
             .peers
             .each_ref()
@@ -99,6 +118,8 @@ fn placement_refuses_incomplete_or_ambiguous_identity_before_any_bind() -> Resul
 {
     let setup = Production::new()?;
     setup.refuse(&[], UNAVAILABLE)?;
+    setup.write(&setup.legacy())?;
+    setup.refuse(&[], UNAVAILABLE)?;
     let valid = setup.manifest();
     for (pointer, value, expected) in [
         ("/local", json!(4), "local voter"),
@@ -118,6 +139,79 @@ fn placement_refuses_incomplete_or_ambiguous_identity_before_any_bind() -> Resul
         ),
         ("/voters/1/raft", json!("0.0.0.0:7777"), "concrete unicast"),
         ("/voters/1/raft", json!("127.0.0.1:0"), "concrete unicast"),
+        (
+            "/voters/0/forward",
+            valid["voters"][1]["forward"].clone(),
+            "must be distinct",
+        ),
+        (
+            "/voters/0/forward",
+            valid["voters"][0]["raft"].clone(),
+            "must be distinct",
+        ),
+        (
+            "/voters/0/forward",
+            valid["voters"][2]["raft"].clone(),
+            "must be distinct",
+        ),
+        (
+            "/voters/2/forward",
+            json!(setup.fixture.occupied_listener.local_addr()?),
+            "separate from peer",
+        ),
+        (
+            "/voters/1/forward",
+            json!(format!("0.0.0.0:{}", setup.peers[0].local_addr()?.port())),
+            "concrete unicast",
+        ),
+        ("/voters/1/forward", json!("[::]:7777"), "concrete unicast"),
+        (
+            "/voters/1/forward",
+            json!("[::ffff:127.0.0.1]:7777"),
+            "concrete unicast",
+        ),
+        (
+            "/voters/1/forward",
+            json!("255.255.255.255:7777"),
+            "concrete unicast",
+        ),
+        (
+            "/voters/1/forward",
+            json!("127.0.0.1:0"),
+            "concrete unicast",
+        ),
+        (
+            "/voters/1/forward",
+            json!("localhost:7777"),
+            "expected fixed-three",
+        ),
+        (
+            "/voters/0/server_dns",
+            json!("node1.example"),
+            "must be unique",
+        ),
+        (
+            "/voters/0/server_dns",
+            json!("NODE1.example"),
+            "invalid voter",
+        ),
+        (
+            "/voters/0/server_dns",
+            json!("bad..example"),
+            "invalid voter",
+        ),
+        ("/voters/0/server_dns", json!("127.0.0.1"), "invalid voter"),
+        (
+            "/voters/0/principal",
+            valid["voters"][2]["principal"].clone(),
+            "must be unique",
+        ),
+        (
+            "/voters/0/principal",
+            json!("spiffe://example/../node"),
+            "invalid voter",
+        ),
+        ("/voters/0/principal", json!(""), "invalid voter"),
         (
             "/voters/1/raft",
             json!("not an address"),
@@ -140,14 +234,37 @@ fn placement_refuses_incomplete_or_ambiguous_identity_before_any_bind() -> Resul
     missing.as_object_mut().unwrap().remove("startup");
     setup.write(&missing)?;
     setup.refuse(&[], "expected fixed-three")?;
-    let mut unsupported = valid;
-    unsupported["voters"][0]["forward"] = json!("127.0.0.1:9999");
-    setup.write(&unsupported)?;
+    for field in ["id", "raft", "forward", "server_dns", "principal"] {
+        let mut partial = valid.clone();
+        partial["voters"][1].as_object_mut().unwrap().remove(field);
+        setup.write(&partial)?;
+        setup.refuse(&[], "expected fixed-three")?;
+    }
+    let mut mixed = valid.clone();
+    mixed["voters"][2] = setup.legacy()["voters"][2].clone();
+    setup.write(&mixed)?;
     setup.refuse(&[], "expected fixed-three")?;
+    let mut partial = setup.legacy();
+    partial["voters"][0]["forward"] = valid["voters"][0]["forward"].clone();
+    setup.write(&partial)?;
+    setup.refuse(&[], "expected fixed-three")?;
+    partial["voters"][0]["forward"] = Value::Null;
+    setup.write(&partial)?;
+    setup.refuse(&[], "expected fixed-three")?;
+    setup.write(&valid)?;
+    let wildcard = format!("0.0.0.0:{}", setup.peers[4].local_addr()?.port());
+    setup.refuse(&[("--listen", Some(&wildcard))], "concrete unicast")?;
     let duplicate = setup
         .manifest()
         .to_string()
         .replacen('{', r#"{"startup":"reopen","#, 1);
+    fs::write(&setup.placement, duplicate)?;
+    setup.refuse(&[], "expected fixed-three")?;
+    let duplicate = valid.to_string().replacen(
+        r#""forward":"#,
+        r#""forward":"127.0.0.1:9000","forward":"#,
+        1,
+    );
     fs::write(&setup.placement, duplicate)?;
     setup.refuse(&[], "expected fixed-three")?;
     fs::write(&setup.placement, [b' '; 4097])?;
@@ -193,6 +310,38 @@ fn production_requires_durable_storage_and_scoped_tls_clients() -> Result<(), Bo
 }
 
 #[test]
+#[cfg(feature = "workload-tls")]
+fn production_rejects_client_workload_policies_before_listening() -> Result<(), Box<dyn Error>> {
+    let setup = Production::new()?;
+    for flag in [
+        "--amqp-workload-policy-file",
+        "--admin-workload-policy-file",
+        "--atom-workload-policy-file",
+    ] {
+        setup.refuse(
+            &[(flag, Some("unused"))],
+            "workload policies are unsupported",
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bootstrap_leaves_an_empty_directory_empty() -> Result<(), Box<dyn Error>> {
+    let setup = Production::new()?;
+    let directory = &setup.fixture.data_directory;
+    fs::create_dir(directory)?;
+    setup.refuse(&[], UNAVAILABLE)?;
+    assert!(fs::read_dir(directory)?.next().is_none());
+    let mut placement = setup.manifest();
+    placement["voters"][0]["principal"] = json!("not a principal");
+    setup.write(&placement)?;
+    setup.refuse(&[], "invalid voter")?;
+    assert!(fs::read_dir(directory)?.next().is_none());
+    Ok(())
+}
+
+#[test]
 fn neither_intent_opens_or_changes_a_populated_voter() -> Result<(), Box<dyn Error>> {
     let setup = Production::new()?;
     let directory = &setup.fixture.data_directory;
@@ -203,6 +352,12 @@ fn neither_intent_opens_or_changes_a_populated_voter() -> Result<(), Box<dyn Err
     setup.refuse(&[], "bootstrap requires an absent or empty")?;
     let mut placement = setup.manifest();
     placement["startup"] = json!("reopen");
+    setup.write(&placement)?;
+    setup.refuse(&[], UNAVAILABLE)?;
+    placement["voters"][0]["forward"] = placement["voters"][1]["raft"].clone();
+    setup.write(&placement)?;
+    setup.refuse(&[], "must be distinct")?;
+    placement["voters"] = setup.legacy()["voters"].clone();
     setup.write(&placement)?;
     setup.refuse(&[], UNAVAILABLE)?;
     drop(store);
