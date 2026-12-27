@@ -49,12 +49,24 @@ impl fmt::Debug for PreparedForwardClientTls {
     }
 }
 
+fn valid_server_dns(dns: &str) -> bool {
+    valid_domain(dns) && matches!(ServerName::try_from(dns), Ok(ServerName::DnsName(_)))
+}
+
+/// Check declared names only. This establishes neither trust-domain membership
+/// nor possession of a credential.
+pub fn valid_destination_syntax(dns: &str, principal: &str) -> bool {
+    valid_server_dns(dns)
+        && principal
+            .strip_prefix("spiffe://")
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(domain, _)| valid_principal(principal, domain))
+}
+
 impl PreparedForwardClientTls {
     /// Check a configured destination against the same trust domain as a dial.
     pub fn valid_destination(&self, dns: &str, principal: &str) -> bool {
-        valid_domain(dns)
-            && matches!(ServerName::try_from(dns), Ok(ServerName::DnsName(_)))
-            && valid_principal(principal, &self.trust_domain)
+        valid_server_dns(dns) && valid_principal(principal, &self.trust_domain)
     }
 
     /// Builds a ring/rustls mTLS client endpoint requiring a client certificate

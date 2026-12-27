@@ -30,13 +30,30 @@ TCP is considered. All offline JWT bindings must fall under the configured
 namespace authority. SAS, workload policies, other listeners and local
 replication options are refused.
 
-The placement is a JSON object (4096 bytes maximum) with `cluster`, `group`,
-`local` (this voter's ID), `startup` and `voters`. Each of the three voters
-has `id` and `raft` (a concrete IP socket address). IDs must be unique and
-nonzero; peer and client sockets must be distinct. The configured namespace
-and sorted voters form the fixed consensus identity. `startup` must be
-`bootstrap` for an absent or empty directory or `reopen` for a populated
-directory. Directory inspection cannot establish store identity or custody.
+Supply a JSON object of at most 4096 bytes with exactly three voters:
+
+```json
+{
+  "cluster": "east", "group": "orders", "local": 2, "startup": "bootstrap",
+  "voters": [
+    {"id": 2, "raft": "192.0.2.2:7000", "forward": "192.0.2.2:8000", "server_dns": "two.example", "principal": "spiffe://example/voter/2"},
+    {"id": 1, "raft": "192.0.2.1:7000", "forward": "192.0.2.1:8000", "server_dns": "one.example", "principal": "spiffe://example/voter/1"},
+    {"id": 3, "raft": "192.0.2.3:7000", "forward": "192.0.2.3:8000", "server_dns": "three.example", "principal": "spiffe://example/voter/3"}
+  ]
+}
+```
+
+`local` must name one of the unique nonzero IDs. Preflight orders whole
+records by ID, keeping forwarding and trust aligned with the Raft voters.
+Use distinct lowercase DNS names (unique ignoring case) and unique SPIFFE
+principals. All Raft, forwarding and client sockets must be distinct concrete
+unicast IP addresses with nonzero ports. Wildcards are refused. Use `bootstrap`
+for an absent or empty directory and `reopen` for a populated directory.
+Directory inspection cannot establish store identity or custody.
+
+Partial or mixed records are invalid. If all three legacy records contain
+only `id` and `raft`, otherwise valid input retains the unavailable diagnostic.
+Preflight never infers forwarding or trust, or prepares legacy input for startup.
 
 Even complete input returns `ProductionReplicationUnavailable` before any
 store opens or socket binds. The protected storage owner and authenticated

@@ -172,12 +172,11 @@ impl ForwardPlacement {
         })
     }
 
-    pub(in crate::consensus::driver) fn tls_fingerprint(
-        placement: &VoterPlacement,
+    /// Check the two peer socket sets without preparing credentials or binding.
+    pub fn validate_tls_endpoints(
+        identity: &ConsensusIdentity,
         addresses: [SocketAddr; 3],
-        protocol: &[u8],
-    ) -> Result<[u8; 32], ForwardError> {
-        let identity = placement.identity();
+    ) -> Result<(), ForwardError> {
         let mut distinct = BTreeSet::new();
         for voter in identity.voters() {
             let ip = voter.endpoint.ip();
@@ -185,10 +184,7 @@ impl ForwardPlacement {
                 return Err(ForwardError::Placement);
             }
         }
-        let mut hash = Sha256::new();
-        hash.update(protocol);
-        hash.update(identity.fingerprint());
-        for (voter, address) in identity.voters().iter().zip(addresses) {
+        for address in addresses {
             let ip = address.ip().to_canonical();
             let key = (ip, address.port());
             if address.port() == 0
@@ -200,6 +196,21 @@ impl ForwardPlacement {
             {
                 return Err(ForwardError::Placement);
             }
+        }
+        Ok(())
+    }
+
+    pub(in crate::consensus::driver) fn tls_fingerprint(
+        placement: &VoterPlacement,
+        addresses: [SocketAddr; 3],
+        protocol: &[u8],
+    ) -> Result<[u8; 32], ForwardError> {
+        let identity = placement.identity();
+        Self::validate_tls_endpoints(identity, addresses)?;
+        let mut hash = Sha256::new();
+        hash.update(protocol);
+        hash.update(identity.fingerprint());
+        for (voter, address) in identity.voters().iter().zip(addresses) {
             let trust = placement
                 .voter(voter.id)
                 .map_err(|_| ForwardError::Placement)?;

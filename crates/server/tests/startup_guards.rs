@@ -1,8 +1,10 @@
 //! Real binary startup refusal, not an AMQP authentication or transport proof.
 
 use std::{
+    cell::Cell,
     error::Error,
-    fs, io,
+    fs,
+    io::{self, Write},
     net::TcpListener,
     path::PathBuf,
     process::{Child, Command, Output, Stdio},
@@ -12,6 +14,7 @@ use std::{
 
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use tempfile::TempDir;
+use time::OffsetDateTime;
 
 #[allow(dead_code)]
 mod admin_tls;
@@ -23,35 +26,90 @@ mod test_deadline;
 
 use test_deadline::WAIT;
 
-struct StartupChild(Option<Child>);
+struct StartupChild {
+    child: Option<Child>,
+    invocation: String,
+    reason: &'static str,
+}
 
 impl Drop for StartupChild {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(mut child) = self.child.take() {
+            let pid = child.id();
+            let kill = child.kill().map_err(|e| e.kind());
+            let wait = child.wait().map_err(|e| e.kind());
+            // A failed invocation stays failed. Never panic again during unwind.
+            let _ = writeln!(
+                io::stderr().lock(),
+                "startup_guard cleanup id={} pid={pid} reason={} kill={kill:?} wait={wait:?} reaped={}",
+                self.invocation,
+                self.reason,
+                wait.is_ok()
+            );
         }
     }
 }
 
 fn bounded_output(command: &mut Command) -> io::Result<Output> {
-    let mut process = StartupChild(Some(command.spawn()?));
+    // Each synchronous test runs its cases in order on its own test thread.
+    thread_local! { static SEQUENCE: Cell<u32> = const { Cell::new(0) }; }
+    let sequence = SEQUENCE.replace(SEQUENCE.get() + 1);
+    let invocation = format!(
+        "{}:{sequence}",
+        thread::current().name().unwrap_or("startup_guards")
+    );
+    let parent = std::process::id();
+    let exe = env!("CARGO_BIN_EXE_switchyard");
+    assert!(command.get_program() == exe);
+    // All fixture arguments are flag/value pairs except a trailing reopen flag.
+    let flags = command
+        .get_args()
+        .step_by(2)
+        .map(|arg| {
+            let flag = arg.to_str().unwrap();
+            assert!(
+                flag.starts_with("--") && flag.bytes().all(|b| b == b'-' || b.is_ascii_lowercase())
+            );
+            flag
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let started_unix_ns = OffsetDateTime::now_utc().unix_timestamp_nanos();
+    let child = command.spawn().inspect_err(|e| {
+        eprintln!(
+            "startup_guard spawn_failed id={invocation} parent={parent} started_unix_ns={started_unix_ns} exe={exe:?} flags={flags:?} error={:?}",
+            e.kind()
+        );
+    })?;
+    let pid = child.id();
+    let mut process = StartupChild {
+        child: Some(child),
+        invocation,
+        reason: "unwind",
+    };
     let deadline = Instant::now() + WAIT;
+    eprintln!(
+        "startup_guard start id={} parent={parent} pid={pid} started_unix_ns={started_unix_ns} exe={exe:?} flags={flags:?}",
+        process.invocation
+    );
     loop {
-        if process
-            .0
-            .as_mut()
-            .expect("the startup child is owned")
-            .try_wait()?
-            .is_some()
+        let child = process.child.as_mut().expect("the startup child is owned");
+        if let Some(status) = child
+            .try_wait()
+            .inspect_err(|_| process.reason = "wait_failed")?
         {
-            return process
-                .0
-                .take()
-                .expect("the exited startup child is owned")
-                .wait_with_output();
+            // try_wait already reaped the child, even if collecting output fails.
+            let output = process.child.take().unwrap().wait_with_output();
+            eprintln!(
+                "startup_guard exit id={} pid={pid} code={:?} status=\"{status}\" reaped=true output={:?}",
+                process.invocation,
+                status.code(),
+                output.as_ref().map(|_| ()).map_err(io::Error::kind)
+            );
+            return output;
         }
         if Instant::now() >= deadline {
+            process.reason = "timeout";
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "startup did not refuse before the deadline",
@@ -122,7 +180,10 @@ impl StartupFixture {
         assert_eq!(output.status.code(), Some(1));
         let stderr = String::from_utf8(output.stderr)?;
         let stdout = String::from_utf8(output.stdout)?;
-        assert_eq!(stderr.trim(), format!("switchyard: {expected}"));
+        assert!(
+            stderr.trim() == format!("switchyard: {expected}"),
+            "unexpected startup refusal"
+        );
         assert!(!stdout.contains("configuration is valid"));
         assert!(!stdout.contains("accepting AMQP connections"));
         assert!(
@@ -227,7 +288,10 @@ fn development_durable_cli_refuses_older_stores_before_listening() -> Result<(),
         )?;
         assert_eq!(output.status.code(), Some(1));
         let stderr = String::from_utf8(output.stderr)?;
-        assert_eq!(stderr.trim(), format!("switchyard: {expected}"));
+        assert!(
+            stderr.trim() == format!("switchyard: {expected}"),
+            "unexpected store format refusal"
+        );
         assert!(!String::from_utf8(output.stdout)?.contains("accepting AMQP connections"));
         assert_eq!(stored_format(directory.path())?, version.to_be_bytes());
     }
@@ -273,11 +337,11 @@ fn assert_refused_before_listen(
     let stdout = String::from_utf8(output.stdout)?;
     assert!(
         stderr.contains(expected_substring),
-        "expected {expected_substring:?} in stderr, got: {stderr:?}"
+        "missing expected startup refusal: {expected_substring:?}"
     );
     assert!(
         !stderr.contains("could not listen on"),
-        "client socket bind ran ahead of configuration/storage refusal: {stderr:?}"
+        "client socket bind ran ahead of configuration/storage refusal"
     );
     assert!(!stdout.contains("accepting AMQP connections"));
     Ok(())
@@ -522,7 +586,7 @@ fn local_replication_refuses_invalid_placement_quorum_tls_and_auth_before_listen
         assert_refused_before_listen(output, expected)?;
         assert!(
             !data_dir.exists(),
-            "refused configuration touched --data-dir for args {args:?}"
+            "refused configuration touched --data-dir"
         );
     }
     Ok(())
