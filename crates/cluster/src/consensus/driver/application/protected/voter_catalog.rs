@@ -15,6 +15,8 @@ use storage::encryption::{
 };
 use storage::{Key, Value, consensus_codec as raft, journal_codec as journal};
 
+mod genesis;
+
 fn native_size(space: &Keyspace, key: &[u8]) -> Result<usize, Error> {
     space
         .size_of(key)
@@ -66,6 +68,12 @@ fn enumerate(path: &Path, mode: Inspection) -> Result<(Database, Image), Error> 
     // lock to the owner together with this exact bounded image.
     let refused = |_: fjall::Error| Error::Corrupt;
     let db = Database::recover(Database::builder(path).into_config()).map_err(refused)?;
+    let image = read_locked(&db, mode)?;
+    Ok((db, image))
+}
+
+fn read_locked(db: &Database, mode: Inspection) -> Result<Image, Error> {
+    let refused = |_: fjall::Error| Error::Corrupt;
     let names = db.list_keyspace_names();
     if names.len() != 2
         || !["meta", "records"]
@@ -108,7 +116,7 @@ fn enumerate(path: &Path, mode: Inspection) -> Result<(Database, Image), Error> 
         let frame = fetch(&records, &key, len)?;
         image = image.record(&key, &frame)?;
     }
-    Ok((db, image))
+    Ok(image)
 }
 
 struct Stopped<'a> {
@@ -123,6 +131,14 @@ struct Stopped<'a> {
 
 impl Stopped<'_> {
     fn accept(&self, path: &Path) -> Result<(), ApplicationError> {
+        if !self.expected.contains(self.local) {
+            return Err(ApplicationError::Corrupt("foreign voter"));
+        }
+        let (_db, image) = enumerate(path, Inspection::Stopped).map_err(physical)?;
+        self.validate(path, image)
+    }
+
+    fn validate(&self, path: &Path, image: Image) -> Result<(), ApplicationError> {
         let Self {
             expected,
             local,
@@ -132,11 +148,7 @@ impl Stopped<'_> {
             limits,
             retained,
         } = *self;
-        if !expected.contains(local) {
-            return Err(ApplicationError::Corrupt("foreign voter"));
-        }
         let group = expected.fingerprint();
-        let (db, image) = enumerate(path, Inspection::Stopped).map_err(physical)?;
         let (catalog, logs) = image
             .authenticate(
                 expected.namespace(),
@@ -150,7 +162,6 @@ impl Stopped<'_> {
         let rows = logical(&catalog, logs).map_err(physical)?;
         let result = stopped_queue::validate_rows(&rows, expected, local, limits, retained);
         tests::stopped::check_exclusion(path);
-        drop(db);
         result
     }
 }

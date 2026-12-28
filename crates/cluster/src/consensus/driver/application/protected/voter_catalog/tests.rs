@@ -1,5 +1,6 @@
 use super::*;
 mod decisions;
+pub(super) mod genesis;
 pub(super) mod stopped;
 use crate::consensus::Voter;
 use domain::{EntityPath, NamespaceName, QueueCounters, Timestamp, keys};
