@@ -1,8 +1,9 @@
 use super::*;
 use crate::{
-    BoundCommand, EntityBinding, EntityBindingKind, EntityPath, QueueCapacity, QueueConfig,
-    QueueConfigUpdate,
-    index_encoding::namespace::{GroupIndexSecret, Queue, create_queue, update_queue},
+    BoundCommand, EntityBinding, EntityBindingKind, QueueCapacity, QueueConfigUpdate,
+    index_encoding::namespace::{
+        GroupIndexSecret, NamespaceCatalog, Queue, create_queue, measured_prepare, update_queue,
+    },
 };
 use domain_scalars::head::{Kind, Record};
 use std::{
@@ -59,6 +60,27 @@ fn bound(at: u64, binding: EntityBinding) -> DurableProposal {
     DurableProposal::bound(BoundCommand::new(binding, command)).unwrap()
 }
 
+fn prepare(
+    catalog: &NamespaceCatalog,
+    ownership: &[(Key, Value)],
+    index: u64,
+    proposal: &DurableProposal,
+    reads: (usize, usize),
+) -> Result<Option<Decision>, IndexedApplyError> {
+    let predecessor = if ownership.is_empty() {
+        None
+    } else {
+        let (_, checkpoint) = ownership_pair(ownership)?;
+        Some(Predecessor {
+            owner: &ownership[0].1,
+            checkpoint,
+        })
+    };
+    let (result, actual) = measured_prepare(catalog, predecessor, index, proposal);
+    assert_eq!(actual, reads, "primary and Clock reads at {index}");
+    result
+}
+
 // Capture the actual atomic write, including redundant puts that comparing
 // final images would miss.
 #[derive(Clone, Default)]
@@ -92,37 +114,31 @@ fn compare(
     catalog: &NamespaceCatalog,
     writer: &mut IndexedWriter<Recording>,
     proposal: &DurableProposal,
-) -> Prepared {
+    clock_reads: usize,
+) -> Decision {
     let store = writer.machine.store().clone();
     let rows = store.scan_prefix(&[0xf1], 3).unwrap();
     let index = writer.applied_index().unwrap() + 1;
     let before = (catalog.queue(&owner()).copied(), catalog.clock());
-    let prepared = prepare(catalog, &rows, index, proposal).unwrap().unwrap();
+    let prepared = prepare(catalog, &rows, index, proposal, (1, clock_reads))
+        .unwrap()
+        .unwrap();
     assert_eq!(before, (catalog.queue(&owner()).copied(), catalog.clock()));
-    let staged = &prepared.checkpoint;
-    assert_eq!(staged.next.index, index);
     // Freeze the original scopes and framing independently of both write paths.
     let digest = checksum(
         b"switchyard indexed proposal v1\0",
         &proposal.encode().unwrap(),
     );
-    assert_eq!(staged.next.proposal_hash, digest);
     let mut checkpoint = index.to_be_bytes().to_vec();
     checkpoint.extend_from_slice(&digest);
     checkpoint.extend_from_slice(&checksum(
         b"switchyard indexed checkpoint v1\0",
         &checkpoint,
     ));
-    assert_eq!(
-        staged.checkpoint,
-        (b"\xF1switchyard/replay\0\x01".to_vec(), checkpoint)
-    );
+    assert_eq!(prepared.checkpoint, checkpoint);
     let mut owner_bytes = b"SWIA\0\0\0\x01".to_vec();
     owner_bytes.extend_from_slice(&checksum(b"switchyard indexed owner v1\0", &owner_bytes));
-    assert_eq!(
-        staged.owner,
-        (index == 1).then(|| (b"\xF1switchyard/replay\0\0".to_vec(), owner_bytes))
-    );
+    assert_eq!(prepared.first_owner, (index == 1).then_some(owner_bytes));
     let mut expected = WriteBatch::default();
     if let Some(effect) = &prepared.effect {
         assert_eq!(effect.owner, owner());
@@ -139,12 +155,25 @@ fn compare(
                 .unwrap(),
             );
         }
+        let (parent, shadow) = match &effect.change {
+            Change::Create { parent, shadow } => {
+                assert!(before.0.is_none());
+                (parent, Some(*shadow))
+            }
+            Change::Update {
+                parent,
+                changed_shadow,
+            } => {
+                assert!(before.0.is_some());
+                (parent, *changed_shadow)
+            }
+        };
         expected.push_put(
             keys::queue_config(&ns(), &owner()),
-            codec::queue::encode(&effect.parent).unwrap(),
+            codec::queue::encode(parent).unwrap(),
         );
-        if let Some(shadow) = effect.shadow {
-            assert_eq!(shadow, effect.parent.dead_letter_shadow());
+        if let Some(shadow) = shadow {
+            assert_eq!(shadow, parent.dead_letter_shadow());
             expected.push_put(
                 keys::queue_config(&ns(), &owner().dead_letter_queue().unwrap()),
                 codec::queue::encode(&shadow).unwrap(),
@@ -152,20 +181,20 @@ fn compare(
         }
         expected.push_put(keys::clock(), codec::encode(&effect.clock).unwrap());
     }
-    if let Some((key, value)) = staged.owner.clone() {
-        expected.push_put(key, value);
+    if let Some(value) = prepared.first_owner.clone() {
+        expected.push_put(b"\xF1switchyard/replay\0\0".to_vec(), value);
     }
-    expected.push_put(staged.checkpoint.0.clone(), staged.checkpoint.1.clone());
+    expected.push_put(
+        b"\xF1switchyard/replay\0\x01".to_vec(),
+        prepared.checkpoint.clone(),
+    );
     assert_eq!(writer.apply(index, proposal).unwrap(), prepared.outcome);
     assert_eq!(store.write.lock().unwrap().take(), Some(expected));
     assert_eq!(writer.applied_index(), Ok(index));
-    assert_eq!(
-        writer.latest_applied_digest(),
-        Ok(Some(staged.next.proposal_hash))
-    );
+    assert_eq!(writer.latest_applied_digest(), Ok(Some(digest)));
     let latest = store.scan_prefix(&[0xf1], 3).unwrap();
     assert!(
-        prepare(catalog, &latest, index, proposal)
+        prepare(catalog, &latest, index, proposal, (0, 0))
             .unwrap()
             .is_none()
     );
@@ -231,7 +260,7 @@ fn checkpoint_only_refusals_and_noops_interleave_with_exact_queue_writes() {
         (2, patch(parent), false),
     ] {
         let original = proposal(at, kind.clone());
-        let staged = compare(&catalog, &mut writer, &original);
+        let staged = compare(&catalog, &mut writer, &original, 1);
         assert_eq!(staged.effect.is_some(), changed);
         if changed {
             let time = original.command().issued_at;
@@ -294,7 +323,7 @@ fn later_generation_and_stale_original_keep_distinct_authority_before_clock() {
     let live = writer.machine.bind_entity(&ns(), &owner()).unwrap();
     let old = bound(1, stale);
     let rebound = bound(1, live.clone());
-    let refusal = compare(&catalog, &mut writer, &old);
+    let refusal = compare(&catalog, &mut writer, &old, 0);
     assert_eq!(
         refusal.outcome,
         IndexedApplyOutcome::Refused(BrokerError::StaleEntityBinding)
@@ -302,19 +331,107 @@ fn later_generation_and_stale_original_keep_distinct_authority_before_clock() {
     assert!(refusal.effect.is_none());
     let rows = writer.machine.store().scan_prefix(&[0xf1], 3).unwrap();
     assert!(matches!(
-        prepare(&catalog, &rows, 2, &rebound),
+        prepare(&catalog, &rows, 2, &rebound, (0, 0)),
         Err(IndexedApplyError::ConflictingProposal { index: 2 })
     ));
     assert_eq!(
         writer.apply(2, &rebound),
         Err(IndexedApplyError::ConflictingProposal { index: 2 })
     );
-    let effect = compare(&catalog, &mut writer, &bound(11, live))
+    let effect = compare(&catalog, &mut writer, &bound(11, live), 1)
         .effect
         .unwrap();
     assert_eq!(effect.generation, 9);
-    assert_eq!(effect.parent.lock_duration_millis, 4500);
-    assert!(effect.shadow.is_some());
+    assert!(
+        matches!(effect.change, Change::Update { parent, changed_shadow: Some(_) } if parent.lock_duration_millis == 4500)
+    );
+}
+
+#[test]
+fn malformed_frames_and_wrong_originals_precede_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = catalog(&dir);
+    let update = proposal(
+        1,
+        CommandKind::UpdateQueue {
+            update: Default::default(),
+        },
+    );
+    let mut foreign = update.command().clone();
+    foreign.namespace = NamespaceName::new("foreign").unwrap();
+    let mut reserved = update.command().clone();
+    reserved.entity = owner().dead_letter_queue().unwrap();
+    for command in [foreign, reserved] {
+        let original = DurableProposal::unbound(command);
+        assert_eq!(
+            prepare(&catalog, &[], 0, &original, (0, 0)),
+            Err(corrupt("foreign or reserved queue target"))
+        );
+    }
+    let owner = encode_owner_version(VERSION);
+    let checkpoint = encode_checkpoint(Checkpoint {
+        index: 1,
+        proposal_hash: proposal_digest(&update).unwrap(),
+    });
+    let unknown = encode_owner_version(99);
+    for (owner, checkpoint, error) in [
+        (
+            &owner[..39],
+            &checkpoint[..71],
+            corrupt("owner framing is malformed"),
+        ),
+        (
+            &unknown[..],
+            &checkpoint[..71],
+            IndexedApplyError::UnsupportedVersion {
+                found: 99,
+                expected: VERSION,
+            },
+        ),
+        (
+            &owner[..],
+            &checkpoint[..71],
+            corrupt("checkpoint framing is malformed"),
+        ),
+    ] {
+        let pair = Predecessor { owner, checkpoint };
+        assert_eq!(
+            measured_prepare(&catalog, Some(pair), 1, &update),
+            (Err(error), (0, 0))
+        );
+    }
+    for (prior, requested, error) in [
+        (
+            4,
+            3,
+            IndexedApplyError::UnexpectedIndex {
+                requested: 3,
+                expected: 5,
+            },
+        ),
+        (
+            4,
+            6,
+            IndexedApplyError::UnexpectedIndex {
+                requested: 6,
+                expected: 5,
+            },
+        ),
+        (u64::MAX, 1, IndexedApplyError::IndexExhausted),
+    ] {
+        let checkpoint = encode_checkpoint(Checkpoint {
+            index: prior,
+            proposal_hash: proposal_digest(&update).unwrap(),
+        });
+        let pair = Predecessor {
+            owner: &owner,
+            checkpoint: &checkpoint,
+        };
+        assert_eq!(
+            measured_prepare(&catalog, Some(pair), requested, &update),
+            (Err(error), (0, 0))
+        );
+    }
 }
 
 #[test]
@@ -326,9 +443,9 @@ fn invalid_ownership_gaps_and_hard_domain_failures_return_no_stage() {
         1,
         EntityBinding::new(ns(), owner(), owner(), EntityBindingKind::Queue, 8),
     );
-    for index in [0, 2, 1] {
+    for (index, reads) in [(0, (0, 0)), (2, (0, 0)), (1, (1, 0))] {
         let error = writer.apply(index, &missing).unwrap_err();
-        assert!(matches!(prepare(&catalog, &[], index, &missing), Err(e) if e == error));
+        assert_eq!(prepare(&catalog, &[], index, &missing, reads), Err(error));
     }
     assert_eq!(writer.applied_index(), Ok(0));
     assert!(writer.machine.store().write.lock().unwrap().is_none());
@@ -337,10 +454,10 @@ fn invalid_ownership_gaps_and_hard_domain_failures_return_no_stage() {
         1,
         EntityBinding::new(ns(), path.clone(), path, EntityBindingKind::Subscription, 1),
     );
-    assert!(matches!(
-        prepare(&catalog, &[], 1, &unexpected),
-        Err(IndexedApplyError::Corrupt { .. })
-    ));
+    assert_eq!(
+        prepare(&catalog, &[], 1, &unexpected, (0, 0)),
+        Err(corrupt("foreign or reserved queue target"))
+    );
     // The missing bound head above would fail preparation. An exact retry
     // must stop at F1, but cannot admit an unsupported original.
     let checkpoint = Checkpoint {
@@ -351,7 +468,7 @@ fn invalid_ownership_gaps_and_hard_domain_failures_return_no_stage() {
         (owner_key(), encode_owner_version(VERSION)),
         (checkpoint_key(), encode_checkpoint(checkpoint)),
     ];
-    assert!(prepare(&catalog, &latest, 1, &missing).unwrap().is_none());
+    assert_eq!(prepare(&catalog, &latest, 1, &missing, (0, 0)), Ok(None));
     let invalid_latest = [
         (owner_key(), encode_owner_version(VERSION)),
         (
@@ -362,17 +479,17 @@ fn invalid_ownership_gaps_and_hard_domain_failures_return_no_stage() {
             }),
         ),
     ];
-    assert!(matches!(
-        prepare(&catalog, &invalid_latest, 1, &unexpected),
-        Err(IndexedApplyError::Corrupt { .. })
-    ));
+    assert_eq!(
+        prepare(&catalog, &invalid_latest, 1, &unexpected, (0, 0)),
+        Err(corrupt("foreign or reserved queue target"))
+    );
     let original = proposal(
         1,
         CommandKind::CreateQueue {
             config: Default::default(),
         },
     );
-    compare(&catalog, &mut writer, &original);
+    compare(&catalog, &mut writer, &original, 1);
     let rows = writer.machine.store().scan_prefix(&[0xf1], 3).unwrap();
     let mut foreign = rows.clone();
     foreign[0].0 = b"\xF1other".to_vec();
@@ -395,14 +512,19 @@ fn invalid_ownership_gaps_and_hard_domain_failures_return_no_stage() {
             malformed[1].1[0] ^= 1;
         }
         assert!(matches!(
-            prepare(&catalog, &malformed, 1, &original),
+            prepare(&catalog, &malformed, 1, &original, (0, 0)),
             Err(IndexedApplyError::Corrupt { .. })
         ));
     }
     for version in [ANCHORED_OWNER_VERSION, LEASED_OWNER_VERSION] {
         let mut unsupported = rows.clone();
         unsupported[0].1 = encode_owner_version(version);
-        assert!(prepare(&catalog, &unsupported, 1, &original).is_err());
+        assert_eq!(
+            prepare(&catalog, &unsupported, 1, &original, (0, 0)),
+            Err(corrupt(
+                "protected queues require ordinary indexed ownership"
+            ))
+        );
     }
     for config in [
         QueueConfig {
@@ -421,7 +543,10 @@ fn invalid_ownership_gaps_and_hard_domain_failures_return_no_stage() {
         },
     ] {
         let unsupported = proposal(1, CommandKind::CreateQueue { config });
-        assert!(prepare(&catalog, &[], 1, &unsupported).is_err());
+        assert_eq!(
+            prepare(&catalog, &[], 1, &unsupported, (0, 0)),
+            Err(corrupt("unsupported protected queue original"))
+        );
     }
     assert!(catalog.queue(&owner()).is_none());
     assert_eq!(catalog.clock(), Timestamp::UNIX_EPOCH);
