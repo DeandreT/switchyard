@@ -1,8 +1,8 @@
-use std::process::Command;
+mod cold;
 
 use super::*;
 use crate::{
-    ConsensusFjallStore, Key, StateStore,
+    ConsensusFjallStore, FjallStore, Key,
     durable::{FORMAT_VERSION_KEY, read_entry, recover_existing},
     encryption::{FixtureKeyOperations, FixtureStore, WrappingKey},
 };
@@ -120,10 +120,9 @@ pub(super) fn image(path: &Path) -> (Entries, Entries) {
 }
 
 #[test]
+#[ignore = "selected by the historical-version cold-reopen parent"]
 fn cold_reader() {
-    let Some(path) = std::env::var_os("SWITCHYARD_PRIVATE_NAMESPACE_READER") else {
-        return;
-    };
+    let path = std::env::var_os(cold::READER).expect("cold reader requires its parent fixture");
     let mut next = 0;
     let mut store = Store::reopen(
         Path::new(&path),
@@ -156,7 +155,7 @@ fn cold_reader() {
 
 #[test]
 fn multiple_batches_cold_reopen_and_exact_historical_versions() {
-    let dir = tempfile::tempdir().unwrap();
+    let mut dir = tempfile::tempdir().unwrap();
     let path = dir.path();
     drop(seed(path, ROWS));
     let before = image(path);
@@ -177,12 +176,9 @@ fn multiple_batches_cold_reopen_and_exact_historical_versions() {
                 .any(|window| window == plain)
         );
     }
-    let status = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "encryption::namespace::tests::cold_reader"])
-        .env("SWITCHYARD_PRIVATE_NAMESPACE_READER", path)
-        .status()
-        .unwrap();
-    assert!(status.success());
+    cold::run(&mut dir);
+    let path = dir.path();
+    // A successful process exit alone could also mean the filter ran no tests.
     let after = image(path);
     assert_eq!(after.1.len(), before.1.len() + 1);
     assert_eq!(&after.1[..ROWS as usize], &before.1[..ROWS as usize]);
@@ -402,7 +398,7 @@ fn complete_inventory_above_legacy_limit_and_capacity_refusal() {
     let path = dir.path();
     let operations = FixtureKeyOperations(&keys());
     let Group(scope) = group();
-    let native = FjallStore::create_envelope_fixture(path, PROFILE).unwrap();
+    let native = ProtectedNative::create(path, &scope).unwrap();
     // Stage a valid full inventory without hundreds of directory reopens.
     let mut entries = Vec::new();
     for _ in 0..EPOCHS {
@@ -491,7 +487,7 @@ fn native_inputs_over_limits_refuse_before_copy_or_publication() {
         let control = native.namespace_control(CONTROL).unwrap();
         drop(store);
         assert!(matches!(reopen(path), Err(Error::Corrupt | Error::Limit)));
-        let native = FjallStore::recover_envelope_fixture(path, PROFILE).unwrap();
+        let native = ProtectedNative::recover(path, &group().0).unwrap();
         assert_eq!(native.namespace_control(CONTROL).unwrap(), control);
     }
 }

@@ -7,6 +7,7 @@
 mod codec;
 #[cfg(any(test, feature = "namespace-catalog-fixture"))]
 mod namespace;
+mod native;
 #[cfg(feature = "namespace-catalog-fixture")]
 pub use namespace::catalog;
 mod provider;
@@ -17,10 +18,11 @@ use std::{collections::BTreeMap, path::Path};
 use thiserror::Error;
 
 use crate::durable::PROTECTED_FIXTURE_KEY_PREFIX;
-use crate::{FjallStore, Key, MemoryStore, Mutation, StateStore, StorageError, Value, WriteBatch};
+use crate::{Key, MemoryStore, Mutation, StateStore, StorageError, Value, WriteBatch};
 use codec::{
     DataKey, Epoch, KeyRef, MAX_KEY, MAX_VALUE, OVERHEAD, new_epoch, open_value, unwrap_key,
 };
+use native::ProtectedNative;
 
 pub use codec::WrappingKey;
 pub use provider::{
@@ -142,7 +144,7 @@ pub enum Record<'a> {
 
 enum Backend {
     Memory(MemoryStore),
-    Fjall(FjallStore),
+    Fjall(ProtectedNative),
 }
 
 impl Backend {
@@ -213,7 +215,7 @@ impl FixtureStore {
         provider: &dyn WrappingOperations,
     ) -> Result<Self, Error> {
         let (epoch, wrapped) = new_epoch(provider, &scope, version, |_| false)?;
-        let native = FjallStore::create_envelope_fixture(path, scope.profile)?;
+        let native = ProtectedNative::create(path, &scope)?;
         native.require_empty_fixture()?;
         let mut store = Self::without_writer(Backend::Fjall(native), scope);
         store.publish_writer(epoch, wrapped)?;
@@ -269,7 +271,7 @@ impl FixtureStore {
         authorization: Option<(u64, &dyn WrappingOperations)>,
         resolve: impl Fn(&[u8]) -> Result<Record<'a>, Error>,
     ) -> Result<Self, Error> {
-        let native = FjallStore::recover_envelope_fixture(path, scope.profile)?;
+        let native = ProtectedNative::recover(path, &scope)?;
         let inventory = native.fixture_inventory()?;
         if inventory.is_empty() || inventory.len() > MAX_EPOCHS {
             return Err(Error::Corrupt);

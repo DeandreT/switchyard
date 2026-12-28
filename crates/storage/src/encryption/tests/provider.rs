@@ -101,7 +101,7 @@ struct Image {
 }
 
 fn read_image(path: &Path) -> Image {
-    let raw = FjallStore::recover_envelope_fixture(path, PROFILE).unwrap();
+    let raw = ProtectedNative::recover(path, &scope()).unwrap();
     Image {
         inventory: raw.fixture_inventory().unwrap(),
         rows: raw.scan_from(b"", b"", 32).unwrap(),

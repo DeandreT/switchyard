@@ -370,8 +370,8 @@ fn mixed_version_files_reopen_in_both_directions_with_operation_only_custody() {
         Err(Error::KeyUnavailable)
     ));
     keys.insert(1, old);
-    let profile = rotating_scope(scope()).profile;
-    let native = FjallStore::recover_envelope_fixture(&source, profile).unwrap();
+    let rotating = rotating_scope(scope());
+    let native = ProtectedNative::recover(&source, &rotating).unwrap();
     assert_eq!(native.fixture_inventory().unwrap(), inventory);
     let historical = inventory
         .iter()
@@ -396,7 +396,7 @@ fn mixed_version_files_reopen_in_both_directions_with_operation_only_custody() {
         ),
         Err(Error::Corrupt)
     ));
-    let native = FjallStore::recover_envelope_fixture(&source, profile).unwrap();
+    let native = ProtectedNative::recover(&source, &rotating).unwrap();
     let mut tampered = canonical;
     *tampered.last_mut().unwrap() ^= 1;
     native
@@ -417,7 +417,7 @@ fn mixed_version_files_reopen_in_both_directions_with_operation_only_custody() {
         ),
         Err(Error::Corrupt)
     ));
-    let native = FjallStore::recover_envelope_fixture(&source, profile).unwrap();
+    let native = ProtectedNative::recover(&source, &rotating).unwrap();
     let mut expected = inventory;
     expected
         .iter_mut()

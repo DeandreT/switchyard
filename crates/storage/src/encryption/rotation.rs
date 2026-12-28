@@ -9,12 +9,12 @@ use std::{
 use ring::{digest, rand::SecureRandom};
 
 use super::{
-    Backend, Error, FixtureStore, Key, MAX_EPOCHS, MAX_PHYSICAL_BYTES, MAX_ROWS, Record,
-    RotationContext, RotationOperations, RotationTag, Scope, Value, WrappedDataKey,
+    Backend, Error, FixtureStore, Key, MAX_EPOCHS, MAX_PHYSICAL_BYTES, MAX_ROWS, ProtectedNative,
+    Record, RotationContext, RotationOperations, RotationTag, Scope, Value, WrappedDataKey,
     WrappingContext, WrappingFailure, WrappingKey, WrappingOperations, WriteBatch,
     codec::{DataKey, Epoch, KeyRef, MAX_KEY, frame_reference, new_epoch, unwrap_key},
 };
-use crate::{FjallStore, durable::PROTECTED_FIXTURE_KEY_PREFIX};
+use crate::durable::PROTECTED_FIXTURE_KEY_PREFIX;
 
 const CONTROL: &[u8] = b"switchyard/fixture/key/control/v1";
 const MAX_IMAGES: usize = 16;
@@ -283,7 +283,7 @@ impl FixtureStore {
         let scope = rotating_scope(scope);
         let control = Control::sign(&scope, active, BTreeMap::new(), operations)?;
         let (writer, wrapped) = new_epoch(operations, &scope, active, |_| false)?;
-        let native = FjallStore::create_envelope_fixture(path, scope.profile)?;
+        let native = ProtectedNative::create(path, &scope)?;
         native.require_empty_fixture()?;
         let mut store = Self::rotating(Backend::Fjall(native), scope, control, BTreeMap::new());
         store.publish_epoch(store.control()?.bytes(), writer, wrapped)?;
@@ -311,7 +311,7 @@ impl FixtureStore {
         resolve: impl Fn(&[u8]) -> Result<Record<'a>, Error>,
     ) -> Result<Self, Error> {
         let scope = rotating_scope(scope);
-        let native = FjallStore::recover_envelope_fixture(path, scope.profile)?;
+        let native = ProtectedNative::recover(path, &scope)?;
         let inventory = native.fixture_inventory()?;
         let control = inventory
             .iter()
@@ -413,7 +413,7 @@ impl FixtureStore {
         self.require_epoch_capacity()
     }
 
-    fn native(&self) -> Result<&FjallStore, Error> {
+    fn native(&self) -> Result<&ProtectedNative, Error> {
         match &self.backend {
             Backend::Fjall(native) => Ok(native),
             Backend::Memory(_) => Err(Error::Address),
@@ -720,7 +720,7 @@ impl FixtureStore {
         }
         store.backend.commit(records.clone())?;
         verify(&store)?;
-        let native = FjallStore::create_envelope_fixture(path, store.scope.profile)?;
+        let native = ProtectedNative::create(path, &store.scope)?;
         native.require_empty_fixture()?;
         let mut metadata = WriteBatch::default().put(CONTROL.to_vec(), store.control()?.bytes());
         for (key, wrapped) in &image.inventory {

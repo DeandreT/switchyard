@@ -8,7 +8,7 @@ use crate::{
     FjallStore,
     durable::FORMAT_VERSION_KEY,
     encryption::{
-        FixtureKeyOperations, FixtureKeyProvider, WrappingKey,
+        FixtureKeyOperations, FixtureKeyProvider, ProtectedNative, WrappingKey,
         namespace::tests::{image, keys},
     },
 };
@@ -215,9 +215,8 @@ fn scalar_only_relabel_interruption_and_mixed_frames_are_not_adopted() {
     let before = image(&scalar);
     assert!(reopen(&scalar).is_err());
     assert_eq!(image(&scalar), before);
-    let native =
-        FjallStore::recover_envelope_fixture(&scalar, crate::encryption::namespace::PROFILE)
-            .unwrap();
+    let scalar_group = Group::new(ns().as_str().into(), GROUP).unwrap();
+    let native = ProtectedNative::recover(&scalar, &scalar_group.0).unwrap();
     native
         .publish_fixture(
             WriteBatch::default().put(FORMAT_VERSION_KEY, PROFILE.to_be_bytes()),
@@ -226,14 +225,15 @@ fn scalar_only_relabel_interruption_and_mixed_frames_are_not_adopted() {
         .unwrap();
     drop(native);
     let partial = dir.path().join("partial");
-    drop(FjallStore::create_envelope_fixture(&partial, PROFILE).unwrap());
+    let bootstrap = group(&ns(), GROUP).unwrap();
+    drop(ProtectedNative::create(&partial, &bootstrap.0).unwrap());
     let mixed = dir.path().join("mixed");
     drop(create(&mixed));
     let pristine = image(&mixed);
     assert!(QueueCatalog::reopen(&mixed, ns(), GROUP, &ops, 1).is_err());
     assert!(FjallStore::open(&mixed).is_err());
     assert_eq!(image(&mixed), pristine);
-    let native = FjallStore::recover_envelope_fixture(&mixed, PROFILE).unwrap();
+    let native = ProtectedNative::recover(&mixed, &bootstrap.0).unwrap();
     native
         .publish_fixture(
             WriteBatch::default(),
@@ -308,7 +308,7 @@ fn rejected_scalar_seed_never_advances_clock() {
 #[cfg(feature = "namespace-queue-commands-fixture")]
 #[test]
 fn replacement_checks_live_generation_and_preserves_all_other_frames() {
-    use crate::{StateStore, encryption::namespace::CONTROL};
+    use crate::encryption::namespace::{BATCH, CONTROL};
     use domain_scalars::{QueueConfig, QueueCounters, keys};
 
     let dir = tempfile::tempdir().unwrap();
@@ -334,10 +334,9 @@ fn replacement_checks_live_generation_and_preserves_all_other_frames() {
     catalog.insert(spare.clone(), queue, time).unwrap();
     let retained = |catalog: &NamespaceCatalog| {
         let native = &catalog.catalog.store.reader.native;
-        (
-            native.namespace_control(CONTROL).unwrap(),
-            native.snapshot().unwrap(),
-        )
+        let rows = native.scan_from(b"", b"", BATCH + 1).unwrap();
+        assert!(rows.len() <= BATCH);
+        (native.namespace_control(CONTROL).unwrap(), rows)
     };
     let before = retained(&catalog);
     let parent = QueueConfig {
@@ -371,11 +370,10 @@ fn replacement_checks_live_generation_and_preserves_all_other_frames() {
     assert_eq!(catalog.queue(&owner), Some(&queue));
     assert!(retained(&catalog) == before);
 
-    let changed = |old: &crate::StoreSnapshot, new: &crate::StoreSnapshot| {
-        assert_eq!(old.entries().len(), new.entries().len());
-        old.entries()
-            .iter()
-            .zip(new.entries())
+    let changed = |old: &[(crate::Key, crate::Value)], new: &[(crate::Key, crate::Value)]| {
+        assert_eq!(old.len(), new.len());
+        old.iter()
+            .zip(new)
             .filter_map(|((key, value), (next_key, next_value))| {
                 assert_eq!(key, next_key);
                 (value != next_value).then(|| key.clone())
