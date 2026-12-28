@@ -103,10 +103,8 @@ impl Control {
     }
 
     async fn submit_here(&self, work: Work, deadline: Instant) -> Result<Reply, AttemptError> {
-        if self.live().is_err()
-            || Instant::now() >= deadline
-            || self.driver_status().role != Role::Leader
-        {
+        let _borrower = self.borrow_live().map_err(|_| AttemptError::Reroute)?;
+        if Instant::now() >= deadline || self.driver_status().role != Role::Leader {
             return Err(AttemptError::Reroute);
         }
         #[cfg(test)]
@@ -232,6 +230,14 @@ impl Control {
             },
             Ok(_) => return Err(io::ErrorKind::PermissionDenied.into()),
         };
+        #[cfg(test)]
+        if matches!(result, Ok(Reply::Mutation(_)))
+            && self.proof.stall_reply.swap(false, Ordering::AcqRel)
+        {
+            self.proof.stalled.notify_one();
+            let _ = io.read_u8().await;
+            return Ok(());
+        }
         #[cfg(test)]
         if matches!(result, Ok(Reply::Mutation(_)))
             && self.proof.lose_reply.swap(false, Ordering::AcqRel)

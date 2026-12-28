@@ -31,7 +31,7 @@ pub(super) enum Kind {
 
 pub(super) enum Receiver<'a> {
     Preparing(u64),
-    Live(&'a Replica),
+    Live(&'a super::Control),
 }
 
 pub(super) struct Endpoint {
@@ -180,7 +180,7 @@ impl Endpoint {
                 return Err(TransportError::ProtectedPeer);
             }
             Receiver::Preparing(_) => (),
-            Receiver::Live(replica) => live(replica)?,
+            Receiver::Live(control) => control.live()?,
         }
         let (tag, reply) = if probe { (PROBE, ACK) } else { (LIVE, READY) };
         if request != self.record(tag, source, self.id()) {
