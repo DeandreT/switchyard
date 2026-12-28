@@ -24,6 +24,63 @@ fn root(local: u64) -> Vec<u8> {
     raft::encode_root(&raft::replica_bytes(group, local)).unwrap()
 }
 
+#[test]
+fn genesis_exact_controls_and_framed_defaults() {
+    use crate::encryption::{namespace::catalog::voter::Placement, open_value};
+
+    let mut placement = Placement {
+        cluster: "fixture",
+        group: "catalog",
+        namespace: &ns(),
+        voters: [1, 2, 3].map(|id| (id, ([127, 0, 0, 1], 9000 + id as u16).into())),
+    };
+    let [provider, ..] = providers();
+    let operations = FixtureKeyOperations(&provider);
+    let secret = index();
+    let confirmation = secret.confirmation(&group(&ns(), GROUP_ID).unwrap().0);
+    for (local, id) in [(1, FIRST), (2, SECOND)] {
+        let sealed = placement.genesis(local, &operations, 2, &secret).unwrap();
+        let [(marker, profile), (key, inventory)] = sealed.meta();
+        assert_eq!(marker.as_slice(), FORMAT_VERSION_KEY);
+        assert_eq!(profile.as_slice(), VOTER_PROFILE.to_be_bytes());
+        assert_eq!(key.as_slice(), CONTROL);
+        assert_eq!(inventory.len(), 120);
+        let mut physical = Scope::new(ns().as_str().into(), id).unwrap();
+        physical.profile = VOTER_PROFILE;
+        let (inventory, _) =
+            Inventory::recover(&physical, &operations, inventory, Intent::Resume(2)).unwrap();
+        let expected = [
+            (
+                CLOCK.to_vec(),
+                Record::Clock,
+                codec::encode(&Timestamp::UNIX_EPOCH).unwrap(),
+            ),
+            (raft::key(raft::ROOT), Record::Consensus, root(local)),
+            (
+                raft::key(raft::HARD_STATE),
+                Record::Consensus,
+                raft::encode_hard_state(&HardState::default()).unwrap(),
+            ),
+            (INDEX_EPOCH.to_vec(), Record::Owner, confirmation.clone()),
+        ];
+        for ((key, frame), (address, record, bytes)) in sealed.records().iter().zip(expected) {
+            assert_eq!(key, &address);
+            let value = open_value(&physical, record, key, frame.clone(), |id| {
+                inventory.keys.get(&id)
+            })
+            .unwrap();
+            assert_eq!(value, bytes);
+        }
+    }
+    provider.requests.borrow_mut().clear();
+    assert!(placement.genesis(4, &operations, 2, &secret).is_err());
+    placement.voters.swap(0, 1);
+    assert!(placement.genesis(1, &operations, 2, &secret).is_err());
+    placement.voters[0] = placement.voters[1];
+    assert!(placement.genesis(1, &operations, 2, &secret).is_err());
+    assert!(provider.requests.borrow().is_empty());
+}
+
 fn checkpoint(index: u64, original: &[u8]) -> Vec<u8> {
     let proposal_hash = Sha256::new()
         .chain_update(b"switchyard indexed proposal v1\0")

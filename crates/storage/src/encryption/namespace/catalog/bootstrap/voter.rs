@@ -1,4 +1,4 @@
-//! Bounded, supplied ciphertext only. Cluster owns the directory, checks voter
+//! Bounded ciphertext and fixed genesis. Cluster owns the directory, checks voter
 //! membership and derives the physical ID from the expected consensus identity.
 //! These facts say nothing about log validity or whether a store can open.
 
@@ -18,7 +18,9 @@ use crate::{
     },
 };
 use domain_scalars::{QueueConfig, QueueCounters, keys::TAG_ENTITY_METADATA};
+mod genesis;
 mod log;
+pub use genesis::{Genesis, Placement};
 pub use log::Log;
 
 use super::VOTER_PROFILE as PROFILE;
