@@ -135,13 +135,10 @@ impl Plan<'_> {
                 };
                 for peer in active {
                     peer.live()?;
-                    returning
-                        .endpoint
-                        .connect(peer.id(), Kind::Probe, deadline)
-                        .await?;
+                    returning.dial_probe(peer.id(), deadline).await?;
                     let ((_, permit), ()) = tokio::try_join!(
-                        peer.exchange(returning.endpoint.id(), Kind::Probe, deadline),
-                        returning.probe_from(peer.id(), deadline),
+                        peer.exchange(returning.id(), Kind::Probe, deadline),
+                        returning.accept_probe(peer.id(), deadline),
                     )?;
                     drop(permit);
                 }
@@ -151,11 +148,10 @@ impl Plan<'_> {
             } else {
                 for from in &bound {
                     for to in &bound {
-                        if from.endpoint.id() != to.endpoint.id() {
+                        if from.id() != to.id() {
                             tokio::try_join!(
-                                from.endpoint
-                                    .connect(to.endpoint.id(), Kind::Probe, deadline),
-                                to.probe_from(from.endpoint.id(), deadline),
+                                from.dial_probe(to.id(), deadline),
+                                to.accept_probe(from.id(), deadline),
                             )?;
                         }
                     }
@@ -169,7 +165,25 @@ impl Plan<'_> {
 }
 
 impl Bound {
-    async fn probe_from(&self, source: u64, deadline: Instant) -> Result<(), TransportError> {
+    fn id(&self) -> u64 {
+        self.endpoint.id()
+    }
+
+    async fn dial_probe(&self, peer: u64, deadline: Instant) -> Result<(), TransportError> {
+        #[cfg(test)]
+        crate::transport::protected_tls::before_dial(
+            ALPN,
+            self.id(),
+            peer,
+            deadline,
+            Some(self.endpoint.records(peer)[2]),
+        )
+        .await;
+        self.endpoint.connect(peer, Kind::Probe, deadline).await?;
+        Ok(())
+    }
+
+    async fn accept_probe(&self, source: u64, deadline: Instant) -> Result<(), TransportError> {
         let (tcp, _) = self.listener.accept().await?;
         self.endpoint
             .accept(tcp, stream::Receiver::Preparing(source), deadline)
@@ -469,6 +483,7 @@ async fn start<const N: usize>(
         intent,
         None,
         clocks,
+        &mut ReopenEvidence::default(),
     )
     .await
 }
@@ -498,9 +513,31 @@ async fn rejoin_inner(
         Intent::Rejoin(active.map(|c| &c.replica)),
         Some(active),
         clock.map(|clock| [clock]),
+        &mut ReopenEvidence::default(),
     )
     .await?;
     Ok(owner)
+}
+
+#[cfg(test)]
+pub(in crate::consensus::driver::application::protected) async fn observed_restart(
+    placement: VoterPlacement,
+    entity: EntityPath,
+    addresses: [SocketAddr; 3],
+    inputs: [Input<'_>; 3],
+    attempt: &mut ReopenEvidence,
+) -> Result<[Owner; 3], DriverError> {
+    let cohort = Arc::new(Cohort::new(&placement, addresses)?);
+    attach(
+        Arc::new(Group { placement, entity }),
+        cohort,
+        inputs,
+        Intent::Restart,
+        None,
+        None,
+        attempt,
+    )
+    .await
 }
 
 async fn attach<const N: usize>(
@@ -510,6 +547,7 @@ async fn attach<const N: usize>(
     intent: Intent<'_>,
     active: Option<[&Control; 2]>,
     clocks: Option<[PrimaryClock; N]>,
+    attempt: &mut ReopenEvidence,
 ) -> Result<[Owner; N], DriverError> {
     let plan = Plan { cohort, active };
     let (owners, bound) = start_selected(
@@ -519,7 +557,7 @@ async fn attach<const N: usize>(
             forwarding: Some((i.server, i.client)),
         }),
         intent,
-        &mut ReopenEvidence::default(),
+        attempt,
         Some(plan),
     )
     .await?;

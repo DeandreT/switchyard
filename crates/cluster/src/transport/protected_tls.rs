@@ -155,7 +155,13 @@ impl Listener {
         })
     }
 
-    async fn probe(&self, peer: u64, deadline: Instant) -> Result<(), TransportError> {
+    fn id(&self) -> u64 {
+        self.endpoint.claim.voter
+    }
+
+    async fn dial_probe(&self, peer: u64, deadline: Instant) -> Result<(), TransportError> {
+        #[cfg(test)]
+        before_dial(super::RAFT_ALPN, self.id(), peer, deadline, None).await;
         let voter = self
             .endpoint
             .identity
@@ -165,6 +171,12 @@ impl Listener {
             .ok_or(TransportError::Identity)?;
         let stream = TcpStream::connect(voter.endpoint).await?;
         self.endpoint.send(stream, peer, deadline, None).await
+    }
+
+    async fn accept_probe(&self, peer: u64, deadline: Instant) -> Result<(), TransportError> {
+        let (stream, _) = self.listener.accept().await?;
+        self.endpoint.accept(stream, deadline, Some(peer)).await?;
+        Ok(())
     }
 
     fn admit(self) -> AdmittedListener {
@@ -181,7 +193,7 @@ impl Listener {
     ) -> Result<AdmittedListener, TransportError> {
         timeout_at(deadline, async {
             for peer in active {
-                self.probe(peer, deadline).await?;
+                self.dial_probe(peer, deadline).await?;
             }
             Ok(self.admit())
         })
@@ -202,18 +214,55 @@ pub(crate) async fn admit(
                 if i == j {
                     continue;
                 }
-                let receive = async {
-                    let (stream, _) = to.listener.accept().await?;
-                    to.endpoint
-                        .accept(stream, deadline, Some(from.endpoint.claim.voter))
-                        .await?;
-                    Ok(())
-                };
-                tokio::try_join!(from.probe(to.endpoint.claim.voter, deadline), receive)?;
+                tokio::try_join!(
+                    from.dial_probe(to.id(), deadline),
+                    to.accept_probe(from.id(), deadline),
+                )?;
             }
         }
         Ok(listeners.into_iter().map(Listener::admit).collect())
     })
     .await
     .map_err(|_| TransportError::Deadline)?
+}
+
+#[cfg(test)]
+pub(crate) struct Probe {
+    pub protocol: &'static [u8],
+    pub from: u64,
+    pub to: u64,
+    pub deadline: Instant,
+    pub forwarding_record: Option<[u8; 36]>,
+    pub resume: tokio::sync::oneshot::Sender<()>,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static PROBES: tokio::sync::mpsc::UnboundedSender<Probe>;
+}
+
+// Only the scoped startup future pauses. Its matching accept stays live.
+#[cfg(test)]
+pub(crate) async fn before_dial(
+    protocol: &'static [u8],
+    from: u64,
+    to: u64,
+    deadline: Instant,
+    forwarding_record: Option<[u8; 36]>,
+) {
+    if let Ok(tx) = PROBES.try_with(Clone::clone) {
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        assert!(
+            tx.send(Probe {
+                protocol,
+                from,
+                to,
+                deadline,
+                forwarding_record,
+                resume
+            })
+            .is_ok()
+        );
+        wait.await.unwrap();
+    }
 }

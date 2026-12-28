@@ -4,6 +4,7 @@ use replica::forward::{self, Control, Input};
 use std::net::SocketAddr;
 
 mod dispatch;
+mod probes;
 
 struct Links {
     _leases: [endpoints::Lease; 3],
