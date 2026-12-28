@@ -84,6 +84,8 @@ pub(in crate::consensus::driver) struct Proof {
     pub cancelled: std::sync::atomic::AtomicUsize,
     pub refused: std::sync::atomic::AtomicUsize,
     pub lose_reply: std::sync::atomic::AtomicBool,
+    pub stall_reply: std::sync::atomic::AtomicBool,
+    pub stalled: tokio::sync::Notify,
 }
 
 #[cfg(test)]

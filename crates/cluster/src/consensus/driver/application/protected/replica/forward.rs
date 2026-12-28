@@ -2,6 +2,7 @@
 //! requests. Run both owners and finish forwarding before Raft retirement.
 
 pub mod dispatch;
+pub mod paired;
 mod stream;
 
 use std::{
@@ -183,6 +184,8 @@ pub struct Control {
     replica: Replica,
     endpoint: Arc<Endpoint>,
     slots: Arc<Semaphore>,
+    // Only live requests hold receivers. Idle clones must never block drain.
+    borrowers: watch::Sender<()>,
     stopped: watch::Receiver<()>,
     #[cfg(test)]
     pub(in crate::consensus::driver) proof: Arc<dispatch::Proof>,
@@ -217,11 +220,21 @@ impl Control {
         self.stopped.clone()
     }
 
+    pub(in crate::consensus::driver) fn borrow_live(
+        &self,
+    ) -> Result<watch::Receiver<()>, TransportError> {
+        // Serialize registration with close's send_replace. Once it returns
+        // even a clone racing the fence cannot register behind the drain.
+        let _gate = self.stopped.borrow();
+        self.live()?;
+        Ok(self.borrowers.subscribe())
+    }
+
     pub(in crate::consensus::driver) async fn connect_live(
         &self,
         peer: u64,
         deadline: Instant,
-    ) -> Result<(AdmittedForwardClientStream<TcpStream>, SemaphorePermit<'_>), TransportError> {
+    ) -> Result<(AdmittedForwardClientStream<TcpStream>, Exchange<'_>), TransportError> {
         let (io, slot) = self.exchange(peer, Kind::Live, deadline).await?;
         Ok((io.ok_or(TransportError::ProtectedPeer)?, slot))
     }
@@ -237,14 +250,9 @@ impl Control {
         peer: u64,
         kind: Kind,
         deadline: Instant,
-    ) -> Result<
-        (
-            Option<AdmittedForwardClientStream<TcpStream>>,
-            SemaphorePermit<'_>,
-        ),
-        TransportError,
-    > {
-        self.live()?;
+    ) -> Result<(Option<AdmittedForwardClientStream<TcpStream>>, Exchange<'_>), TransportError>
+    {
+        let borrower = self.borrow_live()?;
         let slot = self
             .slots
             .try_acquire()
@@ -257,7 +265,7 @@ impl Control {
             result = timeout_at(deadline, self.endpoint.connect(peer, kind, deadline)) => {
                 let admitted = result.map_err(|_| TransportError::Deadline)??;
                 self.live()?;
-                Ok((admitted, slot))
+                Ok((admitted, (slot, borrower)))
             }
         }
     }
@@ -297,6 +305,9 @@ impl Control {
         self.slots.available_permits()
     }
 }
+
+// Return the slot before notifying a paired owner of the last borrower.
+type Exchange<'a> = (SemaphorePermit<'a>, watch::Receiver<()>);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Report {
@@ -367,7 +378,7 @@ impl Service {
                             _ = stopped.changed() => Err(TransportError::Retired),
                             result = timeout_at(deadline, async {
                                 if let Some((io, sent)) = control.endpoint.accept(
-                                    tcp, stream::Receiver::Live(&control.replica), deadline,
+                                    tcp, stream::Receiver::Live(&control), deadline,
                                 ).await?
                                     && control.endpoint.cohort.dispatch.as_ref().and_then(OnceLock::get).is_some()
                                 {
@@ -383,10 +394,14 @@ impl Service {
         Ok(())
     }
 
-    pub async fn finish(&mut self) -> Report {
-        self.listener.take();
+    fn close(&mut self) {
         self.control.slots.close();
+        self.listener.take();
         self.stop.send_replace(());
+    }
+
+    pub async fn finish(&mut self) -> Report {
+        self.close();
         self.join_pending().await
     }
 
@@ -520,6 +535,7 @@ async fn attach<const N: usize>(
             replica,
             endpoint,
             slots: Arc::new(Semaphore::new(SLOTS)),
+            borrowers: watch::channel(()).0,
             stopped,
             #[cfg(test)]
             proof: Arc::default(),

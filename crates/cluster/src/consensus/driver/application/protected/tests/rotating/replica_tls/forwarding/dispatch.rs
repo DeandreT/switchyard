@@ -7,6 +7,8 @@ use forward::dispatch::{self as route, Frame};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::oneshot;
 
+mod paired;
+
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(5)
 }
@@ -78,14 +80,17 @@ impl Node {
 }
 
 async fn elected(nodes: &[Node], after: u64) -> usize {
+    election(&nodes.iter().map(|n| &n.control).collect::<Vec<_>>(), after).await
+}
+
+async fn election(controls: &[&Control], after: u64) -> usize {
     let leader = || {
-        nodes.iter().position(|n| {
-            let c = &n.control;
+        controls.iter().position(|c| {
             c.driver_status().role == Role::Leader
                 && c.status().applied_raft > after
-                && nodes
+                && controls
                     .iter()
-                    .all(|other| other.control.driver_status().leader_id == c.id())
+                    .all(|other| other.driver_status().leader_id == c.id())
         })
     };
     eventually(|| leader().is_some()).await;
@@ -591,14 +596,14 @@ async fn exercise() {
     )
     .await
     .unwrap();
-    let [x, y] = pair.map(Node::launch);
+    let [x, y] = pair.map(paired::Running::launch);
     assert!(route::router([&x.control, &y.control, &old]).is_err());
     assert!(route::router([&x.control, &y.control, &x.control]).is_err());
     let z = route::rejoin([&x.control, &y.control], input(first), clock(first))
         .await
         .unwrap();
-    let mut nodes = [x, y, Node::launch(z)];
-    let current = elected(&nodes, settled.raft_index).await;
+    let mut nodes = [x, y, paired::Running::launch(z)];
+    let current = election(&nodes.each_ref().map(|n| &n.control), settled.raft_index).await;
     nodes.swap(2, current);
     // Exercise the returning endpoint in either direction.
     if current != 2 {
