@@ -101,8 +101,8 @@ pub struct ImageInstallReceipt {
 /// Non-Clone owner. No mutable backend or raw clone is exposed. On any returned
 /// apply error or escaping panic, every I/O/release API refuses until reopen.
 ///
-/// ```compile_fail
-/// use storage::{MemoryStore, OfflineImageOwner};
+/// ```compile_fail,E0599
+/// use storage_core::{MemoryStore, OfflineImageOwner};
 /// let owner = OfflineImageOwner::new(MemoryStore::default());
 /// let duplicate = owner.clone();
 /// ```
@@ -204,8 +204,8 @@ impl<'a, S: ImageInstallBackend> ImageInstallInspection<'a, S> {
 /// Single-use preparation cannot be applied to another owner or reused. All
 /// validation and result allocation precede this value's only external apply.
 ///
-/// ```compile_fail
-/// use storage::{ImageInstallLimits, MemoryStore, OfflineImageOwner, StateStore};
+/// ```compile_fail,E0505
+/// use storage_core::{ImageInstallLimits, MemoryStore, OfflineImageOwner, StateStore};
 /// let incoming = MemoryStore::default().snapshot().unwrap();
 /// let mut owner = OfflineImageOwner::new(MemoryStore::default());
 /// let limits = ImageInstallLimits { max_records: 0, max_key_bytes: 0,

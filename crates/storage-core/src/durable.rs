@@ -35,10 +35,10 @@ pub const CONSENSUS_STORE_FORMAT: u32 = 4;
 /// Isolated topic-accounting store; not accepted by ordinary or consensus open.
 pub const TOPIC_CHARGE_STORE_FORMAT: u32 = 5;
 
-pub(crate) const RECORDS_KEYSPACE: &str = "records";
-pub(crate) const META_KEYSPACE: &str = "meta";
-pub(crate) const FORMAT_VERSION_KEY: &[u8] = b"format_version";
-pub(crate) const PROTECTED_FIXTURE_KEY_PREFIX: &[u8] = b"switchyard/fixture/key/";
+pub const RECORDS_KEYSPACE: &str = "records";
+pub const META_KEYSPACE: &str = "meta";
+pub const FORMAT_VERSION_KEY: &[u8] = b"format_version";
+pub const PROTECTED_FIXTURE_KEY_PREFIX: &[u8] = b"switchyard/fixture/key/";
 
 pub struct FjallStore {
     database: Database,
@@ -214,7 +214,7 @@ fn existing_keyspaces(database: &Database) -> Result<(Keyspace, Keyspace), Stora
     Ok((meta, records))
 }
 
-pub(crate) fn require_known_inventory(keyspaces: &[impl AsRef<str>]) -> Result<(), StorageError> {
+pub fn require_known_inventory(keyspaces: &[impl AsRef<str>]) -> Result<(), StorageError> {
     if keyspaces.len() != 2
         || !keyspaces.iter().any(|name| name.as_ref() == META_KEYSPACE)
         || !keyspaces
@@ -458,7 +458,7 @@ fn require_readable_format(recorded: &[u8]) -> Result<(), StorageError> {
     require_format(recorded, ACTIVE_STORE_FORMAT)
 }
 
-pub(crate) fn require_format(recorded: &[u8], expected: u32) -> Result<(), StorageError> {
+pub fn require_format(recorded: &[u8], expected: u32) -> Result<(), StorageError> {
     let bytes = <[u8; 4]>::try_from(recorded).map_err(|_| StorageError::CorruptMetadata {
         detail: format!(
             "format version record is {} bytes, expected 4",

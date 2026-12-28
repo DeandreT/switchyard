@@ -318,7 +318,7 @@ primary path. The caller supplies the namespace, group, exact active wrapping
 version and key operations. Reopen also works for an authenticated empty group.
 The adapter accepts up to 2,048 primaries, with at most five scalars per pair
 and 128 clear bytes per scalar. The physical fixture's budgets still apply.
-Storage uses the same `domain-scalars` types and codecs as domain. Both
+The `storage` catalog fixture uses the same `domain-scalars` types and codecs as domain. Both
 crates expose the same typed catalog. Callers cannot supply a validator,
 receive a plaintext row stream or insert encoded records.
 
@@ -455,7 +455,7 @@ to [#46](https://github.com/DeandreT/switchyard/issues/46).
 
 ## Ordered Indexes
 
-[StateStore](../crates/storage/src/lib.rs) relies on bounded lexicographic prefix
+[StateStore](../crates/storage-core/src/lib.rs) relies on bounded lexicographic prefix
 scans and an inclusive resume key. Key-only enumeration has the same exposure;
 it cannot authenticate an index marker. Authenticate and check a candidate
 against its primary record when required before using it to return a result,

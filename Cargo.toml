@@ -12,6 +12,7 @@ members = [
     "crates/protocol-amqp",
     "crates/server",
     "crates/storage",
+    "crates/storage-core",
     "crates/switchyardctl",
     "crates/testkit",
 ]
@@ -34,6 +35,7 @@ message-content = { path = "crates/message-content" }
 protocol-amqp = { path = "crates/protocol-amqp" }
 server = { path = "crates/server" }
 storage = { path = "crates/storage" }
+storage-core = { path = "crates/storage-core" }
 testkit = { path = "crates/testkit" }
 
 base64 = "0.22"

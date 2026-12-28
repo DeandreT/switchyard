@@ -44,7 +44,7 @@ TCP/WSS, administration listeners, and shutdown.
 
 | Crates | Responsibility |
 | --- | --- |
-| `domain`, `storage` | Deterministic commands and atomic memory/Fjall state |
+| `domain`, `storage`, `storage-core` | Deterministic commands and atomic memory/Fjall state |
 | `amqp` | Repository-owned framing, sessions, links, SASL, and AMQP types |
 | `protocol-amqp`, `server` | Service Bus adaptation, listeners, broker, and timers |
 | `auth` | SAS, offline JWT, and verified grants |

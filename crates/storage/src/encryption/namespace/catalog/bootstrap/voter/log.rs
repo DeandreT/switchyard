@@ -1,5 +1,9 @@
 use super::{CLOCK, Error, INDEX_EPOCH, MAX_SCALAR, Record};
-use crate::{consensus_codec as raft, journal_codec as journal};
+use crate::{
+    consensus_codec as raft,
+    durable::{ENTRY_HEADER_BYTES, FRONTIER_BYTES, MAX_HARD_STATE_BYTES, MAX_ROOT_BYTES},
+    journal_codec as journal,
+};
 use domain_scalars::{
     head::MAX_HEAD_BYTES,
     indexed,
@@ -49,18 +53,17 @@ pub(super) fn sizes(key: &[u8], stopped: bool) -> Result<RangeInclusive<usize>, 
     if let Some(tag) = key.strip_prefix(journal::PREFIX) {
         return match tag {
             [journal::ROOT_TAG] => Ok(exact(4)),
-            [journal::FRONTIER_TAG] => Ok(exact(journal::FRONTIER_BYTES)),
+            [journal::FRONTIER_TAG] => Ok(exact(FRONTIER_BYTES)),
             [journal::ENTRY_TAG, index @ ..] if index.len() == 8 && index != [0; 8] => {
-                Ok(journal::ENTRY_HEADER_BYTES
-                    ..=journal::ENTRY_HEADER_BYTES + journal::MAX_JOURNAL_PAYLOAD_BYTES)
+                Ok(ENTRY_HEADER_BYTES..=ENTRY_HEADER_BYTES + journal::MAX_JOURNAL_PAYLOAD_BYTES)
             }
             _ => Err(Error::Address),
         };
     }
     if let Some(tag) = key.strip_prefix(raft::PREFIX) {
         let max = match tag {
-            [raft::ROOT] => raft::MAX_ROOT_BYTES,
-            [raft::HARD_STATE] => raft::MAX_HARD_STATE_BYTES,
+            [raft::ROOT] => MAX_ROOT_BYTES,
+            [raft::HARD_STATE] => MAX_HARD_STATE_BYTES,
             [raft::ENTRY, index @ ..] if index.len() == 8 && index != [0; 8] => {
                 raft::MAX_CONSENSUS_ENTRY_BYTES
             }

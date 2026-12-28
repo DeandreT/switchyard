@@ -372,7 +372,7 @@ live owner heads; formats 1 and 2 refuse even empty. The fixed content profile i
 checked at explicit upgrade and capture, not by ordinary writes until #16's
 typed-content admission, so a format 3 store can hold later out-of-profile content. Generic value envelopes remain V1;
 nonlegacy topic and queue profiles use their canonical profile-specific V2 fences. No
-migration/foreign-keyspace proof/byte-invariance claim. See [opener](../crates/storage/src/durable.rs).
+migration/foreign-keyspace proof/byte-invariance claim. See [opener](../crates/storage-core/src/durable.rs).
 
 Configurations/listed topic profiles require canonical live heads; DLQs share
 owners. Bound calls capture immutable namespace/target/owner/kind/generation through

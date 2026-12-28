@@ -8,6 +8,17 @@
 use storage::{FjallStore, MemoryStore, StateStore, StorageError, WriteBatch};
 use tempfile::TempDir;
 
+#[test]
+fn facade_and_core_share_the_same_backends_and_contract() -> Result<(), StorageError> {
+    let store: storage_core::MemoryStore = MemoryStore::default();
+    let batch: WriteBatch = storage_core::WriteBatch::default().put(b"k", b"v");
+    storage_core::StateStore::apply(&store, batch)?;
+    let snapshot: storage_core::StoreSnapshot = StateStore::snapshot(&store)?;
+    assert_eq!(snapshot.entries(), &[(b"k".to_vec(), b"v".to_vec())]);
+    let _: fn(FjallStore) -> storage_core::FjallStore = std::convert::identity;
+    Ok(())
+}
+
 /// Supplies empty stores to the suite. The durable variant owns the directory
 /// its stores live in, so it has to outlive them.
 trait Backend {
