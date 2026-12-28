@@ -52,7 +52,7 @@ fn images(dirs: &Directories) -> [Image; 3] {
 fn exclusive(dirs: &Directories) {
     for dir in dirs {
         assert!(matches!(
-            FjallStore::recover_envelope_fixture(dir.path(), PROFILE),
+            ProtectedNative::recover(dir.path(), &group(&ns(), GROUP).unwrap().0),
             Err(Error::Storage(_))
         ));
     }

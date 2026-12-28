@@ -7,8 +7,8 @@ pub mod catalog;
 use std::{collections::BTreeMap, path::Path};
 
 use super::{
-    DataKey, Entity, EntityKind, Epoch, Error, FjallStore, KeyRef, MAX_KEY, MAX_VALUE, Mutation,
-    OVERHEAD, Record, RotationContext, RotationOperations, RotationTag, Scope, Value,
+    DataKey, Entity, EntityKind, Epoch, Error, KeyRef, MAX_KEY, MAX_VALUE, Mutation, OVERHEAD,
+    ProtectedNative, Record, RotationContext, RotationOperations, RotationTag, Scope, Value,
     WrappedDataKey, WriteBatch, codec::REF_BYTES, new_epoch, open_value, unwrap_key,
 };
 
@@ -171,7 +171,7 @@ impl EpochPlan {
 }
 
 struct Reader {
-    native: FjallStore,
+    native: ProtectedNative,
     scope: Scope,
     inventory: Inventory,
     writer: Option<Epoch>,
@@ -300,7 +300,7 @@ impl Store {
         let mut inventory = Inventory::default();
         let (mut writer, metadata) = inventory.plan(&scope, operations, version)?.into_batch();
         let records = bootstrap(&scope, &mut writer)?;
-        let native = FjallStore::create_envelope_fixture(path, scope.profile)?;
+        let native = ProtectedNative::create(path, &scope)?;
         native.require_empty_fixture()?;
         Self::publish(
             Reader {
@@ -349,7 +349,7 @@ impl Store {
         intent: Intent,
         validate: impl FnOnce(&Reader) -> Result<T, Error>,
     ) -> Result<Validated<'a, T>, Error> {
-        let native = FjallStore::recover_envelope_fixture(path, scope.profile)?;
+        let native = ProtectedNative::recover(path, &scope)?;
         let control = native.namespace_control(CONTROL)?;
         let (inventory, version) = Inventory::recover(&scope, operations, &control, intent)?;
         let reader = Reader {

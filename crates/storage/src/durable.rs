@@ -35,14 +35,10 @@ pub const CONSENSUS_STORE_FORMAT: u32 = 4;
 /// Isolated topic-accounting store; not accepted by ordinary or consensus open.
 pub const TOPIC_CHARGE_STORE_FORMAT: u32 = 5;
 
-const RECORDS_KEYSPACE: &str = "records";
-const META_KEYSPACE: &str = "meta";
+pub(crate) const RECORDS_KEYSPACE: &str = "records";
+pub(crate) const META_KEYSPACE: &str = "meta";
 pub(crate) const FORMAT_VERSION_KEY: &[u8] = b"format_version";
 pub(crate) const PROTECTED_FIXTURE_KEY_PREFIX: &[u8] = b"switchyard/fixture/key/";
-
-#[cfg(feature = "namespace-envelope-fixture")]
-#[path = "encryption/native.rs"]
-pub(crate) mod protected_fixture;
 
 pub struct FjallStore {
     database: Database,
@@ -75,46 +71,7 @@ impl FjallStore {
             .keyspace(RECORDS_KEYSPACE, KeyspaceCreateOptions::default)
             .map_err(|error| StorageError::backend("open the record keyspace", &error))?;
 
-        match meta
-            .get(FORMAT_VERSION_KEY)
-            .map_err(|error| StorageError::backend("read the store format version", &error))?
-        {
-            Some(recorded) => {
-                require_format(&recorded, expected)?;
-                if expected == ACTIVE_STORE_FORMAT
-                    && meta.prefix(PROTECTED_FIXTURE_KEY_PREFIX).next().is_some()
-                {
-                    return Err(StorageError::CorruptMetadata {
-                        detail: "ordinary open refuses protected fixture key inventory".into(),
-                    });
-                }
-            }
-            None => {
-                // A missing marker does not prove this is a fresh store.
-                if meta.iter().next().map(read_entry).transpose()?.is_some()
-                    || records.iter().next().map(read_entry).transpose()?.is_some()
-                {
-                    return Err(StorageError::CorruptMetadata {
-                        detail: String::from(
-                            "unversioned store contains existing records or metadata",
-                        ),
-                    });
-                }
-
-                let mut batch = database.batch().durability(Some(PersistMode::SyncAll));
-                batch.insert(&meta, FORMAT_VERSION_KEY, expected.to_be_bytes().to_vec());
-                batch.commit().map_err(|error| {
-                    StorageError::backend("stamp the store format version", &error)
-                })?;
-            }
-        }
-
-        if expected != ACTIVE_STORE_FORMAT {
-            inspect_native(&database, &meta, &records, |recorded| {
-                require_format(recorded, expected)?;
-                Ok(false)
-            })?;
-        }
+        check_or_stamp_format(&database, &meta, &records, expected)?;
         Ok(Self {
             database,
             records,
@@ -257,7 +214,7 @@ fn existing_keyspaces(database: &Database) -> Result<(Keyspace, Keyspace), Stora
     Ok((meta, records))
 }
 
-fn require_known_inventory(database: &Database) -> Result<(), StorageError> {
+pub(crate) fn require_known_inventory(database: &Database) -> Result<(), StorageError> {
     let keyspaces = database.list_keyspace_names();
     if keyspaces.len() != 2
         || !keyspaces
@@ -364,10 +321,7 @@ impl std::fmt::Debug for FjallStore {
 
 impl StateStore for FjallStore {
     fn get(&self, key: &[u8]) -> Result<Option<Value>, StorageError> {
-        self.records
-            .get(key)
-            .map(|found| found.map(|value| value.to_vec()))
-            .map_err(|error| StorageError::backend("read a record", &error))
+        read_record(&self.records, key)
     }
 
     fn apply(&self, batch: WriteBatch) -> Result<(), StorageError> {
@@ -402,32 +356,104 @@ impl StateStore for FjallStore {
         start: &[u8],
         limit: usize,
     ) -> Result<Vec<(Key, Value)>, StorageError> {
-        let mut entries = Vec::new();
-        let start = crate::scan_start(prefix, start).to_vec();
-        for guard in self.records.range(start..).take(limit) {
-            let (key, value) = read_entry(guard)?;
-            // The range is open-ended, so the walk ends at the first key that
-            // has left the prefix.
-            if !key.starts_with(prefix) {
-                break;
-            }
-            entries.push((key, value));
-        }
-        Ok(entries)
+        scan_records(&self.records, prefix, start, limit)
     }
 
     fn scan_keys(&self, prefix: &[u8], limit: usize) -> Result<Vec<Key>, StorageError> {
-        self.records
-            .prefix(prefix)
-            .take(limit)
-            .map(|guard| {
-                guard
-                    .key()
-                    .map(|key| key.to_vec())
-                    .map_err(|error| StorageError::backend("read a record key", &error))
-            })
-            .collect()
+        scan_record_keys(&self.records, prefix, limit)
     }
+}
+
+pub(crate) fn read_record(records: &Keyspace, key: &[u8]) -> Result<Option<Value>, StorageError> {
+    records
+        .get(key)
+        .map(|found| found.map(|value| value.to_vec()))
+        .map_err(|error| StorageError::backend("read a record", &error))
+}
+
+pub(crate) fn scan_records(
+    records: &Keyspace,
+    prefix: &[u8],
+    start: &[u8],
+    limit: usize,
+) -> Result<Vec<(Key, Value)>, StorageError> {
+    let mut entries = Vec::new();
+    let start = crate::scan_start(prefix, start).to_vec();
+    for guard in records.range(start..).take(limit) {
+        let (key, value) = read_entry(guard)?;
+        // The range is open-ended, so the walk ends at the first key that
+        // has left the prefix.
+        if !key.starts_with(prefix) {
+            break;
+        }
+        entries.push((key, value));
+    }
+    Ok(entries)
+}
+
+pub(crate) fn scan_record_keys(
+    records: &Keyspace,
+    prefix: &[u8],
+    limit: usize,
+) -> Result<Vec<Key>, StorageError> {
+    records
+        .prefix(prefix)
+        .take(limit)
+        .map(|guard| {
+            guard
+                .key()
+                .map(|key| key.to_vec())
+                .map_err(|error| StorageError::backend("read a record key", &error))
+        })
+        .collect()
+}
+
+// Creation only. Recovery must never supply a missing marker.
+pub(crate) fn check_or_stamp_format(
+    database: &Database,
+    meta: &Keyspace,
+    records: &Keyspace,
+    expected: u32,
+) -> Result<(), StorageError> {
+    match meta
+        .get(FORMAT_VERSION_KEY)
+        .map_err(|error| StorageError::backend("read the store format version", &error))?
+    {
+        Some(recorded) => {
+            require_format(&recorded, expected)?;
+            if expected == ACTIVE_STORE_FORMAT
+                && meta.prefix(PROTECTED_FIXTURE_KEY_PREFIX).next().is_some()
+            {
+                return Err(StorageError::CorruptMetadata {
+                    detail: "ordinary open refuses protected fixture key inventory".into(),
+                });
+            }
+        }
+        None => {
+            // A missing marker does not prove this is a fresh store.
+            if meta.iter().next().map(read_entry).transpose()?.is_some()
+                || records.iter().next().map(read_entry).transpose()?.is_some()
+            {
+                return Err(StorageError::CorruptMetadata {
+                    detail: String::from("unversioned store contains existing records or metadata"),
+                });
+            }
+
+            let mut batch = database.batch().durability(Some(PersistMode::SyncAll));
+            batch.insert(meta, FORMAT_VERSION_KEY, expected.to_be_bytes().to_vec());
+            batch
+                .commit()
+                .map_err(|error| StorageError::backend("stamp the store format version", &error))?;
+        }
+    }
+
+    if expected != ACTIVE_STORE_FORMAT {
+        inspect_native(database, meta, records, |recorded| {
+            require_format(recorded, expected)?;
+            Ok(false)
+        })?;
+    }
+    Ok(())
 }
 
 /// Rejects a store this build cannot read, rather than misreading it.
@@ -435,7 +461,7 @@ fn require_readable_format(recorded: &[u8]) -> Result<(), StorageError> {
     require_format(recorded, ACTIVE_STORE_FORMAT)
 }
 
-fn require_format(recorded: &[u8], expected: u32) -> Result<(), StorageError> {
+pub(crate) fn require_format(recorded: &[u8], expected: u32) -> Result<(), StorageError> {
     let bytes = <[u8; 4]>::try_from(recorded).map_err(|_| StorageError::CorruptMetadata {
         detail: format!(
             "format version record is {} bytes, expected 4",
