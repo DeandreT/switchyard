@@ -2122,13 +2122,25 @@ version = "0.1.0"
 dependencies = [
  "domain-scalars",
  "fjall",
- "protobuf",
  "raft-proto",
  "ring",
  "sha2",
+ "storage-core",
  "tempfile",
  "thiserror 2.0.19",
  "zeroize",
+]
+
+[[package]]
+name = "storage-core"
+version = "0.1.0"
+dependencies = [
+ "fjall",
+ "protobuf",
+ "raft-proto",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.19",
 ]
 
 [[package]]

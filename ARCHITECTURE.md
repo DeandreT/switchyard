@@ -171,8 +171,10 @@ immediately. The proposer holds time still for small host-clock regressions and
 refuses larger ones, logged/retried but not wired to readiness. The state machine
 rejects regressing command time.
 
-The [storage contract](crates/storage/src/lib.rs) provides atomic memory/Fjall
-batches. [Fjall opening](crates/storage/src/durable.rs) accepts format 3. It refuses
+The [storage façade](crates/storage/src/lib.rs) re-exports the
+[storage-core contract](crates/storage-core/src/lib.rs), atomic memory/Fjall
+backends and optional journal and consensus codecs. It owns the opt-in
+namespace fixtures. [Fjall opening](crates/storage-core/src/durable.rs) accepts format 3. It refuses
 formats 1 and 2 or a missing marker with any known-keyspace row; empty known stores
 may be stamped. Only the explicit offline
 [store upgrade](crates/cluster/src/store_upgrade.rs) (`switchyardctl store upgrade`)
@@ -197,7 +199,7 @@ Layout 3 frames carry format 3 records; capture checks their retained AMQP conte
 against the fixed profile, and layout 2 frames refuse. Typed-content admission
 validates newly accepted writes as well. Upgrade/capture still validate existing
 records; a format marker alone is not content or full-state health proof.
-[Fjall provenance](crates/storage/src/durable.rs) checks keyspace inventory and
+[Fjall provenance](crates/storage-core/src/durable.rs) checks keyspace inventory and
 original handle identity, then reads metadata and records through one snapshot.
 Callers must exclude all writers and keyspace creation, deletion and configuration
 changes; it is not authentication or a read-only directory opener.

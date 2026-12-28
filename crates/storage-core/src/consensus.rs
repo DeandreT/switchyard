@@ -27,13 +27,13 @@ pub trait ConsensusBackend: Send + Sync + 'static {
 /// Volatile, uncloneable backend; moving it into a consensus owner leaves no
 /// ordinary alias capable of unindexed domain writes.
 ///
-/// ```compile_fail
-/// let store = storage::ConsensusMemoryStore::default();
+/// ```compile_fail,E0599
+/// let store = storage_core::ConsensusMemoryStore::default();
 /// let alias = store.clone();
 /// ```
-/// ```compile_fail
-/// fn ordinary<S: storage::StateStore>(_: S) {}
-/// ordinary(storage::ConsensusMemoryStore::default());
+/// ```compile_fail,E0277
+/// fn ordinary<S: storage_core::StateStore>(_: S) {}
+/// ordinary(storage_core::ConsensusMemoryStore::default());
 /// ```
 #[derive(Debug, Default)]
 pub struct ConsensusMemoryStore {
@@ -43,8 +43,8 @@ pub struct ConsensusMemoryStore {
 /// Non-Clone owner of a format-4 directory, using Fjall's existing atomic SyncAll
 /// batches and directory lock. No ordinary format-3 handle can be extracted.
 ///
-/// ```compile_fail
-/// let store = storage::ConsensusFjallStore::open("consensus").unwrap();
+/// ```compile_fail,E0599
+/// let store = storage_core::ConsensusFjallStore::open("consensus").unwrap();
 /// let alias = store.clone();
 /// ```
 #[derive(Debug)]

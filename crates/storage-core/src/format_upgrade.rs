@@ -49,8 +49,8 @@ pub enum StoreFormatUpgradeError {
 /// Non-Clone owner of one existing Fjall directory. It never creates a
 /// database, keyspace or marker, and exposes no store or raw handle.
 ///
-/// ```compile_fail
-/// use storage::StoreFormatUpgradeOwner;
+/// ```compile_fail,E0599
+/// use storage_core::StoreFormatUpgradeOwner;
 /// let owner = StoreFormatUpgradeOwner::open_existing("store").unwrap();
 /// let duplicate = owner.clone();
 /// ```

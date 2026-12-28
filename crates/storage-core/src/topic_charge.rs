@@ -13,14 +13,14 @@ pub struct TopicChargeFjallStore {
 
 /// Restricted write custody for an initially empty format-5 store.
 ///
-/// ```compile_fail
-/// let mut store = storage::TopicChargeFjallStore::open("topic-data").unwrap();
-/// store.apply_accounting_batch(storage::WriteBatch::default()).unwrap();
+/// ```compile_fail,E0599
+/// let mut store = storage_core::TopicChargeFjallStore::open("topic-data").unwrap();
+/// store.apply_accounting_batch(storage_core::WriteBatch::default()).unwrap();
 /// ```
 ///
-/// ```compile_fail
-/// let _ = storage::TopicChargeFjallWriter::recover("topic-data", |_| {
-///     Ok::<_, storage::StorageError>(())
+/// ```compile_fail,E0599
+/// let _ = storage_core::TopicChargeFjallWriter::recover("topic-data", |_| {
+///     Ok::<_, storage_core::StorageError>(())
 /// });
 /// ```
 #[derive(Debug)]

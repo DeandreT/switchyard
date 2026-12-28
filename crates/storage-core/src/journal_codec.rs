@@ -3,6 +3,8 @@
 
 use sha2::{Digest, Sha256};
 
+use crate::format_support::{ENTRY_HEADER_BYTES, FRONTIER_BYTES};
+
 pub const JOURNAL_FORMAT_VERSION: u32 = 1;
 pub const MAX_JOURNAL_PAYLOAD_BYTES: usize = 1024 * 1024;
 pub const PREFIX: &[u8] = b"\xF0switchyard/journal\0";
@@ -10,8 +12,6 @@ pub const ROOT_TAG: u8 = 0;
 pub const FRONTIER_TAG: u8 = 1;
 pub const ENTRY_TAG: u8 = 2;
 pub const ANCHOR_TAG: u8 = 3;
-pub(crate) const ENTRY_HEADER_BYTES: usize = 48;
-pub(crate) const FRONTIER_BYTES: usize = 44;
 const ENTRY_HASH_SCOPE: &[u8] = b"switchyard journal entry v1\0";
 const FRONTIER_HASH_SCOPE: &[u8] = b"switchyard journal frontier v1\0";
 

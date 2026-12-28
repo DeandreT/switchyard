@@ -6,12 +6,12 @@ use raft_proto::eraftpb::{Entry, HardState};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 
+use crate::format_support::{MAX_HARD_STATE_BYTES, MAX_ROOT_BYTES};
+
 pub const CONSENSUS_FORMAT_VERSION: u32 = 1;
 pub const MAX_DATA_BYTES: usize = 1024 * 1024;
 pub const MAX_CONSENSUS_CONTEXT_BYTES: usize = 1024 * 1024;
 pub const MAX_CONSENSUS_ENTRY_BYTES: usize = MAX_DATA_BYTES + MAX_CONSENSUS_CONTEXT_BYTES + 64;
-pub(crate) const MAX_ROOT_BYTES: usize = 2048;
-pub(crate) const MAX_HARD_STATE_BYTES: usize = 64;
 pub const PREFIX: &[u8] = b"\xF2switchyard/consensus\0";
 pub const ROOT: u8 = 0;
 pub const HARD_STATE: u8 = 1;
