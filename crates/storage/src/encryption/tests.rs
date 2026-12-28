@@ -1,8 +1,42 @@
 use super::*;
 use crate::FjallStore;
+use fjall::{Database, KeyspaceCreateOptions, PersistMode};
 
 mod native;
 mod provider;
+
+// Observe actual names and bytes independently of the owner under test.
+pub(super) fn image(path: &Path) -> BTreeMap<String, Vec<(Key, Value)>> {
+    let db = Database::recover(Database::builder(path).into_config()).unwrap();
+    db.list_keyspace_names()
+        .into_iter()
+        .map(|name| {
+            let name = std::str::from_utf8(name.as_bytes()).unwrap().to_owned();
+            let space = db.keyspace(&name, KeyspaceCreateOptions::default).unwrap();
+            let rows = space
+                .iter()
+                .map(|guard| {
+                    let (key, value) = guard.into_inner().unwrap();
+                    (key.to_vec(), value.to_vec())
+                })
+                .collect();
+            (name, rows)
+        })
+        .collect()
+}
+
+// Check before mutating a seeded fixture: keyspace() can create missing spaces.
+pub(super) fn assert_fixture_spaces(db: &Database) {
+    let names = db.list_keyspace_names();
+    assert_eq!(names.len(), 2);
+    for expected in ["meta", "records"] {
+        assert!(
+            names
+                .iter()
+                .any(|name| name.as_bytes() == expected.as_bytes())
+        );
+    }
+}
 
 fn scope() -> Scope {
     Scope::new("fixture".into(), [9; 32]).unwrap()
@@ -205,7 +239,7 @@ fn unprotected_directory_is_neither_adopted_nor_modified() {
 
 #[test]
 fn ordinary_open_cannot_adopt_a_relabelled_or_unmarked_protected_directory() {
-    use crate::durable::{FORMAT_VERSION_KEY, PROTECTED_FIXTURE_KEY_PREFIX, recover_existing};
+    use crate::durable::FORMAT_VERSION_KEY;
 
     let dir = tempfile::tempdir().unwrap();
     let key = WrappingKey::generate(1).unwrap();
@@ -219,43 +253,39 @@ fn ordinary_open_cannot_adopt_a_relabelled_or_unmarked_protected_directory() {
         .unwrap();
     let ciphertext = fixture.ciphertext(journal_key).unwrap().unwrap();
     drop(fixture);
+    let mut expected = image(dir.path());
+    assert_eq!(expected["records"], [(journal_key.to_vec(), ciphertext)]);
+    assert_eq!(expected["meta"].len(), 2);
+    assert!(
+        expected["meta"][1]
+            .0
+            .starts_with(PROTECTED_FIXTURE_KEY_PREFIX)
+    );
     for marker in [Some(crate::STORE_FORMAT_V3.to_be_bytes()), None] {
-        let (db, meta, records) = recover_existing(dir.path()).unwrap();
-        let mut batch = db.batch().durability(Some(fjall::PersistMode::SyncAll));
+        let db = Database::recover(Database::builder(dir.path()).into_config()).unwrap();
+        assert_fixture_spaces(&db);
+        let meta = db.keyspace("meta", KeyspaceCreateOptions::default).unwrap();
+        let mut batch = db.batch().durability(Some(PersistMode::SyncAll));
+        let rows = expected.get_mut("meta").unwrap();
+        assert_eq!(rows[0].0, FORMAT_VERSION_KEY);
         match marker {
-            Some(bytes) => batch.insert(&meta, FORMAT_VERSION_KEY, bytes.to_vec()),
-            None => batch.remove(&meta, FORMAT_VERSION_KEY),
+            Some(bytes) => {
+                batch.insert(&meta, FORMAT_VERSION_KEY, bytes.to_vec());
+                rows[0].1 = bytes.to_vec();
+            }
+            None => {
+                batch.remove(&meta, FORMAT_VERSION_KEY);
+                rows.remove(0);
+            }
         }
         batch.commit().unwrap();
-        let inventory = meta
-            .prefix(PROTECTED_FIXTURE_KEY_PREFIX)
-            .map(|guard| guard.into_inner().unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(inventory.len(), 1);
-        drop((db, meta, records));
+        drop((db, meta));
+        assert_eq!(image(dir.path()), expected);
 
         assert!(matches!(
             FjallStore::open(dir.path()),
             Err(StorageError::CorruptMetadata { .. })
         ));
-        let (db, meta, records) = recover_existing(dir.path()).unwrap();
-        assert_eq!(
-            meta.get(FORMAT_VERSION_KEY)
-                .unwrap()
-                .map(|bytes| bytes.to_vec()),
-            marker.map(|bytes| bytes.to_vec())
-        );
-        assert_eq!(
-            meta.prefix(PROTECTED_FIXTURE_KEY_PREFIX)
-                .map(|guard| guard.into_inner().unwrap())
-                .collect::<Vec<_>>(),
-            inventory
-        );
-        assert_eq!(
-            records.get(journal_key).unwrap().unwrap().to_vec(),
-            ciphertext
-        );
-        assert_eq!(records.iter().count(), 1);
-        drop((db, meta, records));
+        assert_eq!(image(dir.path()), expected);
     }
 }

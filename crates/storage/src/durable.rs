@@ -62,7 +62,7 @@ impl FjallStore {
             .open()
             .map_err(|error| StorageError::backend("open the store directory", &error))?;
         if expected != ACTIVE_STORE_FORMAT && !database.list_keyspace_names().is_empty() {
-            require_known_inventory(&database)?;
+            require_known_inventory(&database.list_keyspace_names())?;
         }
         let meta = database
             .keyspace(META_KEYSPACE, KeyspaceCreateOptions::default)
@@ -203,7 +203,7 @@ pub(crate) fn recover_existing(
 }
 
 fn existing_keyspaces(database: &Database) -> Result<(Keyspace, Keyspace), StorageError> {
-    require_known_inventory(database)?;
+    require_known_inventory(&database.list_keyspace_names())?;
     // The exact inventory makes both lookups noncreating under exclusion.
     let meta = database
         .keyspace(META_KEYSPACE, KeyspaceCreateOptions::default)
@@ -214,15 +214,12 @@ fn existing_keyspaces(database: &Database) -> Result<(Keyspace, Keyspace), Stora
     Ok((meta, records))
 }
 
-pub(crate) fn require_known_inventory(database: &Database) -> Result<(), StorageError> {
-    let keyspaces = database.list_keyspace_names();
+pub(crate) fn require_known_inventory(keyspaces: &[impl AsRef<str>]) -> Result<(), StorageError> {
     if keyspaces.len() != 2
+        || !keyspaces.iter().any(|name| name.as_ref() == META_KEYSPACE)
         || !keyspaces
             .iter()
-            .any(|name| name.as_bytes() == META_KEYSPACE.as_bytes())
-        || !keyspaces
-            .iter()
-            .any(|name| name.as_bytes() == RECORDS_KEYSPACE.as_bytes())
+            .any(|name| name.as_ref() == RECORDS_KEYSPACE)
     {
         return Err(StorageError::CorruptMetadata {
             detail: String::from(
@@ -243,7 +240,7 @@ pub(crate) fn inspect_native(
     records: &Keyspace,
     accept: impl FnOnce(&[u8]) -> Result<bool, StorageError>,
 ) -> Result<Option<SnapshotWithProvenance>, StorageError> {
-    require_known_inventory(database)?;
+    require_known_inventory(&database.list_keyspace_names())?;
     // Exclusive topology and the exact inventory keep both lookups noncreating.
     let current_meta = database
         .keyspace(META_KEYSPACE, KeyspaceCreateOptions::default)
@@ -364,14 +361,14 @@ impl StateStore for FjallStore {
     }
 }
 
-pub(crate) fn read_record(records: &Keyspace, key: &[u8]) -> Result<Option<Value>, StorageError> {
+fn read_record(records: &Keyspace, key: &[u8]) -> Result<Option<Value>, StorageError> {
     records
         .get(key)
         .map(|found| found.map(|value| value.to_vec()))
         .map_err(|error| StorageError::backend("read a record", &error))
 }
 
-pub(crate) fn scan_records(
+fn scan_records(
     records: &Keyspace,
     prefix: &[u8],
     start: &[u8],
@@ -391,7 +388,7 @@ pub(crate) fn scan_records(
     Ok(entries)
 }
 
-pub(crate) fn scan_record_keys(
+fn scan_record_keys(
     records: &Keyspace,
     prefix: &[u8],
     limit: usize,
@@ -409,7 +406,7 @@ pub(crate) fn scan_record_keys(
 }
 
 // Creation only. Recovery must never supply a missing marker.
-pub(crate) fn check_or_stamp_format(
+fn check_or_stamp_format(
     database: &Database,
     meta: &Keyspace,
     records: &Keyspace,

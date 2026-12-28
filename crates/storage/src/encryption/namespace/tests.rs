@@ -3,8 +3,11 @@ mod cold;
 use super::*;
 use crate::{
     ConsensusFjallStore, FjallStore, Key,
-    durable::{FORMAT_VERSION_KEY, read_entry, recover_existing},
-    encryption::{FixtureKeyOperations, FixtureStore, WrappingKey},
+    durable::FORMAT_VERSION_KEY,
+    encryption::{
+        FixtureKeyOperations, FixtureStore, WrappingKey,
+        tests::{assert_fixture_spaces, image as native_image},
+    },
 };
 
 const ROWS: u32 = 4100;
@@ -113,10 +116,12 @@ fn with_intent(path: &Path, intent: Intent) -> Result<Store, Error> {
 type Entries = Vec<(Key, Value)>;
 
 pub(super) fn image(path: &Path) -> (Entries, Entries) {
-    let (_db, meta, records) = recover_existing(path).unwrap();
-    let entries =
-        |space: fjall::Keyspace| space.iter().map(|row| read_entry(row).unwrap()).collect();
-    (entries(meta), entries(records))
+    let mut spaces = native_image(path);
+    assert_eq!(spaces.len(), 2);
+    (
+        spaces.remove("meta").unwrap(),
+        spaces.remove("records").unwrap(),
+    )
 }
 
 #[test]
@@ -335,12 +340,17 @@ fn corruption_or_failed_logical_validation_never_publishes_a_writer() {
         ),
     ] {
         let update = |value: Option<Value>| {
-            let (db, meta, records) = recover_existing(path).unwrap();
+            let db =
+                fjall::Database::recover(fjall::Database::builder(path).into_config()).unwrap();
+            assert_fixture_spaces(&db);
+            let name = if metadata { "meta" } else { "records" };
+            let space = db
+                .keyspace(name, fjall::KeyspaceCreateOptions::default)
+                .unwrap();
             let mut batch = db.batch().durability(Some(fjall::PersistMode::SyncAll));
-            let space = if metadata { &meta } else { &records };
             match value {
-                Some(value) => batch.insert(space, key.clone(), value),
-                None => batch.remove(space, key.clone()),
+                Some(value) => batch.insert(&space, key.clone(), value),
+                None => batch.remove(&space, key.clone()),
             }
             batch.commit().unwrap();
         };
