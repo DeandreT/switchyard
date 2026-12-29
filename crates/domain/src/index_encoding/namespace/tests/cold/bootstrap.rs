@@ -42,6 +42,7 @@ fn damaged() -> impl Iterator<Item = (PathBuf, &'static [u8], bool, bool)> {
 #[test]
 #[ignore = "selected by the namespace bootstrap parent"]
 fn writer() {
+    observation::enter("bootstrap::writer");
     let versions = versions();
     let operations = FixtureKeyOperations(&versions);
     for (dir, key, corrupt, populated) in damaged() {
@@ -98,6 +99,7 @@ fn writer() {
 #[test]
 #[ignore = "selected by the namespace bootstrap parent"]
 fn reader() {
+    observation::enter("bootstrap::reader");
     let versions = versions();
     let operations = FixtureKeyOperations(&versions);
     for (dir, _, _, _) in damaged() {

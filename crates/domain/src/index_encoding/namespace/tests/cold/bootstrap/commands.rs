@@ -207,6 +207,7 @@ fn unsupported_profiles_never_enter_the_closed_catalog() {
 #[test]
 #[ignore = "selected by the queue command cold-restart parent"]
 fn writer() {
+    observation::enter("bootstrap::commands::writer");
     let mut catalog = fresh_catalog(&root());
     let time = Timestamp::from_millis(50);
     let queue = Queue {
@@ -228,6 +229,7 @@ fn writer() {
 #[test]
 #[ignore = "selected by the queue command cold-restart parent"]
 fn reader() {
+    observation::enter("bootstrap::commands::reader");
     let mut catalog = open(&root());
     let mut expected = drained();
     expected.generation = 9;
