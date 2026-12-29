@@ -9,22 +9,28 @@ use tokio::{process::Command, time::timeout};
 
 #[cfg(feature = "namespace-bootstrap-fixture")]
 mod bootstrap;
+mod observation;
 
 const CHILD_ROOT: &str = "SWITCHYARD_CATALOG_CHILD_ROOT";
 
-fn event(kind: &str, stage: &str, child: u32, status: Option<i32>, timed_out: bool) {
-    println!(
+fn report(kind: &str, stage: &str, child: u32, status: Option<i32>, timed_out: bool) -> String {
+    format!(
         "catalog-reopen {}",
         json!({
             "event": kind, "stage": stage, "pid": std::process::id(),
             "child_pid": child, "status": status, "timed_out": timed_out,
             "utc_unix_ns": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos().to_string()
         })
-    );
+    )
+}
+
+fn event(kind: &str, stage: &str, child: u32, status: Option<i32>, timed_out: bool) {
+    println!("{}", report(kind, stage, child, status, timed_out));
 }
 
 async fn child(root: &Path, stage: &str) {
     let (_, module) = module_path!().split_once("::").unwrap();
+    let observation = observation::session();
     let mut output = tempfile::tempfile().unwrap();
     let mut process = Command::new(std::env::current_exe().unwrap())
         .args([
@@ -35,22 +41,49 @@ async fn child(root: &Path, stage: &str) {
             "never",
         ])
         .env(CHILD_ROOT, root)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
+        .stdin(if observation.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(if observation.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(output.try_clone().unwrap())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
     let pid = process.id().unwrap();
-    event("spawned", stage, pid, None, false);
-    let wait = timeout(Duration::from_secs(90), process.wait()).await;
+    let mut kind = "entry";
+    let wait = timeout(Duration::from_secs(90), async {
+        if let Some(session) = &observation {
+            observation::authorize(&mut process, session, stage, pid, &mut kind).await?;
+        } else {
+            event("spawned", stage, pid, None, false);
+        }
+        kind = "wait";
+        process.wait().await
+    })
+    .await;
     let timed_out = wait.is_err();
     let waited = matches!(&wait, Ok(Ok(_)));
     let status = match wait {
         Ok(Ok(status)) => status,
         _ => {
-            let _ = process.start_kill();
-            match timeout(Duration::from_secs(5), process.wait()).await {
+            if let Some(id) = &observation {
+                let kind = if timed_out { "deadline" } else { kind };
+                // A broken diagnostic channel must never skip termination or the direct wait.
+                let line = format!("catalog-error {id} {stage} {pid} {kind}\n");
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+            }
+            let kill_failed = process.start_kill().is_err();
+            let reap = timeout(Duration::from_secs(5), process.wait()).await;
+            if kill_failed && observation.is_some() {
+                event("kill_failed", stage, pid, None, timed_out);
+            }
+            match reap {
                 Ok(Ok(status)) => status,
                 _ => {
                     event("reap_failed", stage, pid, None, timed_out);
@@ -79,6 +112,7 @@ async fn child(root: &Path, stage: &str) {
 #[test]
 #[ignore = "selected by the catalog cold-restart parent"]
 fn writer() {
+    observation::enter("writer");
     let root = std::path::PathBuf::from(std::env::var_os(CHILD_ROOT).unwrap());
     drop(create(&root.join("empty")));
     let mut catalog = create(&root.join("queues"));
@@ -96,6 +130,7 @@ fn writer() {
 #[test]
 #[ignore = "selected by the catalog cold-restart parent"]
 fn reader() {
+    observation::enter("reader");
     let root = std::path::PathBuf::from(std::env::var_os(CHILD_ROOT).unwrap());
     for group in ["empty", "queues"] {
         let dir = root.join(group);
