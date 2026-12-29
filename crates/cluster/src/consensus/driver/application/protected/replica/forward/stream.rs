@@ -186,6 +186,14 @@ impl Endpoint {
         if request != self.record(tag, source, self.id()) {
             return Err(TransportError::ProtectedPeer);
         }
+        #[cfg(test)]
+        if matches!(receiver, Receiver::Preparing(_))
+            && let Ok((held, seen, resume)) = super::REVERSE_ACK.try_with(Clone::clone)
+            && source == held
+        {
+            seen.notify_one();
+            resume.notified().await;
+        }
         let check = |stream: &AdmittedWorkloadStream<TcpStream>| {
             stream
                 .peer()

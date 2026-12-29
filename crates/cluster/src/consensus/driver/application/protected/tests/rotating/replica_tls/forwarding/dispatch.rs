@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::oneshot;
 
 mod paired;
+mod withdrawal;
 
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(5)
@@ -381,9 +382,9 @@ async fn protected_dispatch_crosses_tls_once_and_recovers_the_retained_effect() 
 }
 
 async fn exercise() {
-    let (f, raft, keys) = setup();
+    let (f, mut raft, keys) = setup();
     let ops = keys.each_ref().map(FixtureKeyOperations);
-    let links = Links::new(&f, &raft);
+    let mut links = Links::new(&f, &raft);
     let input = |i: usize| links.input(raft.input(&f, i, &ops[i]), i);
     let counts: [Arc<AtomicU64>; 3] = array::from_fn(|_| Arc::default());
     let clock = |i: usize| {
@@ -587,15 +588,35 @@ async fn exercise() {
     let mut survivors = ids.to_vec();
     survivors.remove(first);
     let survivors: [usize; 2] = survivors.try_into().unwrap();
-    let pair = route::restart(
-        raft.placement.clone(),
-        f.entity.clone(),
-        links.addresses,
-        survivors.map(input),
-        survivors.map(clock),
+    // Keep the leases, but require both attempts to bind the original sites.
+    raft.sockets = None;
+    links.keys.sockets = None;
+    let input = |i: usize| links.input(raft.input(&f, i, &ops[i]), i);
+    let restart = || {
+        route::restart(
+            raft.placement.clone(),
+            f.entity.clone(),
+            links.addresses,
+            survivors.map(input),
+            survivors.map(clock),
+        )
+    };
+    withdrawal::before_routed_rejoin(
+        restart().await.unwrap(),
+        input(first),
+        clock(first),
+        &links.keys.server[survivors[1]],
     )
-    .await
-    .unwrap();
+    .await;
+    links.released();
+    drop(
+        f.identity
+            .voters()
+            .each_ref()
+            .map(|v| Links::rebind(v.endpoint)),
+    );
+
+    let pair = restart().await.unwrap();
     let [x, y] = pair.map(paired::Running::launch);
     assert!(route::router([&x.control, &y.control, &old]).is_err());
     assert!(route::router([&x.control, &y.control, &x.control]).is_err());

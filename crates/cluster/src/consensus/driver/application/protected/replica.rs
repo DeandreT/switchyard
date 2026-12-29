@@ -339,6 +339,67 @@ async fn start_selected<const N: usize>(
         }
         roots.push(path.to_owned());
     }
+    let sponsors = forwarding.as_ref().and_then(|plan| plan.active);
+    let admission = admit_selected(&group, voters, intent, forwarding, &options, limits, &roots);
+    // Only unpublished admission is cancellable. A service may close while
+    // the returning listener is still negotiating with the other voter.
+    let (prepared, admitted, bound) = if let Some([a, b]) = sponsors {
+        let mut first = a.stopping();
+        let mut second = b.stopping();
+        tokio::select! {
+            biased;
+            _ = first.changed() => return Err(TransportError::Retired.into()),
+            _ = second.changed() => return Err(TransportError::Retired.into()),
+            result = admission => result?,
+        }
+    } else {
+        admission.await?
+    };
+    if !fresh {
+        activate_rotating_group(&prepared, attempt, sponsors)?;
+    }
+    let owners = recover_owners::<N>(
+        identity,
+        &group.entity,
+        prepared,
+        admitted,
+        fresh,
+        attempt,
+        options,
+    )
+    .await?;
+    let mut roots = roots.into_iter();
+    let owners = owners.map(|(peer, handle)| {
+        (
+            peer,
+            Replica {
+                group: group.clone(),
+                root: roots.next().expect("one checked root per owner"),
+                handle,
+            },
+        )
+    });
+    Ok((owners, bound))
+}
+
+async fn admit_selected<'a, const N: usize>(
+    group: &Group,
+    voters: [Selected<'a>; N],
+    intent: Intent<'_>,
+    forwarding: Option<forward::Plan<'_>>,
+    options: &DriverOptions,
+    limits: ApplicationLimits,
+    roots: &[PathBuf],
+) -> Result<
+    (
+        Vec<Prepared<'a>>,
+        [crate::transport::protected::AdmittedListener; N],
+        Vec<forward::Bound>,
+    ),
+    DriverError,
+> {
+    let identity = group.placement.identity();
+    let fresh = matches!(intent, Intent::Bootstrap);
     let mut checked = Vec::with_capacity(N);
     for voter in voters {
         checked.push(
@@ -346,7 +407,7 @@ async fn start_selected<const N: usize>(
                 &group.placement,
                 voter,
                 forwarding.as_ref(),
-                &options,
+                options,
                 limits,
             )
             .await?,
@@ -357,7 +418,7 @@ async fn start_selected<const N: usize>(
     for local in checked {
         reserved.push(local.reserve().await?);
     }
-    for root in &roots {
+    for root in roots {
         if root.canonicalize().map_err(TransportError::Io)? != *root || !root.is_dir() {
             return Err(TransportError::Identity.into());
         }
@@ -384,7 +445,7 @@ async fn start_selected<const N: usize>(
             &group.entity,
             voter.id,
             voter.store.into(),
-            &options,
+            options,
             limits,
             fresh,
         )?;
@@ -423,29 +484,5 @@ async fn start_selected<const N: usize>(
     if let Intent::Rejoin(pair) = intent {
         live(pair)?;
     }
-    if !fresh {
-        activate_rotating_group(&prepared, attempt)?;
-    }
-    let owners = recover_owners::<N>(
-        identity,
-        &group.entity,
-        prepared,
-        admitted,
-        fresh,
-        attempt,
-        options,
-    )
-    .await?;
-    let mut roots = roots.into_iter();
-    let owners = owners.map(|(peer, handle)| {
-        (
-            peer,
-            Replica {
-                group: group.clone(),
-                root: roots.next().expect("one checked root per owner"),
-                handle,
-            },
-        )
-    });
-    Ok((owners, bound))
+    Ok((prepared, admitted, bound))
 }
