@@ -4,6 +4,7 @@
 use super::*;
 use crate::{EntityPath, QueueConfig};
 
+mod evaluation;
 mod projection;
 pub(crate) use projection::Selected;
 #[cfg(feature = "namespace-queue-commands-fixture")]
@@ -11,6 +12,14 @@ pub(crate) use projection::prepare_standalone;
 
 fn supported(config: &QueueConfig) -> bool {
     !config.requires_session && !config.requires_duplicate_detection && !config.capacity.is_finite()
+}
+
+fn head(generation: u64) -> Result<storage::Value, BrokerError> {
+    Ok(codec::encode(&domain_scalars::head::Record {
+        generation,
+        kind: domain_scalars::head::Kind::Queue,
+        retired: false,
+    })?)
 }
 
 /// Classify only the retained original. Never consult a live generation or
@@ -137,7 +146,10 @@ impl<'a> Checked<'a> {
         current: Option<Selected>,
         clock: Option<Timestamp>,
     ) -> Result<Decision, IndexedApplyError> {
-        let (outcome, effect) = projection::prepare_indexed(self.proposal, current, clock)?;
+        let command = self.proposal.command();
+        let view = projection::Projection::new(command, &command.entity, current, clock)
+            .map_err(IndexedApplyError::Domain)?;
+        let (outcome, effect) = StateMachine::new(view).evaluate_indexed_queue(self.proposal)?;
         let stage = StagedCheckpoint::new(self.next, self.previous, VERSION);
         Ok(Decision {
             outcome,

@@ -2,7 +2,8 @@ use super::*;
 use crate::{
     BoundCommand, EntityBinding, EntityBindingKind, QueueCapacity, QueueConfigUpdate,
     index_encoding::namespace::{
-        GroupIndexSecret, NamespaceCatalog, Queue, create_queue, measured_prepare, update_queue,
+        GroupIndexSecret, NamespaceCatalog, Queue, QueueCommandError, create_queue,
+        measured_prepare, update_queue,
     },
 };
 use domain_scalars::head::{Kind, Record};
@@ -276,6 +277,37 @@ fn checkpoint_only_refusals_and_noops_interleave_with_exact_queue_writes() {
             .unwrap();
         }
         assert_eq!(writer.machine.last_applied_time().unwrap(), catalog.clock());
+    }
+}
+
+#[test]
+fn clock_regression_precedes_duplicate_create_in_both_policies() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut catalog = catalog(&dir);
+    let mut writer = IndexedWriter::open(Recording::default()).unwrap();
+    let config = QueueConfig::default();
+    let create = |at| proposal(at, CommandKind::CreateQueue { config });
+    let time = Timestamp::from_millis(10);
+    compare(&catalog, &mut writer, &create(10), 1);
+    create_queue(&mut catalog, owner(), time, config).unwrap();
+    let prior = catalog.queue(&owner()).copied();
+    for (at, error) in [
+        (
+            1,
+            BrokerError::ClockRegression {
+                last_applied: time,
+                proposed: Timestamp::from_millis(1),
+            },
+        ),
+        (11, BrokerError::QueueAlreadyExists),
+    ] {
+        let stage = compare(&catalog, &mut writer, &create(at), 1);
+        assert_eq!(stage.outcome, IndexedApplyOutcome::Refused(error.clone()));
+        assert!(stage.effect.is_none());
+        let result = create_queue(&mut catalog, owner(), Timestamp::from_millis(at), config);
+        assert!(matches!(result, Err(QueueCommandError::Domain(e)) if e == error));
+        assert_eq!(catalog.queue(&owner()).copied(), prior);
+        assert_eq!(catalog.clock(), time);
     }
 }
 
