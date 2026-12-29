@@ -2,16 +2,17 @@
 
 use std::collections::BTreeMap;
 
-use domain_scalars::head::{Kind, Record};
-use storage::{Key, Mutation, StateStore, StorageError, StoreSnapshot, Value, WriteBatch};
+use storage::{Key, StateStore, StorageError, StoreSnapshot, Value, WriteBatch};
 
-use super::{Change, Effect, supported};
+#[cfg(feature = "namespace-queue-commands-fixture")]
+use super::Effect;
+use super::head;
 use crate::{
-    BrokerError, Command, CommandKind, CommandOutcome, EntityPath, QueueConfig, StateMachine,
-    Timestamp, capacity_fence, codec, keys,
+    BrokerError, Command, EntityPath, QueueConfig, Timestamp, capacity_fence, codec, keys,
     retained_accounting::{CapacityOwner, keys::usage},
 };
-use crate::{DurableProposal, IndexedApplyError, IndexedApplyOutcome, indexed};
+#[cfg(feature = "namespace-queue-commands-fixture")]
+use crate::{CommandOutcome, StateMachine};
 
 #[cfg(feature = "namespace-queue-commands-fixture")]
 pub(crate) fn prepare_standalone(
@@ -21,19 +22,7 @@ pub(crate) fn prepare_standalone(
     clock: Timestamp,
 ) -> Result<(CommandOutcome, Option<Effect>), BrokerError> {
     let view = Projection::new(command, owner, current, Some(clock))?;
-    let (outcome, batch) = StateMachine::new(view)
-        .prepare(command)
-        .map_err(|failure| failure.into_broker())?;
-    let effect = checked_effect(command, current.as_ref(), &outcome, batch)?;
-    Ok((outcome, effect))
-}
-
-fn head(generation: u64) -> Result<Value, BrokerError> {
-    Ok(codec::encode(&Record {
-        generation,
-        kind: Kind::Queue,
-        retired: false,
-    })?)
+    StateMachine::new(view).evaluate_standalone_queue(command)
 }
 
 // Config commands never read or rewrite counters. Leave both optional rows
@@ -44,115 +33,14 @@ pub(crate) struct Selected {
     pub(crate) config: QueueConfig,
 }
 
-// Keep the read projection and ordinary batch local. Projection and effect
-// validation failures must never enter the deterministic refusal classifier.
-pub(super) fn prepare_indexed(
-    proposal: &DurableProposal,
-    current: Option<Selected>,
-    clock: Option<Timestamp>,
-) -> Result<(IndexedApplyOutcome, Option<Effect>), IndexedApplyError> {
-    let command = proposal.command();
-    let view = Projection::new(command, &command.entity, current, clock)
-        .map_err(IndexedApplyError::Domain)?;
-    let (outcome, batch) = indexed::decide(
-        &command.kind,
-        indexed::prepare_durable(&StateMachine::new(view), proposal),
-    )?;
-    let effect = match &outcome {
-        IndexedApplyOutcome::Applied(result) => {
-            checked_effect(command, current.as_ref(), result, batch)
-                .map_err(IndexedApplyError::Domain)?
-        }
-        IndexedApplyOutcome::Refused(_) => None,
-        IndexedApplyOutcome::AlreadyApplied => unreachable!("retry precedes preparation"),
-    };
-    if let Some(Effect {
-        change: Change::Create { parent, .. } | Change::Update { parent, .. },
-        ..
-    }) = &effect
-        && (!supported(parent) || parent.validate().is_err())
-    {
-        return Err(IndexedApplyError::Corrupt {
-            detail: "unsupported resulting queue profile",
-        });
-    }
-    Ok((outcome, effect))
-}
-
-// Take the patched parent from ordinary preparation. Require the entire batch
-// to be representable by the typed writer, including exact order and Clock.
-fn checked_effect(
-    command: &Command,
-    current: Option<&Selected>,
-    outcome: &CommandOutcome,
-    batch: WriteBatch,
-) -> Result<Option<Effect>, BrokerError> {
-    let ns = &command.namespace;
-    let owner = &command.entity;
-    let mut expected = WriteBatch::default();
-    let config = match (&command.kind, current, outcome) {
-        (CommandKind::CreateQueue { config }, None, CommandOutcome::QueueCreated) => {
-            expected.push_put(keys::entity_metadata(ns, owner), head(1)?);
-            *config
-        }
-        (CommandKind::UpdateQueue { .. }, Some(queue), CommandOutcome::QueueUpdated) => {
-            let Some(first) = batch.mutations().first() else {
-                return Ok(None);
-            };
-            let Mutation::Put { value, .. } = first else {
-                return Err(BrokerError::EntityMetadataCorrupt);
-            };
-            let config = codec::queue::decode(value)?;
-            if config == queue.config {
-                return Err(BrokerError::EntityMetadataCorrupt);
-            }
-            config
-        }
-        _ => return Err(BrokerError::EntityMetadataCorrupt),
-    };
-    expected.push_put(
-        keys::queue_config(ns, owner),
-        codec::queue::encode(&config)?,
-    );
-    let shadow = config.dead_letter_shadow();
-    let changed_shadow = current.is_none_or(|queue| queue.config.dead_letter_shadow() != shadow);
-    if changed_shadow {
-        expected.push_put(
-            keys::queue_config(ns, &owner.dead_letter_queue()?),
-            codec::queue::encode(&shadow)?,
-        );
-    }
-    expected.push_put(keys::clock(), codec::encode(&command.issued_at)?);
-    if batch != expected {
-        return Err(BrokerError::EntityMetadataCorrupt);
-    }
-    let change = if current.is_some() {
-        Change::Update {
-            parent: config,
-            changed_shadow: changed_shadow.then_some(shadow),
-        }
-    } else {
-        Change::Create {
-            parent: config,
-            shadow,
-        }
-    };
-    Ok(Some(Effect {
-        owner: owner.clone(),
-        generation: current.map_or(1, |queue| queue.generation),
-        change,
-        clock: command.issued_at,
-    }))
-}
-
 #[derive(Clone)]
-struct Projection {
+pub(super) struct Projection {
     points: BTreeMap<Key, Option<Value>>,
     endpoints: Option<[Key; 2]>,
 }
 
 impl Projection {
-    fn new(
+    pub(super) fn new(
         command: &Command,
         owner: &EntityPath,
         selected: Option<Selected>,
@@ -244,7 +132,7 @@ impl StateStore for Projection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::NamespaceName;
+    use crate::{CommandKind, DurableProposal, IndexedApplyError, NamespaceName, StateMachine};
 
     #[test]
     fn unexpected_projection_read_is_a_hard_failure() {
@@ -257,8 +145,10 @@ mod tests {
             },
         ));
         // Deliberately omit Clock for an unbound original.
+        let command = proposal.command();
+        let view = Projection::new(command, &command.entity, None, None).unwrap();
         assert_eq!(
-            prepare_indexed(&proposal, None, None),
+            StateMachine::new(view).evaluate_indexed_queue(&proposal),
             Err(IndexedApplyError::Domain(
                 BrokerError::Storage(unexpected())
             ))
@@ -333,43 +223,5 @@ mod tests {
         assert!(view.scan_keys(&[0x13, 2], 1).is_err());
         assert!(view.snapshot().is_err());
         assert!(view.apply(WriteBatch::default()).is_err());
-    }
-
-    #[test]
-    fn reject_effects_outside_the_typed_create_batch() {
-        let ns = NamespaceName::new("warehouse").unwrap();
-        let owner = EntityPath::new("orders").unwrap();
-        let command = Command::new(
-            ns.clone(),
-            owner.clone(),
-            Timestamp::from_millis(3),
-            CommandKind::CreateQueue {
-                config: QueueConfig::default(),
-            },
-        );
-        let (outcome, batch) = StateMachine::new(storage::MemoryStore::default())
-            .prepare(&command)
-            .unwrap();
-        for index in 0..batch.mutations().len() {
-            let mut changed = WriteBatch::default();
-            for (i, mutation) in batch.mutations().iter().enumerate() {
-                let Mutation::Put { key, value } = mutation else {
-                    panic!()
-                };
-                let mut value = value.clone();
-                if i == index {
-                    value.push(0);
-                }
-                changed.push_put(key.clone(), value);
-            }
-            assert!(checked_effect(&command, None, &outcome, changed).is_err());
-        }
-        for changed in [
-            WriteBatch::default(),
-            batch.clone().delete(keys::queue_counters(&ns, &owner)),
-            batch.put(keys::clock(), codec::encode(&command.issued_at).unwrap()),
-        ] {
-            assert!(checked_effect(&command, None, &outcome, changed).is_err());
-        }
     }
 }
