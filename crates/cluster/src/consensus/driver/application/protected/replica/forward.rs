@@ -36,6 +36,11 @@ use stream::{Endpoint, Kind};
 
 pub use crate::transport::PROTECTED_FORWARD_ALPN as ALPN;
 const SLOTS: usize = 4;
+#[cfg(test)]
+tokio::task_local! {
+    pub(in crate::consensus::driver::application::protected) static REVERSE_ACK:
+        (u64, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
 pub(in crate::consensus::driver) const BUDGET: Duration = Duration::from_secs(5);
 
 /// Forwarding leaves are separate from the Raft pair in `voter`.
@@ -58,7 +63,7 @@ struct Cohort {
 
 pub(super) struct Plan<'a> {
     cohort: Arc<Cohort>,
-    active: Option<[&'a Control; 2]>,
+    pub(super) active: Option<[&'a Control; 2]>,
 }
 
 pub(super) struct Bound {
@@ -318,6 +323,11 @@ impl Control {
     pub(in crate::consensus::driver::application::protected) fn free(&self) -> usize {
         self.slots.available_permits()
     }
+
+    #[cfg(test)]
+    pub(in crate::consensus::driver::application::protected) fn borrowers(&self) -> usize {
+        self.borrowers.receiver_count()
+    }
 }
 
 // Return the slot before notifying a paired owner of the last borrower.
@@ -412,6 +422,11 @@ impl Service {
         self.control.slots.close();
         self.listener.take();
         self.stop.send_replace(());
+    }
+
+    #[cfg(test)]
+    pub(in crate::consensus::driver::application::protected) fn withdraw(&mut self) {
+        self.close();
     }
 
     pub async fn finish(&mut self) -> Report {

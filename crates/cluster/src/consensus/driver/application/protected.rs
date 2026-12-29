@@ -208,9 +208,9 @@ async fn bind(
     .inspect_err(|_| attempt.stage = ReopenStage::PeerRefused)?;
     if !fresh && matches!(profile, StoreProfile::Rotating) {
         attempt.stage = ReopenStage::StagingWriters;
-        activate_rotating_group(&prepared, attempt).inspect_err(|error| {
+        activate_rotating_group(&prepared, attempt, None).inspect_err(|error| {
             if attempt.stage == ReopenStage::StagingWriters {
-                attempt.stage = if key_refusal(error) {
+                attempt.stage = if matches!(error, DriverError::Application(e) if key_refusal(e)) {
                     ReopenStage::WriterKeyRefused
                 } else {
                     ReopenStage::StoreRefused
@@ -235,6 +235,8 @@ async fn recover_owners<const N: usize>(
 ) -> Result<[(ProtectedRaftPeer, ApplicationHandle); N], DriverError> {
     let limits = ApplicationLimits::default();
     attempt.stage = ReopenStage::Recovering;
+    #[cfg(test)]
+    let _ = REJOIN_STAGE.try_with(|observe| observe(attempt.stage));
     let mut peers = Vec::with_capacity(N);
     for (opened, listener) in prepared.into_iter().zip(listeners) {
         let Prepared {
@@ -298,10 +300,16 @@ async fn recover_owners<const N: usize>(
     peers.try_into().map_err(|_| DriverError::Options)
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static REJOIN_STAGE: Box<dyn Fn(ReopenStage)>;
+}
+
 fn activate_rotating_group(
     prepared: &[Prepared<'_>],
     attempt: &mut ReopenEvidence,
-) -> Result<(), ApplicationError> {
+    sponsors: Option<[&replica::forward::Control; 2]>,
+) -> Result<(), DriverError> {
     let mut stores = prepared
         .iter()
         .map(|voter| {
@@ -310,28 +318,44 @@ fn activate_rotating_group(
                 .lock()
                 .map_err(|_| storage::StorageError::LockPoisoned)
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(ApplicationError::from)?;
     let mut activations = Vec::with_capacity(prepared.len());
     for (voter, store) in prepared.iter().zip(&mut stores) {
         let StoreWrapping::Rotating(wrapping) = &voter.wrapping else {
-            return Err(ApplicationError::Corrupt("expected rotating store"));
+            return Err(ApplicationError::Corrupt("expected rotating store").into());
         };
         activations.push(
             store
                 .prepare_rotation_activation(wrapping.operations())
-                .map_err(FixtureError::from)?,
+                .map_err(FixtureError::from)
+                .map_err(ApplicationError::from)?,
         );
+    }
+    if let Some(active) = sponsors {
+        #[cfg(test)]
+        let _ = REJOIN_STAGE.try_with(|observe| observe(ReopenStage::StagingWriters));
+        // Control::live checks the service and its own Raft/application handles.
+        // This is the last refusal point; never race publication or recovery.
+        for control in active {
+            control.live()?;
+        }
     }
     // No control or wrapped key has been published yet. Each publication is
     // atomic in its own directory; disk failures can still interrupt the set.
     attempt.stage = ReopenStage::Publishing;
+    #[cfg(test)]
+    let _ = REJOIN_STAGE.try_with(|observe| observe(attempt.stage));
     for activation in activations {
-        activation.publish().map_err(FixtureError::from)?;
+        activation
+            .publish()
+            .map_err(FixtureError::from)
+            .map_err(ApplicationError::from)?;
         #[cfg(test)]
         {
             attempt.published += 1;
             if attempt.interrupt_after_first {
-                return Err(ApplicationError::Unknown);
+                return Err(ApplicationError::Unknown.into());
             }
         }
     }
