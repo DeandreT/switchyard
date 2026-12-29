@@ -7,31 +7,78 @@ Use the [documentation index](docs/README.md) to find the relevant contract.
 
 ## Issue And PR Workflow
 
-- Create or choose an issue before implementation. Define scope, exclusions,
-  dependencies, and observable acceptance checks; file newly discovered gaps
-  as separate issues instead of expanding active work.
+- Create or choose an issue before implementation. For a bug, describe expected
+  versus actual behavior and how to reproduce it. For a behavior, protocol, or
+  storage change, define scope, exclusions, dependencies, and observable
+  acceptance checks first; maintainers decide whether the change fits
+  Switchyard. File newly discovered gaps as separate issues instead of expanding
+  active work.
 - Assign the issue to yourself before starting. Keep issue comments succinct:
   result, next action, or blocker, not a development transcript. Use first person
   (`I`/`me`) when commenting on someone's behalf.
-- Use a descriptive branch (for example, `feat/<description>` or
-  `docs/<description>`) and one cohesive, independently reviewable PR per
-  increment. Link its issue and state verification and remaining limitations.
+- Use a descriptive branch (for example, `feat/<description>`,
+  `fix/<description>`, or `docs/<description>`) and one cohesive, independently
+  reviewable PR per increment. Link the issue with `Fixes #N` when the PR
+  resolves the whole issue, or `Part of #N` for one piece of a larger effort.
 - Plan larger work as dependent small PRs. Merge verified prerequisites first,
   then start the next increment from current `main`; do not merge catch-all
   reference branches or mix unrelated goals.
 - Coordinate shared-path ownership before parallel work. Divide tasks by module
   or contract, and do not change another task's inputs during verification.
+- Evaluate any advisory review findings on their merits, fix confirmed issues
+  within scope, and explain disagreements plainly; maintainers make the final
+  decision.
+
+## Pull Request Expectations
+
+Keep pull request descriptions short and concrete so a reviewer can assess the
+intended behavior, affected contracts, risk, and verification without
+reconstructing your work. Fill in
+[`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) and
+attach any visuals directly to the PR description rather than committing images,
+recordings, or raw logs to the branch.
+
+- **What and why:** explain in plain words what was wrong or missing, what
+  happens now, why you chose this approach, and what nearby behavior stays out
+  of scope. Link `Fixes #N` or `Part of #N`. Skip file lists and commit-by-commit
+  narration.
+- **Affected surfaces and contracts:** name the touched crates, runtime paths
+  (`switchyard` AMQP TCP/TLS/WSS, native gRPC/h2 admin, Atom HTTPS,
+  `switchyardctl`, Memory or Fjall storage, opt-in cluster/consensus
+  components), persisted formats, wire or protobuf schemas, and compatibility
+  docs. State explicitly which paths were untouched or remain unsupported.
+- **Verification and limits:** keep evidence aligned with the current PR head;
+  refresh it after behavior-changing edits or explain why earlier checks still
+  hold. Formatting, Clippy, and compilation alone do not prove runtime, wire, or
+  persistence behavior. Report skipped gates—including skipped runtime builds on
+  docs-only PRs—and remaining limits plainly instead of implying they passed.
+- **Live observation:** when a change affects user- or operator-reachable
+  behavior (such as server startup or shutdown, AMQP or admin listeners,
+  `switchyardctl`, Fjall reopen or upgrade, or client conformance), exercise the
+  affected binary or end-to-end client path and note the environment,
+  mode/storage/transport, and what you observed, including relevant refusals or
+  restart behavior.
+- **Measurements and visuals (when relevant):** back performance, latency,
+  memory, or storage claims with comparable before-and-after measurements on the
+  same setup and workload. If a change affects visual or interactive output,
+  attach current native screenshots or short recordings to the PR description
+  rather than mockups.
+- **Known problems:** leave `Known problems` as `None` only when you know of no
+  unresolved defect in the PR. Fix in-scope gaps before marking a PR ready, or
+  record genuine remaining issues plainly and file separate issues for
+  out-of-scope gaps.
 
 ## Development And Verification
 
-Use the dated nightly and components in [`rust-toolchain.toml`](rust-toolchain.toml).
-Cargo uses up to two rustc frontend jobs per compiler via `.cargo/config.toml`;
-`-j2` separately bounds Cargo build jobs. Keep platform linker flags in
-target-specific Cargo settings so they compose with the frontend flags.
-`RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS` override both. Reuse compatible Cargo
-artifacts, serialize shared builds, and check free space and target-directory
-size before large builds and after substantial runs. Never remove uncertain
-user files or active build artifacts to reclaim space.
+Use the dated nightly and components in [`rust-toolchain.toml`](rust-toolchain.toml)
+and install system `protoc` when building `crates/admin-api` or checking
+protobuf definitions. Cargo uses up to two rustc frontend jobs per compiler via
+`.cargo/config.toml`; `-j2` separately bounds Cargo build jobs. Keep platform
+linker flags in target-specific Cargo settings so they compose with the frontend
+flags. `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS` override both. Reuse compatible
+Cargo artifacts, serialize shared builds, and check free space and
+target-directory size before large builds and after substantial runs. Never
+remove uncertain user files or active build artifacts to reclaim space.
 
 ```sh
 cargo fmt --all --check
@@ -40,9 +87,23 @@ cargo test --locked --workspace -j2
 cargo build --locked --workspace -j2
 ```
 
+When touching helper scripts, conformance harnesses, or
+`proto/switchyard/admin/v1/admin.proto`, run the matching checks as well:
+
+```sh
+python3 -m unittest discover -s tools/tests
+python3 -m unittest discover -s crates/conformance/tests
+protoc --descriptor_set_out=/tmp/switchyard-admin.pb proto/switchyard/admin/v1/admin.proto
+```
+
 Run focused tests first and broaden verification with the change's risk.
 Protocol/broker changes need relevant client or end-to-end coverage and a
-compatibility update; report skipped gates rather than imply they passed.
+compatibility update; report skipped gates rather than imply they passed. See
+the [quick start](README.md#run-locally), [server guide](crates/server/README.md),
+[CLI guide](crates/switchyardctl/README.md), [SDK gates](docs/sdk-gates.md),
+and the [live .NET](crates/conformance/admin-clients/dotnet/README.md) and
+[Sift](crates/conformance/admin-clients/sift/README.md) administration gates for
+local startup and opt-in client verification.
 
 The durable-content integration binary runs under an outer process deadline in
 CI using `tools/bounded_test.py`. Compile it first with Cargo's JSON artifact
