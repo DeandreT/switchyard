@@ -39,8 +39,6 @@ or interactive changes (never mockups). Omit if not applicable. -->
 
 ## Known problems
 
-None
-
-<!-- Leave `None` only when you know of no unresolved defect in this PR. Record
-     genuine remaining problems or limitations plainly and file separate issues
-     for out-of-scope gaps. -->
+<!-- Write `None` explicitly only when you know of no unresolved defect in this
+     PR. Record genuine remaining problems or limitations plainly and file
+     separate issues for out-of-scope gaps. -->

@@ -63,7 +63,7 @@ recordings, or raw logs to the branch.
   same setup and workload. If a change affects visual or interactive output,
   attach current native screenshots or short recordings to the PR description
   rather than mockups.
-- **Known problems:** leave `Known problems` as `None` only when you know of no
+- **Known problems:** write `None` explicitly only when you know of no
   unresolved defect in the PR. Fix in-scope gaps before marking a PR ready, or
   record genuine remaining issues plainly and file separate issues for
   out-of-scope gaps.
