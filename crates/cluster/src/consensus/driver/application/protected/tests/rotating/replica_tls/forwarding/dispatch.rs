@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::oneshot;
 
 mod paired;
+mod rolling;
 mod withdrawal;
 
 fn deadline() -> Instant {
